@@ -152,6 +152,7 @@ mod tests {
         events.push(EngineEvent::Stereo(StereoFrame { end, ..frame }));
         events.push(EngineEvent::Meters(Meters {
             end,
+            channels: vec![Default::default(); 2],
             ..Default::default()
         }));
         events.push(EngineEvent::Scope(ScopeFrame {
@@ -562,6 +563,89 @@ mod tests {
             bench.pass(MAIN, Vec::new());
         }
         assert_eq!(edge(&bench), bench.feed_lock().live.newest_edge(true));
+    }
+
+    #[test]
+    fn what_the_cursor_says_covers_nothing_and_is_not_cut_off() {
+        let mut bench = bench("cursor-room");
+        let heights = (200..460).step_by(20).map(|height| (420.0, height as f32));
+        let widths = [150.0, 230.0, 900.0].map(|width| (width, 260.0));
+        for (width, height) in widths.into_iter().chain(heights) {
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("spectrogram") },
+                { "number": 2, "root": tabs("meters") },
+            ] }));
+            bench.size = Some(vec2(width, height));
+            assert!(bench.rest());
+            let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            let pointer = Event::PointerMoved(at(picture, 0.7, 0.1));
+            let (main, _) = bench.pass(MAIN, vec![pointer]);
+            let reading = main.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text().contains("dBFS") => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            });
+            let reading = reading.expect("a readout");
+            assert!(
+                picture.contains_rect(reading),
+                "{width}: {reading:?} {picture:?}"
+            );
+
+            let (second, _) = bench.pass(2, Vec::new());
+            let place = |shape: &ClippedShape| match &shape.shape {
+                Shape::Text(text) if !text.galley.text().is_empty() => Some((
+                    text.galley.text().to_owned(),
+                    text.galley
+                        .mesh_bounds
+                        .translate(text.pos.to_vec2())
+                        .intersect(shape.clip_rect),
+                )),
+                _ => None,
+            };
+            let places: Vec<_> = second.iter().filter_map(place).collect();
+            let caption = places.iter().find(|(text, _)| text == "Not at the cursor");
+            let caption = caption.expect("it says so").1;
+            for (text, at) in places
+                .iter()
+                .filter(|(_, at)| at.is_positive() && *at != caption)
+            {
+                assert!(
+                    !at.intersects(caption),
+                    "{width} x {height}: it covers {text:?}"
+                );
+            }
+            bench.pass(MAIN, vec![Event::PointerGone]);
+        }
+    }
+
+    #[test]
+    fn notches_of_one_turn_are_undone_together() {
+        let mut bench = bench("link-turn");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.7, 0.5))]);
+        let turn = |bench: &mut Bench| {
+            for _ in 0..3 {
+                bench.pass(MAIN, vec![wheel(vec2(0.0, 60.0))]);
+                // The display is far faster than a hand.
+                for _ in 0..12 {
+                    bench.pass(MAIN, Vec::new());
+                }
+            }
+            bench.settle();
+            spans(bench)
+        };
+        let first = turn(&mut bench);
+        // After a pause it is another step.
+        for _ in 0..40 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let second = turn(&mut bench);
+        assert!(second[0] < first[0] && first[0] < 12.0);
+        bench.act(Action::Undo);
+        assert_eq!(spans(&bench), first);
+        bench.act(Action::Undo);
+        assert_eq!(spans(&bench), [12.0, 5.0]);
     }
 
     #[test]

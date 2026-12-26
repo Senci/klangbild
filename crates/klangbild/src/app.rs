@@ -109,11 +109,16 @@ pub struct App {
     pub cursor: Option<Cursor>,
     /// Whether the linked panels stand still.
     frozen: bool,
+    /// When a time span changed last, in seconds of egui's time.
+    turned: f64,
     /// The state that all windows were last drawn with.
     spread: Document,
     /// What each window shows of the cursor since it was last drawn.
     drawn: Vec<Drawn>,
 }
+
+/// Changes of a time span that follow each other within this many seconds are one step to undo.
+const TURN: f64 = 0.4;
 
 struct Drawn {
     window: u32,
@@ -366,6 +371,7 @@ impl App {
             shown: vec![MAIN],
             cursor: None,
             frozen: false,
+            turned: f64::NEG_INFINITY,
             spread,
             drawn: Vec::new(),
         }
@@ -988,6 +994,8 @@ impl App {
             return;
         };
         let changed = self.workspace.set_span(id, seconds);
+        self.turned = ctx.input(|input| input.time);
+        self.changed();
         let panel = self.workspace.panels().find(|panel| panel.id == id);
         let new = panel.and_then(|panel| panel.view.span()).unwrap_or(old);
         if linked && self.frozen {
@@ -1499,6 +1507,12 @@ impl App {
         if self.settle == 0 || busy {
             return;
         }
+        // Neither does a turn of the wheel end between two notches.
+        let left = self.turned + TURN - ctx.input(|input| input.time);
+        if left > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+            return;
+        }
         self.settle -= 1;
         ctx.request_repaint();
         if self.settle == 0 {
@@ -1643,6 +1657,8 @@ pub mod tests {
         pub app: App,
         pub folder: PathBuf,
         time: f64,
+        /// Of all windows, instead of the usual one.
+        pub size: Option<Vec2>,
         /// Windows that something wants to have drawn soon. Timers for later do not count.
         asked: Arc<Mutex<HashSet<ViewportId>>>,
     }
@@ -1679,6 +1695,7 @@ pub mod tests {
                 app,
                 folder,
                 time: 0.0,
+                size: None,
                 asked: Arc::default(),
             };
             let asked = Arc::clone(&bench.asked);
@@ -1718,6 +1735,7 @@ pub mod tests {
             } else {
                 vec2(420.0, 700.0)
             };
+            let size = self.size.unwrap_or(size);
             self.time += 0.02;
             self.asked.lock().unwrap().remove(&viewport_id(number));
             let numbers = self.app.shown.iter().chain([&number]);

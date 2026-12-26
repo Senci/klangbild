@@ -252,9 +252,15 @@ fn link(ui: &mut Ui, look: &Look, at: Rect, text: &str) -> bool {
 /// Label on the picture itself, readable on any colour.
 fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds: Rect) {
     let tokens = look.tokens;
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font::label(), tokens.text);
+    let layout = |text: String| {
+        ui.painter()
+            .layout_no_wrap(text, font::label(), tokens.text)
+    };
+    let mut galley = layout(text.to_owned());
+    if galley.size().x + 22.0 > bounds.width() {
+        // One reading below the other.
+        galley = layout(text.replace("   ", "\n"));
+    }
     let size = galley.size() + vec2(14.0, 8.0);
     let mut rect = anchor.anchor_size(at, size);
     // Keep it inside the panel.

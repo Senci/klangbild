@@ -120,6 +120,10 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
         .meters
         .as_ref()
         .unwrap_or(&empty);
+    let absent = match cx.link.mark.time {
+        When::Absent(text) => Some(text),
+        _ => None,
+    };
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
     egui::ScrollArea::vertical()
         .auto_shrink(false)
@@ -137,7 +141,7 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
             while let [item, others @ ..] = rest {
                 match item {
                     MeterItem::Loudness => {
-                        loudness(ui, &look, values, view.target_lufs);
+                        loudness(ui, &look, values, view.target_lufs, absent);
                         rest = others;
                     }
                     MeterItem::Levels => {
@@ -160,7 +164,9 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
                 ui.label(egui::RichText::new("All readings are hidden.").color(color));
             }
         });
-    if !notice(ui, rect, cx) {
+    // The loudness has a line for it, where it covers no reading.
+    let has_line = view.items.contains(&MeterItem::Loudness);
+    if !notice(ui, rect, cx) && !has_line {
         cx.link.caption(ui, &look, rect, Align2::RIGHT_BOTTOM);
     }
 }
@@ -240,7 +246,7 @@ pub fn grouped(count: u64) -> String {
     text
 }
 
-fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32) {
+fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, absent: Option<&'static str>) {
     let values = &meters.loudness;
     let tokens = look.tokens;
     let lufs = |reading| rated(reading, meters.unvalidated);
@@ -293,11 +299,13 @@ fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32) {
         Some(value) => {
             let distance = value - target;
             let side = if distance >= 0.0 { "above" } else { "below" };
+            let sign = if distance >= 0.0 { "+" } else { "" };
+            let signed = format!("{sign}{}", number(distance, 1));
             let distance = number(distance.abs(), 1);
             if width < 200.0 && beside {
                 format!("{distance} LU {side}")
             } else if width < 200.0 {
-                format!("LUFS, {distance} LU {side}")
+                format!("LUFS, {signed} LU")
             } else {
                 format!("Integrated, {distance} LU {side} target")
             }
@@ -314,9 +322,13 @@ fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32) {
         pos2(rect.left(), big.bottom() + 6.0),
         Align2::LEFT_CENTER,
         width,
-        &below,
+        absent.unwrap_or(&below),
         font::label(),
-        tokens.text_faint,
+        if absent.is_some() {
+            tokens.text_muted
+        } else {
+            tokens.text_faint
+        },
     );
     hint(ui, big, "integrated", main.note);
 
