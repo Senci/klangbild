@@ -11,12 +11,15 @@ pub(crate) mod rt;
 use std::{
     any::Any,
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     io::Cursor,
     mem,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, atomic::Ordering, mpsc::Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -49,7 +52,11 @@ use pipewire::{
     types::ObjectType,
 };
 
-use crate::{events::Events, worker::Job};
+use crate::{
+    events::Events,
+    mailbox::{Mailbox, Pending},
+    worker::Job,
+};
 use graph::{Graph, Intent, Linked, Node, OWN_PREFIX, Resolution, classify};
 use rt::{Broken, RtWriter, StreamShared};
 
@@ -58,9 +65,45 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// `-EPIPE`: the daemon is gone.
 const BROKEN_PIPE: i32 = -32;
 
-pub(crate) enum Msg {
-    Command(Command),
-    Shutdown,
+/// Commands waiting for the control thread. It sleeps in the PipeWire loop,
+/// which a condition variable cannot wake, so posting also signals the loop.
+pub(crate) struct Inbox {
+    mailbox: Mailbox<Command>,
+    signal: pw::channel::Sender<()>,
+    /// A signal is on its way; at most one is ever queued.
+    signalled: AtomicBool,
+}
+
+impl Inbox {
+    pub fn new() -> (Arc<Self>, pw::channel::Receiver<()>) {
+        let (signal, signals) = pw::channel::channel();
+        let inbox = Self {
+            mailbox: Mailbox::default(),
+            signal,
+            signalled: AtomicBool::new(false),
+        };
+        (Arc::new(inbox), signals)
+    }
+
+    pub fn send(&self, command: Command) {
+        self.post(|pending| match command {
+            Command::Configure(config) => pending.configure = Some(config),
+            Command::ResetMeters => pending.reset_meters = true,
+            source => pending.source = Some(source),
+        });
+    }
+
+    pub fn shutdown(&self) {
+        self.post(|pending| pending.shutdown = true);
+    }
+
+    fn post(&self, change: impl FnOnce(&mut Pending<Command>)) {
+        self.mailbox.post(change);
+        if !self.signalled.swap(true, Ordering::SeqCst) {
+            // The receiver lives as long as the control thread.
+            let _ = self.signal.send(());
+        }
+    }
 }
 
 /// What the registry callbacks have learned.
@@ -514,7 +557,7 @@ fn open_stream(
 
 struct Control {
     events: Arc<Events>,
-    jobs: Sender<Job>,
+    jobs: Arc<Mailbox<Job>>,
     intent: Intent,
     session: Option<Session>,
     /// Node instance that failed; not retried until the user chooses again.
@@ -526,14 +569,21 @@ struct Control {
     sources: Vec<SourceInfo>,
 }
 
+/// However the control thread ends, the analysis thread must end too.
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.end_session();
+        self.jobs.post(|pending| pending.shutdown = true);
+    }
+}
+
 impl Control {
     fn status(&self, status: Status) {
         self.events.push(Event::Status(status));
     }
 
     fn job(&self, job: Job) {
-        // The worker only goes away at shutdown.
-        let _ = self.jobs.send(job);
+        self.jobs.post(|pending| pending.source = Some(job));
     }
 
     /// Destroys the stream and discards whatever the old session still produces,
@@ -552,6 +602,23 @@ impl Control {
         self.lost = None;
     }
 
+    /// Acts on what has arrived; false to shut down.
+    fn handle(&mut self, pending: Pending<Command>, connection: Option<&Connection>) -> bool {
+        if pending.shutdown {
+            return false;
+        }
+        if let Some(config) = pending.configure {
+            self.command(Command::Configure(config), connection);
+        }
+        if let Some(command) = pending.source {
+            self.command(command, connection);
+        }
+        if pending.reset_meters {
+            self.command(Command::ResetMeters, connection);
+        }
+        true
+    }
+
     fn command(&mut self, command: Command, connection: Option<&Connection>) {
         match command {
             Command::FollowDefaultOutput => {
@@ -566,8 +633,10 @@ impl Control {
                 self.choose(Intent::Idle);
                 self.status(Status::Idle);
             }
-            Command::ResetMeters => self.job(Job::ResetMeters),
-            Command::Configure(config) => self.job(Job::Configure(config)),
+            Command::ResetMeters => self.jobs.post(|pending| pending.reset_meters = true),
+            Command::Configure(config) => {
+                self.jobs.post(|pending| pending.configure = Some(config));
+            }
         }
     }
 
@@ -777,25 +846,14 @@ impl Control {
     }
 }
 
-pub(crate) fn run(inbox: pw::channel::Receiver<Msg>, events: Arc<Events>, jobs: Sender<Job>) {
+pub(crate) fn run(
+    inbox: Arc<Inbox>,
+    signals: pw::channel::Receiver<()>,
+    events: Arc<Events>,
+    jobs: Arc<Mailbox<Job>>,
+) {
     pw::init();
-    let setup =
-        MainLoopRc::new(None).and_then(|mainloop| Ok((ContextRc::new(&mainloop, None)?, mainloop)));
-    let (context, mainloop) = match setup {
-        Ok(setup) => setup,
-        Err(error) => {
-            events.push(Event::Status(Status::Error(format!(
-                "cannot initialize PipeWire: {error}"
-            ))));
-            return;
-        }
-    };
-    let messages = Rc::new(RefCell::new(VecDeque::new()));
-    let _inbox = inbox.attach(mainloop.loop_(), {
-        let messages = messages.clone();
-        move |message| messages.borrow_mut().push_back(message)
-    });
-
+    // Built first: dropping it stops the analysis thread on every exit.
     let mut control = Control {
         events,
         jobs,
@@ -806,6 +864,22 @@ pub(crate) fn run(inbox: pw::channel::Receiver<Msg>, events: Arc<Events>, jobs: 
         lost: None,
         sources: Vec::new(),
     };
+    let setup =
+        MainLoopRc::new(None).and_then(|mainloop| Ok((ContextRc::new(&mainloop, None)?, mainloop)));
+    let (context, mainloop) = match setup {
+        Ok(setup) => setup,
+        Err(error) => {
+            control.status(Status::Error(format!(
+                "cannot initialize PipeWire: {error}"
+            )));
+            return;
+        }
+    };
+    let _signals = signals.attach(mainloop.loop_(), {
+        let inbox = inbox.clone();
+        move |()| inbox.signalled.store(false, Ordering::SeqCst)
+    });
+
     let mut connection: Option<Connection> = None;
     let mut retry_at = Instant::now();
     let mut reported = false;
@@ -839,17 +913,8 @@ pub(crate) fn run(inbox: pw::channel::Receiver<Msg>, events: Arc<Events>, jobs: 
         };
         mainloop.loop_().iterate(timeout);
 
-        loop {
-            let message = messages.borrow_mut().pop_front();
-            match message {
-                Some(Msg::Command(command)) => control.command(command, connection.as_ref()),
-                Some(Msg::Shutdown) => {
-                    control.end_session();
-                    control.job(Job::Shutdown);
-                    return;
-                }
-                None => break,
-            }
+        if !control.handle(inbox.mailbox.take(), connection.as_ref()) {
+            return;
         }
         if let Some(current) = &connection {
             if current.seen.lost.get() {

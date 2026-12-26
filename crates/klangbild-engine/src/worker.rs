@@ -2,11 +2,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::Ordering,
-        mpsc::{Receiver, RecvTimeoutError},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -17,8 +13,11 @@ use crate::{
     audit,
     capture::rt::{Block, StreamShared},
     events::Events,
+    mailbox::Mailbox,
 };
 
+/// What the worker is to measure; configuration, meter reset and shutdown
+/// travel in their own slots of the mailbox.
 pub(crate) enum Job {
     /// A new capture stream; replaces the previous one.
     Stream {
@@ -27,13 +26,10 @@ pub(crate) enum Job {
         shared: Arc<StreamShared>,
     },
     Stop,
-    Configure(AnalysisConfig),
-    ResetMeters,
     Audit {
         epoch: u64,
         path: PathBuf,
     },
-    Shutdown,
 }
 
 /// Turns ring blocks into analyzer input, keeping track of what is missing.
@@ -96,42 +92,43 @@ impl Live {
     }
 }
 
-pub(crate) fn run(jobs: Receiver<Job>, events: Arc<Events>) {
+pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
     let mut config = AnalysisConfig::default();
     let mut live: Option<Live> = None;
     let mut busy = false;
     loop {
-        // Sleep on the channel when there is no stream; poll about every
+        // Sleep on the mailbox when there is no stream; poll about every
         // millisecond when there is one, because the audio thread never wakes us.
-        let job = if live.is_none() {
-            jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else {
-            jobs.recv_timeout(Duration::from_millis(if busy { 0 } else { 1 }))
-        };
-        match job {
-            Ok(Job::Stream {
+        let timeout = live
+            .is_some()
+            .then(|| Duration::from_millis(if busy { 0 } else { 1 }));
+        let pending = jobs.wait(timeout);
+        if pending.shutdown {
+            return;
+        }
+        if let Some(new) = pending.configure {
+            config = new;
+            if let Some(analyzer) = live.as_mut().and_then(|l| l.analyzer.as_mut()) {
+                analyzer.configure(config);
+            }
+        }
+        match pending.source {
+            Some(Job::Stream {
                 epoch,
                 blocks,
                 shared,
             }) => live = Some(Live::new(epoch, blocks, shared)),
-            Ok(Job::Stop) => live = None,
-            Ok(Job::Configure(new)) => {
-                config = new;
-                if let Some(analyzer) = live.as_mut().and_then(|l| l.analyzer.as_mut()) {
-                    analyzer.configure(config);
-                }
-            }
-            Ok(Job::ResetMeters) => {
-                if let Some(live) = &mut live {
-                    live.reset_meters();
-                }
-            }
-            Ok(Job::Audit { epoch, path }) => {
+            Some(Job::Stop) => live = None,
+            Some(Job::Audit { epoch, path }) => {
                 live = None;
                 audit::run(path, epoch, &events);
             }
-            Ok(Job::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {}
+            None => {}
+        }
+        if pending.reset_meters
+            && let Some(live) = &mut live
+        {
+            live.reset_meters();
         }
         busy = live
             .as_mut()

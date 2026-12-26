@@ -2,6 +2,8 @@ use std::{f64::consts::TAU, sync::Arc};
 
 use klangbild_core::{Command, Engine, Reading};
 
+use crate::test_env::{offline, wait_for};
+
 use super::*;
 
 /// A WAV file in the scratch directory, removed on drop.
@@ -36,7 +38,7 @@ pub(crate) fn wav(name: &str, format: u16, bits: u16, channels: u16, data: &[u8]
     Wav(path)
 }
 
-fn float_wav(name: &str, channels: u16, samples: &[f32]) -> Wav {
+pub(crate) fn float_wav(name: &str, channels: u16, samples: &[f32]) -> Wav {
     let data: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     wav(name, 3, 32, channels, &data)
 }
@@ -94,7 +96,7 @@ fn near(actual: f32, expected: f32, tolerance: f32) {
 }
 
 /// Stereo 997 Hz at −20 dBFS with +0.01 DC on the right.
-fn programme(seconds: usize) -> Vec<f32> {
+pub(crate) fn programme(seconds: usize) -> Vec<f32> {
     (0..seconds * 48_000)
         .flat_map(|i| {
             let v = (0.1 * (TAU * 997.0 * i as f64 / 48_000.0).sin()) as f32;
@@ -185,25 +187,11 @@ fn cancellation_stops_without_a_report() {
     assert_eq!(calls, 3);
 }
 
-/// Polls until `done` returns something or ten seconds pass.
-fn wait_for<T>(engine: &mut impl Engine, mut done: impl FnMut(Event) -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        match engine.poll() {
-            Some(event) => {
-                if let Some(found) = done(event) {
-                    return found;
-                }
-            }
-            None => std::thread::sleep(Duration::from_millis(2)),
-        }
-    }
-    panic!("the engine did not deliver in time");
-}
-
-/// Needs no PipeWire daemon; with one, only the registry is read.
 #[test]
 fn engine_audits_cancels_and_shuts_down() {
+    if !offline(module_path!(), "engine_audits_cancels_and_shuts_down", &[]) {
+        return;
+    }
     let file = float_wav("engine", 2, &programme(8));
     let mut engine = crate::start(Arc::new(|| {}));
 
@@ -232,14 +220,18 @@ fn engine_audits_cancels_and_shuts_down() {
     });
     std::thread::sleep(Duration::from_millis(200));
     while let Some(event) = engine.poll() {
-        assert!(!matches!(event, Event::Audit(_) | Event::Status(_)));
+        // Errors about the missing daemon may arrive at any time.
+        assert!(!matches!(
+            event,
+            Event::Audit(_) | Event::Status(Status::Auditing { .. })
+        ));
     }
 
     // A new command also cancels, and the engine drops cleanly mid-audit.
     engine.send(Command::AuditFile(file.0.clone()));
     engine.send(Command::AuditFile("/nonexistent".into()));
     wait_for(&mut engine, |e| match e {
-        Event::Status(Status::Error(message)) => Some(message),
+        Event::Status(Status::Error(message)) if message.contains("/nonexistent") => Some(message),
         Event::Audit(_) => panic!("replaced audit reported"),
         _ => None,
     });

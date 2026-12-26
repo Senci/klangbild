@@ -22,6 +22,8 @@ struct State {
 }
 
 pub(crate) struct Events {
+    // A mutex rather than one ring per kind: held only to move an event, never
+    // by the audio thread, and coalescing needs to edit what is queued.
     state: Mutex<State>,
     /// The current source session. Results from older ones are discarded.
     epoch: AtomicU64,
@@ -85,7 +87,11 @@ impl Events {
                 }
             }
             // Only the newest of these matters.
-            Event::Scope(_) | Event::Stereo(_) | Event::Meters(_) | Event::Sources(_) => {
+            Event::Scope(_)
+            | Event::Stereo(_)
+            | Event::Meters(_)
+            | Event::Sources(_)
+            | Event::Audit(_) => {
                 let kind = std::mem::discriminant(&event);
                 queue.retain(|e| std::mem::discriminant(e) != kind);
             }
@@ -105,7 +111,6 @@ impl Events {
                     queue.remove(at);
                 }
             }
-            Event::Audit(_) => {}
         }
         queue.push_back(event);
         let wake = !std::mem::replace(&mut state.woken, true);
@@ -130,9 +135,39 @@ impl Events {
 mod tests {
     use std::sync::{Arc, atomic::AtomicUsize};
 
-    use klangbild_core::{Meters, SpectrumRow, Stamp};
+    use klangbild_core::{AuditReport, Channels, Format, Meters, Reading, SpectrumRow, Stamp};
 
     use super::*;
+
+    fn audit(frames: u64) -> Event {
+        Event::Audit(AuditReport {
+            path: "audit".into(),
+            format: Format {
+                sample_rate: 48_000,
+                channels: Channels::Mono,
+            },
+            frames,
+            incomplete: false,
+            meters: Meters::default(),
+            bandwidth: Reading::Unavailable,
+        })
+    }
+
+    #[test]
+    fn unread_audit_results_do_not_pile_up() {
+        let events = Events::new(Arc::new(|| {}));
+        for i in 1..=750 {
+            events.push(audit(i));
+            events.push(Event::Status(Status::Idle));
+        }
+        let audits: Vec<u64> = std::iter::from_fn(|| events.pop())
+            .filter_map(|e| match e {
+                Event::Audit(report) => Some(report.frames),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(audits, [750], "only the newest result is kept");
+    }
 
     fn row(frame: u64, gap_before: bool) -> Event {
         Event::Spectrum(SpectrumRow {

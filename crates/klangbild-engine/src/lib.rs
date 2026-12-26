@@ -11,24 +11,29 @@ mod analysis;
 mod audit;
 mod capture;
 mod events;
+mod mailbox;
 mod worker;
 
 #[cfg(test)]
 mod alloc_check;
+#[cfg(test)]
+mod engine_tests;
+#[cfg(test)]
+mod test_env;
 
 use std::{
-    sync::{Arc, mpsc},
+    sync::Arc,
     thread::{self, JoinHandle},
 };
 
 use klangbild_core::{Command, Engine, Event, Waker};
-use pipewire::channel::Sender;
 
-use capture::Msg;
+use capture::Inbox;
 use events::Events;
+use mailbox::Mailbox;
 
 struct LiveEngine {
-    commands: Sender<Msg>,
+    commands: Arc<Inbox>,
     events: Arc<Events>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -37,8 +42,8 @@ struct LiveEngine {
 /// goes from drained to non-empty; drain with [`Engine::poll`] until `None`.
 pub fn start(waker: Waker) -> impl Engine {
     let events = Arc::new(Events::new(waker));
-    let (commands, inbox) = pipewire::channel::channel();
-    let (jobs, job_queue) = mpsc::channel();
+    let (commands, signals) = Inbox::new();
+    let jobs = Arc::new(Mailbox::default());
     let spawn = |name: &str, run: Box<dyn FnOnce() + Send>| {
         thread::Builder::new()
             .name(name.into())
@@ -47,12 +52,12 @@ pub fn start(waker: Waker) -> impl Engine {
     };
     let threads = vec![
         spawn("klangbild-control", {
-            let events = events.clone();
-            Box::new(move || capture::run(inbox, events, jobs))
+            let (commands, events, jobs) = (commands.clone(), events.clone(), jobs.clone());
+            Box::new(move || capture::run(commands, signals, events, jobs))
         }),
         spawn("klangbild-analysis", {
             let events = events.clone();
-            Box::new(move || worker::run(job_queue, events))
+            Box::new(move || worker::run(jobs, events))
         }),
     ];
     LiveEngine {
@@ -64,8 +69,7 @@ pub fn start(waker: Waker) -> impl Engine {
 
 impl Engine for LiveEngine {
     fn send(&mut self, command: Command) {
-        // Fails only if the control thread is gone, which it has reported.
-        let _ = self.commands.send(Msg::Command(command));
+        self.commands.send(command);
     }
 
     fn poll(&mut self) -> Option<Event> {
@@ -77,7 +81,7 @@ impl Drop for LiveEngine {
     fn drop(&mut self) {
         // The control thread ends the session, which also cancels a running
         // audit, and then stops the analysis thread.
-        let _ = self.commands.send(Msg::Shutdown);
+        self.commands.shutdown();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
