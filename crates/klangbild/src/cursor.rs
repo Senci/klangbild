@@ -806,6 +806,48 @@ mod tests {
     }
 
     #[test]
+    fn a_window_whose_history_is_hidden_is_left_alone() {
+        let mut bench = bench("link-hidden");
+        let mut hidden = tabs("audit");
+        hidden["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "kind": "mel" }));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": hidden },
+            { "number": 3, "root": tabs("mel") },
+        ] }));
+        assert!(bench.rest());
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.settle();
+        assert!(bench.rest());
+        let saved = |bench: &Bench| std::fs::read_to_string(bench.file()).unwrap_or_default();
+
+        bench.app.commands.push(Command::Pan(-9600.0));
+        bench.pass(MAIN, Vec::new());
+        assert!(bench.is_asked(3) && !bench.is_asked(2), "moved");
+        assert!(bench.rest());
+
+        // Until the change is recorded and saved as well.
+        let before = saved(&bench);
+        bench.pass(MAIN, press(Key::Plus));
+        assert!(bench.is_asked(3) && !bench.is_asked(2), "zoomed");
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while saved(&bench) == before && std::time::Instant::now() < end {
+            bench.pass(MAIN, Vec::new());
+            assert!(!bench.is_asked(2), "recorded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(saved(&bench), before);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!bench.is_asked(2), "saved");
+        // The hidden one has the new span nevertheless.
+        assert_eq!(spans(&bench), [9.6; 3]);
+    }
+
+    #[test]
     fn different_changes_are_undone_one_by_one() {
         let mut bench = bench("link-kinds");
         let picture = panel(&bench, MAIN, 0);

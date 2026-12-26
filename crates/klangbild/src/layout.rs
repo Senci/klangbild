@@ -850,6 +850,34 @@ fn read_tree(tree: &Tree<Panel>, at: NodeIndex) -> Option<Node> {
     }
 }
 
+impl WindowLayout {
+    /// Without the time spans of panels that are not on screen. Those change with the linked ones
+    /// that are, and nobody can see it.
+    pub fn seen(mut self, on_screen: &[PanelId]) -> Self {
+        fn forget(node: &mut Node, on_screen: &[PanelId]) {
+            match node {
+                Node::Split { first, second, .. } => {
+                    forget(first, on_screen);
+                    forget(second, on_screen);
+                }
+                Node::Tabs { tabs, .. } => {
+                    let hidden = |panel: &&mut Panel| !on_screen.contains(&panel.id);
+                    for panel in tabs.iter_mut().filter(hidden) {
+                        if let Some(span) = panel.view.span_mut() {
+                            *span = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        let floating = self.space.floating.iter_mut().map(|group| &mut group.root);
+        for root in self.space.root.iter_mut().chain(floating) {
+            forget(root, on_screen);
+        }
+        self
+    }
+}
+
 impl Layout {
     pub fn panels(&self) -> Vec<&Panel> {
         self.windows

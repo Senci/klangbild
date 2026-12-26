@@ -1195,8 +1195,17 @@ impl App {
             let anchor = anchor.unwrap_or(edge);
             self.look_at(ctx, anchor + (edge - anchor) * f64::from(new / old));
         }
-        for window in changed {
-            ctx.request_repaint_of(viewport_id(window));
+        self.redraw_panels(ctx, |panel| changed.contains(&panel.id));
+    }
+
+    /// Redraws the windows that have one of these panels on screen, and not behind another one.
+    fn redraw_panels(&self, ctx: &Context, matches: impl Fn(&Panel) -> bool) {
+        let meant: Vec<_> = self.workspace.panels().filter(|it| matches(it)).collect();
+        let meant = |id: &PanelId| meant.iter().any(|panel| panel.id == *id);
+        for drawn in &self.drawn {
+            if drawn.marks.iter().any(|(id, _)| meant(id)) {
+                ctx.request_repaint_of(viewport_id(drawn.window));
+            }
         }
     }
 
@@ -1213,12 +1222,7 @@ impl App {
         if live.view().edge == before {
             return;
         }
-        for window in &self.workspace.windows {
-            let mut panels = window.dock.iter_all_tabs().map(|(_, panel)| panel);
-            if panels.any(|panel| panel.linked && panel.view.span().is_some()) {
-                ctx.request_repaint_of(viewport_id(window.number));
-            }
-        }
+        self.redraw_panels(ctx, |panel| panel.linked && panel.view.span().is_some());
         self.redraw_marks(ctx, live);
     }
 
@@ -1750,9 +1754,13 @@ impl App {
         // Only the main window shows the name of the layout and whether it is modified.
         let everything = number == MAIN || overlay;
         let (old, new) = (&self.spread, &self.document);
+        let drawn = self.drawn.iter().find(|drawn| drawn.window == number);
+        let marks = drawn.map_or(&[][..], |drawn| &drawn.marks);
+        let on_screen: Vec<_> = marks.iter().map(|(id, _)| *id).collect();
         let own = |document: &Document| {
-            let windows = document.current().working().windows;
-            windows.into_iter().find(|window| window.number == number)
+            let mut windows = document.current().working().windows.into_iter();
+            let window = windows.find(|window| window.number == number);
+            window.map(|window| window.seen(&on_screen))
         };
         everything || old.settings != new.settings || own(old) != own(new)
     }

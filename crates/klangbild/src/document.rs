@@ -685,7 +685,8 @@ impl Queue {
 }
 
 impl Saver {
-    /// `document` is what the file holds. `wake` is called after every attempt to write.
+    /// `document` is what the file holds. `wake` is called after an attempt to write that
+    /// somebody waits for, that failed, or that ends a failure. Otherwise there is nothing to tell.
     pub fn new(
         path: PathBuf,
         document: &Document,
@@ -812,6 +813,7 @@ fn save_all(
     wake: impl Fn(),
 ) {
     let (queue, changed) = shared;
+    let mut failing = false;
     loop {
         let waiting = |queue: &mut Queue| {
             let ready = queue.pending.is_some() && (!queue.stuck || queue.hurry);
@@ -824,7 +826,7 @@ fn save_all(
             .wait_timeout_while(guard, SAVE_DELAY, calm)
             .expect("never poisoned");
         let closing = guard.closing;
-        guard.hurry = false;
+        let mut news = std::mem::take(&mut guard.hurry) || failing;
         let (text, number) = (guard.pending.take(), guard.newest);
         let Some(text) = text else {
             if closing {
@@ -843,7 +845,10 @@ fn save_all(
         unread &= result.is_err();
         let result = result.and_then(|()| write(path, &text));
 
+        failing = result.is_err();
         let mut guard = queue.lock().expect("never poisoned");
+        // Somebody may have started to wait in the meantime.
+        news |= failing || guard.hurry;
         match result {
             Ok(()) => guard.written = number,
             Err(error) => {
@@ -858,7 +863,9 @@ fn save_all(
         if closing {
             return;
         }
-        wake();
+        if news {
+            wake();
+        }
     }
 }
 

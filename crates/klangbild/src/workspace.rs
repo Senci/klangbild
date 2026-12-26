@@ -200,12 +200,9 @@ impl Workspace {
         Some(window.number)
     }
 
-    fn panels_mut(&mut self) -> impl Iterator<Item = (u32, &mut Panel)> {
-        self.windows.iter_mut().flat_map(|window| {
-            let number = window.number;
-            let panels = window.dock.iter_all_tabs_mut();
-            panels.map(move |(_, panel)| (number, panel))
-        })
+    fn panels_mut(&mut self) -> impl Iterator<Item = &mut Panel> {
+        let windows = self.windows.iter_mut();
+        windows.flat_map(|window| window.dock.iter_all_tabs_mut().map(|(_, panel)| panel))
     }
 
     /// Seconds that the linked panels show.
@@ -215,8 +212,8 @@ impl Workspace {
     }
 
     /// Changes the span of a panel, and with it that of all linked ones if it is one of them.
-    /// Returns the windows in which something changed.
-    pub fn set_span(&mut self, id: PanelId, seconds: f32) -> Vec<u32> {
+    /// Returns the panels that changed.
+    pub fn set_span(&mut self, id: PanelId, seconds: f32) -> Vec<PanelId> {
         let mut panels = self.panels();
         let Some(linked) = panels
             .find(|panel| panel.id == id)
@@ -227,17 +224,16 @@ impl Workspace {
         drop(panels);
         let seconds = seconds.clamp(*SPAN_RANGE.start(), *SPAN_RANGE.end());
         let mut changed = Vec::new();
-        for (number, panel) in self.panels_mut() {
+        for panel in self.panels_mut() {
             let meant = panel.id == id || (linked && panel.linked);
             if meant
                 && let Some(span) = panel.view.span_mut()
                 && *span != seconds
             {
                 *span = seconds;
-                changed.push(number);
+                changed.push(panel.id);
             }
         }
-        changed.dedup();
         changed
     }
 
@@ -639,11 +635,18 @@ mod tests {
             let spans = workspace.panels().map(|panel| panel.view.span());
             spans.flatten().collect()
         };
+        let windows = |workspace: &mut Workspace, id, seconds| -> Vec<u32> {
+            let changed = workspace.set_span(id, seconds);
+            let holder = |id: PanelId| workspace.holder(|panel| panel.id == id);
+            let mut windows: Vec<_> = changed.into_iter().filter_map(holder).collect();
+            windows.dedup();
+            windows
+        };
         assert_eq!(spans(&workspace), [12.0, 12.0]);
         let main = ids(&workspace, MAIN);
         workspace.detach(MAIN, main[1], false).unwrap();
         // The Mel view is in the third window now; the second one has nothing to do with it.
-        assert_eq!(workspace.set_span(main[0], 4.0), [MAIN, 3]);
+        assert_eq!(windows(&mut workspace, main[0], 4.0), [MAIN, 3]);
         assert_eq!(spans(&workspace), [4.0, 4.0]);
         assert!(workspace.set_span(main[0], 4.0).is_empty());
         // New and reopened panels join in.
@@ -653,11 +656,11 @@ mod tests {
         assert_eq!(spans(&workspace), [4.0; 3]);
 
         workspace.panel_mut(main[1]).unwrap().linked = false;
-        assert_eq!(workspace.set_span(main[1], 900.0), [3]);
+        assert_eq!(windows(&mut workspace, main[1], 900.0), [3]);
         assert_eq!(workspace.span(), Some(4.0));
         let own = workspace.panel_mut(main[1]).unwrap();
         assert_eq!(own.view.span(), Some(40.0), "within the limits");
-        assert_eq!(workspace.set_span(main[0], 2.0), [MAIN]);
+        assert_eq!(windows(&mut workspace, main[0], 2.0), [MAIN]);
         workspace.panel_mut(main[1]).unwrap().linked = true;
         workspace.join(main[1]);
         assert_eq!(spans(&workspace), [2.0; 3]);
