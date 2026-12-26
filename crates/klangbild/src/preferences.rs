@@ -129,11 +129,15 @@ impl Preferences {
             .id_salt(self.tab)
             .max_height((ui.available_height() - footer).max(40.0))
             .auto_shrink(false)
-            .show(ui, |ui| match self.tab {
-                Tab::Appearance => appearance(ui, look, theme, app),
-                Tab::Windows => windows(ui, look, app),
-                Tab::Analysis => analysis(ui, look, theme, app, live),
-                Tab::Shortcuts => self.shortcuts(ui, look, app),
+            .show(ui, |ui| {
+                // Keeps controls clear of the scroll bar.
+                ui.set_max_width(ui.available_width() - 10.0);
+                match self.tab {
+                    Tab::Appearance => appearance(ui, look, theme, app),
+                    Tab::Windows => windows(ui, look, app),
+                    Tab::Analysis => analysis(ui, look, theme, app, live),
+                    Tab::Shortcuts => self.shortcuts(ui, look, app),
+                }
             });
         hairline(ui, look);
         ui.horizontal(|ui| {
