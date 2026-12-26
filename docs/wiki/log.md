@@ -121,3 +121,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 built the linked cursor, freeze and zoom. Astra 6.3 reviewed it and the previous fixes: 15 findings, 12 in linked time and 3 in saving and exporting, all listed in [status](status.md) or the pull request.
 - The order of exports and the audit request IDs held up. The saving faults are on `main`, so they are fixed and released first.
 - Main lesson for linked time: rows are storage, not time. Gaps that are not a whole number of rows made the axis drift.
+
+## 2026-12-26 | verify | Saving faults fixed
+
+- Opus 5.6 fixed the three saving faults and saw the main tests fail first; two checks were written together with the fix.
+- The lead ran Astra's five scratch probes for saving and exporting: all pass, four had failed. They were adapted only to changed function signatures. 141 app and 85 engine tests pass.
+- No second model has read these fixes yet.
