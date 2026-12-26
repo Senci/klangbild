@@ -905,6 +905,31 @@ fn non_finite_frames_are_gaps() {
 }
 
 #[test]
+fn a_partial_reading_does_not_hide_an_unvalidated_rate() {
+    for (rate, unvalidated) in [(44_100, true), (48_000, false), (96_000, true)] {
+        let mut analyzer = Analyzer::new(rate, 1, 1, AnalysisConfig::default());
+        let mut out = Out::default();
+        feed(
+            &mut analyzer,
+            &mut out,
+            &sine(1500.0, 0.5, 4 * rate as usize),
+        );
+        analyzer.gap(1);
+        feed(&mut analyzer, &mut out, &sine(1500.0, 0.5, rate as usize));
+        let meters = out.meters.last().unwrap();
+        let peak = meters.channels[0].true_peak_dbtp;
+        assert!(matches!(peak, Reading::Partial(_)), "{rate}: {peak:?}");
+        // Loudness is not offered above 48 kHz.
+        let integrated = meters.loudness.integrated;
+        assert!(
+            matches!(integrated, Reading::Partial(_)) || rate > 48_000,
+            "{rate}: {integrated:?}"
+        );
+        assert_eq!(meters.unvalidated, unvalidated, "{rate}");
+    }
+}
+
+#[test]
 fn a_non_finite_tail_shows_without_a_later_tick() {
     let mut analyzer = Analyzer::new(F, 1, 1, AnalysisConfig::default());
     let mut out = Out::default();

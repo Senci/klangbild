@@ -22,6 +22,7 @@ use crate::{
         bandwidth::BandwidthMeter,
         check_rate,
         levels::{Meter, RAIL_NEGATIVE, RAIL_POSITIVE, Span, float_flags},
+        validated,
     },
     events::Events,
 };
@@ -196,6 +197,7 @@ impl Analysis {
                 channels: self.meter.channels(),
                 loudness: self.meter.loudness(),
                 dropped_frames: 0,
+                unvalidated: !validated(self.format.sample_rate),
             },
             bandwidth,
         }

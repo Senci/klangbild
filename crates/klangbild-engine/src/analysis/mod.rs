@@ -33,6 +33,13 @@ pub(crate) fn check_rate(rate: u32) -> Result<(), String> {
     ))
 }
 
+/// True peak and loudness have been checked at this rate only. Above it the
+/// interpolator can under-read by more than 1 dB, below it it misses its target
+/// rate.
+pub(crate) fn validated(rate: u32) -> bool {
+    rate == 48_000
+}
+
 /// Amplitude to dB; silence is −∞.
 pub(crate) fn db_amplitude(a: f64) -> f64 {
     20.0 * a.log10()
@@ -180,6 +187,7 @@ impl Analyzer {
             channels: self.meter.channels(),
             loudness: self.meter.loudness(),
             dropped_frames: self.dropped_frames,
+            unvalidated: !validated(self.rate),
         }
     }
 

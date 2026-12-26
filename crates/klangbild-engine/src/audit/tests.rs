@@ -272,6 +272,18 @@ fn a_complete_file_is_measured_to_its_end() {
 }
 
 #[test]
+fn a_damaged_file_at_another_rate_keeps_both_qualifiers() {
+    let mut x = programme(5);
+    x[1000] = f32::NAN;
+    let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let file = wav_at(44_100, "partial-44k", 3, 32, 2, &bytes);
+    let meters = report(&file).meters;
+    let peak = meters.channels[0].true_peak_dbtp;
+    assert!(matches!(peak, Reading::Partial(_)), "{peak:?}");
+    assert!(meters.unvalidated);
+}
+
+#[test]
 fn unsupported_sample_rates_are_refused() {
     let data = vec![0; 2 * 4096];
     for rate in [1, 400, 7_999, 768_001, 500_000_000, u32::MAX] {

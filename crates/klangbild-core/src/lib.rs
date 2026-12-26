@@ -209,6 +209,10 @@ pub struct Meters {
     pub channels: Vec<ChannelMeter>,
     pub loudness: Loudness,
     pub dropped_frames: u64,
+    /// True peak and loudness are not validated for this sample rate. They say
+    /// so as [`Reading::Provisional`], but a reading that is also
+    /// [`Reading::Partial`] can only carry this here.
+    pub unvalidated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

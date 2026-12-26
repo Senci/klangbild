@@ -797,6 +797,8 @@ impl Analyzer {
                 integrated: reading(self.ebu.loudness_global(), 0.4),
             },
             dropped_frames,
+            // The demo programme runs at 48 kHz.
+            unvalidated: false,
         }
     }
 }
