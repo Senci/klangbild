@@ -28,6 +28,8 @@ fn mel_to_hz(m: f64) -> f64 {
 pub(crate) struct MelBank {
     /// First bin and weights per band; empty when no bin falls inside.
     bands: Vec<(usize, Vec<f64>)>,
+    /// Which bands have any bin.
+    pub supported: Arc<[bool]>,
     #[cfg(test)]
     pub centres: Vec<f64>,
 }
@@ -40,7 +42,7 @@ impl MelBank {
             .map(|i| mel_to_hz(bottom + (top - bottom) * i as f64 / (MEL_BANDS + 1) as f64))
             .collect();
         let bin_hz = rate as f64 / fft_size as f64;
-        let bands = edges
+        let bands: Vec<(usize, Vec<f64>)> = edges
             .windows(3)
             .map(|e| {
                 let first = (e[0] / bin_hz).floor() as usize + 1;
@@ -55,6 +57,10 @@ impl MelBank {
             })
             .collect();
         Self {
+            supported: bands
+                .iter()
+                .map(|(_, weights)| !weights.is_empty())
+                .collect(),
             bands,
             #[cfg(test)]
             centres: edges[1..=MEL_BANDS].to_vec(),
@@ -284,12 +290,14 @@ impl Spectrum {
                 .iter()
                 .map(|&a| floored_db(a))
                 .collect(),
-            // −∞ marks a band without any FFT bin; silence sits on the floor.
+            // Silence sits on the floor; a band without any FFT bin is −∞ and
+            // marked in `mel_supported`.
             mel_db: self
                 .mel
                 .apply(&self.stft.power)
                 .map(|p| p.map_or(f32::NEG_INFINITY, floored_db))
                 .collect(),
+            mel_supported: self.mel.supported.clone(),
         })
     }
 

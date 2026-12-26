@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use klangbild_core::AnalysisConfig;
+use klangbild_core::{AnalysisConfig, AuditId};
 
 use crate::{
     analysis::Analyzer,
@@ -28,6 +28,7 @@ pub(crate) enum Job {
     Stop,
     Audit {
         epoch: u64,
+        id: AuditId,
         path: PathBuf,
     },
 }
@@ -139,9 +140,9 @@ pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
                 shared,
             }) => live = Some(Live::new(epoch, blocks, shared)),
             Some(Job::Stop) => live = None,
-            Some(Job::Audit { epoch, path }) => {
+            Some(Job::Audit { epoch, id, path }) => {
                 live = None;
-                audit::run(path, epoch, &events);
+                audit::run(id, path, epoch, &events);
             }
             None => {}
         }

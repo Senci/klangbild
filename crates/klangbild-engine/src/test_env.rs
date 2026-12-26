@@ -3,7 +3,8 @@
 //! touch the session's audio.
 
 use std::{
-    ffi::OsStr,
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
     path::PathBuf,
     process::Command as Process,
     sync::{Arc, Weak},
@@ -70,27 +71,46 @@ pub(crate) fn rerun(module: &str, test: &str, vars: &[(&str, Option<&OsStr>)]) -
     false
 }
 
-/// An engine and a witness that it is gone: every engine thread holds the
-/// waker, so the witness dies only once they all have ended.
-pub(crate) fn witnessed() -> (impl Engine, Weak<()>) {
+/// Ids of this process's threads.
+fn threads() -> BTreeSet<OsString> {
+    let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+    tasks.filter_map(|t| Some(t.ok()?.file_name())).collect()
+}
+
+/// What must be gone once an engine is dropped.
+pub(crate) struct Witness {
+    /// Every engine thread holds the waker, which holds this.
+    waker: Weak<()>,
+    /// The threads there were before; PipeWire starts its own.
+    threads: BTreeSet<OsString>,
+}
+
+pub(crate) fn witnessed() -> (impl Engine, Witness) {
+    let threads = threads();
     let alive = Arc::new(());
-    let witness = Arc::downgrade(&alive);
+    let waker = Arc::downgrade(&alive);
     let engine = crate::start(Arc::new(move || {
         let _ = &alive;
     }));
-    (engine, witness)
+    (engine, Witness { waker, threads })
 }
 
 /// Dropping the engine ends and joins its threads without a noticeable wait.
-pub(crate) fn drops_promptly(engine: impl Engine, witness: &Weak<()>) {
+pub(crate) fn drops_promptly(engine: impl Engine, witness: &Witness) {
     let started = Instant::now();
     drop(engine);
     let took = started.elapsed();
     assert!(took < Duration::from_secs(2), "drop took {took:?}");
     assert!(
-        witness.upgrade().is_none(),
+        witness.waker.upgrade().is_none(),
         "an engine thread is still alive"
     );
+    // A joined thread may linger in the kernel's list for a moment.
+    let left = || threads().difference(&witness.threads).count();
+    while left() > 0 && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(left(), 0, "threads outlived the engine");
 }
 
 /// Polls until `done` returns something or ten seconds pass.

@@ -7,10 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use klangbild_core::{Command, Engine, Event, Status};
+use klangbild_core::{AuditId, Command, Engine, Event, Status};
 
 use crate::{
-    audit::tests::{Wav, float_wav, programme},
+    audit::tests::{Wav, float_wav, programme, wav},
     test_env::{drops_promptly, empty_dir, offline, wait_for, witnessed},
 };
 
@@ -61,8 +61,15 @@ fn error_containing(engine: &mut impl Engine, what: &str) -> String {
     })
 }
 
+fn audit_of(id: u64, file: &Wav) -> Command {
+    Command::AuditFile {
+        id: AuditId(id),
+        path: file.0.clone(),
+    }
+}
+
 fn audits_and_stops(engine: &mut impl Engine, file: &Wav) {
-    engine.send(Command::AuditFile(file.0.clone()));
+    engine.send(audit_of(1, file));
     let report = wait_for(engine, |event| match event {
         Event::Audit(report) => Some(report),
         _ => None,
@@ -90,7 +97,7 @@ fn without_capture() {
 /// Drops the engine once an audit of `file` is well under way.
 fn drops_promptly_while_auditing(file: &Wav) {
     let (mut engine, witness) = witnessed();
-    engine.send(Command::AuditFile(file.0.clone()));
+    engine.send(audit_of(1, file));
     wait_for(&mut engine, |event| match event {
         Event::Status(Status::Auditing { .. }) => Some(()),
         _ => None,
@@ -176,6 +183,79 @@ fn drop_is_prompt_while_waiting_for_a_daemon() {
     let (mut engine, witness) = witnessed();
     // A machine without PipeWire's configuration waits for that instead.
     error_containing(&mut engine, "capture is unavailable");
+    drops_promptly(engine, &witness);
+}
+
+/// The first outcome of a retry must be its own, not the one still queued from
+/// the request before it.
+#[test]
+fn a_retry_of_the_same_path_gets_its_own_outcome() {
+    let test = "a_retry_of_the_same_path_gets_its_own_outcome";
+    if !offline(module_path!(), test, &[]) {
+        return;
+    }
+    let file = float_wav("retry", 2, &programme(1));
+    let bytes = std::fs::read(&file.0).unwrap();
+    std::fs::remove_file(&file.0).unwrap();
+    let mut engine = crate::start(Arc::new(|| {}));
+    // Ids are the caller's: any value, in any order.
+    let (first, second) = (AuditId(u64::MAX), AuditId(7));
+    let request = |id| Command::AuditFile {
+        id,
+        path: file.0.clone(),
+    };
+    engine.send(request(first));
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(&file.0, bytes).unwrap();
+    engine.send(request(second));
+    std::thread::sleep(Duration::from_millis(500));
+    // Both outcomes are waiting, and each says whose it is.
+    let mut failed = false;
+    wait_for(&mut engine, |event| match event {
+        Event::Status(Status::AuditFailed { id, path, .. }) => {
+            assert_eq!((id, path), (first, file.0.clone()));
+            failed = true;
+            None
+        }
+        Event::Status(Status::Auditing { id, .. }) => {
+            assert!(id == first || id == second, "{id:?}");
+            None
+        }
+        Event::Audit(report) => {
+            assert_eq!((report.id, &report.path), (second, &file.0));
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(failed, "the first request had its own outcome");
+}
+
+#[test]
+fn a_decoder_crash_fails_only_its_own_audit() {
+    let test = "a_decoder_crash_fails_only_its_own_audit";
+    if !offline(module_path!(), test, &[]) {
+        return;
+    }
+    // 40 000 channels of 16-bit samples overflow the header parser of the
+    // pinned symphonia, which panics where arithmetic is checked.
+    let bad = wav("crash", 1, 16, 40_000, &[0; 4]);
+    let good = float_wav("after-crash", 2, &programme(1));
+    let (mut engine, witness) = witnessed();
+    engine.send(audit_of(1, &bad));
+    let reason = wait_for(&mut engine, |event| match event {
+        Event::Status(Status::AuditFailed { id, reason, .. }) => {
+            assert_eq!(id, AuditId(1));
+            Some(reason)
+        }
+        _ => None,
+    });
+    assert!(reason.contains("decoder crashed"), "{reason}");
+    engine.send(audit_of(2, &good));
+    let answered = wait_for(&mut engine, |event| match event {
+        Event::Audit(report) => Some(report.id),
+        _ => None,
+    });
+    assert_eq!(answered, AuditId(2));
     drops_promptly(engine, &witness);
 }
 

@@ -23,7 +23,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use klangbild_core::{Channels, Command, Event, Format, SourceId, SourceInfo, SourceKind, Status};
+use klangbild_core::{
+    AuditId, Channels, Command, Event, Format, SourceId, SourceInfo, SourceKind, Status,
+};
 use pipewire::{
     self as pw,
     context::ContextRc,
@@ -710,7 +712,7 @@ impl Control {
                 }
             }
             Command::Select(id) => self.select(&id, connection),
-            Command::AuditFile(path) => self.audit(path),
+            Command::AuditFile { id, path } => self.audit(id, path),
             Command::Stop => {
                 self.choose(Intent::Idle);
                 self.status(Status::Idle);
@@ -737,11 +739,11 @@ impl Control {
         }
     }
 
-    fn audit(&mut self, path: PathBuf) {
+    fn audit(&mut self, id: AuditId, path: PathBuf) {
         self.choose(Intent::Idle);
         self.auditing = true;
         let epoch = self.events.epoch();
-        self.job(Job::Audit { epoch, path });
+        self.job(Job::Audit { epoch, id, path });
     }
 
     fn fail(&mut self, serial: u64, message: String) {

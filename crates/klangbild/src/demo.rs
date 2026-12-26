@@ -184,10 +184,10 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                     analyzer.configure(new);
                 }
             }
-            Some(Command::AuditFile(path)) => {
+            Some(Command::AuditFile { id, path }) => {
                 // Generated numbers must never stand next to the name of a real file.
                 let reason = "the demo does not read files".to_owned();
-                send(Event::Status(Status::AuditFailed { path, reason }));
+                send(Event::Status(Status::AuditFailed { id, path, reason }));
             }
             None => {}
         }
@@ -608,6 +608,11 @@ impl Analyzer {
             gap_before: std::mem::take(&mut self.gap_before),
             stft_db: stft.into(),
             mel_db: mel.into(),
+            mel_supported: self
+                .mel
+                .iter()
+                .map(|(_, weights)| weights.iter().any(|&weight| weight > 0.0))
+                .collect(),
         }
     }
 
@@ -753,6 +758,8 @@ impl Analyzer {
 
 #[cfg(test)]
 mod tests {
+    use klangbild_core::AuditId;
+
     use super::*;
 
     fn analyzed(seconds: f32, signal: impl Fn(f32) -> [f32; 2]) -> Analyzer {
@@ -799,13 +806,16 @@ mod tests {
         let file = std::env::temp_dir().join(format!("klangbild-demo-{}", std::process::id()));
         std::fs::write(&file, "not audio").unwrap();
         let mut demo = Demo::start(Arc::new(|| {}));
-        demo.send(Command::AuditFile(file.clone()));
+        demo.send(Command::AuditFile {
+            id: AuditId(7),
+            path: file.clone(),
+        });
         let started = Instant::now();
         let answer = loop {
             match demo.poll() {
                 Some(Event::Audit(report)) => panic!("invented a report: {report:?}"),
-                Some(Event::Status(Status::AuditFailed { path, reason })) => {
-                    assert_eq!(path, file);
+                Some(Event::Status(Status::AuditFailed { id, path, reason })) => {
+                    assert_eq!((id, path), (AuditId(7), file.clone()));
                     break reason;
                 }
                 _ => assert!(started.elapsed() < Duration::from_secs(5), "no answer"),

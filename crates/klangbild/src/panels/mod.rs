@@ -311,6 +311,7 @@ mod tests {
             Event::Meters(meters.clone()),
         ])));
         live.audit.report = Some(AuditReport {
+            id: Default::default(),
             path: "/music/file.wav".into(),
             format,
             frames: 480_000,
