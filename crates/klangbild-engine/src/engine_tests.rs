@@ -11,7 +11,7 @@ use klangbild_core::{Command, Engine, Event, Status};
 
 use crate::{
     audit::tests::{Wav, float_wav, programme},
-    test_env::{empty_dir, offline, wait_for},
+    test_env::{drops_promptly, empty_dir, offline, wait_for, witnessed},
 };
 
 /// The waker runs on the engine's threads; holding it up holds up the control
@@ -78,15 +78,71 @@ fn audits_and_stops(engine: &mut impl Engine, file: &Wav) {
 /// Everything but capture works, and capture says why it does not.
 fn without_capture() {
     let file = float_wav("unavailable", 2, &programme(1));
-    let mut engine = crate::start(Arc::new(|| {}));
+    let (mut engine, witness) = witnessed();
     error_containing(&mut engine, "capture is unavailable");
     audits_and_stops(&mut engine, &file);
     engine.send(Command::FollowDefaultOutput);
     error_containing(&mut engine, "capture is unavailable");
     audits_and_stops(&mut engine, &file);
-    let started = Instant::now();
-    drop(engine);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    drops_promptly(engine, &witness);
+}
+
+/// Drops the engine once an audit of `file` is well under way.
+fn drops_promptly_while_auditing(file: &Wav) {
+    let (mut engine, witness) = witnessed();
+    engine.send(Command::AuditFile(file.0.clone()));
+    wait_for(&mut engine, |event| match event {
+        Event::Status(Status::Auditing { .. }) => Some(()),
+        _ => None,
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    while let Some(event) = engine.poll() {
+        assert!(!matches!(event, Event::Audit(_)), "the audit is too short");
+    }
+    drops_promptly(engine, &witness);
+}
+
+/// `head` followed by zeros up to `len` bytes, which take no space on disk.
+fn sparse(name: &str, head: &[u8], len: u64) -> Wav {
+    let path = std::env::temp_dir().join(format!("klangbild-{}-{name}", std::process::id()));
+    let file = Wav(path);
+    std::fs::write(&file.0, head).unwrap();
+    let handle = std::fs::File::options().write(true).open(&file.0).unwrap();
+    handle.set_len(len).unwrap();
+    file
+}
+
+#[test]
+fn drop_ends_a_running_audit() {
+    if !offline(module_path!(), "drop_ends_a_running_audit", &[]) {
+        return;
+    }
+    // A float WAV header declaring 2 GB of stereo at 48 kHz.
+    let data = 2u32 << 30;
+    let mut head = b"RIFF".to_vec();
+    head.extend((36 + data).to_le_bytes());
+    head.extend(b"WAVEfmt ");
+    for field in [16u32, 0x0002_0003, 48_000, 384_000, 0x0020_0008] {
+        head.extend(field.to_le_bytes());
+    }
+    head.extend(b"data");
+    head.extend(data.to_le_bytes());
+    let file = sparse("long.wav", &head, head.len() as u64 + u64::from(data));
+    drops_promptly_while_auditing(&file);
+}
+
+#[test]
+fn drop_ends_an_audit_that_is_searching_a_damaged_file() {
+    let test = "drop_ends_an_audit_that_is_searching_a_damaged_file";
+    if !offline(module_path!(), test, &[]) {
+        return;
+    }
+    // A few silent MPEG-1 layer III frames, then nothing the reader can find
+    // the next one in: a single read of a packet walks the whole rest.
+    let mut frame = [0; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+    let file = sparse("junk.mp3", &frame.repeat(8), 16 << 30);
+    drops_promptly_while_auditing(&file);
 }
 
 /// Runs `body` in a child where `broken` points at an empty directory.
@@ -106,6 +162,20 @@ fn with_empty(test: &str, broken: &str, body: impl FnOnce(&Path)) {
     } else {
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn drop_is_prompt_while_waiting_for_a_daemon() {
+    if !offline(
+        module_path!(),
+        "drop_is_prompt_while_waiting_for_a_daemon",
+        &[],
+    ) {
+        return;
+    }
+    let (mut engine, witness) = witnessed();
+    error_containing(&mut engine, "not reachable");
+    drops_promptly(engine, &witness);
 }
 
 #[test]

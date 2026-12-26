@@ -16,7 +16,7 @@ use klangbild_core::{
 
 use crate::{
     alloc_check::{SECTIONS, VIOLATIONS},
-    test_env::{empty_dir, rerun, wait_for},
+    test_env::{drops_promptly, empty_dir, rerun, wait_for, witnessed},
 };
 
 /// A child process that is killed when dropped.
@@ -275,7 +275,8 @@ fn a_format_reset_is_verified_anew() {
     let dir = private_graph();
     create_node("kb_reset", "Audio/Sink", "FL FR");
     let tone = play(&dir, "kb_tone", "kb_reset", 750.0, 0.1, 2);
-    let mut ui = Ui::new(crate::start(Arc::new(|| {})));
+    let (engine, witness) = witnessed();
+    let mut ui = Ui::new(engine);
     ui.until("the source", |ui| {
         ui.source(SourceKind::Output, "kb_reset").is_some()
     });
@@ -297,7 +298,8 @@ fn a_format_reset_is_verified_anew() {
         assert!(node != "klangbild.capture" || now > before, "no new epoch");
     }
 
-    drop(ui);
+    // With a capture running.
+    drops_promptly(ui.engine, &witness);
     drop(tone);
     run("pw-cli", &["destroy", "kb_reset"]);
 }
@@ -419,7 +421,8 @@ fn live_capture_in_an_isolated_graph() {
     });
     assert!(linked, "cannot feed the virtual microphone");
 
-    let mut ui = Ui::new(crate::start(Arc::new(|| {})));
+    let (engine, witness) = witnessed();
+    let mut ui = Ui::new(engine);
     ui.until("the source list", |ui| {
         ui.source(SourceKind::Output, "kb_a")
             .is_some_and(|s| s.is_default)
@@ -563,7 +566,7 @@ fn live_capture_in_an_isolated_graph() {
         ui.source(SourceKind::Output, "kb_c").is_some()
     });
     ui.engine.send(Command::Stop);
-    drop(ui);
+    drops_promptly(ui.engine, &witness);
 
     let sections = SECTIONS.load(Ordering::SeqCst);
     let violations = VIOLATIONS.load(Ordering::SeqCst);

@@ -2,6 +2,7 @@
 
 use std::{
     fs::File,
+    io::{self, Read, Seek, SeekFrom},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -13,7 +14,7 @@ use symphonia::core::{
     codecs::audio::{AudioDecoderOptions, well_known::CODEC_ID_ALAC},
     errors::Error,
     formats::{FormatOptions, TrackType, probe::Hint},
-    io::MediaSourceStream,
+    io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
 };
 
@@ -31,8 +32,8 @@ const MAX_CHANNELS: usize = 64;
 
 pub(crate) fn run(path: PathBuf, epoch: u64, events: &Events) {
     let mut published: Option<Instant> = None;
-    // Called per packet: checks for cancellation and reports at most at 10 Hz.
-    let status = |progress| {
+    // Called per packet; reports at most at 10 Hz.
+    let progress = |progress| {
         if published.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
             published = Some(Instant::now());
             events.push_current(
@@ -43,9 +44,9 @@ pub(crate) fn run(path: PathBuf, epoch: u64, events: &Events) {
                 }),
             );
         }
-        events.epoch() == epoch
     };
-    match audit(&path, epoch, status) {
+    let cancelled = || events.epoch() != epoch;
+    match audit(&path, epoch, cancelled, progress) {
         Ok(Some(report)) => {
             events.push_current(epoch, Event::Audit(report));
             events.push_current(epoch, Event::Status(Status::Idle));
@@ -218,21 +219,53 @@ fn open(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// `keep_going` receives the progress fraction and returns false to cancel,
-/// which yields `Ok(None)`. It is asked before and after every step that reads
-/// the file.
+/// A file whose reads fail once the audit is cancelled. A demuxer may search a
+/// whole damaged file inside one call, which nothing else could interrupt.
+struct Cancellable<F> {
+    file: File,
+    cancelled: F,
+}
+
+impl<F: Fn() -> bool> Read for Cancellable<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.file.read(buf)
+    }
+}
+
+impl<F> Seek for Cancellable<F> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+impl<F: Fn() -> bool + Send + Sync> MediaSource for Cancellable<F> {
+    fn is_seekable(&self) -> bool {
+        self.file.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.file.byte_len()
+    }
+}
+
+/// `progress` receives the fraction done. Once `cancelled` says so the result
+/// is `Ok(None)`, or an error that the ended session no longer delivers.
 pub(crate) fn audit(
     path: &Path,
     epoch: u64,
-    mut keep_going: impl FnMut(Option<f32>) -> bool,
+    cancelled: impl Fn() -> bool + Send + Sync,
+    mut progress: impl FnMut(Option<f32>),
 ) -> Result<Option<AuditReport>, String> {
-    if !keep_going(None) {
+    if cancelled() {
         return Ok(None);
     }
-    let file = open(path)?;
-    if !keep_going(None) {
-        return Ok(None);
-    }
+    let source = Cancellable {
+        file: open(path)?,
+        cancelled: &cancelled,
+    };
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(extension);
@@ -240,7 +273,7 @@ pub(crate) fn audit(
     let mut reader = symphonia::default::get_probe()
         .probe(
             &hint,
-            MediaSourceStream::new(Box::new(file), Default::default()),
+            MediaSourceStream::new(Box::new(source), Default::default()),
             FormatOptions::default(),
             MetadataOptions::default(),
         )
@@ -276,12 +309,14 @@ pub(crate) fn audit(
     let mut lossless = false;
     let mut decoded = 0;
     loop {
-        let progress = expected
-            .filter(|&n| n > 0)
-            .map(|n| (analysis.as_ref().map_or(0, |a| a.frames) as f32 / n as f32).min(1.0));
-        if !keep_going(progress) {
+        if cancelled() {
             return Ok(None);
         }
+        progress(
+            expected
+                .filter(|&n| n > 0)
+                .map(|n| (analysis.as_ref().map_or(0, |a| a.frames) as f32 / n as f32).min(1.0)),
+        );
         let packet = match reader.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
@@ -328,6 +363,10 @@ pub(crate) fn audit(
         analysis.push(&pcm, channels);
     }
 
+    // A read that failed because of it must not pass for a damaged file.
+    if cancelled() {
+        return Ok(None);
+    }
     let mut analysis = analysis.ok_or("no decodable audio")?;
     // Lossy decoders may legitimately differ from the container by a block.
     let tolerance = if lossless { 0 } else { 4096 };
