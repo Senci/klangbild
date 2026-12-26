@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    action::{ACTIONS, Action, Chord, Keymap, bind},
+    action::{ACTIONS, Action, Chord, Keymap, bind, displaced},
     app::{App, app_id, window_title},
     command::Command,
     layout::MAIN,
@@ -211,6 +211,11 @@ impl Preferences {
                     clear = clear_button(ui, look, &key, entry.title);
                 }
             });
+            if let Some((keys, other)) = displaced(overrides, entry) {
+                let text = format!("{} is yours for: {}", keys.label(), other.title);
+                let text = RichText::new(text).font(font::small());
+                ui.label(text.color(look.tokens.text_faint));
+            }
             if changed && value.is_none() {
                 overrides.remove(entry.id);
             }

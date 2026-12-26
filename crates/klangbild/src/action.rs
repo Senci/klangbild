@@ -396,14 +396,18 @@ impl std::fmt::Display for Chord {
     }
 }
 
-/// Effective shortcuts: the defaults with the user's changes on top.
+/// Effective shortcuts: the user's own, and the defaults for whatever keys those leave free. So a
+/// new default never takes a key that somebody already uses for something else.
 pub struct Keymap(Vec<(Action, Chord)>);
 
 impl Keymap {
     pub fn new(overrides: &BTreeMap<String, Option<String>>) -> Self {
         let chord = |entry: &Entry| match overrides.get(entry.id) {
             Some(text) => Chord::parse(text.as_deref()?),
-            None => Chord::parse(entry.shortcut?),
+            None => {
+                let chord = Chord::parse(entry.shortcut?);
+                chord.filter(|chord| owner(overrides, *chord).is_none())
+            }
         };
         Self(
             ACTIONS
@@ -443,6 +447,24 @@ impl Keymap {
     }
 }
 
+/// The action that the user gave a key to.
+fn owner(overrides: &BTreeMap<String, Option<String>>, chord: Chord) -> Option<&'static Entry> {
+    ACTIONS.iter().find(|entry| {
+        let own = overrides.get(entry.id).and_then(Option::as_deref);
+        own.and_then(Chord::parse) == Some(chord)
+    })
+}
+
+/// The default key of an action that has none because the user gave it to another one.
+pub fn displaced(
+    overrides: &BTreeMap<String, Option<String>>,
+    entry: &Entry,
+) -> Option<(Chord, &'static Entry)> {
+    let chord = Chord::parse(entry.shortcut?)?;
+    let is_default = !overrides.contains_key(entry.id);
+    Some((chord, owner(overrides, chord).filter(|_| is_default)?))
+}
+
 /// Binds `action` to `chord`, or to nothing. Stores only differences from the defaults.
 pub fn bind(
     overrides: &mut BTreeMap<String, Option<String>>,
@@ -450,9 +472,9 @@ pub fn bind(
     chord: Option<Chord>,
 ) {
     let entry = action.entry();
-    if chord == entry.shortcut.and_then(Chord::parse) {
-        overrides.remove(entry.id);
-    } else {
+    overrides.remove(entry.id);
+    let free = chord.is_none_or(|chord| owner(overrides, chord).is_none());
+    if !free || chord != entry.shortcut.and_then(Chord::parse) {
         overrides.insert(entry.id.to_owned(), chord.map(|chord| chord.to_string()));
     }
 }
@@ -547,6 +569,44 @@ mod tests {
         assert_eq!(overrides.len(), 1);
         bind(&mut overrides, Action::Freeze, Some(chord("Space")));
         assert!(overrides.is_empty());
+    }
+
+    #[test]
+    fn a_key_the_user_chose_is_never_taken_by_a_default() {
+        let used = |id: &str, keys: &str| {
+            let text = format!(
+                r#"{{ "version": 2, "settings": {{ "shortcuts": {{ "{id}": "{keys}" }} }} }}"#
+            );
+            let mut issues = Vec::new();
+            let document = crate::document::Document::parse(&text, &mut issues).unwrap();
+            assert!(issues.is_empty(), "{issues:?}");
+            document.settings.shortcuts
+        };
+        // `L` had no meaning when this file was written.
+        let mut overrides = used("maximize", "L");
+        let keymap = Keymap::new(&overrides);
+        assert_eq!(keymap.action(chord("L")), Some(Action::Maximize));
+        assert_eq!(keymap.text(Action::Maximize), "L");
+        // Nothing promises a key that does something else, but it is told why there is none.
+        assert_eq!(keymap.text(Action::LinkPanel), "");
+        let (key, other) = displaced(&overrides, Action::LinkPanel.entry()).unwrap();
+        assert_eq!((key, other.action), (chord("L"), Action::Maximize));
+        // Taking the default key back is possible, and then it is free again.
+        bind(&mut overrides, Action::LinkPanel, Some(chord("L")));
+        bind(&mut overrides, Action::Maximize, None);
+        let keymap = Keymap::new(&overrides);
+        assert_eq!(keymap.action(chord("L")), Some(Action::LinkPanel));
+
+        // The same for every default and an action that comes before or after it.
+        for entry in ACTIONS {
+            let Some(text) = entry.shortcut else { continue };
+            for own in [Action::Freeze, Action::ResetLayout] {
+                let keymap = Keymap::new(&used(own.entry().id, text));
+                assert_eq!(keymap.action(chord(text)), Some(own), "{text}");
+                let shown = |other: &&Entry| keymap.chord(other.action) == Some(chord(text));
+                assert_eq!(ACTIONS.iter().filter(shown).count(), 1, "{text}");
+            }
+        }
     }
 
     #[test]
