@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 klangbild-core = { path = "../klangbild-core" }
 ebur128 = "=0.1.11"
+libc = "=0.2.192"
 pipewire = { version = "=0.10.1", features = ["v0_3_50"] }
 realfft = "=3.5.1"
 rtrb = "=0.4.1"

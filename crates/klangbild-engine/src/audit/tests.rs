@@ -176,6 +176,36 @@ fn damaged_files_are_partial_or_rejected() {
 }
 
 #[test]
+fn a_fifo_is_rejected_without_blocking() {
+    let path = std::env::temp_dir().join(format!("klangbild-{}-fifo.wav", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+    let fifo = Wav(path);
+
+    let (done, result) = std::sync::mpsc::channel();
+    let audited = fifo.0.clone();
+    std::thread::spawn(move || {
+        done.send(audit(&audited, 1, |_| true).map(|report| report.is_some()))
+    });
+    let result = result.recv_timeout(Duration::from_secs(2));
+    if result.is_err() {
+        // Unblock the thread before failing.
+        drop(File::options().write(true).open(&fifo.0));
+    }
+    let error = result
+        .expect("blocked on a FIFO without a writer")
+        .unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+#[test]
+fn a_cancelled_audit_touches_no_file() {
+    let result = audit(Path::new("/nonexistent"), 1, |_| false);
+    assert!(matches!(result, Ok(None)));
+}
+
+#[test]
 fn cancellation_stops_without_a_report() {
     let file = float_wav("cancel", 2, &programme(2));
     let mut calls = 0;

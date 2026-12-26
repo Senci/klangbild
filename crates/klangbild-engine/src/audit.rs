@@ -2,6 +2,7 @@
 
 use std::{
     fs::File,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -196,16 +197,34 @@ impl Analysis {
     }
 }
 
+/// Opens a regular file. A FIFO or a device must not block the worker, so the
+/// open does not wait and the type is checked on what was actually opened.
+fn open(path: &Path) -> Result<File, String> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    Ok(file)
+}
+
 /// `keep_going` receives the progress fraction and returns false to cancel,
-/// which yields `Ok(None)`.
+/// which yields `Ok(None)`. It is asked before and after every step that reads
+/// the file.
 pub(crate) fn audit(
     path: &Path,
     epoch: u64,
     mut keep_going: impl FnMut(Option<f32>) -> bool,
 ) -> Result<Option<AuditReport>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("not a regular file".into());
+    if !keep_going(None) {
+        return Ok(None);
+    }
+    let file = open(path)?;
+    if !keep_going(None) {
+        return Ok(None);
     }
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
