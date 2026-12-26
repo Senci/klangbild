@@ -122,6 +122,8 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
         }
         send(Event::Status(Status::Running {
             label: SOURCES[source].2.to_owned(),
+            source: SourceId(SOURCES[source].0.to_owned()),
+            epoch,
             format: Format {
                 sample_rate: RATE as u32,
                 channels,
@@ -186,7 +188,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
             Some(Command::AuditFile(path)) => {
                 match audit(&path, &send) {
                     Ok(report) => send(Event::Audit(report)),
-                    Err(message) => send(Event::Status(Status::Error(message))),
+                    Err(reason) => send(Event::Status(Status::AuditFailed { path, reason })),
                 };
                 job = match job {
                     Job::Play { source, frame, .. } => {
@@ -367,10 +369,9 @@ fn noise(frame: usize, seed: u32) -> f32 {
 
 /// Measures the demo programme. The file itself is not decoded, and the interface says so.
 fn audit(path: &PathBuf, send: &dyn Fn(Event) -> bool) -> Result<AuditReport, String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
+    let metadata = std::fs::metadata(path).map_err(|error| format!("cannot open: {error}"))?;
     if !metadata.is_file() {
-        return Err(format!("{} is not a file", path.display()));
+        return Err("not a file".to_owned());
     }
     let mut analyzer = Analyzer::new(0, AnalysisConfig::default(), false);
     let frames = 43 * RATE;

@@ -124,6 +124,11 @@ pub enum Status {
     Running {
         label: String,
         format: Format,
+        /// The source actually captured, as listed in [`Event::Sources`]; when
+        /// following the default output, the output it resolved to.
+        source: SourceId,
+        /// The epoch of every stamp that belongs to this run.
+        epoch: u64,
     },
     /// The source went away. Never silently replaced by another one.
     Lost {
@@ -133,6 +138,12 @@ pub enum Status {
         path: PathBuf,
         progress: Option<f32>,
     },
+    /// The audit of `path` ended without a report. Capture is not affected.
+    AuditFailed {
+        path: PathBuf,
+        reason: String,
+    },
+    /// A capture problem.
     Error(String),
 }
 

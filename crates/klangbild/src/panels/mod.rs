@@ -104,6 +104,7 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
         Status::Lost { label } if cx.in_use => (format!("{label} is gone"), vec![choose, output]),
         Status::Lost { .. } => ("Source is gone".to_owned(), Vec::new()),
         Status::Auditing { .. } => ("Auditing a file\u{2026}".to_owned(), Vec::new()),
+        Status::AuditFailed { reason, .. } => (reason.clone(), vec![choose, other]),
         Status::Error(message) => (message.clone(), vec![choose, other]),
     };
     let tokens = cx.look.tokens;

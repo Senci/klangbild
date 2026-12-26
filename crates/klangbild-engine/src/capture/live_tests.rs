@@ -196,19 +196,29 @@ impl<E: Engine> Ui<E> {
     fn await_running(&mut self, label: &str) -> (Channels, Vec<SpectrumRow>) {
         let running = |ui: &Self| {
             ui.statuses.iter().rev().find_map(|s| match s {
-                Status::Running { label: l, format } if l.contains(label) => Some(*format),
+                Status::Running {
+                    label: l,
+                    format,
+                    source,
+                    epoch,
+                } if l.contains(label) => Some((*format, source.clone(), *epoch)),
                 _ => None,
             })
         };
         self.until(label, |ui| running(ui).is_some());
-        let format = running(self).unwrap();
+        let (format, source, announced) = running(self).unwrap();
         assert_eq!(format.sample_rate, 48_000);
+        // The resolved source is one of the listed ones, not display text.
+        let listed = self.sources.iter().find(|s| s.id == source);
+        let listed = listed.unwrap_or_else(|| panic!("{source:?} is not listed"));
+        assert!(listed.label.contains(label), "{label}: {listed:?}");
         self.rows.clear();
         self.meters = None;
         self.stereo_frames = 0;
         self.settle(Duration::from_millis(700));
         assert!(self.rows.len() > 20, "no audio from {label}");
         let epoch = self.rows.last().unwrap().centre.epoch;
+        assert_eq!(epoch, announced, "{label}");
         let rows = self
             .rows
             .iter()

@@ -52,7 +52,10 @@ pub(crate) fn run(path: PathBuf, epoch: u64, events: &Events) {
         Ok(None) => {}
         Err(message) => events.push_current(
             epoch,
-            Event::Status(Status::Error(format!("{}: {message}", path.display()))),
+            Event::Status(Status::AuditFailed {
+                path: path.clone(),
+                reason: message,
+            }),
         ),
     }
 }

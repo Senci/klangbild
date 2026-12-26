@@ -1,4 +1,4 @@
-use std::{f64::consts::TAU, sync::Arc};
+use std::{f64::consts::TAU, path::Path, sync::Arc};
 
 use klangbild_core::{Command, Engine, Reading};
 
@@ -371,7 +371,11 @@ fn engine_audits_cancels_and_shuts_down() {
     engine.send(Command::AuditFile(file.0.clone()));
     engine.send(Command::AuditFile("/nonexistent".into()));
     wait_for(&mut engine, |e| match e {
-        Event::Status(Status::Error(message)) if message.contains("/nonexistent") => Some(message),
+        Event::Status(Status::AuditFailed { path, reason }) => {
+            assert_eq!(path, Path::new("/nonexistent"));
+            assert!(!reason.is_empty() && !reason.contains("/nonexistent"));
+            Some(())
+        }
         Event::Audit(_) => panic!("replaced audit reported"),
         _ => None,
     });

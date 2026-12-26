@@ -409,9 +409,9 @@ impl Live {
                 self.auditing = Some(path.clone());
                 self.audit_error = None;
             }
-            Status::Error(message) if self.auditing.is_some() => {
+            Status::AuditFailed { path, reason } => {
                 self.auditing = None;
-                self.audit_error = Some(message.clone());
+                self.audit_error = Some(format!("{}: {reason}", path.display()));
             }
             _ => {}
         }
@@ -598,6 +598,8 @@ mod tests {
         assert!(!later(&live), "nothing is running yet");
         live.apply(Event::Status(Status::Running {
             label: "Output".to_owned(),
+            source: klangbild_core::SourceId("output".to_owned()),
+            epoch: 1,
             format: Format {
                 sample_rate: 48_000,
                 channels: Channels::Stereo,

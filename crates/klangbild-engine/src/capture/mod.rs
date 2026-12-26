@@ -852,8 +852,12 @@ impl Control {
                         let shared = session.shared.clone();
                         shared.rate.store(rate, Ordering::Relaxed);
                         shared.channels.store(channels, Ordering::Relaxed);
+                        let source = graph.id(node, kind);
+                        let epoch = self.events.epoch();
                         self.status(Status::Running {
                             label,
+                            source,
+                            epoch,
                             format: Format {
                                 sample_rate: rate,
                                 channels: if channels == 1 {
