@@ -56,3 +56,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 ## 2026-12-26 | research | VISION 4X benchmark study started
 
 - The owner set VISION 4X as the benchmark, to be surpassed without copying its design. Astra 6.3 is studying the manual, screenshots, GIFs and reviews.
+
+## 2026-12-26 | verify | Engine review: changes required
+
+- Sol 6.2 compared the engine with independent NumPy and FFmpeg references. Spectrum, Mel, trigger, stereo, sample peak, clipping and integrated loudness matched.
+- Nine problems were reproduced. The most serious: a pinned device could be replaced by another with the same name, a named pipe could block shutdown, and extreme sample rates could crash the engine.
+- Measured in a release build: about 2 % of one CPU core for live analysis; a 20-minute file audited in 7.5 s.
+- The 15,750 Hz reading for a 16 kHz cutoff follows from the 250 Hz bands and is within tolerance.

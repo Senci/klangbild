@@ -14,8 +14,8 @@ sources:
 
 - [ ] App crate `klangbild`: panels, GPU views, themes, layouts, demo mode (branch `build/app`)
 - [ ] Flexible layouts, sizes and multiple windows, and impeccable UX, per [user experience](ux.md)
-- [ ] Engine crate `klangbild-engine`: built, in independent review ([pull request 1](https://github.com/Senci/klangbild/pull/1), branch `build/engine`)
-- [ ] Engine bug: when PipeWire cannot be initialized, the control thread ends and file audits stop working too. CI fails on it
+- [ ] Engine crate `klangbild-engine`: built; review asked for changes, fixes in progress ([pull request 1](https://github.com/Senci/klangbild/pull/1), branch `build/engine`)
+- [ ] Engine fixes: nine review findings, plus commands being ignored when PipeWire cannot be initialized
 - [ ] Benchmark study of VISION 4X and the resulting product design
 
 ## Next
@@ -46,4 +46,5 @@ sources:
 
 - Frame rate, idle load and GPU start-up are **Unverified** on real hardware.
 - Capture is tested only in a private PipeWire graph at 48 kHz. Real devices, physical hot-plug and long sessions are **Unverified**.
-- True peak at 96 kHz can read 0.68 dB low for a 24 kHz tone. The 16 kHz edge test sits exactly at its tolerance limit. Both are under review.
+- True peak at 96 kHz can read more than 1 dB low (1.24 dB for a 32 kHz tone), so it will be marked provisional above 48 kHz.
+- AAC files can decode with extra samples at the end.
