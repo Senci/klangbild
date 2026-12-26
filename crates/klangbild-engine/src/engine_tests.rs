@@ -174,7 +174,8 @@ fn drop_is_prompt_while_waiting_for_a_daemon() {
         return;
     }
     let (mut engine, witness) = witnessed();
-    error_containing(&mut engine, "not reachable");
+    // A machine without PipeWire's configuration waits for that instead.
+    error_containing(&mut engine, "capture is unavailable");
     drops_promptly(engine, &witness);
 }
 
