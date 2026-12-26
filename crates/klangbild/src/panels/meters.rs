@@ -1,5 +1,7 @@
 //! Levels, loudness and signal faults.
 
+use std::ops::Range;
+
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use klangbild_core::{ChannelMeter, Loudness, Meters as Values, Reading};
 
@@ -63,23 +65,33 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
         .auto_shrink(false)
         .show(&mut content, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut in_table = false;
-            for item in &view.items {
+            if values.dropped_frames > 0 {
+                let text = format!(
+                    "{} samples lost since start",
+                    grouped(values.dropped_frames)
+                );
+                remark(ui, &text, look.tokens.warning);
+            }
+            worst(ui, &look, &values.channels, view.peak_limit);
+            let mut rest = &view.items[..];
+            while let [item, others @ ..] = rest {
                 match item {
                     MeterItem::Loudness => {
                         loudness(ui, &look, &values.loudness, view.target_lufs);
-                        in_table = false;
+                        rest = others;
                     }
                     MeterItem::Levels => {
                         levels(ui, &look, &values.channels, view);
-                        in_table = false;
+                        rest = others;
                     }
-                    item => {
-                        if !in_table {
-                            table_head(ui, &look, values.channels.len());
-                        }
-                        in_table = true;
-                        table_row(ui, &look, *item, &values.channels, view.peak_limit);
+                    _ => {
+                        let is_row = |item: &MeterItem| {
+                            !matches!(item, MeterItem::Loudness | MeterItem::Levels)
+                        };
+                        let count = rest.iter().take_while(|item| is_row(item)).count();
+                        let (rows, others) = rest.split_at(count);
+                        table(ui, &look, rows, &values.channels, view.peak_limit);
+                        rest = others;
                     }
                 }
             }
@@ -87,17 +99,70 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
                 let color = look.tokens.text_faint;
                 ui.label(egui::RichText::new("All readings are hidden.").color(color));
             }
-            if values.dropped_frames > 0 {
-                ui.add_space(6.0);
-                let text = format!(
-                    "{} samples lost since start",
-                    grouped(values.dropped_frames)
-                );
-                let color = look.tokens.warning;
-                ui.label(egui::RichText::new(text).font(font::label()).color(color));
-            }
         });
     notice(ui, rect, cx);
+}
+
+pub fn remark(ui: &mut Ui, text: &str, color: Color32) {
+    let text = egui::RichText::new(text).font(font::label()).color(color);
+    ui.add(egui::Label::new(text).wrap());
+    ui.add_space(4.0);
+}
+
+/// Names the loudest channel and all channels with a problem. With more than two channels these
+/// may be far down in the table.
+pub fn worst(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], peak_limit: f32) {
+    if let Some((text, warn)) = summary(channels, peak_limit) {
+        let tokens = look.tokens;
+        let color = if warn {
+            tokens.warning
+        } else {
+            tokens.text_muted
+        };
+        remark(ui, &text, color);
+    }
+}
+
+fn summary(channels: &[ChannelMeter], peak_limit: f32) -> Option<(String, bool)> {
+    if channels.len() <= 2 {
+        return None;
+    }
+    let peak = |channel: &ChannelMeter| channel.max_peak_dbfs;
+    let numbered = || channels.iter().enumerate();
+    let (loudest, channel) = numbered().max_by(|(_, a), (_, b)| peak(a).total_cmp(&peak(b)))?;
+    if peak(channel) == f32::NEG_INFINITY {
+        return Some((format!("All {} channels are silent", channels.len()), false));
+    }
+    let mut text = format!(
+        "Highest peak: channel {}, {} dBFS",
+        loudest + 1,
+        as_text(peak(channel))
+    );
+    let mut warn = false;
+    for (problem, item) in [
+        ("Full-scale samples", MeterItem::Clipping),
+        ("True peak too high", MeterItem::TruePeak),
+        ("DC offset", MeterItem::DcOffset),
+    ] {
+        let affected: Vec<_> = numbered()
+            .filter(|(_, channel)| match item {
+                MeterItem::Clipping => channel.rail_hits > 0,
+                item => cell(item, channel, peak_limit).warn,
+            })
+            .map(|(index, _)| (index + 1).to_string())
+            .collect();
+        if affected.is_empty() {
+            continue;
+        }
+        warn = true;
+        let more = match affected.len().saturating_sub(8) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let shown = affected[..affected.len().min(8)].join(", ");
+        text += &format!(". {problem}: channel {shown}{more}");
+    }
+    Some((text, warn))
 }
 
 /// Digits in groups of three.
@@ -238,11 +303,7 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
     for index in 0..count {
         let y = bar.top() + index as f32 * row + 7.0;
         let slot = Rect::from_x_y_ranges(bar.x_range(), y - 3.5..=y + 3.5);
-        let name = if channels.len() == 1 {
-            "M"
-        } else {
-            name(index)
-        };
+        let name = name(index, channels.len());
         ui.painter().text(
             pos2(rect.left(), y),
             Align2::LEFT_CENTER,
@@ -310,44 +371,76 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
     ui.add_space(8.0);
 }
 
-fn name(channel: usize) -> &'static str {
-    ["L", "R"].get(channel).copied().unwrap_or("\u{2022}")
+/// Name of a channel in a source with `count` channels.
+fn name(channel: usize, count: usize) -> String {
+    match (channel, count) {
+        (_, 1) => "M".to_owned(),
+        (0, ..=2) => "L".to_owned(),
+        (1, ..=2) => "R".to_owned(),
+        _ => (channel + 1).to_string(),
+    }
 }
 
 /// Width of a value column, and how many channels fit.
-pub fn columns(width: f32, channels: usize) -> (f32, usize) {
+fn columns(width: f32, channels: usize) -> (f32, usize) {
     // The label keeps at least enough room for its short form.
     let column = (width * 0.27).clamp(38.0, 66.0);
     let fit = ((width - 34.0).min(width * 0.75) / column) as usize;
     (column, channels.max(1).min(fit.max(1)))
 }
 
-pub fn table_head(ui: &mut Ui, look: &Look, channels: usize) {
-    let tokens = look.tokens;
+/// Readings with one column per channel. Channels that do not fit side by side continue below.
+pub fn table(
+    ui: &mut Ui,
+    look: &Look,
+    items: &[MeterItem],
+    channels: &[ChannelMeter],
+    peak_limit: f32,
+) {
     let width = ui.available_width();
-    let (column, fit) = columns(width, channels.max(2));
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
-    if channels == 1 {
-        return;
+    // Even without a signal there is a place for both sides.
+    let (column, fit) = columns(width, channels.len().max(2));
+    let count = channels.len();
+    for start in (0..count.max(1)).step_by(fit) {
+        let shown = start..(start + fit).min(count);
+        ui.push_id(start, |ui| {
+            if start > 0 {
+                ui.add_space(8.0);
+            }
+            if count != 1 {
+                let names = if count == 0 { 0..fit } else { shown.clone() };
+                table_head(ui, look, names, count, column);
+            }
+            for item in items {
+                table_row(
+                    ui,
+                    look,
+                    *item,
+                    &channels[shown.clone()],
+                    column,
+                    peak_limit,
+                );
+            }
+        });
     }
-    for index in 0..fit {
-        let x = rect.right() - (fit - 1 - index) as f32 * column;
-        let text = if fit > 2 {
-            (index + 1).to_string()
-        } else {
-            name(index).to_owned()
-        };
+}
+
+fn table_head(ui: &mut Ui, look: &Look, shown: Range<usize>, count: usize, column: f32) {
+    let size = vec2(ui.available_width(), 18.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    for (index, channel) in shown.clone().enumerate() {
+        let x = rect.right() - (shown.len() - 1 - index) as f32 * column;
         ui.painter().text(
             pos2(x, rect.center().y),
             Align2::RIGHT_CENTER,
-            text,
+            name(channel, count),
             font::label(),
-            tokens.text_faint,
+            look.tokens.text_faint,
         );
     }
 }
 
-pub fn cell(item: MeterItem, channel: &ChannelMeter, peak_limit: f32) -> Shown {
+fn cell(item: MeterItem, channel: &ChannelMeter, peak_limit: f32) -> Shown {
     match item {
         MeterItem::TruePeak => {
             let mut cell = shown(channel.true_peak_dbtp, as_text);
@@ -393,7 +486,7 @@ fn short_label(item: MeterItem) -> &'static str {
     }
 }
 
-pub fn unit(item: MeterItem) -> &'static str {
+fn unit(item: MeterItem) -> &'static str {
     match item {
         MeterItem::TruePeak => "dBTP",
         MeterItem::SamplePeak | MeterItem::QuietRms => "dBFS",
@@ -402,11 +495,12 @@ pub fn unit(item: MeterItem) -> &'static str {
     }
 }
 
-pub fn table_row(
+fn table_row(
     ui: &mut Ui,
     look: &Look,
     item: MeterItem,
     channels: &[ChannelMeter],
+    column: f32,
     peak_limit: f32,
 ) {
     let tokens = look.tokens;
@@ -418,8 +512,8 @@ pub fn table_row(
         rect.top(),
         Stroke::new(1.0, tokens.hairline),
     );
-    let (column, fit) = columns(width, channels.len());
-    let label_width = width - fit as f32 * column + 2.0;
+    let fit = channels.len();
+    let label_width = width - fit.max(1) as f32 * column + 2.0;
     let label = if width < 200.0 {
         short_label(item)
     } else {
@@ -448,7 +542,7 @@ pub fn table_row(
     } else {
         font::body()
     };
-    for (index, channel) in channels.iter().take(fit).enumerate() {
+    for (index, channel) in channels.iter().enumerate() {
         let mut cell = cell(item, channel, peak_limit);
         if item == MeterItem::Clipping && column < 50.0 && channel.rail_hits >= 10_000 {
             cell.text = format!("{}k", grouped(channel.rail_hits / 1000));
@@ -553,7 +647,8 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Meters) {
                         } else {
                             look.tokens.text_faint
                         };
-                        ui.label(egui::RichText::new(item.label()).color(color));
+                        let text = egui::RichText::new(item.label()).color(color);
+                        ui.add(egui::Label::new(text).truncate());
                     });
                 },
             );
@@ -567,6 +662,34 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Meters) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_problem_in_the_last_channel_is_named_first() {
+        let mut channels = vec![ChannelMeter::default(); 6];
+        for channel in &mut channels {
+            channel.max_peak_dbfs = f32::NEG_INFINITY;
+        }
+        let (text, warn) = summary(&channels, -1.0).unwrap();
+        assert!(text.contains("silent") && !warn);
+        channels[5].max_peak_dbfs = 0.0;
+        channels[5].rail_hits = 696;
+        let (text, warn) = summary(&channels, -1.0).unwrap();
+        assert!(warn);
+        assert!(text.contains("channel 6, 0.0 dBFS"), "{text}");
+        assert!(text.contains("Full-scale samples: channel 6"), "{text}");
+        assert_eq!(
+            summary(&channels[..2], -1.0),
+            None,
+            "two channels are always visible"
+        );
+    }
+
+    #[test]
+    fn channels_keep_their_own_names() {
+        assert_eq!([name(0, 1), name(0, 2), name(1, 2)], ["M", "L", "R"]);
+        // Also where only two of them fit side by side.
+        assert_eq!([name(0, 6), name(1, 6), name(5, 6)], ["1", "2", "6"]);
+    }
 
     #[test]
     fn both_channels_fit_even_in_a_narrow_tile() {

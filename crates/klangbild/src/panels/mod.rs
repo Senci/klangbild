@@ -230,7 +230,7 @@ fn pixels(ui: &Ui, rect: Rect) -> [f32; 2] {
 mod tests {
     use std::collections::VecDeque;
 
-    use eframe::egui::{Context, RawInput};
+    use eframe::egui::{Context, RawInput, Shape, epaint::ClippedShape};
     use klangbild_core::{
         AuditReport, ChannelMeter, Channels, Command as EngineCommand, Engine, Event, Format,
         Meters, Reading, ScopeFrame, StereoFrame,
@@ -241,6 +241,7 @@ mod tests {
         layout::Kind,
         settings::{Accent, Choice as _, Density, Scale},
         theme::{self, Metrics, Tokens},
+        widgets::tests::{assert_reachable, look},
     };
 
     /// Hands out prepared events.
@@ -308,6 +309,26 @@ mod tests {
 
     /// Paints one panel and returns the number of shapes.
     fn paint(ctx: &Context, rect: Rect, view: &View, live: &mut Live, look: Look) -> usize {
+        draw(ctx, rect, view, live, look).len()
+    }
+
+    /// All texts of one panel in the order of painting.
+    fn painted(ctx: &Context, rect: Rect, view: &View, live: &mut Live, look: Look) -> Vec<String> {
+        let shapes = draw(ctx, rect, view, live, look);
+        let text = |shape: &ClippedShape| match &shape.shape {
+            Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        };
+        shapes.iter().filter_map(text).collect()
+    }
+
+    fn draw(
+        ctx: &Context,
+        rect: Rect,
+        view: &View,
+        live: &mut Live,
+        look: Look,
+    ) -> Vec<ClippedShape> {
         let theme = if look.tokens.dark {
             Theme::Dark
         } else {
@@ -330,9 +351,64 @@ mod tests {
             };
             show(ui, rect, &mut panel, &mut cx);
         });
-        let shapes = output.shapes.len();
+        let shapes = output.shapes.clone();
         output.drop_without_applying_deltas();
         shapes
+    }
+
+    #[test]
+    fn panel_options_are_reachable_in_a_narrow_window() {
+        let mut live = live(2);
+        for kind in Kind::ALL {
+            let mut panel = Panel::new(View::new(*kind));
+            if !has_options(&panel.view) {
+                continue;
+            }
+            for width in [94.0, 130.0, 230.0, 346.0] {
+                assert_reachable(kind.label(), width, |ui| {
+                    let mut cx = PanelCx {
+                        live: &mut live,
+                        settings: &mut Settings::default(),
+                        look: look(),
+                        theme: Theme::Dark,
+                        commands: &mut Vec::new(),
+                        demo: false,
+                        target: "",
+                        in_use: true,
+                        clock: 0.0,
+                        audit_path: &mut String::new(),
+                    };
+                    options(ui, &mut panel, &mut cx);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn every_channel_is_drawn_in_a_narrow_panel() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut live = live(6);
+        for (kind, width) in [
+            (Kind::Meters, 180.0),
+            (Kind::Audit, 230.0),
+            (Kind::Audit, 480.0),
+        ] {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 2000.0));
+            let texts = painted(&ctx, rect, &View::new(kind), &mut live, look());
+            for channel in 1..=6 {
+                let name = channel.to_string();
+                assert!(
+                    texts.contains(&name),
+                    "{kind:?} at {width}: {channel} in {texts:?}"
+                );
+            }
+            let first = texts
+                .iter()
+                .position(|text| text.contains("Highest peak: channel 6"));
+            let table = texts.iter().position(|text| text == "6");
+            assert!(first.is_some() && first < table, "{kind:?}: {texts:?}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::{
     panels::{self, PanelCx},
     settings::{Choice as _, Headers, Scale},
     theme::font,
-    widgets::{Icon, hairline, icon_button, menu_item, number, setting, slider},
+    widgets::{Icon, hairline, icon_button, menu_body, menu_item, number, setting, slider},
 };
 
 /// Shares of a panel along the width and height, if a divider bounds it.
@@ -252,23 +252,27 @@ impl Viewer<'_> {
                 let width = 372.0f32.min(available.width() - 40.0);
                 ui.set_width(width);
                 egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(title(&panel.view))
-                                .font(font::title())
-                                .color(look.tokens.text),
-                        );
-                        ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
-                            let kind = panel.view.kind();
-                            let changed = panel.view != View::new(kind);
-                            ui.add_enabled_ui(changed, |ui| {
-                                let text = "Reset panel";
-                                if crate::widgets::text_button(ui, &look, text, false).clicked() {
-                                    panel.view = View::new(kind);
-                                }
-                            });
+                    let heading = RichText::new(title(&panel.view)).font(font::title());
+                    let heading = heading.color(look.tokens.text);
+                    let mut reset = |ui: &mut Ui| {
+                        let kind = panel.view.kind();
+                        let changed = panel.view != View::new(kind);
+                        ui.add_enabled_ui(changed, |ui| {
+                            let text = "Reset panel";
+                            if crate::widgets::text_button(ui, &look, text, false).clicked() {
+                                panel.view = View::new(kind);
+                            }
                         });
-                    });
+                    };
+                    if width < 280.0 {
+                        ui.label(heading);
+                        reset(ui);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(heading);
+                            ui.with_layout(UiLayout::right_to_left(Align::Center), reset);
+                        });
+                    }
                     ui.add_space(2.0);
                     let height = (available.height() - 120.0).max(120.0);
                     egui::ScrollArea::vertical()
@@ -290,8 +294,10 @@ impl Viewer<'_> {
     fn menu(&mut self, ui: &mut Ui, panel: &mut Panel) {
         let look = self.cx.look;
         let id = panel.id;
-        ui.set_width(280.0);
-        ui.spacing_mut().item_spacing.y = 0.0;
+        menu_body(ui, 280.0, |ui| self.menu_items(ui, look, id, panel));
+    }
+
+    fn menu_items(&mut self, ui: &mut Ui, look: crate::widgets::Look, id: PanelId, panel: &Panel) {
         let mut item = |ui: &mut Ui, icon, label: &str, action: Action, enabled: bool| {
             let keys = self.keymap.text(action);
             ui.add_enabled_ui(enabled, |ui| {

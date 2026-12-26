@@ -256,16 +256,23 @@ pub fn segmented<T: PartialEq + Copy>(
         .iter()
         .map(|galley| galley.size().x + 18.0)
         .collect();
-    let total = widths.iter().sum::<f32>() + 4.0;
-    let (outer, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
+    // Several rows if one would run out of the window.
+    let room = (ui.available_width() - 4.0).max(0.0);
+    let mut places = Vec::new();
+    let (mut at, mut widest) = (vec2(0.0, 0.0), 0.0f32);
+    for width in widths {
+        if at.x > 0.0 && at.x + width > room {
+            at = vec2(0.0, at.y + height - 4.0);
+        }
+        places.push((at, width));
+        at.x += width;
+        widest = widest.max(at.x);
+    }
+    let size = vec2(widest + 4.0, at.y + height);
+    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(outer, 6.0, tokens.control);
-    let mut left = outer.left() + 2.0;
-    for (((option, label), galley), width) in options.iter().zip(galleys).zip(widths) {
-        let rect = Rect::from_min_size(
-            pos2(left, outer.top() + 2.0),
-            vec2(width, outer.height() - 4.0),
-        );
-        left += width;
+    for (((option, label), galley), (at, width)) in options.iter().zip(galleys).zip(places) {
+        let rect = Rect::from_min_size(outer.min + vec2(2.0, 2.0) + at, vec2(width, height - 4.0));
         let id = ui.scope_id().with(("segment", *label, outer.left() as i32));
         let response = ui.interact(rect, id, Sense::click());
         let on = value == option;
@@ -321,7 +328,8 @@ pub fn toggle(ui: &mut Ui, look: &Look, on: &mut bool, name: &str) -> Response {
     response
 }
 
-/// A labelled setting. An arrow to restore the default appears once it differs.
+/// A labelled setting. An arrow to restore the default appears once it differs. The control moves
+/// below the label if there is no room beside it.
 pub fn setting<T: PartialEq + Clone>(
     ui: &mut Ui,
     look: &Look,
@@ -330,23 +338,44 @@ pub fn setting<T: PartialEq + Clone>(
     default: &T,
     control: impl FnOnce(&mut Ui, &mut T),
 ) {
-    let height = look.metrics.row;
     ui.push_id(label, |ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let tokens = &look.tokens;
-        let text = ui.painter().text(
-            rect.left_center(),
-            Align2::LEFT_CENTER,
-            label,
+        let width = ui.available_width();
+        let reset = 24.0;
+        let text = ui.painter().layout(
+            label.to_owned(),
             font::body(),
             tokens.text_muted,
+            (width - reset).max(1.0),
         );
-        let mut row = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        );
-        control(&mut row, value);
+        let height = look.metrics.row.max(text.size().y + 8.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let text_at = pos2(rect.left(), rect.center().y - text.size().y / 2.0);
+        let (text, beside) = (text.rect.translate(text_at.to_vec2()), {
+            let needed = text.size().x + reset;
+            ui.painter().galley(text_at, text, tokens.text_muted);
+            needed
+        });
+        // The width of the control is known once it was drawn beside its label.
+        let id = ui.scope_id().with("room");
+        let known: Option<(f32, f32)> = ui.data(|data| data.get_temp(id));
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        if known.is_some_and(|(at, needed)| at == width && needed > width) {
+            let size = vec2(width, look.metrics.control);
+            ui.allocate_ui_with_layout(size, layout.with_main_wrap(true), |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                control(ui, value);
+            });
+            ui.add_space(6.0);
+        } else {
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+            control(&mut row, value);
+            let needed = beside + row.min_rect().width();
+            ui.data_mut(|data| data.insert_temp(id, (width, needed)));
+            if needed > width {
+                ui.ctx().request_discard("a control moves below its label");
+            }
+        }
         if value != default {
             let at = Rect::from_center_size(
                 pos2(text.right() + 12.0, rect.center().y),
@@ -378,8 +407,9 @@ pub fn slider(
     // Typed numbers may lie between the steps of the rail.
     let speed = (range.end() - range.start()) / 300.0;
     let entry = range.clone();
+    let rail = ui.available_width() - 66.0 - 2.0 * ui.spacing().item_spacing.x;
     ui.scope(|ui| {
-        ui.spacing_mut().slider_width = 118.0;
+        ui.spacing_mut().slider_width = rail.clamp(16.0, 118.0);
         ui.spacing_mut().interact_size.y = 14.0;
         let accent = ui.visuals().selection.stroke.color;
         let visuals = ui.visuals_mut();
@@ -445,6 +475,16 @@ pub fn section(ui: &mut Ui, look: &Look, title: &str, note: &str) {
     ui.add_space(2.0);
 }
 
+/// The inside of a menu: never wider or taller than the window, scrolling if necessary.
+pub fn menu_body(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
+    let screen = ui.ctx().content_rect().size();
+    ui.set_width(width.min(screen.x - 24.0));
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .max_height((screen.y - 24.0).max(60.0))
+        .show(ui, content);
+}
+
 /// One line of a menu, with an optional check mark and shortcut.
 pub fn menu_item(
     ui: &mut Ui,
@@ -455,15 +495,25 @@ pub fn menu_item(
 ) -> Response {
     let tokens = &look.tokens;
     let enabled = ui.is_enabled();
-    let layout = |text: &str, font: FontId| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+    let layout = |text: &str, font: FontId, width: f32| {
+        let color = Color32::PLACEHOLDER;
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+        ui.painter().layout_job(job)
     };
-    let text = layout(label, font::body());
-    let keys = layout(shortcut, font::label());
+    let width = ui.available_width();
+    let room = width - 40.0;
+    let mut keys = layout(shortcut, font::label(), f32::INFINITY);
     let gap = if shortcut.is_empty() { 0.0 } else { 28.0 };
-    let wanted = 30.0 + text.size().x + gap + keys.size().x + 10.0;
-    let size = vec2(wanted.max(ui.available_width()), look.metrics.control + 1.0);
+    let whole = layout(label, font::body(), f32::INFINITY);
+    let text = if whole.size().x + gap + keys.size().x > room {
+        // The label matters more than its shortcut.
+        keys = layout("", font::label(), 0.0);
+        layout(label, font::body(), room)
+    } else {
+        whole
+    };
+    let size = vec2(width, look.metrics.control + 1.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
     if enabled && (response.hovered() || response.has_focus()) {
@@ -577,8 +627,73 @@ pub fn hertz_short(hz: f32) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::{
+        settings::{Accent, Density, ThemeChoice},
+        theme,
+    };
+
+    pub fn look() -> Look {
+        Look {
+            tokens: Tokens::new(egui::Theme::Dark, Accent::Teal),
+            metrics: Metrics::new(Density::Comfortable),
+        }
+    }
+
+    /// Draws something in a column of the given width and checks that every control can be
+    /// reached: nothing that takes clicks or drags lies beside the column, and nothing overlaps.
+    pub fn assert_reachable(name: &str, width: f32, mut add: impl FnMut(&mut Ui)) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let column = Rect::from_min_size(pos2(20.0, 0.0), vec2(width, 4000.0));
+        let mut rects: Vec<Rect> = Vec::new();
+        for _ in 0..3 {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                add(&mut ui.new_child(egui::UiBuilder::new().max_rect(column)));
+            });
+            output.drop_without_applying_deltas();
+            rects = ctx.viewport(|viewport| {
+                let widgets = &viewport.prev_pass.widgets;
+                let all = widgets.layers().flat_map(|(_, widgets)| widgets);
+                let active = all.filter(|widget| widget.enabled && widget.sense.interactive());
+                active.map(|widget| widget.rect).collect()
+            });
+        }
+        rects.retain(|rect| rect.height() < 200.0);
+        assert!(!rects.is_empty(), "{name} has no controls");
+        for (index, rect) in rects.iter().enumerate() {
+            let inside = rect.left() >= column.left() - 1.0 && rect.right() <= column.right() + 1.0;
+            assert!(
+                inside,
+                "{name} at {width}: {rect:?} is outside of {column:?}"
+            );
+            for other in &rects[index + 1..] {
+                let common = rect.intersect(*other);
+                let overlap = common.is_positive() && common.area() > 0.5 * rect.area();
+                assert!(!overlap, "{name} at {width}: {rect:?} covers {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn controls_move_below_their_label_in_narrow_windows() {
+        for width in [94.0, 120.0, 140.0, 230.0, 384.0] {
+            assert_reachable("setting", width, |ui| {
+                let look = look();
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let mut theme = ThemeChoice::Light;
+                let default = ThemeChoice::System;
+                setting(ui, &look, "Theme", &mut theme, &default, |ui, value| {
+                    choose(ui, &look, value);
+                });
+                let label = "A rather long name for a level";
+                setting(ui, &look, label, &mut 5.0, &1.0, |ui, value| {
+                    slider(ui, value, 0.0..=9.0, false, |value| number(value, 1));
+                });
+            });
+        }
+    }
 
     #[test]
     fn numbers_read_well() {

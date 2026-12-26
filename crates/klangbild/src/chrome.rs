@@ -16,7 +16,9 @@ use crate::{
     live::Live,
     settings::Choice as _,
     theme::font,
-    widgets::{Icon, Look, elided, hairline, hertz, icon_button, menu_item, text_button},
+    widgets::{
+        Icon, Look, elided, hairline, hertz, icon_button, menu_body, menu_item, text_button,
+    },
 };
 
 /// A short message at the bottom of the window in use.
@@ -137,8 +139,9 @@ pub fn empty_window(ui: &mut Ui, area: Rect, look: &Look, commands: &mut Vec<Com
     let hint = RichText::new("Add a panel, or go back to the saved layout.");
     ui.label(hint.color(tokens.text_faint));
     ui.add_space(12.0);
-    let (row, _) = ui.allocate_exact_size(vec2(206.0, 30.0), Sense::hover());
-    let layout = Layout::left_to_right(Align::Center);
+    let row = vec2(size.x.min(206.0), if size.x < 206.0 { 64.0 } else { 30.0 });
+    let (row, _) = ui.allocate_exact_size(row, Sense::hover());
+    let layout = Layout::left_to_right(Align::Center).with_main_wrap(true);
     let mut ui = ui.new_child(UiBuilder::new().max_rect(row).layout(layout));
     let add = text_button(&mut ui, look, "Add panel", true);
     Popup::menu(&add).show(|ui| add_menu(ui, look, commands));
@@ -148,14 +151,14 @@ pub fn empty_window(ui: &mut Ui, area: Rect, look: &Look, commands: &mut Vec<Com
 }
 
 fn add_menu(ui: &mut Ui, look: &Look, commands: &mut Vec<Command>) {
-    ui.set_width(190.0);
-    ui.spacing_mut().item_spacing.y = 0.0;
-    for kind in Kind::ALL {
-        if menu_item(ui, look, None, kind.label(), "").clicked() {
-            commands.push(Command::Action(Action::Add(*kind)));
-            ui.close();
+    menu_body(ui, 190.0, |ui| {
+        for kind in Kind::ALL {
+            if menu_item(ui, look, None, kind.label(), "").clicked() {
+                commands.push(Command::Action(Action::Add(*kind)));
+                ui.close();
+            }
         }
-    }
+    });
 }
 
 pub fn kind_label(kind: SourceKind) -> &'static str {
@@ -177,14 +180,18 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     let mut right = ui.new_child(builder.id_salt("right"));
     right.spacing_mut().item_spacing.x = 2.0;
     let settings = matches!(&app.overlay, Some((MAIN, Overlay::Preferences(_))));
-    tool(
-        app,
-        &mut right,
-        look,
-        Icon::Gear,
-        Action::Settings,
-        settings,
-    );
+    // In the narrowest windows the source and the search stay; the search finds the rest.
+    let tiny = bar.width() < 200.0;
+    if !tiny {
+        tool(
+            app,
+            &mut right,
+            look,
+            Icon::Gear,
+            Action::Settings,
+            settings,
+        );
+    }
     tool(
         app,
         &mut right,
@@ -193,8 +200,10 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
         Action::CommandPalette,
         false,
     );
-    let add = icon_button(&mut right, look, Icon::Plus, "Add panel", false);
-    Popup::menu(&add).show(|ui| add_menu(ui, look, &mut app.commands));
+    if !tiny {
+        let add = icon_button(&mut right, look, Icon::Plus, "Add panel", false);
+        Popup::menu(&add).show(|ui| add_menu(ui, look, &mut app.commands));
+    }
     if app.workspace.locked {
         tool(app, &mut right, look, Icon::Lock, Action::LockLayout, true);
     }
@@ -352,8 +361,10 @@ fn dropdown(
 }
 
 fn source_menu(app: &mut App, ui: &mut Ui, look: &Look, live: &Live) {
-    ui.set_width(270.0);
-    ui.spacing_mut().item_spacing.y = 0.0;
+    menu_body(ui, 270.0, |ui| source_items(app, ui, look, live));
+}
+
+fn source_items(app: &mut App, ui: &mut Ui, look: &Look, live: &Live) {
     let check = |on: bool| on.then_some(Icon::Check);
     let mut chosen = None;
     let follows = app.following && !app.demo;
@@ -431,8 +442,10 @@ fn item(app: &mut App, ui: &mut Ui, look: &Look, action: Action) {
 }
 
 fn layout_menu(app: &mut App, ui: &mut Ui, look: &Look) {
-    ui.set_width(270.0);
-    ui.spacing_mut().item_spacing.y = 0.0;
+    menu_body(ui, 270.0, |ui| layout_items(app, ui, look));
+}
+
+fn layout_items(app: &mut App, ui: &mut Ui, look: &Look) {
     let current = app.document.current().name.clone();
     let mut chosen = None;
     egui::ScrollArea::vertical()
@@ -484,17 +497,29 @@ impl App {
 
     /// Whether an action would do anything right now.
     pub fn can(&self, action: Action, number: u32) -> bool {
+        self.obstacle(action, number).is_none()
+    }
+
+    /// Why an action would do nothing right now, and what helps.
+    pub fn obstacle(&self, action: Action, number: u32) -> Option<&'static str> {
         if self.workspace.locked && action.rearranges() {
-            return false;
+            return Some("Unlock the layout first");
         }
         let current = self.document.current();
-        match action {
-            Action::Undo => self.history.can_undo(),
-            Action::Redo => self.history.can_redo(),
-            Action::SaveLayout | Action::ResetLayout => current.is_modified(),
-            Action::RenameLayout | Action::DeleteLayout => !current.builtin,
-            Action::ReturnWindow => number != MAIN,
-            _ => true,
-        }
+        let (possible, reason) = match action {
+            Action::Undo => (self.history.can_undo(), "Nothing to undo"),
+            Action::Redo => (self.history.can_redo(), "Nothing to redo"),
+            Action::SaveLayout | Action::ResetLayout => {
+                (current.is_modified(), "The layout has no changes")
+            }
+            Action::RenameLayout | Action::DeleteLayout => {
+                (!current.builtin, "Built in; save a copy first")
+            }
+            Action::ReturnWindow => (number != MAIN, "Only in a detached window"),
+            Action::ReopenPanel => (!self.workspace.closed.is_empty(), "No closed panel"),
+            Action::Layout(index) => (index < self.document.layouts.len(), "No such layout"),
+            _ => (true, ""),
+        };
+        (!possible).then_some(reason)
     }
 }

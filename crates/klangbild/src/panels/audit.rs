@@ -7,7 +7,7 @@ use klangbild_core::{AuditReport, Channels, Reading};
 
 use super::{
     PanelCx,
-    meters::{shown, table_head, table_row},
+    meters::{remark, shown, table, worst},
 };
 use crate::{
     action::Action,
@@ -55,16 +55,21 @@ pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
 }
 
 fn empty_view(ui: &mut Ui, area: Rect, cx: &mut PanelCx<'_>) {
-    let look = cx.look;
-    let tokens = look.tokens;
-    let roomy = area.height() > 210.0;
-    let height = if roomy { 190.0 } else { 100.0 };
-    let block = Rect::from_center_size(area.center(), vec2(area.width().min(340.0), height));
-    let mut ui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(block)
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-    );
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let roomy = area.height() > 210.0;
+            let height = if roomy { 190.0 } else { 100.0 };
+            ui.add_space(((area.height() - height) / 2.0).max(0.0));
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(area.width().min(340.0));
+                invitation(ui, roomy, cx);
+            });
+        });
+}
+
+fn invitation(ui: &mut Ui, roomy: bool, cx: &mut PanelCx<'_>) {
+    let tokens = cx.look.tokens;
     if roomy {
         let (at, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
         ui.painter()
@@ -91,30 +96,36 @@ fn empty_view(ui: &mut Ui, area: Rect, cx: &mut PanelCx<'_>) {
         );
     }
     ui.add_space(8.0);
-    path_field(&mut ui, cx);
+    path_field(ui, cx);
 }
 
 /// Path entry that also accepts pasted `file://` addresses.
 fn path_field(ui: &mut Ui, cx: &mut PanelCx<'_>) {
+    let button = 76.0;
+    let room = ui.available_width() - button - 8.0;
+    if room >= 100.0 {
+        ui.horizontal(|ui| path_controls(ui, room, cx));
+    } else {
+        path_controls(ui, ui.available_width(), cx);
+    }
+}
+
+fn path_controls(ui: &mut Ui, width: f32, cx: &mut PanelCx<'_>) {
     let look = cx.look;
-    ui.horizontal(|ui| {
-        let button = 76.0;
-        let field = egui::TextEdit::singleline(cx.audit_path)
-            .hint_text("Path, or drop a file here")
-            .desired_width(ui.available_width() - button - 8.0)
-            .margin(egui::Margin::symmetric(8, 5));
-        let response = ui.add(field);
-        let entered =
-            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let path = parse_path(cx.audit_path);
-        if path.is_some() {
-            if text_button(ui, &look, "Audit", true).clicked() || entered {
-                cx.commands.extend(path.map(Command::Audit));
-            }
-        } else if text_button(ui, &look, "Browse", false).clicked() {
-            cx.commands.push(Command::Action(Action::OpenFile));
+    let field = egui::TextEdit::singleline(cx.audit_path)
+        .hint_text("Path, or drop a file here")
+        .desired_width(width)
+        .margin(egui::Margin::symmetric(8, 5));
+    let response = ui.add(field);
+    let entered = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let path = parse_path(cx.audit_path);
+    if path.is_some() {
+        if text_button(ui, &look, "Audit", true).clicked() || entered {
+            cx.commands.extend(path.map(Command::Audit));
         }
-    });
+    } else if text_button(ui, &look, "Browse", false).clicked() {
+        cx.commands.push(Command::Action(Action::OpenFile));
+    }
 }
 
 fn progress_view(
@@ -194,27 +205,11 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
         note(ui, text, tokens.warning);
     }
 
-    ui.add_space(8.0);
-    let integrated = shown(report.meters.loudness.integrated, level);
-    line(
-        ui,
-        cx,
-        "Integrated loudness",
-        &format!("{} LUFS", integrated.text),
-    );
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    // What needs attention comes first, because a small panel shows little more.
     let channels = &report.meters.channels;
-    table_head(ui, &look, channels.len());
     let limit = Meters::default().peak_limit;
-    for item in [
-        MeterItem::TruePeak,
-        MeterItem::SamplePeak,
-        MeterItem::Clipping,
-        MeterItem::DcOffset,
-        MeterItem::QuietRms,
-    ] {
-        table_row(ui, &look, item, channels, limit);
-    }
+    worst(ui, &look, channels, limit);
     if channels.iter().any(|channel| channel.longest_rail_run >= 2) {
         let longest = channels
             .iter()
@@ -225,8 +220,25 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
              down later cannot be seen here.",
             longest.unwrap_or(0)
         );
-        note(ui, &text, tokens.text_faint);
+        remark(ui, &text, tokens.warning);
     }
+    ui.add_space(8.0);
+    let integrated = shown(report.meters.loudness.integrated, level);
+    line(
+        ui,
+        cx,
+        "Integrated loudness",
+        &format!("{} LUFS", integrated.text),
+    );
+    ui.add_space(4.0);
+    let items = [
+        MeterItem::TruePeak,
+        MeterItem::SamplePeak,
+        MeterItem::Clipping,
+        MeterItem::DcOffset,
+        MeterItem::QuietRms,
+    ];
+    table(ui, &look, &items, channels, limit);
 
     ui.add_space(8.0);
     match report.bandwidth {

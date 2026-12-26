@@ -16,6 +16,7 @@ use crate::{
     chrome::kind_label,
     command::Command,
     live::Live,
+    settings::Choice as _,
     theme::font,
     widgets::{Look, elided, text_button},
 };
@@ -25,6 +26,8 @@ struct Entry {
     /// Shown on the right: its shortcut, or what kind of thing it is.
     detail: String,
     command: Command,
+    /// Whether it would do something now. If not, the detail says why.
+    ready: bool,
 }
 
 pub struct Launcher {
@@ -116,7 +119,7 @@ impl Launcher {
                             if response.hovered() && moving {
                                 self.selected = index;
                             }
-                            if response.clicked() || (selected && enter) {
+                            if entry.ready && (response.clicked() || (selected && enter)) {
                                 run = Some(entry.command.clone());
                             }
                         }
@@ -154,7 +157,8 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
     let size = vec2(ui.available_width(), look.metrics.row - 4.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, true, selected, &entry.title)
+        let name = format!("{} ({})", entry.title, entry.detail);
+        egui::WidgetInfo::selected(egui::Role::Button, entry.ready, selected, name)
     });
     if !ui.is_rect_visible(rect) {
         return response;
@@ -162,14 +166,34 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
     if selected {
         ui.painter().rect_filled(rect, 6.0, tokens.control_hover);
     }
-    let detail = ui.painter().text(
+    // In a narrow window the title matters more than the shortcut, but not more than the reason
+    // why something cannot be done.
+    let room = rect.width() - 32.0;
+    let width = |text: &str, font| {
+        let color = Color32::PLACEHOLDER;
+        let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+        galley.size().x
+    };
+    let fits = width(&entry.title, font::body()) + width(&entry.detail, font::label()) <= room;
+    let detail = if fits {
+        room
+    } else if entry.ready {
+        0.0
+    } else {
+        room / 2.0
+    };
+    let used = elided(
+        ui.painter(),
         rect.right_center() - vec2(10.0, 0.0),
         Align2::RIGHT_CENTER,
-        &entry.detail,
+        detail,
+        if detail > 0.0 { &entry.detail } else { "" },
         font::label(),
         tokens.text_faint,
     );
-    let color = if selected {
+    let color = if !entry.ready {
+        tokens.text_faint
+    } else if selected {
         tokens.text
     } else {
         tokens.text_muted
@@ -179,7 +203,7 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
         ui.painter(),
         left,
         Align2::LEFT_CENTER,
-        detail.left() - left.x - 12.0,
+        room - used,
         &entry.title,
         font::body(),
         color,
@@ -188,15 +212,36 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
 }
 
 fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
-    let listed = |action: Action| {
+    let window = app.workspace.window(number);
+    let focused = window.and_then(|window| window.maximized.or_else(|| window.focused()));
+    let mut panels = app.workspace.panels();
+    let target = panels.find(|panel| Some(panel.id) == focused);
+    let target = target.map_or("", |panel| panel.view.kind().label());
+    let actions = ACTIONS.iter().filter_map(|entry| {
+        let action = entry.action;
         // Layouts are listed by name instead of by number.
-        !matches!(action, Action::CommandPalette | Action::Layout(_)) && app.can(action, number)
-    };
-    let actions = ACTIONS.iter().filter(|entry| listed(entry.action));
-    let actions = actions.map(|entry| Entry {
-        title: entry.title.to_owned(),
-        detail: app.keys(entry.action),
-        command: Command::Action(entry.action),
+        if matches!(action, Action::CommandPalette | Action::Layout(_)) {
+            return None;
+        }
+        let obstacle = app.obstacle(action, number);
+        // What cannot be done now is only of interest to someone who looks for it.
+        if obstacle.is_some() && query.trim().is_empty() {
+            return None;
+        }
+        let keys = app.keys(action);
+        let target = if action.needs_panel() { target } else { "" };
+        let score = entry.score(query, &keys, target)?;
+        let detail = match obstacle {
+            Some(reason) => reason.to_owned(),
+            None => format!("{target}  {keys}").trim().to_owned(),
+        };
+        let found = Entry {
+            title: entry.title.to_owned(),
+            detail,
+            command: Command::Action(action),
+            ready: obstacle.is_none(),
+        };
+        Some((score, found))
     });
     let layouts = app.document.layouts.iter().map(|layout| Entry {
         title: format!("Layout: {}", layout.name),
@@ -206,20 +251,21 @@ fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
             String::new()
         },
         command: Command::Layout(layout.name.clone()),
+        ready: true,
     });
     let sources = live.sources.iter().map(|source| Entry {
         title: format!("Source: {}", source.label),
         detail: kind_label(source.kind).to_owned(),
         command: Command::Source(source.id.clone()),
+        ready: true,
     });
 
-    let mut scored: Vec<(usize, Entry)> = actions
-        .chain(layouts)
+    let named = layouts
         .chain(sources)
-        .filter_map(|entry| Some((fuzzy(query, &entry.title)?, entry)))
-        .collect();
+        .filter_map(|entry| Some((fuzzy(query, &entry.title)?, entry)));
+    let mut scored: Vec<(usize, Entry)> = actions.chain(named).collect();
     // Stable, so equal matches keep the order of the registry.
-    scored.sort_by_key(|(score, _)| *score);
+    scored.sort_by_key(|(score, entry)| (!entry.ready, *score));
     scored.into_iter().map(|(_, entry)| entry).collect()
 }
 
@@ -313,7 +359,8 @@ impl Prompt {
         let mut done = false;
         let modal = dialog(look, "prompt", top).show(ctx, |ui| {
             ui.set_width(width);
-            egui::Frame::new().inner_margin(16.0).show(ui, |ui| {
+            let margin = if width < 220.0 { 4.0 } else { 16.0 };
+            egui::Frame::new().inner_margin(margin).show(ui, |ui| {
                 let title = RichText::new(self.then.title()).font(font::title());
                 ui.label(title.color(tokens.text));
                 if !self.note.is_empty() {
@@ -343,6 +390,7 @@ impl Prompt {
                 let size = vec2(ui.available_width(), look.metrics.control + 2.0);
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 let layout = Layout::right_to_left(Align::Center);
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let mut row = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
                 let confirmed = row
                     .add_enabled_ui(command.is_some(), |ui| {
