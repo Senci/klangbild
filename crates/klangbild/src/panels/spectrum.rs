@@ -103,7 +103,10 @@ pub fn show(
                     .text(at, Align2::RIGHT_CENTER, text, font::small(), color);
             }
         }
-        time_labels(ui, plot, view.seconds, tokens.text_faint);
+        // Before the current source started, nobody knows how long ago something was.
+        let signal = cx.live.view();
+        let known = (signal.edge - signal.timeline.era_start() as f64) / signal.rows_per_second();
+        time_labels(ui, plot, view.seconds, known as f32, tokens.text_faint);
     }
     if scale_bar {
         let bar = Rect::from_min_max(
@@ -135,7 +138,13 @@ pub fn show(
         ui.painter().hline(plot.x_range(), at.y, line);
         ui.painter().vline(at.x, plot.y_range(), line);
         let hz = axis.hz((plot.bottom() - at.y) / plot.height());
-        let age = (plot.right() - at.x) / plot.width() * view.seconds;
+        let signal = cx.live.view();
+        let position = signal.edge - f64::from((plot.right() - at.x) / plot.width()) * rows;
+        let when = match signal.timeline.age(position, signal.edge) {
+            Some(age) => format!("   {} s", number(-age as f32, 2)),
+            None if signal.timeline.moment(position).is_some() => "   earlier source".to_owned(),
+            None => String::new(),
+        };
         let ring = if mel {
             &cx.live.view().mel
         } else {
@@ -147,7 +156,7 @@ pub fn show(
         let peak = uniforms.read(&ring, pixel.x, pixel.y);
         drop(ring);
         let level = peak.text(if mel { "dB in band" } else { "dBFS" });
-        let text = format!("{}   {level}   {} s", hertz(hz), number(-age, 2));
+        let text = format!("{}   {level}{when}", hertz(hz));
         let left = at.x > plot.center().x;
         let anchor = if left {
             Align2::RIGHT_BOTTOM
@@ -172,12 +181,13 @@ fn mapping(axis: FrequencyAxis, bins: usize, rate: u32) -> ([f32; 2], f32, f32) 
     }
 }
 
-fn time_labels(ui: &Ui, plot: Rect, seconds: f32, color: Color32) {
+/// Labels the time that is known, in seconds before the right edge.
+fn time_labels(ui: &Ui, plot: Rect, seconds: f32, known: f32, color: Color32) {
     let ticks = round_values(0.0, seconds, plot.width(), 70.0);
     let y = plot.bottom() + 11.0;
     for (index, age) in ticks.values.into_iter().enumerate() {
         let x = plot.right() - age / seconds * plot.width();
-        if x < plot.left() + 12.0 {
+        if x < plot.left() + 12.0 || (index > 0 && age > known) {
             break;
         }
         let (anchor, text) = if index == 0 {

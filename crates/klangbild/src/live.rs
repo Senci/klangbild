@@ -19,7 +19,10 @@ use klangbild_core::{
     Meters, ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame, Waker,
 };
 
-use crate::widgets::number;
+use crate::{
+    time::{Era, Moment, Timeline},
+    widgets::number,
+};
 
 /// Rows kept per spectrogram, about 43 s at 48 kHz.
 pub const HISTORY: usize = 4096;
@@ -189,9 +192,12 @@ pub struct Signal {
     pub stream: Option<Stream>,
     pub stft: Arc<Mutex<Ring>>,
     pub mel: Arc<Mutex<Ring>>,
+    /// When each row of both rings was measured.
+    pub timeline: Timeline,
     pub sample_rate: u32,
     hop: usize,
-    last_row: Option<(u64, u64)>,
+    /// Counts the engines, because each of them starts its epochs from the beginning.
+    engine: u32,
     /// Right edge of the spectrograms in rows, slightly behind the newest one.
     pub edge: f64,
     pub scope: Option<ScopeFrame>,
@@ -213,9 +219,10 @@ impl Signal {
             stream: None,
             stft: Arc::new(Mutex::new(Ring::new(1025, 0))),
             mel: Arc::new(Mutex::new(Ring::new(MEL_BANDS, 0))),
+            timeline: Timeline::new(512, 48_000),
             sample_rate: 48_000,
             hop: 512,
-            last_row: None,
+            engine: 0,
             edge: 0.0,
             scope: None,
             stereo: VecDeque::new(),
@@ -238,6 +245,7 @@ impl Signal {
             stream: self.stream.clone(),
             stft: copy(&self.stft),
             mel: copy(&self.mel),
+            timeline: self.timeline.clone(),
             scope: self.scope.clone(),
             stereo: self.stereo.clone(),
             meters: self.meters.clone(),
@@ -295,6 +303,17 @@ impl Signal {
         stream.is_some_and(|stream| stream.epoch == stamp.epoch)
     }
 
+    /// The moment of a stamp that the current engine sent.
+    pub fn moment(&self, stamp: Stamp) -> Moment {
+        Moment {
+            era: Era {
+                engine: self.engine,
+                epoch: stamp.epoch,
+            },
+            frame: stamp.frame,
+        }
+    }
+
     /// Time until the source counts as silent, zero if it does, `None` if nothing is running.
     pub fn silent_in(&self, now: Instant) -> Option<Duration> {
         let since = self.heard.unwrap_or(self.started);
@@ -338,6 +357,7 @@ impl Signal {
     }
 
     fn push_row(&mut self, row: &SpectrumRow) {
+        let centre = self.moment(row.centre);
         let mut stft = self.stft.lock().expect("never poisoned");
         let mut mel = self.mel.lock().expect("never poisoned");
         let new_format = stft.bins != row.stft_db.len()
@@ -347,21 +367,15 @@ impl Signal {
             let generation = stft.generation + 1;
             *stft = Ring::new(row.stft_db.len(), generation);
             *mel = Ring::new(MEL_BANDS, generation);
+            // Rows of another format cannot be compared, so their time is forgotten with them.
+            self.timeline = Timeline::new(row.hop, row.sample_rate);
             self.sample_rate = row.sample_rate;
             self.hop = row.hop;
             self.edge = 0.0;
-        } else if let Some((epoch, frame)) = self.last_row {
-            let missing = if epoch == row.centre.epoch {
-                let step = row.centre.frame.saturating_sub(frame);
-                (step / row.hop as u64).saturating_sub(1)
-            } else {
-                2
-            };
-            let missing = missing.max(u64::from(row.gap_before));
-            stft.push_gap(missing);
-            mel.push_gap(missing);
         }
-        self.last_row = Some((row.centre.epoch, row.centre.frame));
+        let empty = self.timeline.push(centre, row.gap_before);
+        stft.push_gap(empty);
+        mel.push_gap(empty);
         stft.push(&row.stft_db);
         mel.push_supported(&row.mel_db, &row.mel_supported);
     }
@@ -526,7 +540,7 @@ impl Live {
         // The next engine counts its epochs from the start again.
         self.signal.stream = None;
         self.signal.stereo.clear();
-        self.signal.last_row = self.signal.last_row.map(|_| (u64::MAX, 0));
+        self.signal.engine += 1;
     }
 
     /// Takes all pending events. Returns what changed on screen.
@@ -1121,6 +1135,58 @@ pub mod tests {
         assert_eq!(ring.total(), 6);
         assert_eq!(ring.level(2, 0), None);
         assert!(ring.level(5, 0).is_some());
+    }
+
+    #[test]
+    fn every_row_with_data_has_a_time_and_no_other() {
+        let mut live = Live::new();
+        let step = |live: &mut Live, epoch, frame| {
+            live.apply(Event::Spectrum(row(epoch, frame, -10.0)));
+        };
+        for frame in [0, 1, 2, 6, 7] {
+            step(&mut live, 1, frame * 512);
+        }
+        let mut lossy = row(1, 8 * 512, -10.0);
+        lossy.gap_before = true;
+        live.apply(Event::Spectrum(lossy));
+        step(&mut live, 2, 0);
+        live.reconnect();
+        step(&mut live, 2, 0);
+        step(&mut live, 2, 512);
+
+        let signal = live.now();
+        let rows = total(signal);
+        assert_eq!(rows, 3 + 3 + 2 + 1 + 1 + 2 + 1 + 2 + 2);
+        let mut moments = Vec::new();
+        for row in 0..rows {
+            let moment = signal.timeline.moment(row as f64 + 0.5);
+            let mel = signal.mel.lock().unwrap().level(row as i64, 0);
+            let data = level(signal, row as i64);
+            assert_eq!(moment.is_some(), data.is_some(), "row {row}");
+            assert_eq!(moment.is_some(), mel.is_some(), "row {row}");
+            moments.extend(moment);
+        }
+        assert_eq!(moments.len(), 9);
+        let unique = |at: usize| moments[..at].iter().all(|other| *other != moments[at]);
+        assert!((0..moments.len()).all(unique), "{moments:?}");
+
+        // A held moment keeps its times while the history goes on.
+        live.freeze();
+        step(&mut live, 2, 1024);
+        assert_eq!(live.view().timeline.moment(rows as f64 + 0.5), None);
+        assert!(live.now().timeline.moment(rows as f64 + 0.5).is_some());
+
+        // Another analysis starts a new history. Its first row keeps its own time.
+        let mut other = row(2, 9000, -10.0);
+        other.stft_db = vec![-10.0; 513].into();
+        live.apply(Event::Spectrum(other));
+        let signal = live.now();
+        let stamp = Stamp {
+            epoch: 2,
+            frame: 9000,
+        };
+        assert_eq!(signal.timeline.moment(0.5), Some(signal.moment(stamp)));
+        assert_eq!(signal.timeline.moment(1.5), None);
     }
 
     fn total(signal: &Signal) -> u64 {

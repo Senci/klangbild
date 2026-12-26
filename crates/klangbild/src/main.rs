@@ -17,6 +17,7 @@ mod preferences;
 mod render;
 mod settings;
 mod theme;
+mod time;
 mod transfer;
 mod widgets;
 mod window;
