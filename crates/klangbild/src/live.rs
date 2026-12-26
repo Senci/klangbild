@@ -438,7 +438,16 @@ impl Signal {
 /// amount of memory.
 struct Held {
     signal: Signal,
+    /// Counts the holds, because a place in one of them means nothing in another.
+    number: u32,
     clock: f64,
+}
+
+/// The part of a frozen picture that is on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewpoint {
+    hold: u32,
+    pub edge: f64,
 }
 
 pub struct Live {
@@ -446,6 +455,7 @@ pub struct Live {
     signal: Signal,
     /// The moment on screen while frozen. The signal itself goes on behind it.
     held: Option<Held>,
+    holds: u32,
     last: f64,
     /// Seconds of display time.
     clock: f64,
@@ -536,6 +546,7 @@ impl Live {
             sources: Vec::new(),
             signal: Signal::new(),
             held: None,
+            holds: 0,
             last: 0.0,
             clock: 0.0,
             scope_ms: AnalysisConfig::default().scope_ms,
@@ -587,11 +598,26 @@ impl Live {
         }
         let mut signal = self.signal.snapshot();
         signal.edge = signal.timeline.end();
+        self.holds += 1;
         self.held = Some(Held {
             signal,
+            number: self.holds,
             clock: self.clock,
         });
         true
+    }
+
+    pub fn viewpoint(&self) -> Option<Viewpoint> {
+        self.held.as_ref().map(|held| Viewpoint {
+            hold: held.number,
+            edge: held.signal.edge,
+        })
+    }
+
+    /// Whether the frozen picture is the one that this place was in.
+    pub fn has(&self, viewpoint: Viewpoint) -> bool {
+        self.viewpoint()
+            .is_some_and(|now| now.hold == viewpoint.hold)
     }
 
     /// Moves the right edge of the frozen picture. `span` is the length on screen in samples, and at

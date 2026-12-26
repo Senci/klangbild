@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::{
     layout::{BUILTIN, Layout, NESTED_TOO_DEEPLY, Panel, builtin},
     lenient,
+    live::Viewpoint,
     settings::Settings,
     workspace::Refused,
 };
@@ -417,10 +418,16 @@ pub enum Change {
 
 /// Undo and redo for settings and layouts.
 pub struct History {
-    past: Vec<Document>,
-    future: Vec<Document>,
+    past: Vec<Step>,
+    future: Vec<Step>,
     last: Document,
+    /// Where the frozen picture was before the change that is under way, if that moves it.
+    pub before: Option<Viewpoint>,
 }
+
+/// A state to go back to, and the place in the frozen picture that belongs to it. The place is
+/// never saved, because the picture is not either.
+type Step = (Document, Option<Viewpoint>);
 
 impl History {
     pub fn new(document: Document) -> Self {
@@ -428,18 +435,20 @@ impl History {
             past: Vec::new(),
             future: Vec::new(),
             last: document,
+            before: None,
         }
     }
 
     /// Records a finished change.
     pub fn commit(&mut self, document: &Document) -> Change {
+        let before = self.before.take();
         if *document == self.last {
             return Change::None;
         }
         let changed = document.comparable() != self.last.comparable();
         let previous = std::mem::replace(&mut self.last, document.clone());
         if changed {
-            self.past.push(previous);
+            self.past.push((previous, before));
             self.future.clear();
             if self.past.len() > UNDO_STEPS {
                 self.past.remove(0);
@@ -450,18 +459,26 @@ impl History {
         }
     }
 
-    pub fn undo(&mut self) -> Option<Document> {
-        let previous = self.past.pop()?;
-        self.future
-            .push(std::mem::replace(&mut self.last, previous.clone()));
-        Some(previous)
+    /// `now` is the place on screen, to come back to.
+    pub fn undo(&mut self, now: Option<Viewpoint>) -> Option<Step> {
+        Self::walk(&mut self.past, &mut self.future, &mut self.last, now)
     }
 
-    pub fn redo(&mut self) -> Option<Document> {
-        let next = self.future.pop()?;
-        self.past
-            .push(std::mem::replace(&mut self.last, next.clone()));
-        Some(next)
+    pub fn redo(&mut self, now: Option<Viewpoint>) -> Option<Step> {
+        Self::walk(&mut self.future, &mut self.past, &mut self.last, now)
+    }
+
+    fn walk(
+        from: &mut Vec<Step>,
+        to: &mut Vec<Step>,
+        last: &mut Document,
+        now: Option<Viewpoint>,
+    ) -> Option<Step> {
+        let step = from.pop()?;
+        // Changes that do not move the picture leave it where it is, in both directions.
+        let now = now.filter(|_| step.1.is_some());
+        to.push((std::mem::replace(last, step.0.clone()), now));
+        Some(step)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1038,13 +1055,13 @@ mod tests {
             wait_for(|| saver.is_clean().then_some(()));
             assert_eq!(load(&folder.file()).document, changed);
 
-            let undone = history.undo().unwrap();
+            let undone = history.undo(None).unwrap().0;
             saver.record(&mut history, &undone);
             saver.finish();
             assert_eq!(load(&folder.file()).document, start, "undo: {name}");
 
             let mut saver = folder.saver(&undone, false);
-            let redone = history.redo().unwrap();
+            let redone = history.redo(None).unwrap().0;
             saver.record(&mut history, &redone);
             saver.finish();
             assert_eq!(load(&folder.file()).document, changed, "redo: {name}");
@@ -1066,13 +1083,13 @@ mod tests {
         assert_eq!(history.commit(&document), Change::Step);
 
         // The factory layout is built anew, so its panels cannot be recognised by their ids.
-        let undone = history.undo().unwrap();
+        let undone = history.undo(None).unwrap().0;
         workspace.apply(&undone.current().working());
         workspace.closed.clone_from(&undone.closed);
         assert_eq!(workspace.panels().count(), count);
         assert!(workspace.reopen(1).is_err());
 
-        let redone = history.redo().unwrap();
+        let redone = history.redo(None).unwrap().0;
         workspace.apply(&redone.current().working());
         workspace.closed.clone_from(&redone.closed);
         assert_eq!(workspace.reopen(1), Ok(1));
@@ -1227,7 +1244,7 @@ mod tests {
         document.add("Discarded", layout.clone());
         saver.record(&mut history, &document);
         saver.flush();
-        let undone = history.undo().unwrap();
+        let undone = history.undo(None).unwrap().0;
         saver.record(&mut history, &undone);
         saver.flush();
         release.send(()).unwrap();
@@ -1409,14 +1426,14 @@ mod tests {
         document.delete();
         history.commit(&document);
 
-        assert_eq!(history.undo().unwrap().current().name, "Mine");
-        history.undo();
-        let undone = history.undo().unwrap();
+        assert_eq!(history.undo(None).unwrap().0.current().name, "Mine");
+        history.undo(None);
+        let undone = history.undo(None).unwrap().0;
         assert!(!undone.current().is_modified());
         assert_eq!(undone.settings.appearance.scale, 1.5);
-        assert_eq!(history.undo().unwrap(), Document::default());
-        assert!(history.undo().is_none());
-        assert_eq!(history.redo().unwrap().settings.appearance.scale, 1.5);
+        assert_eq!(history.undo(None).unwrap().0, Document::default());
+        assert!(history.undo(None).is_none());
+        assert_eq!(history.redo(None).unwrap().0.settings.appearance.scale, 1.5);
 
         let mut branched = Document::default();
         branched.settings.appearance.scale = 0.8;

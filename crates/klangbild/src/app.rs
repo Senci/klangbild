@@ -114,16 +114,25 @@ pub struct App {
     pub cursor: Option<Cursor>,
     /// Whether the linked panels stand still.
     frozen: bool,
-    /// When a time span changed last, in seconds of egui's time.
-    turned: f64,
+    /// The change of a time span that is under way.
+    turn: Option<Turn>,
     /// The state that all windows were last drawn with.
     spread: Document,
     /// What each window shows of the cursor since it was last drawn.
     drawn: Vec<Drawn>,
 }
 
-/// Changes of a time span that follow each other within this many seconds are one step to undo.
+/// Changes of a time span that follow each other within this many seconds are one step to undo,
+/// unless something else happens in between.
 const TURN: f64 = 0.4;
+
+#[derive(Clone, Copy)]
+struct Turn {
+    /// The panel, or none for all linked ones.
+    of: Option<PanelId>,
+    /// When the last of them came, in seconds of egui's time.
+    last: f64,
+}
 
 struct Drawn {
     window: u32,
@@ -415,7 +424,7 @@ impl App {
             shown: vec![MAIN],
             cursor: None,
             frozen: false,
-            turned: f64::NEG_INFINITY,
+            turn: None,
             spread,
             drawn: Vec::new(),
         }
@@ -661,6 +670,29 @@ impl App {
             .retain(|other| other.window != drawn.window && self.shown.contains(&other.window));
         self.drawn.push(drawn);
         self.redraw_marks(ctx, live);
+    }
+
+    /// Whom the cursor concerns depends on its panel as it is now, whatever has happened to that.
+    fn check_cursor(&mut self, ctx: &Context) {
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        let windows = self.workspace.windows.iter();
+        let mut panels = windows.flat_map(|window| {
+            let panels = window.dock.iter_all_tabs().map(|(_, panel)| panel);
+            panels.map(|panel| (window.number, panel))
+        });
+        let origin = panels.find(|(_, panel)| panel.id == cursor.panel);
+        let now = origin.map(|(window, panel)| Cursor {
+            window,
+            linked: panel.linked,
+            ..cursor
+        });
+        if now != self.cursor {
+            self.cursor = now;
+            let feed = Arc::clone(&self.feed);
+            self.redraw_marks(ctx, &feed.lock().expect("never poisoned").live);
+        }
     }
 
     fn redraw_marks(&self, ctx: &Context, live: &Live) {
@@ -958,6 +990,19 @@ impl App {
         {
             return;
         }
+        // A turn of the wheel ends with anything else that is done, which is undone on its own.
+        let ends_turn = |event: &Event| match event {
+            Event::PointerMoved(_) | Event::MouseWheel { .. } | Event::Zoom(_) => false,
+            Event::Key {
+                repeat, pressed, ..
+            } => *pressed && !repeat,
+            Event::PointerButton { .. } | Event::Text(_) | Event::Paste(_) => true,
+            _ => false,
+        };
+        if self.turn.is_some() && ctx.input(|input| input.raw.events.iter().any(ends_turn)) {
+            self.turn = None;
+            self.record();
+        }
         let typing = ctx.text_edit_focused();
         let widget_focused = ctx.memory(|memory| memory.focused().is_some());
         let mut actions = Vec::new();
@@ -1130,8 +1175,18 @@ impl App {
         let Some((old, linked)) = before.and_then(|it| Some((it.view.span()?, it.linked))) else {
             return;
         };
+        let of = (!linked).then_some(id);
+        if self.turn.is_none_or(|turn| turn.of != of) {
+            // What was changed before is a step of its own.
+            self.record();
+            let live = &self.feed.lock().expect("never poisoned").live;
+            self.history.before = live.viewpoint().filter(|_| linked);
+        }
+        self.turn = Some(Turn {
+            of,
+            last: ctx.input(|input| input.time),
+        });
         let changed = self.workspace.set_span(id, seconds);
-        self.turned = ctx.input(|input| input.time);
         self.changed();
         let panel = self.workspace.panels().find(|panel| panel.id == id);
         let new = panel.and_then(|panel| panel.view.span()).unwrap_or(old);
@@ -1344,15 +1399,22 @@ impl App {
             }
             Action::Undo | Action::Redo => {
                 self.record();
-                let document = if action == Action::Undo {
-                    self.history.undo()
+                let feed = Arc::clone(&self.feed);
+                let now = feed.lock().expect("never poisoned").live.viewpoint();
+                let step = if action == Action::Undo {
+                    self.history.undo(now)
                 } else {
-                    self.history.redo()
+                    self.history.redo(now)
                 };
-                if let Some(document) = document {
+                if let Some((document, place)) = step {
                     self.workspace.apply(&document.current().working());
                     self.workspace.closed.clone_from(&document.closed);
                     self.document = document;
+                    // Another frozen picture has nothing to do with it.
+                    let same = |place: &_| feed.lock().expect("never poisoned").live.has(*place);
+                    if let Some(place) = place.filter(same) {
+                        self.look_at(ctx, place.edge);
+                    }
                 }
                 self.notice = None;
             }
@@ -1630,6 +1692,7 @@ impl App {
 
     /// Applies the consequences of this pass.
     fn finish(&mut self, ctx: &Context, number: u32) {
+        self.check_cursor(ctx);
         let config = self.document.settings.analysis.config();
         if self.configured != Some(config) {
             self.configured = Some(config);
@@ -1648,10 +1711,13 @@ impl App {
             return;
         }
         // Neither does a turn of the wheel end between two notches.
-        let left = self.turned + TURN - ctx.input(|input| input.time);
-        if left > 0.0 {
-            ctx.request_repaint_after(Duration::from_secs_f64(left));
-            return;
+        if let Some(turn) = self.turn {
+            let left = turn.last + TURN - ctx.input(|input| input.time);
+            if left > 0.0 {
+                ctx.request_repaint_after(Duration::from_secs_f64(left));
+                return;
+            }
+            self.turn = None;
         }
         self.settle -= 1;
         ctx.request_repaint();

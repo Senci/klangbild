@@ -733,6 +733,117 @@ mod tests {
     }
 
     #[test]
+    fn undo_brings_back_the_place_and_not_only_the_span() {
+        let mut bench = bench("link-place");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.7, 0.3))]);
+        assert!(bench.rest());
+        let state = |bench: &Bench| {
+            let edge = bench.feed_lock().live.view().edge;
+            (edge, bench.app.cursor.unwrap().moment, spans(bench))
+        };
+        let before = state(&bench);
+        bench.pass(MAIN, vec![wheel(vec2(0.0, 120.0))]);
+        bench.settle();
+        assert!(bench.rest());
+        let zoomed = state(&bench);
+        assert!(zoomed.0 < before.0 && zoomed.2 != before.2);
+        for _ in 0..2 {
+            bench.act(Action::Undo);
+            assert!(bench.rest());
+            assert_eq!(state(&bench), before);
+            bench.act(Action::Redo);
+            assert!(bench.rest());
+            assert_eq!(state(&bench), zoomed);
+        }
+        // In another frozen picture that place means nothing.
+        bench.act(Action::Freeze);
+        more(&mut bench, 600);
+        bench.act(Action::Freeze);
+        bench.act(Action::Undo);
+        assert!(bench.rest());
+        let live = &bench.feed_lock().live;
+        assert_eq!(live.view().edge, live.newest_edge(true));
+    }
+
+    #[test]
+    fn different_changes_are_undone_one_by_one() {
+        let mut bench = bench("link-kinds");
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.settle();
+        let linked = |bench: &mut Bench| bench.app.workspace.panel_mut(picture).unwrap().linked;
+        // One pass is 20 ms, far less than the pause that ends a turn of the wheel.
+        bench.pass(MAIN, press(Key::Plus));
+        bench.pass(MAIN, press(Key::L));
+        bench.pass(MAIN, press(Key::Plus));
+        bench.settle();
+        assert_eq!(
+            (spans(&bench), linked(&mut bench)),
+            (vec![9.6 / 1.25, 9.6], false)
+        );
+        bench.act(Action::Undo);
+        assert_eq!((spans(&bench), linked(&mut bench)), (vec![9.6, 9.6], false));
+        bench.act(Action::Undo);
+        assert_eq!((spans(&bench), linked(&mut bench)), (vec![9.6, 9.6], true));
+        bench.act(Action::Undo);
+        assert_eq!(spans(&bench), [12.0, 5.0]);
+    }
+
+    #[test]
+    fn the_cursor_reaches_whom_its_panel_is_linked_to_now() {
+        // Every way in which the panel can leave the others.
+        type Leave = fn(&mut Bench, PanelId);
+        let ways: [(&str, Leave); 4] = [
+            ("unlink", |bench, _| {
+                bench.pass(MAIN, press(Key::L));
+            }),
+            ("close", |bench, _| bench.act(Action::ClosePanel)),
+            ("undo", |bench, id| {
+                // It was unlinked, linked again, and that is undone.
+                bench.app.workspace.panel_mut(id).unwrap().linked = false;
+                bench.settle();
+                bench.app.workspace.panel_mut(id).unwrap().linked = true;
+                bench.settle();
+                bench.pass(MAIN, press(Key::ArrowLeft));
+                bench.act(Action::Undo);
+            }),
+            ("layout", |bench, _| bench.act(Action::Layout(1))),
+        ];
+        for (name, leave) in ways {
+            let mut bench = bench(&format!("cursor-{name}"));
+            let source = panel(&bench, MAIN, 0);
+            let mel = panel(&bench, 2, 0);
+            bench.app.workspace.focus(MAIN, source);
+            bench.pass(MAIN, press(Key::ArrowLeft));
+            assert!(bench.rest());
+            let (second, _) = bench.pass(2, Vec::new());
+            assert_eq!(lines(&second, plot(&second, 0)).0.len(), 1, "{name}");
+
+            leave(&mut bench, source);
+            // An unlinked panel goes on, so there is no rest.
+            bench.rest();
+            if bench.app.workspace.panel_mut(mel).is_none() {
+                assert_eq!(bench.app.cursor, None, "{name}");
+                continue;
+            }
+            let (second, _) = bench.pass(2, Vec::new());
+            let marks = lines(&second, plot(&second, 0));
+            assert_eq!(marks, (vec![], vec![]), "{name}");
+        }
+
+        // Moving the panel to another window is not leaving.
+        let mut bench = bench("cursor-moved");
+        bench.app.workspace.focus(MAIN, panel(&bench, MAIN, 0));
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        let cursor = bench.app.cursor.unwrap();
+        bench.act(Action::DetachPanel);
+        let now = bench.app.cursor.unwrap();
+        assert_eq!((now.moment, now.linked), (cursor.moment, true));
+        assert_ne!(now.window, cursor.window);
+    }
+
+    #[test]
     fn time_is_reachable_with_the_keyboard() {
         let mut bench = bench("link-keys");
         let picture = panel(&bench, MAIN, 0);
