@@ -16,6 +16,7 @@ sources:
 
 ## Next
 
+- [ ] Narrow meters panel: the momentary reading overlaps the short-term label at about 125 px width
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 
