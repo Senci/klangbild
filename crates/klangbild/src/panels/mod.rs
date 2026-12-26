@@ -26,6 +26,9 @@ pub struct PanelCx<'a> {
     pub theme: Theme,
     pub commands: &'a mut Vec<Command>,
     pub demo: bool,
+    /// Whether the panel being drawn is the one in use. Only that one offers a way out when the
+    /// source is missing; the others just say so.
+    pub in_use: bool,
     /// Seconds, standing still while frozen.
     pub clock: f64,
     /// Text of the path field in the file audit.
@@ -81,10 +84,10 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
         Status::Error(message) => (message.clone(), "Choose a source"),
     };
     let tokens = cx.look.tokens;
-    let veil = tokens.panel.gamma_multiply(0.78);
+    let veil = tokens.panel.gamma_multiply(0.86);
     ui.painter().rect_filled(rect, 0.0, veil);
     let width = rect.width() - 24.0;
-    let roomy = rect.height() > 64.0 && !hint.is_empty();
+    let roomy = rect.height() > 64.0 && !hint.is_empty() && cx.in_use;
     let centre = rect.center();
     let up = if roomy { 10.0 } else { 0.0 };
     elided(
@@ -94,7 +97,11 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
         width,
         &title,
         font::strong(),
-        tokens.text,
+        if cx.in_use {
+            tokens.text
+        } else {
+            tokens.text_faint
+        },
     );
     if roomy {
         let at = Rect::from_center_size(centre + vec2(0.0, 12.0), vec2(150.0, 22.0));

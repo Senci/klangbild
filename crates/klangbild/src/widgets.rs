@@ -550,6 +550,12 @@ pub fn number(value: f32, decimals: usize) -> String {
     }
 }
 
+/// A level in decibels or LUFS. Far below anything audible it is silence, not a number.
+pub fn level(value: f32) -> String {
+    let silent = value < -120.0;
+    number(if silent { f32::NEG_INFINITY } else { value }, 1)
+}
+
 pub fn hertz(hz: f32) -> String {
     let trim = |text: String| text.trim_end_matches('0').trim_end_matches('.').to_owned();
     if hz >= 9_995.0 {
@@ -579,6 +585,8 @@ mod tests {
         assert_eq!(number(-12.34, 1), "\u{2212}12.3");
         assert_eq!(number(-0.01, 1), "0.0");
         assert_eq!(number(f32::NEG_INFINITY, 1), "\u{2212}\u{221e}");
+        assert_eq!(level(-3091.2), number(f32::NEG_INFINITY, 1));
+        assert_eq!(level(-23.04), number(-23.0, 1));
         assert_eq!(hertz(440.0), "440 Hz");
         assert_eq!(hertz(1500.0), "1.5 kHz");
         assert_eq!(hertz(20_000.0), "20 kHz");

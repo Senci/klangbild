@@ -8,7 +8,9 @@ use crate::{
     axis::nice_step,
     settings::{Choice as _, MeterItem, Meters},
     theme::font,
-    widgets::{Icon, Look, icon_button, number, section, setting, slider, toggle},
+    widgets::{
+        Icon, Look, icon_button, level as as_text, number, section, setting, slider, toggle,
+    },
 };
 
 /// DC offsets from this size on are marked.
@@ -117,7 +119,7 @@ fn loudness(ui: &mut Ui, look: &Look, values: &Loudness, target: f32) {
     let height = if wide { 62.0 } else { 88.0 };
     let size = vec2(ui.available_width(), height);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let lufs = |reading| shown(reading, |value| number(value, 1));
+    let lufs = |reading| shown(reading, as_text);
 
     let main = lufs(values.integrated);
     let big = ui.painter().text(
@@ -139,7 +141,12 @@ fn loudness(ui: &mut Ui, look: &Look, values: &Loudness, target: f32) {
         Some(value) => {
             let distance = value - target;
             let side = if distance >= 0.0 { "above" } else { "below" };
-            format!("Integrated, {} LU {side} target", number(distance.abs(), 1))
+            let distance = number(distance.abs(), 1);
+            if rect.width() < 200.0 {
+                format!("{distance} LU {side}")
+            } else {
+                format!("Integrated, {distance} LU {side} target")
+            }
         }
         None => "Integrated".to_owned(),
     };
@@ -263,15 +270,10 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
             };
             ui.painter().rect_filled(mark, 1.0, color);
         }
-        let text = if level < -99.0 {
-            number(f32::NEG_INFINITY, 1)
-        } else {
-            number(level, 1)
-        };
         ui.painter().text(
             pos2(rect.right(), y),
             Align2::RIGHT_CENTER,
-            text,
+            as_text(level),
             font::strong(),
             tokens.text,
         );
@@ -303,8 +305,8 @@ fn name(channel: usize) -> &'static str {
 
 /// Width of a value column, and how many channels fit.
 pub fn columns(width: f32, channels: usize) -> (f32, usize) {
-    let column = 66.0f32.min(width * 0.27);
-    let fit = ((width * 0.62) / column) as usize;
+    let column = (width * 0.27).clamp(43.0, 66.0);
+    let fit = ((width * 0.7) / column) as usize;
     (column, channels.max(1).min(fit.max(1)))
 }
 
@@ -334,15 +336,14 @@ pub fn table_head(ui: &mut Ui, look: &Look, channels: usize) {
 }
 
 pub fn cell(item: MeterItem, channel: &ChannelMeter, peak_limit: f32) -> Shown {
-    let decibels = |value| number(value, 1);
     match item {
         MeterItem::TruePeak => {
-            let mut cell = shown(channel.true_peak_dbtp, decibels);
+            let mut cell = shown(channel.true_peak_dbtp, as_text);
             cell.warn = value(channel.true_peak_dbtp).is_some_and(|value| value > peak_limit);
             cell
         }
         MeterItem::SamplePeak => Shown {
-            text: number(channel.max_peak_dbfs, 1),
+            text: as_text(channel.max_peak_dbfs),
             note: "Highest sample since the last reset",
             warn: channel.max_peak_dbfs >= 0.0,
         },
@@ -360,12 +361,23 @@ pub fn cell(item: MeterItem, channel: &ChannelMeter, peak_limit: f32) -> Shown {
             cell.warn = value(channel.dc_offset).is_some_and(|value| value.abs() >= DC_LIMIT);
             cell
         }
-        MeterItem::QuietRms => shown(channel.quiet_rms_dbfs, decibels),
+        MeterItem::QuietRms => shown(channel.quiet_rms_dbfs, as_text),
         MeterItem::Loudness | MeterItem::Levels => Shown {
             text: String::new(),
             note: "",
             warn: false,
         },
+    }
+}
+
+fn short_label(item: MeterItem) -> &'static str {
+    match item {
+        MeterItem::TruePeak => "True",
+        MeterItem::SamplePeak => "Peak",
+        MeterItem::Clipping => "Hits",
+        MeterItem::DcOffset => "DC %",
+        MeterItem::QuietRms => "Quiet",
+        MeterItem::Loudness | MeterItem::Levels => item.label(),
     }
 }
 
@@ -395,17 +407,22 @@ pub fn table_row(
         Stroke::new(1.0, tokens.hairline),
     );
     let (column, fit) = columns(width, channels.len());
-    let label_width = width - fit as f32 * column + 8.0;
+    let label_width = width - fit as f32 * column + 2.0;
+    let label = if width < 200.0 {
+        short_label(item)
+    } else {
+        item.label()
+    };
     let used = crate::widgets::elided(
         ui.painter(),
         rect.left_center(),
         Align2::LEFT_CENTER,
         label_width,
-        item.label(),
+        label,
         font::body(),
         tokens.text_muted,
     );
-    if used + 40.0 < label_width {
+    if used + 40.0 < label_width && width >= 200.0 {
         ui.painter().text(
             rect.left_center() + vec2(used + 6.0, 0.5),
             Align2::LEFT_CENTER,

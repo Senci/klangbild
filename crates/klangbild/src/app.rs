@@ -67,6 +67,8 @@ pub struct App {
     pub notice: Option<Notice>,
     /// Panel whose options are open.
     options: Option<PanelId>,
+    /// Panel whose tab is being dragged, and where the pointer was last seen.
+    dragged: Option<(PanelId, Option<egui::Pos2>)>,
     audit_path: String,
     dialog: Option<(Then, Receiver<Chosen>)>,
     pub commands: Vec<Command>,
@@ -244,6 +246,7 @@ impl App {
             overlay: None,
             notice,
             options: None,
+            dragged: None,
             audit_path: String::new(),
             dialog: None,
             commands: Vec::new(),
@@ -390,6 +393,7 @@ impl App {
                 theme,
                 commands: &mut self.commands,
                 demo: self.demo,
+                in_use: false,
                 clock,
                 audit_path: &mut self.audit_path,
             },
@@ -401,6 +405,7 @@ impl App {
             shares,
             options: &mut self.options,
             pressed: None,
+            dragged: None,
             closed: Vec::new(),
             animated: false,
         };
@@ -429,7 +434,14 @@ impl App {
                 .window_bounds(area)
                 .show_inside(&mut content, &mut viewer);
         }
-        let (closed, pressed, animated) = (viewer.closed, viewer.pressed, viewer.animated);
+        let Viewer {
+            closed,
+            pressed,
+            dragged,
+            animated,
+            ..
+        } = viewer;
+        self.drag_out(ui.ctx(), dragged);
         if let Some(id) = pressed {
             self.workspace.focus(number, id);
         }
@@ -439,6 +451,24 @@ impl App {
             self.changed();
         }
         animated
+    }
+
+    /// Opens a panel in its own window when its tab is dropped outside of this one.
+    fn drag_out(&mut self, ctx: &Context, dragged: Option<PanelId>) {
+        let (pointer, released) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            (pointer.latest_pos(), pointer.primary_released())
+        });
+        // The position can be gone by the time the button is released.
+        let pointer = pointer.or(self.dragged.and_then(|(_, at)| at));
+        if let Some(id) = dragged {
+            self.dragged = Some((id, pointer));
+        } else if released && let Some((id, _)) = self.dragged.take() {
+            let window = ctx.content_rect().expand(8.0);
+            if pointer.is_some_and(|at| !window.contains(at)) {
+                self.commands.push(Command::On(id, Action::DetachPanel));
+            }
+        }
     }
 
     fn overlays(

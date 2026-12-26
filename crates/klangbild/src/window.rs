@@ -31,6 +31,8 @@ pub struct Viewer<'a> {
     pub options: &'a mut Option<PanelId>,
     /// Panel that was clicked, wherever the click landed.
     pub pressed: Option<PanelId>,
+    /// Panel whose tab is being dragged.
+    pub dragged: Option<PanelId>,
     /// Panels the dock removed during this frame.
     pub closed: Vec<Panel>,
     /// Whether anything on screen needs a frame on every refresh.
@@ -93,12 +95,10 @@ impl TabViewer for Viewer<'_> {
         if response.double_clicked() {
             self.run(panel.id, Action::Maximize);
         }
-        // Dropping a tab outside the window opens it in one of its own.
-        let window = response.ctx.content_rect();
-        let dropped = response.drag_stopped() && !self.locked;
-        let pointer = response.ctx.input(|input| input.pointer.latest_pos());
-        if dropped && pointer.is_some_and(|at| !window.expand(8.0).contains(at)) {
-            self.run(panel.id, Action::DetachPanel);
+        // While a tab is dragged, the dock shows a stand-in for it with an ID derived from it.
+        let dragged = response.ctx.dragged_id();
+        if dragged.is_some_and(|id| id.with("dragged") == response.id) {
+            self.dragged = Some(panel.id);
         }
         response.context_menu(|ui| self.menu(ui, panel));
     }
@@ -169,6 +169,7 @@ impl Viewer<'_> {
             .painter()
             .rect_filled(clip, 0.0, self.cx.look.tokens.panel);
         let background = content.interact(clip, content.scope_id().with("menu"), Sense::click());
+        self.cx.in_use = self.focused == Some(id);
         panels::show(&mut content, rect, panel, &mut self.cx);
         background.context_menu(|ui| self.menu(ui, panel));
 
@@ -272,7 +273,12 @@ impl Viewer<'_> {
                     let height = (available.height() - 120.0).max(120.0);
                     egui::ScrollArea::vertical()
                         .max_height(height)
-                        .show(ui, |ui| panels::options(ui, panel, &mut self.cx));
+                        .min_scrolled_height(height.min(560.0))
+                        .show(ui, |ui| {
+                            // Keeps controls clear of the scroll bar.
+                            ui.set_max_width(ui.available_width() - 10.0);
+                            panels::options(ui, panel, &mut self.cx);
+                        });
                 });
             });
         if !open {

@@ -15,7 +15,7 @@ use crate::{
     command::Command,
     settings::{MeterItem, Meters},
     theme::font,
-    widgets::{Icon, elided, hertz, number, text_button},
+    widgets::{Icon, elided, hertz, level, number, text_button},
 };
 
 pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
@@ -199,7 +199,7 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
     }
 
     ui.add_space(8.0);
-    let integrated = shown(report.meters.loudness.integrated, |value| number(value, 1));
+    let integrated = shown(report.meters.loudness.integrated, level);
     line(
         ui,
         cx,

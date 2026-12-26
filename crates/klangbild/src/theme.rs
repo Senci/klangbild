@@ -81,8 +81,8 @@ impl Tokens {
             let accent = oklch(0.52, chroma * 0.95, hue);
             Self {
                 dark: false,
-                canvas: oklch(0.955, 0.003, 90.0),
-                panel: oklch(0.99, 0.002, 90.0),
+                canvas: oklch(0.96, 0.002, 250.0),
+                panel: oklch(0.99, 0.001, 250.0),
                 raised: oklch(1.0, 0.0, 0.0),
                 control: black(12),
                 control_hover: black(22),
@@ -375,19 +375,22 @@ fn palette_curve(palette: Palette, dark: bool, t: f32) -> [f32; 3] {
         ],
         Palette::Mono => &[(0.0, 250.0, 0.004), (1.0, 250.0, 0.004)],
     };
-    let after = stops
-        .iter()
-        .position(|stop| stop.0 >= t)
-        .unwrap_or(stops.len() - 1)
-        .max(1);
-    let (a, b) = (stops[after - 1], stops[after]);
-    let local = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
-    let hue = a.1 + (b.1 - a.1) * local;
-    let chroma = a.2 + (b.2 - a.2) * local;
-    let lightness = if dark {
-        0.182 + (0.965 - 0.182) * t
+    // On paper the path runs backwards, without its brightest hue, which would make noise glare.
+    let along = if dark { t } else { 0.75 * (1.0 - t) };
+    let sample = |at: f32| {
+        let after = stops.iter().position(|stop| stop.0 >= at);
+        let after = after.unwrap_or(stops.len() - 1).max(1);
+        let (a, b) = (stops[after - 1], stops[after]);
+        let local = ((at - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+        (a.1 + (b.1 - a.1) * local, a.2 + (b.2 - a.2) * local)
+    };
+    let hue = sample(along).0;
+    let (lightness, chroma) = if dark {
+        (0.182 + (0.965 - 0.182) * t, sample(along).1)
     } else {
-        0.99 + (0.24 - 0.99) * t
+        // Colour fades in from the panel and stays until the darkest end.
+        let chroma = sample(along.max(0.25)).1 * (t * 6.0).min(1.0);
+        (0.99 + (0.24 - 0.99) * t, chroma)
     };
     let radians = hue.to_radians();
     let mut chroma = chroma;

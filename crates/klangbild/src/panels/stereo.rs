@@ -275,6 +275,10 @@ fn draw_bands(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame>) {
             let fill = slot.with_min_y(slot.bottom() - height);
             painter.rect_filled(fill, 2.0, tokens.accent.gamma_multiply(0.75));
         }
+        if column < 27.0 && index % 2 == 1 {
+            // No room for every name.
+            continue;
+        }
         let at = pos2(left, rect.bottom() - 5.0);
         let text = if index == 5 {
             format!("{name}+")
