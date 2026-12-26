@@ -43,6 +43,10 @@ pub struct PanelCx<'a> {
 /// Draws a panel into `rect`. The ui may be clipped to less when a header covers the top.
 pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let id = panel.id;
+    // Splits in very small tiles can leave nothing, or less than nothing.
+    if !rect.is_finite() || rect.width() < 1.0 || rect.height() < 1.0 {
+        return;
+    }
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::show(ui, rect, id, view, false, cx),
         View::Mel(view) => spectrum::show(ui, rect, id, view, true, cx),
@@ -221,4 +225,153 @@ fn pixels(ui: &Ui, rect: Rect) -> [f32; 2] {
         (edge(rect.right()) - edge(rect.left())).max(1.0),
         (edge(rect.bottom()) - edge(rect.top())).max(1.0),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use eframe::egui::{Context, RawInput};
+    use klangbild_core::{
+        AuditReport, ChannelMeter, Channels, Command as EngineCommand, Engine, Event, Format,
+        Meters, Reading, ScopeFrame, StereoFrame,
+    };
+
+    use super::*;
+    use crate::{
+        layout::Kind,
+        settings::{Accent, Choice as _, Density, Scale},
+        theme::{self, Metrics, Tokens},
+    };
+
+    /// Hands out prepared events.
+    struct Script(VecDeque<Event>);
+
+    impl Engine for Script {
+        fn send(&mut self, _: EngineCommand) {}
+
+        fn poll(&mut self) -> Option<Event> {
+            self.0.pop_front()
+        }
+    }
+
+    fn live(channels: usize) -> Live {
+        let format = Format {
+            sample_rate: 48_000,
+            channels: match channels {
+                1 => Channels::Mono,
+                2 => Channels::Stereo,
+                count => Channels::Other(count as u16),
+            },
+        };
+        let meter = |channel: usize| ChannelMeter {
+            peak_dbfs: -20.0 + channel as f32,
+            max_peak_dbfs: 0.5,
+            rail_hits: 43_648,
+            longest_rail_run: 5,
+            ..Default::default()
+        };
+        let meters = Meters {
+            channels: (0..channels).map(meter).collect(),
+            dropped_frames: 5,
+            ..Default::default()
+        };
+        let mut live = Live::new();
+        live.drain(&mut Script(VecDeque::from([
+            Event::Status(Status::Running {
+                label: "Test".to_owned(),
+                format,
+            }),
+            Event::Scope(ScopeFrame {
+                start: Default::default(),
+                sample_rate: 48_000,
+                trigger: Some(240.0),
+                samples: vec![[0.5, -0.5]; 960].into(),
+            }),
+            Event::Stereo(StereoFrame {
+                end: Default::default(),
+                points: vec![[0.1, 0.2]; 64].into(),
+                correlation: Reading::Valid(0.5),
+                width: [Reading::Valid(0.2); 6],
+            }),
+            Event::Meters(meters.clone()),
+            Event::Audit(AuditReport {
+                path: "/music/file.wav".into(),
+                format,
+                frames: 480_000,
+                incomplete: true,
+                meters,
+                bandwidth: Default::default(),
+            }),
+        ])));
+        live
+    }
+
+    /// Paints one panel and returns the number of shapes.
+    fn paint(ctx: &Context, rect: Rect, view: &View, live: &mut Live, look: Look) -> usize {
+        let theme = if look.tokens.dark {
+            Theme::Dark
+        } else {
+            Theme::Light
+        };
+        let mut panel = Panel::new(view.clone());
+        let mut settings = Settings::default();
+        let output = ctx.run_ui(RawInput::default(), |ui| {
+            let mut cx = PanelCx {
+                live,
+                settings: &mut settings,
+                look,
+                theme,
+                commands: &mut Vec::new(),
+                demo: false,
+                target: "",
+                in_use: true,
+                clock: 0.0,
+                audit_path: &mut String::new(),
+            };
+            show(ui, rect, &mut panel, &mut cx);
+        });
+        let shapes = output.shapes.len();
+        output.drop_without_applying_deltas();
+        shapes
+    }
+
+    #[test]
+    fn every_panel_paints_a_bounded_frame_at_any_size() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut views: Vec<View> = Kind::ALL.iter().map(|kind| View::new(*kind)).collect();
+        let mut linear = crate::settings::Spectrum {
+            scale: Scale::Linear,
+            grid: true,
+            ..Default::default()
+        };
+        views.push(View::Spectrogram(linear.clone()));
+        linear.seconds = 1.0;
+        views.push(View::Mel(linear));
+
+        let sides = [
+            -50.0, -1.0, 0.0, 0.5, 1.0, 10.0, 28.0, 45.0, 60.0, 70.0, 85.0, 86.0, 87.0, 90.0,
+            100.0, 112.0, 130.0, 160.0, 221.0, 241.0, 250.0, 421.0, 900.0, 3000.0,
+        ];
+        for theme in [Theme::Dark, Theme::Light] {
+            let look = Look {
+                tokens: Tokens::new(theme, Accent::Teal),
+                metrics: Metrics::new(Density::Comfortable),
+            };
+            for channels in [1, 2, 6] {
+                let mut live = live(channels);
+                for view in &views {
+                    for width in sides {
+                        for height in [-20.0, 0.0, 1.0, 30.0, 90.0, 111.0, 200.0, 700.0] {
+                            let rect = Rect::from_min_size(pos2(5.0, 5.0), vec2(width, height));
+                            let shapes = paint(&ctx, rect, view, &mut live, look);
+                            let kind = view.kind();
+                            assert!(shapes < 600, "{kind:?} {width}x{height}: {shapes}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

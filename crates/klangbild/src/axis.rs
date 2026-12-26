@@ -60,12 +60,10 @@ impl FrequencyAxis {
     pub fn ticks(self, spacing: f32) -> Vec<f32> {
         let (Self::Linear { min, max } | Self::Log { min, max } | Self::Mel { min, max }) = self;
         if let Self::Linear { .. } = self {
-            let step = nice_step((max - min) * spacing);
-            let first = (min / step).ceil() as i32;
-            return (first..)
-                .map(|index| index as f32 * step)
-                .take_while(|hz| *hz <= max)
-                .collect();
+            return round_values(min, max, 1.0, spacing).values;
+        }
+        if spacing.is_nan() || spacing <= 0.0 {
+            return Vec::new();
         }
         // Prefer decades, then 1-2-5, then the rest.
         let mut ticks: Vec<f32> = Vec::new();
@@ -88,8 +86,39 @@ impl FrequencyAxis {
     }
 }
 
+/// Values to label on a linear axis.
+pub struct RoundValues {
+    /// Distance between two of them.
+    pub step: f32,
+    pub values: Vec<f32>,
+}
+
+/// Upper limit for one axis, whatever its length claims to be.
+const MAX_TICKS: f32 = 256.0;
+
+/// Round values from `min` to `max` on an axis of the given length, at least `spacing` apart.
+///
+/// Returns none if nothing fits, also for the inverted or undefined lengths that very small tiles
+/// can produce. The count depends on the length alone, so that a wrong step cannot flood a frame.
+pub fn round_values(min: f32, max: f32, length: f32, spacing: f32) -> RoundValues {
+    let fitting = length / spacing;
+    let step = nice_step((max - min) / fitting);
+    let drawable = length > 0.0 && spacing > 0.0 && fitting.is_finite() && min < max;
+    let first = (min / step).ceil();
+    let values = if drawable && first.is_finite() {
+        let limit = (fitting.min(MAX_TICKS) as usize) + 2;
+        (0..limit)
+            .map(|index| (first + index as f32) * step)
+            .take_while(|value| *value <= max)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    RoundValues { step, values }
+}
+
 /// The smallest of 1, 2 or 5 times a power of ten that is at least `minimum`.
-pub fn nice_step(minimum: f32) -> f32 {
+fn nice_step(minimum: f32) -> f32 {
     let base = 10f32.powf(minimum.max(1e-6).log10().floor());
     [1.0, 2.0, 5.0, 10.0]
         .map(|factor| factor * base)
@@ -112,6 +141,7 @@ pub fn mel_band(hz: f32, sample_rate: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Choice as _;
 
     #[test]
     fn axes_invert_and_cover_their_range() {
@@ -151,6 +181,32 @@ mod tests {
     }
 
     #[test]
+    fn tick_count_is_bounded_for_any_geometry() {
+        let odd = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1e9,
+            -8.0,
+            -0.0,
+            0.0,
+        ];
+        for length in odd.into_iter().chain([1e-9, 1.0, 40.0, 1e9]) {
+            for spacing in [f32::NAN, -26.0, 0.0, 1e-9, 34.0] {
+                for (min, max) in [(-60.0, 3.0), (0.0, 1e9), (5.0, 5.0), (f32::NAN, 1.0)] {
+                    let ticks = round_values(min, max, length, spacing).values;
+                    assert!(ticks.len() <= 258, "{length} {spacing} {min} {max}");
+                }
+            }
+            for scale in Scale::ALL {
+                let axis = FrequencyAxis::new(*scale, 30.0, 20_000.0);
+                assert!(axis.ticks(26.0 / length).len() <= 258, "{length}");
+            }
+        }
+        assert!(round_values(-60.0, 3.0, -7.0, 34.0).values.is_empty());
+    }
+
+    #[test]
     fn ticks_are_round_and_apart() {
         let log = FrequencyAxis::Log {
             min: 30.0,
@@ -163,6 +219,10 @@ mod tests {
             max: 20_000.0,
         };
         assert_eq!(linear.ticks(0.2), [5000.0, 10_000.0, 15_000.0, 20_000.0]);
+        let levels = round_values(-60.0, 3.0, 300.0, 34.0);
+        assert_eq!(levels.step, 10.0);
+        assert_eq!(levels.values.len(), 7);
+        assert_eq!(levels.values[0], -60.0);
         assert_eq!(nice_step(0.3), 0.5);
         assert_eq!(nice_step(12.0), 20.0);
     }
