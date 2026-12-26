@@ -4,7 +4,7 @@ use eframe::egui::{Align2, Color32, Rect, Shape, Stroke, Ui, pos2, vec2};
 
 use super::{PanelCx, notice, pixels};
 use crate::{
-    axis::nice_step,
+    axis::round_values,
     layout::PanelId,
     render::{self, Segment, premultiplied},
     settings::{Analysis, Lanes, Scope, Trigger},
@@ -45,9 +45,12 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
     };
 
     let grid = Stroke::new(1.0, tokens.grid);
-    let step = nice_step(milliseconds * 80.0 / plot.width());
-    let ticks: Vec<(f32, f32)> = (-100..=100)
-        .map(|index| index as f32 * step)
+    let start = -TRIGGER_AT * milliseconds;
+    let times = round_values(start, start + milliseconds, plot.width(), 80.0);
+    let step = times.step;
+    let ticks: Vec<(f32, f32)> = times
+        .values
+        .into_iter()
         .map(|time| {
             (
                 time,
