@@ -16,11 +16,9 @@ sources:
 - [ ] Flexible layouts, sizes and multiple windows, and impeccable UX, per [user experience](ux.md)
 - [ ] Engine crate `klangbild-engine`: built; review asked for changes, fixes in progress ([pull request 1](https://github.com/Senci/klangbild/pull/1), branch `build/engine`)
 - [ ] Engine fixes: nine review findings, plus commands being ignored when PipeWire cannot be initialized
-- [ ] Benchmark study of VISION 4X and the resulting product design
 
 ## Next
 
-- [ ] Extend the contract, engine and app from the product design
 - [ ] Merge both branches and connect the engine to the app
 - [ ] Verify measurements independently against the [signal research](../research/signal.md)
 - [ ] Final review of the combined code
@@ -28,6 +26,20 @@ sources:
 - [ ] UX review of the running app against [user experience](ux.md)
 - [ ] Real screenshots and install steps in the README
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
+
+## After the first working version
+
+Order and acceptance checks: [product design](../research/product-design.md).
+
+- [ ] Linked cursor, zoom and freeze across panels and windows, without interrupting measurement
+- [ ] Contract additions: channel modes, waveform blocks, bass stream, reference profiles, RMS
+- [ ] Channel choice per panel
+- [ ] Scrolling waveform and running RMS
+- [ ] Spectrum graph with average and peak hold
+- [ ] Bass view with higher frequency resolution
+- [ ] Reference curves captured from live audio or a file
+- [ ] Layouts by task: mix, bass, master, file audit, small tile
+- [ ] Contrast and tilt controls, attack detection, local beat grid
 
 ## Later
 
@@ -37,6 +49,7 @@ sources:
 
 ## Done
 
+- [x] VISION 4X benchmark study and product design
 - [x] Public repository, MIT license, project name
 - [x] Rendering and signal research
 - [x] Shared contract `klangbild-core`

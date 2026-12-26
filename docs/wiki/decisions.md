@@ -23,5 +23,12 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 8 | 2026-12-26 | Customization and UX are acceptance criteria | Owner requirement; see [user experience](ux.md) | More settings to design, test and migrate |
 | 9 | 2026-12-26 | Panels can detach into real system windows | Owner requirement: multi-window use on Hyprland. Replaces the in-window-only floating proposed in the rendering research | Multi-window rendering and restore need testing on Hyprland |
 | 10 | 2026-12-26 | VISION 4X is the feature benchmark | Owner requirement: match its core intent with better UX and more flexibility, without copying its visual design | Wider scope: spectrum graph, reference curves, waveform history and channel modes; needs contract changes |
+| 11 | 2026-12-26 | Build order: flexible layouts and windows, then linked time, then new instruments | Owner priority; every later view depends on it | Benchmark features arrive after the first working version |
+| 12 | 2026-12-26 | Views are linked by audio sample time across panels and windows; freezing never interrupts measuring | Lets one event be inspected everywhere | Needs a bounded history in memory; today's freeze discards data and must change |
+| 13 | 2026-12-26 | Each panel chooses stereo, left, right, mid or side | Compare channels side by side | Contract change; spectra per channel mode |
+| 14 | 2026-12-26 | Low frequencies get a separate, slower bass analysis with its delay shown | Real extra resolution instead of a cosmetic effect | About 0.17 s delay and more FFT work, only when shown |
+| 15 | 2026-12-26 | References come from the user's own live audio or files | Comparable and transparent | No ready-made genre curves |
+| 16 | 2026-12-26 | Left out: genre targets, monitoring output, MIDI clock | Little practical value for a standalone analyzer | MIDI can return if a real workflow needs it |
+| 17 | 2026-12-26 | First start follows the default system output; demo stays one click away; never a microphone | Useful immediately. Differs from the design study, which starts with the demo | Silence needs a helpful empty state |
 
-Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md).
+Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).

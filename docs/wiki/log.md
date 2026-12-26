@@ -63,3 +63,8 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Nine problems were reproduced. The most serious: a pinned device could be replaced by another with the same name, a named pipe could block shutdown, and extreme sample rates could crash the engine.
 - Measured in a release build: about 2 % of one CPU core for live analysis; a 20-minute file audited in 7.5 s.
 - The 15,750 Hz reading for a 16 kHz cutoff follows from the 250 Hz bands and is within tolerance.
+
+## 2026-12-26 | research | VISION 4X benchmark and product design finished
+
+- Astra 6.3 reviewed the manual, screenshots, GIF frames and reviews; the plugin itself was not run. Results: [benchmark](../research/benchmark-vision4x.md), [product design](../research/product-design.md).
+- Adopted as decisions 11 to 17, with one change: first start follows the system output instead of the demo.
