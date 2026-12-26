@@ -25,7 +25,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
     } else {
         plot = plot.shrink(2.0);
     }
-    let mono = cx.live.is_mono();
+    let mono = cx.live.view().is_mono();
     let split = view.lanes == Lanes::Split && !mono && plot.height() > 60.0;
     let lanes: Vec<(Rect, Vec<usize>)> = if split {
         let (top, bottom) = plot.split_top_bottom_at_fraction(0.5);
@@ -116,7 +116,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
         }
     }
 
-    if let Some(frame) = &cx.live.scope {
+    if let Some(frame) = &cx.live.view().scope {
         let size = pixels(ui, plot);
         let scale = size[0] / plot.width();
         let mut segments = Vec::new();
@@ -154,7 +154,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
             let points = vec![tip - vec2(4.5, 6.0), tip + vec2(4.5, -6.0), tip];
             let mark = Shape::convex_polygon(points, tokens.text_muted, Stroke::NONE);
             ui.painter().add(mark);
-        } else if labels && cx.live.is_running() {
+        } else if labels && cx.live.view().is_running() {
             let at = plot.right_top() + vec2(-8.0, 12.0);
             let color = tokens.text_faint;
             ui.painter()
@@ -170,7 +170,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
             ui.painter()
                 .extend(Shape::dashed_line(&points, line, 4.0, 4.0));
         }
-    } else if cx.live.is_running() {
+    } else if cx.live.view().is_running() {
         let waiting = if cx.settings.analysis.trigger == Trigger::Normal {
             "Waiting for the trigger"
         } else {

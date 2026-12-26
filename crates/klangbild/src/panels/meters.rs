@@ -57,7 +57,7 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let area = rect.shrink2(vec2(14.0, 8.0));
     let empty = Values::default();
-    let values = cx.live.meters.as_ref().unwrap_or(&empty);
+    let values = cx.live.view().meters.as_ref().unwrap_or(&empty);
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
     egui::ScrollArea::vertical()
         .auto_shrink(false)

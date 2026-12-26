@@ -6,10 +6,13 @@ pub mod scope;
 pub mod spectrum;
 mod stereo;
 
-use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Theme, Ui, vec2};
+use std::time::Instant;
+
+use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Theme, Ui, pos2, vec2};
 use klangbild_core::Status;
 
 use crate::{
+    action::Action,
     command::Command,
     layout::{Panel, View},
     live::Live,
@@ -26,6 +29,8 @@ pub struct PanelCx<'a> {
     pub theme: Theme,
     pub commands: &'a mut Vec<Command>,
     pub demo: bool,
+    /// What the app is connecting to.
+    pub target: &'a str,
     /// Whether the panel being drawn is the one in use. Only that one offers a way out when the
     /// source is missing; the others just say so.
     pub in_use: bool,
@@ -73,28 +78,48 @@ pub fn is_animated(view: &View, live: &Live) -> bool {
     }
 }
 
-/// Explains why nothing moves. Returns how strongly to draw the last picture behind the text.
+/// Explains why nothing moves and offers a way on. Returns whether it covers the picture.
 fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
-    let (title, hint) = match &cx.live.status {
-        Status::Running { .. } => return false,
-        Status::Idle => ("No source".to_owned(), "Choose a source"),
-        Status::Connecting => ("Connecting\u{2026}".to_owned(), ""),
-        Status::Lost { label } => (format!("{label} is gone"), "Choose another source"),
-        Status::Auditing { .. } => ("Auditing a file\u{2026}".to_owned(), ""),
-        Status::Error(message) => (message.clone(), "Choose a source"),
+    let signal = cx.live.view();
+    let choose = ("Choose a source", Command::Search("source ".to_owned()));
+    let output = ("Default output", Command::Action(Action::FollowDefault));
+    let demo = ("Demo signal", Command::Action(Action::PlayDemo));
+    // Never offers what is already playing.
+    let other = if cx.demo { output.clone() } else { demo };
+    let (title, links) = match &signal.status {
+        // Only the panel in use speaks up, and only if there was no sound at all.
+        Status::Running { label, .. } => {
+            let silent = !cx.live.is_frozen() && signal.is_silent(Instant::now());
+            if !silent || signal.was_heard() || !cx.in_use {
+                return false;
+            }
+            (format!("{label} is silent"), vec![choose, other])
+        }
+        Status::Idle => ("No source".to_owned(), vec![choose, other]),
+        Status::Connecting => (
+            format!("Connecting to {}\u{2026}", cx.target),
+            vec![choose, other],
+        ),
+        Status::Lost { label } => (format!("{label} is gone"), vec![choose, output]),
+        Status::Auditing { .. } => ("Auditing a file\u{2026}".to_owned(), Vec::new()),
+        Status::Error(message) => (message.clone(), vec![choose, other]),
     };
     let tokens = cx.look.tokens;
     let veil = tokens.panel.gamma_multiply(0.86);
     ui.painter().rect_filled(rect, 0.0, veil);
-    let width = rect.width() - 24.0;
-    let roomy = rect.height() > 64.0 && !hint.is_empty() && cx.in_use;
+
+    let row = 22.0;
+    let stacked = rect.width() < 280.0;
+    let rows = if stacked { links.len() } else { 1 };
+    let height = rows as f32 * row;
+    let roomy = cx.in_use && !links.is_empty() && rect.height() > height + 44.0;
     let centre = rect.center();
-    let up = if roomy { 10.0 } else { 0.0 };
+    let up = if roomy { height / 2.0 } else { 0.0 };
     elided(
         ui.painter(),
         centre - vec2(0.0, up),
         Align2::CENTER_CENTER,
-        width,
+        rect.width() - 24.0,
         &title,
         font::strong(),
         if cx.in_use {
@@ -103,35 +128,50 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
             tokens.text_faint
         },
     );
-    if roomy {
-        let at = Rect::from_center_size(centre + vec2(0.0, 12.0), vec2(150.0, 22.0));
-        let response = ui.interact(at, ui.scope_id().with("choose source"), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
-        let color = if response.hovered() || response.has_focus() {
-            tokens.text
+    if !roomy {
+        return true;
+    }
+    let width = 124.0;
+    let top = centre.y - up + 14.0;
+    let count = links.len() as f32;
+    for (index, (text, command)) in links.into_iter().enumerate() {
+        let index = index as f32;
+        let offset = if stacked {
+            vec2(-width / 2.0, index * row)
         } else {
-            tokens.accent
+            vec2((index - count / 2.0) * width, 0.0)
         };
-        let text = ui.painter().text(
-            at.center(),
-            Align2::CENTER_CENTER,
-            hint,
-            font::body(),
-            color,
-        );
-        if response.has_focus() {
-            let line = Stroke::new(1.0, tokens.accent);
-            ui.painter()
-                .hline(text.x_range(), text.bottom() + 1.0, line);
-        }
-        if response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            cx.commands.push(Command::Search("source ".to_owned()));
+        let at = Rect::from_min_size(pos2(centre.x, top) + offset, vec2(width, row));
+        if link(ui, &cx.look, at, text) {
+            cx.commands.push(command);
         }
     }
     true
+}
+
+fn link(ui: &mut Ui, look: &Look, at: Rect, text: &str) -> bool {
+    let tokens = look.tokens;
+    let response = ui.interact(at, ui.scope_id().with(text), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    let color = if response.hovered() || response.has_focus() {
+        tokens.text
+    } else {
+        tokens.accent
+    };
+    let shown = ui.painter().text(
+        at.center(),
+        Align2::CENTER_CENTER,
+        text,
+        font::body(),
+        color,
+    );
+    if response.has_focus() {
+        let line = Stroke::new(1.0, tokens.accent);
+        ui.painter()
+            .hline(shown.x_range(), shown.bottom() + 1.0, line);
+    }
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.clicked()
 }
 
 /// Label on the picture itself, readable on any colour.

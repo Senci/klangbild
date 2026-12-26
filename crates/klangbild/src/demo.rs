@@ -31,7 +31,7 @@ const GAP: f32 = 0.35;
 /// How long the disconnecting source lasts.
 const LIFETIME: f32 = 8.0;
 
-const SOURCES: [(&str, SourceKind, &str); 3] = [
+const SOURCES: [(&str, SourceKind, &str); 4] = [
     ("demo:signal", SourceKind::Output, "Demo signal"),
     (
         "demo:microphone",
@@ -42,6 +42,11 @@ const SOURCES: [(&str, SourceKind, &str); 3] = [
         "demo:player",
         SourceKind::Application,
         "Demo player (disconnects)",
+    ),
+    (
+        "demo:silence",
+        SourceKind::Output,
+        "Demo output (slow, silent)",
     ),
 ];
 
@@ -111,6 +116,10 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
         } else {
             Channels::Stereo
         };
+        if source == 3 {
+            send(Event::Status(Status::Connecting));
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         send(Event::Status(Status::Running {
             label: SOURCES[source].2.to_owned(),
             format: Format {
@@ -255,6 +264,7 @@ fn sample(source: usize, frame: usize) -> [f32; 2] {
             [0.11 * gate * voice + 0.0015 * noise(frame, 7) + 0.002; 2]
         }
         2 => music(t, frame),
+        3 => [0.0; 2],
         _ => tour(t % PROGRAMME, frame),
     }
 }

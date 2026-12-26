@@ -1,6 +1,6 @@
 //! Toolbar, notices and the empty window.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, Id, Layout, Popup, Rect, Response, RichText, Role, Sense, Stroke,
@@ -206,10 +206,15 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     let builder = UiBuilder::new().max_rect(area).layout(layout);
     let mut left = ui.new_child(builder.id_salt("left"));
     left.spacing_mut().item_spacing.x = 4.0;
-    let icon = if live.frozen { Icon::Play } else { Icon::Pause };
-    tool(app, &mut left, look, icon, Action::Freeze, live.frozen);
+    let frozen = live.is_frozen();
+    let icon = if frozen { Icon::Play } else { Icon::Pause };
+    tool(app, &mut left, look, icon, Action::Freeze, frozen);
 
-    let (label, color) = match &live.status {
+    let signal = live.now();
+    let silent = signal.is_silent(Instant::now());
+
+    let (label, color) = match &signal.status {
+        Status::Running { label, .. } if silent => (label.clone(), tokens.text_faint),
         Status::Running { label, .. } => (label.clone(), tokens.accent),
         Status::Idle => ("Choose a source".to_owned(), tokens.text_faint),
         Status::Connecting => ("Connecting\u{2026}".to_owned(), tokens.text_faint),
@@ -222,14 +227,21 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     Popup::menu(&source).show(|ui| source_menu(app, ui, look, live));
 
     let mut facts = Vec::new();
-    if live.frozen {
-        facts.push(("Frozen".to_owned(), tokens.accent));
+    if frozen {
+        // The held picture may show another source than the one that is running now.
+        let text = match live.view().label() {
+            Some(held) if held != label => format!("Frozen: {held}"),
+            _ => "Frozen".to_owned(),
+        };
+        facts.push((text, tokens.accent));
+    } else if silent {
+        facts.push(("Silent".to_owned(), tokens.text_muted));
     }
     // The first source's own name already says it.
     if app.demo && label != "Demo signal" {
         facts.push(("Demo signal".to_owned(), tokens.text_muted));
     }
-    if let Some(format) = live.format() {
+    if let Some(format) = signal.format() {
         let channels = match format.channels {
             Channels::Mono => "mono".to_owned(),
             Channels::Stereo => "stereo".to_owned(),
@@ -335,34 +347,68 @@ fn source_menu(app: &mut App, ui: &mut Ui, look: &Look, live: &Live) {
     ui.set_width(270.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     let check = |on: bool| on.then_some(Icon::Check);
-    if menu_item(ui, look, check(app.following), "Default output", "").clicked() {
-        app.commands.push(Command::Action(Action::FollowDefault));
-        ui.close();
+    let mut chosen = None;
+    let follows = app.following && !app.demo;
+    if menu_item(ui, look, check(follows), "Default output", "").clicked() {
+        chosen = Some(Command::Action(Action::FollowDefault));
     }
-    let active = match &live.status {
-        Status::Running { label, .. } if !app.following => Some(label),
-        _ => None,
+    let active = live.now().label().filter(|_| !follows);
+    let mut group = |ui: &mut Ui, title: &str, kinds: &[SourceKind]| {
+        let sources = live.sources.iter();
+        for (index, source) in sources
+            .filter(|source| kinds.contains(&source.kind))
+            .enumerate()
+        {
+            if index == 0 {
+                heading(ui, look, title);
+            }
+            let icon = check(active == Some(&source.label));
+            if menu_item(ui, look, icon, &source.label, "").clicked() {
+                chosen = Some(Command::Source(source.id.clone()));
+            }
+        }
     };
-    for kind in [
+    let all = [
         SourceKind::Output,
         SourceKind::Application,
         SourceKind::Input,
-    ] {
-        let sources = live.sources.iter().filter(|source| source.kind == kind);
-        for (index, source) in sources.enumerate() {
-            if index == 0 {
-                hairline(ui, look);
-            }
-            let icon = check(active == Some(&source.label));
-            if menu_item(ui, look, icon, &source.label, kind_label(kind)).clicked() {
-                app.commands.push(Command::Source(source.id.clone()));
-                ui.close();
-            }
+    ];
+    if app.demo {
+        group(ui, "Demo", &all);
+    } else {
+        group(ui, "Outputs", &all[..1]);
+        group(ui, "Applications", &all[1..2]);
+        group(ui, "Inputs and microphones", &all[2..]);
+        heading(ui, look, "Demo");
+        if menu_item(ui, look, None, "Demo signal", "").clicked() {
+            chosen = Some(Command::Action(Action::PlayDemo));
         }
     }
     hairline(ui, look);
     item(app, ui, look, Action::OpenFile);
-    item(app, ui, look, Action::StopSource);
+    let running = live.now().is_running();
+    ui.add_enabled_ui(running, |ui| {
+        if menu_item(ui, look, None, "Stop listening", "").clicked() {
+            chosen = Some(Command::Action(Action::StopSource));
+        }
+    });
+    if chosen.is_some() {
+        ui.close();
+    }
+    app.commands.extend(chosen);
+}
+
+fn heading(ui: &mut Ui, look: &Look, text: &str) {
+    ui.add_space(6.0);
+    let size = vec2(ui.available_width(), 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().text(
+        rect.left_center() + vec2(9.0, 0.0),
+        Align2::LEFT_CENTER,
+        text,
+        font::label(),
+        look.tokens.text_faint,
+    );
 }
 
 /// A menu entry straight from the registry.

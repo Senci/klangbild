@@ -21,7 +21,7 @@ use crate::{
 pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
     let area = rect.shrink2(vec2(14.0, 8.0));
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
-    if let Status::Auditing { path, progress } = cx.live.status.clone() {
+    if let Status::Auditing { path, progress } = cx.live.now().status.clone() {
         progress_view(&mut content, area, &path, progress, cx);
     } else if cx.live.audit.is_some() {
         egui::ScrollArea::vertical()

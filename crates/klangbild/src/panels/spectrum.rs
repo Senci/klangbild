@@ -31,7 +31,7 @@ pub fn show(
         plot.max -= vec2(if scale_bar { 48.0 } else { 6.0 }, 20.0);
     }
 
-    let rate = cx.live.sample_rate;
+    let rate = cx.live.view().sample_rate;
     let nyquist = rate as f32 / 2.0;
     let (min, max) = if mel {
         let (low, high) = mel_range(rate);
@@ -48,13 +48,17 @@ pub fn show(
     };
     let palette = view.palette.unwrap_or(cx.settings.appearance.palette);
 
-    let ring = if mel { &cx.live.mel } else { &cx.live.stft };
+    let ring = if mel {
+        &cx.live.view().mel
+    } else {
+        &cx.live.view().stft
+    };
     let (bins, total) = {
         let ring = ring.lock().expect("never poisoned");
         (ring.bins(), ring.total())
     };
     let size = pixels(ui, plot);
-    let rows = f64::from(view.seconds) * cx.live.rows_per_second();
+    let rows = f64::from(view.seconds) * cx.live.view().rows_per_second();
     let rows_per_px = (rows / f64::from(size[0])) as f32;
     let (axis_range, bin_scale, bin_offset) = match axis {
         FrequencyAxis::Linear { min, max } => ([min, max], stft_bin(1.0, bins, rate), 0.0),
@@ -71,7 +75,7 @@ pub fn show(
     let uniforms = HistoryView {
         size,
         rows_per_px,
-        lag: (total as f64 - cx.live.edge()) as f32,
+        lag: (total as f64 - cx.live.view().edge) as f32,
         axis: axis_range,
         bin_scale,
         bin_offset,
@@ -145,14 +149,18 @@ pub fn show(
         ui.painter().vline(at.x, plot.y_range(), line);
         let hz = axis.hz((plot.bottom() - at.y) / plot.height());
         let age = (plot.right() - at.x) / plot.width() * view.seconds;
-        let row = cx.live.edge() - f64::from(age) * cx.live.rows_per_second() - 1.0;
+        let row = cx.live.view().edge - f64::from(age) * cx.live.view().rows_per_second() - 1.0;
         let bin = if mel {
             mel_band(hz, rate)
         } else {
             stft_bin(hz, bins, rate)
         };
         let bin = bin.round().max(0.0) as usize;
-        let ring = if mel { &cx.live.mel } else { &cx.live.stft };
+        let ring = if mel {
+            &cx.live.view().mel
+        } else {
+            &cx.live.view().stft
+        };
         let level = ring
             .lock()
             .expect("never poisoned")

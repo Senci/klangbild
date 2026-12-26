@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex,
         mpsc::{Receiver, TryRecvError, sync_channel},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eframe::{
@@ -42,6 +42,9 @@ use crate::{
 
 pub type Shared = Arc<Mutex<App>>;
 
+/// Starts the live engine or the demo. Returns the engine and whether it is the demo.
+pub type StartEngine = fn(demo: bool, Waker) -> (Box<dyn Engine>, bool);
+
 /// What lies on top of the panels, in the window that asked for it.
 pub enum Overlay {
     Launcher(Launcher),
@@ -59,6 +62,10 @@ pub struct App {
     desktop: Arc<Mutex<Desktop>>,
     gpu: RenderState,
     pub demo: bool,
+    start: StartEngine,
+    waker: Waker,
+    /// What was asked for last, for the time until it answers.
+    target: String,
     /// Whether the display paces the drawing.
     vsync: bool,
     /// Whether the source follows the default output.
@@ -83,6 +90,8 @@ pub struct App {
     /// Numbers of all windows on screen.
     shown: Vec<u32>,
 }
+
+const DEFAULT_OUTPUT: &str = "the default output";
 
 pub fn app_id(number: u32) -> String {
     if number == MAIN {
@@ -195,7 +204,8 @@ impl App {
         loaded: Loaded,
         path: PathBuf,
         vsync: bool,
-        start: impl FnOnce(Waker) -> (Box<dyn Engine>, bool),
+        demo: bool,
+        start: StartEngine,
     ) -> Result<Self, String> {
         let ctx = &creation.egui_ctx;
         let gpu = creation
@@ -209,9 +219,11 @@ impl App {
 
         let (sender, wake) = sync_channel(1);
         // A full channel means that a wake-up is already pending.
-        let (mut engine, demo) = start(Arc::new(move || {
+        let waker: Waker = Arc::new(move || {
             let _ = sender.try_send(());
-        }));
+        });
+        let (mut engine, demo) = start(demo, Arc::clone(&waker));
+        // The first source is always an output. Microphones are only used when chosen.
         engine.send(EngineCommand::FollowDefaultOutput);
         let feed = Arc::new(Mutex::new(Feed {
             engine,
@@ -241,6 +253,9 @@ impl App {
             desktop: appearance::watch(ctx.clone()),
             gpu,
             demo,
+            start,
+            waker,
+            target: DEFAULT_OUTPUT.to_owned(),
             vsync,
             following: true,
             overlay: None,
@@ -308,6 +323,13 @@ impl App {
             let (bar, rest) = area.split_top_bottom_at_y(area.top() + look.metrics.toolbar);
             chrome::toolbar(self, ui, bar, &look, &feed.live);
             area = rest;
+        }
+        // A source that sends nothing causes no redraws, so its silence needs one.
+        if !feed.live.is_frozen()
+            && let Some(wait) = feed.live.now().silent_in(Instant::now())
+            && !wait.is_zero()
+        {
+            ctx.request_repaint_after(wait);
         }
         let animated = self.panels(ui, area, number, &look, theme, &mut feed.live);
         self.overlays(&ctx, area, number, &look, theme, &mut feed.live);
@@ -394,6 +416,7 @@ impl App {
                 commands: &mut self.commands,
                 demo: self.demo,
                 in_use: false,
+                target: &self.target,
                 clock,
                 audit_path: &mut self.audit_path,
             },
@@ -611,7 +634,12 @@ impl App {
             }
             Command::Source(id) => {
                 self.following = false;
-                self.send(EngineCommand::Select(id));
+                let mut feed = self.feed.lock().expect("never poisoned");
+                let source = feed.live.sources.iter().find(|source| source.id == id);
+                self.target = source.map_or(String::new(), |source| source.label.clone());
+                // A chosen source is what the user wants to see now.
+                feed.live.resume();
+                feed.engine.send(EngineCommand::Select(id));
             }
             Command::Layout(name) => {
                 self.record();
@@ -674,6 +702,26 @@ impl App {
         });
     }
 
+    /// Switches between the live engine and the demo.
+    fn connect(&mut self, demo: bool) {
+        let (engine, demo) = (self.start)(demo, Arc::clone(&self.waker));
+        let mut feed = self.feed.lock().expect("never poisoned");
+        let old = std::mem::replace(&mut feed.engine, engine);
+        feed.live.reconnect();
+        drop(feed);
+        // Stopping may take a moment, so it happens without the lock.
+        drop(old);
+        self.demo = demo;
+        self.configured = None;
+    }
+
+    fn follow(&mut self) {
+        self.target = DEFAULT_OUTPUT.to_owned();
+        let mut feed = self.feed.lock().expect("never poisoned");
+        feed.live.resume();
+        feed.engine.send(EngineCommand::FollowDefaultOutput);
+    }
+
     fn send(&self, command: EngineCommand) {
         let mut feed = self.feed.lock().expect("never poisoned");
         feed.engine.send(command);
@@ -693,7 +741,11 @@ impl App {
         match action {
             Action::Freeze => {
                 let mut feed = self.feed.lock().expect("never poisoned");
-                feed.live.frozen = !feed.live.frozen;
+                if feed.live.is_frozen() {
+                    feed.live.resume();
+                } else if !feed.live.freeze() {
+                    self.notice = Some(Notice::brief("There is nothing to freeze yet"));
+                }
                 drop(feed);
                 self.repaint_all(ctx);
             }
@@ -701,7 +753,21 @@ impl App {
             Action::OpenFile => self.choose(ctx, Then::Audit),
             Action::FollowDefault => {
                 self.following = true;
-                self.send(EngineCommand::FollowDefaultOutput);
+                if self.demo {
+                    self.connect(false);
+                }
+                if self.demo {
+                    let text = "This version cannot listen to real audio yet";
+                    self.notice = Some(Notice::brief(text));
+                }
+                self.follow();
+            }
+            Action::PlayDemo => {
+                self.following = false;
+                if !self.demo {
+                    self.connect(true);
+                }
+                self.follow();
             }
             Action::StopSource => {
                 self.following = false;

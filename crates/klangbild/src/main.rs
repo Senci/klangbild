@@ -37,8 +37,8 @@ Usage: klangbild [options]
   --help           show this help
   --version        show the version";
 
-/// The one place that decides where the data comes from. Returns the engine and whether its
-/// signals are generated.
+/// The one place that decides where the data comes from. Returns the engine and whether it is the
+/// demo. Also called when the user switches between the two.
 fn start_engine(_demo: bool, waker: Waker) -> (Box<dyn Engine>, bool) {
     // Until the real engine is connected, everything is a demo.
     (Box::new(demo::Demo::start(waker)), true)
@@ -85,8 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "klangbild",
         options,
         Box::new(move |creation| {
-            let start = |waker| start_engine(demo, waker);
-            let app = app::App::new(creation, loaded, config, vsync, start)?;
+            let app = app::App::new(creation, loaded, config, vsync, demo, start_engine)?;
             Ok(Box::new(app::Main::new(app)))
         }),
     )?;

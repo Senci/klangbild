@@ -5,13 +5,13 @@ use std::{
     ops::Range,
     path::PathBuf,
     sync::{Arc, Mutex, mpsc::Receiver},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
-    AuditReport, Channels, Engine, Event, Format, MEL_BANDS, Meters, ScopeFrame, SourceInfo,
-    SpectrumRow, Status, StereoFrame,
+    AuditReport, ChannelMeter, Channels, Engine, Event, Format, MEL_BANDS, Meters, ScopeFrame,
+    SourceInfo, SpectrumRow, Status, StereoFrame,
 };
 
 /// Rows kept per spectrogram, about 43 s at 48 kHz.
@@ -22,6 +22,7 @@ pub const STORED_DB: (f32, f32) = (-110.0, 20.0);
 const LAG: f64 = 3.0;
 
 /// Ring of quantized rows. The GPU texture has the same layout, so uploads are plain slices.
+#[derive(Clone)]
 pub struct Ring {
     bins: usize,
     data: Vec<u16>,
@@ -107,86 +108,72 @@ fn dequantize(stored: u16) -> f32 {
     low + f32::from(stored - 1) / 65_534.0 * (high - low)
 }
 
-pub struct Live {
+/// Peaks below this count as silence, in dBFS. Dither alone stays under it.
+const SILENCE_DB: f32 = -90.0;
+/// How long a source must be silent before it is worth mentioning.
+const SILENCE_AFTER: Duration = Duration::from_secs(2);
+
+/// Everything the panels draw. A copy of it is a held moment.
+pub struct Signal {
     pub status: Status,
-    pub sources: Vec<SourceInfo>,
     pub stft: Arc<Mutex<Ring>>,
     pub mel: Arc<Mutex<Ring>>,
     pub sample_rate: u32,
     hop: usize,
     last_row: Option<(u64, u64)>,
     /// Right edge of the spectrograms in rows, slightly behind the newest one.
-    edge: f64,
-    last: f64,
-    /// Seconds of display time; stands still while frozen.
-    pub clock: f64,
+    pub edge: f64,
     pub scope: Option<ScopeFrame>,
     /// Recent frames with a running number, so that every goniometer draws each one once.
     pub stereo: VecDeque<(u64, StereoFrame)>,
+    stereo_frames: u64,
     pub meters: Option<Meters>,
-    pub audit: Option<AuditReport>,
-    pub audit_error: Option<String>,
-    auditing: Option<PathBuf>,
-    pub frozen: bool,
+    /// When the source started, was last heard and last sent anything.
+    started: Instant,
+    heard: Option<Instant>,
+    received: Instant,
 }
 
-impl Live {
-    pub fn new() -> Self {
+impl Signal {
+    fn new() -> Self {
+        let now = Instant::now();
         Self {
-            status: Status::Idle,
-            sources: Vec::new(),
+            status: Status::Connecting,
             stft: Arc::new(Mutex::new(Ring::new(1025, 0))),
             mel: Arc::new(Mutex::new(Ring::new(MEL_BANDS, 0))),
             sample_rate: 48_000,
             hop: 512,
             last_row: None,
             edge: 0.0,
-            last: 0.0,
-            clock: 0.0,
             scope: None,
             stereo: VecDeque::new(),
+            stereo_frames: 0,
             meters: None,
-            audit: None,
-            audit_error: None,
-            auditing: None,
-            frozen: false,
+            started: now,
+            heard: None,
+            received: now,
         }
     }
 
-    /// Takes all pending events. Returns whether anything visible changed.
-    pub fn drain(&mut self, engine: &mut dyn Engine) -> bool {
-        let mut changed = false;
-        while let Some(event) = engine.poll() {
-            let about_signal = !matches!(
-                event,
-                Event::Sources(_) | Event::Status(_) | Event::Audit(_)
-            );
-            changed |= !(self.frozen && about_signal);
-            self.apply(event);
-        }
-        changed
-    }
-
-    /// Advances the scroll position to `now` in seconds.
-    pub fn advance(&mut self, now: f64) {
-        let elapsed = (now - self.last).clamp(0.0, 1.0);
-        self.last = self.last.max(now);
-        if !self.frozen {
-            self.clock += elapsed;
-            let newest = self.newest();
-            let target = newest - LAG;
-            self.edge += elapsed * self.rows_per_second();
-            self.edge += (target - self.edge) * (elapsed * 4.0).min(1.0);
-            self.edge = self.edge.clamp(newest - 12.0, newest);
+    /// A copy that later data cannot change.
+    fn snapshot(&self) -> Self {
+        let copy = |ring: &Mutex<Ring>| {
+            let ring = ring.lock().expect("never poisoned");
+            Arc::new(Mutex::new(ring.clone()))
+        };
+        Self {
+            status: self.status.clone(),
+            stft: copy(&self.stft),
+            mel: copy(&self.mel),
+            scope: self.scope.clone(),
+            stereo: self.stereo.clone(),
+            meters: self.meters.clone(),
+            ..*self
         }
     }
 
     fn newest(&self) -> f64 {
         self.stft.lock().expect("never poisoned").total as f64
-    }
-
-    pub fn edge(&self) -> f64 {
-        self.edge
     }
 
     pub fn rows_per_second(&self) -> f64 {
@@ -195,6 +182,13 @@ impl Live {
 
     pub fn is_running(&self) -> bool {
         matches!(self.status, Status::Running { .. })
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        match &self.status {
+            Status::Running { label, .. } | Status::Lost { label } => Some(label),
+            _ => None,
+        }
     }
 
     pub fn format(&self) -> Option<Format> {
@@ -209,63 +203,34 @@ impl Live {
             .is_some_and(|format| format.channels == Channels::Mono)
     }
 
-    /// Whether spectrograms still have to scroll.
-    pub fn is_scrolling(&self) -> bool {
-        !self.frozen && self.is_running()
+    /// Time until the source counts as silent, zero if it does, `None` if nothing is running.
+    pub fn silent_in(&self, now: Instant) -> Option<Duration> {
+        let since = self.heard.unwrap_or(self.started);
+        self.is_running()
+            .then(|| SILENCE_AFTER.saturating_sub(now.duration_since(since)))
     }
 
-    fn apply(&mut self, event: Event) {
-        match event {
-            Event::Sources(sources) => self.sources = sources,
-            Event::Status(status) => self.set_status(status),
-            Event::Audit(report) => {
-                self.auditing = None;
-                self.audit_error = None;
-                self.audit = Some(report);
-            }
-            // While frozen the picture stays as it is; the skipped time shows up as a gap.
-            _ if self.frozen => {}
-            Event::Spectrum(row) => self.push_row(&row),
-            Event::Scope(frame) => self.scope = Some(frame),
-            Event::Stereo(frame) => {
-                let number = self.stereo.back().map_or(1, |(number, _)| number + 1);
-                self.stereo.push_back((number, frame));
-                if self.stereo.len() > 32 {
-                    self.stereo.pop_front();
-                }
-            }
-            Event::Meters(meters) => self.meters = Some(meters),
-        }
+    pub fn is_silent(&self, now: Instant) -> bool {
+        self.silent_in(now) == Some(Duration::ZERO)
+    }
+
+    /// Whether the source was audible at any time since it started.
+    pub fn was_heard(&self) -> bool {
+        self.heard.is_some()
     }
 
     fn set_status(&mut self, status: Status) {
-        match &status {
-            Status::Auditing { path, .. } => {
-                self.auditing = Some(path.clone());
-                self.audit_error = None;
-            }
-            Status::Error(message) if self.auditing.is_some() => {
-                self.auditing = None;
-                self.audit_error = Some(message.clone());
-            }
-            Status::Running { label, .. } => {
+        if let Status::Running { label, .. } = &status {
+            let same = matches!(&self.status, Status::Running { label: old, .. } if old == label);
+            if !same {
                 // Readings of another source would be misleading.
-                let same =
-                    matches!(&self.status, Status::Running { label: old, .. } if old == label);
-                if !same && !self.frozen {
-                    self.meters = None;
-                    self.scope = None;
-                }
+                self.meters = None;
+                self.scope = None;
+                self.heard = None;
+                self.started = Instant::now();
             }
-            _ => {}
         }
         self.status = status;
-    }
-
-    /// Remembers which file was requested, so that an error can be shown next to it.
-    pub fn expect_audit(&mut self, path: PathBuf) {
-        self.audit_error = None;
-        self.auditing = Some(path);
     }
 
     fn push_row(&mut self, row: &SpectrumRow) {
@@ -295,6 +260,168 @@ impl Live {
         self.last_row = Some((row.centre.epoch, row.centre.frame));
         stft.push(&row.stft_db);
         mel.push(&row.mel_db);
+    }
+
+    fn push_stereo(&mut self, frame: StereoFrame) {
+        self.stereo_frames += 1;
+        self.stereo.push_back((self.stereo_frames, frame));
+        if self.stereo.len() > 32 {
+            self.stereo.pop_front();
+        }
+    }
+
+    fn set_meters(&mut self, meters: Meters) {
+        let audible = |channel: &ChannelMeter| channel.peak_dbfs >= SILENCE_DB;
+        if meters.channels.iter().any(audible) {
+            self.heard = Some(Instant::now());
+        }
+        self.meters = Some(meters);
+    }
+}
+
+pub struct Live {
+    pub sources: Vec<SourceInfo>,
+    signal: Signal,
+    /// The moment on screen while frozen. The signal itself goes on behind it.
+    held: Option<Signal>,
+    last: f64,
+    /// Seconds of display time; stands still while frozen.
+    pub clock: f64,
+    pub audit: Option<AuditReport>,
+    pub audit_error: Option<String>,
+    auditing: Option<PathBuf>,
+}
+
+impl Live {
+    pub fn new() -> Self {
+        Self {
+            sources: Vec::new(),
+            signal: Signal::new(),
+            held: None,
+            last: 0.0,
+            clock: 0.0,
+            audit: None,
+            audit_error: None,
+            auditing: None,
+        }
+    }
+
+    /// The signal as it is now, also while frozen.
+    pub fn now(&self) -> &Signal {
+        &self.signal
+    }
+
+    /// What the panels show: the held moment, or else the signal as it is now.
+    pub fn view(&self) -> &Signal {
+        self.held.as_ref().unwrap_or(&self.signal)
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Holds the picture. Returns `false` if there is none yet.
+    pub fn freeze(&mut self) -> bool {
+        if self.signal.newest() == 0.0 {
+            return false;
+        }
+        self.held = Some(self.signal.snapshot());
+        true
+    }
+
+    /// Goes back to the newest signal. What arrived in the meantime is already in the history.
+    pub fn resume(&mut self) {
+        self.held = None;
+        self.signal.edge = (self.signal.newest() - LAG).max(0.0);
+    }
+
+    /// Prepares for another engine, whose stamps have nothing to do with the old ones.
+    pub fn reconnect(&mut self) {
+        self.resume();
+        self.sources.clear();
+        self.auditing = None;
+        self.signal.status = Status::Connecting;
+        self.signal.stereo.clear();
+        self.signal.last_row = self.signal.last_row.map(|_| (u64::MAX, 0));
+    }
+
+    /// Takes all pending events. Returns whether anything visible changed.
+    pub fn drain(&mut self, engine: &mut dyn Engine) -> bool {
+        let mut changed = false;
+        while let Some(event) = engine.poll() {
+            let about_signal = !matches!(
+                event,
+                Event::Sources(_) | Event::Status(_) | Event::Audit(_)
+            );
+            changed |= !(self.is_frozen() && about_signal);
+            self.apply(event);
+        }
+        changed
+    }
+
+    /// Advances the scroll position to `now` in seconds.
+    pub fn advance(&mut self, now: f64) {
+        let elapsed = (now - self.last).clamp(0.0, 1.0);
+        self.last = self.last.max(now);
+        if !self.is_frozen() {
+            self.clock += elapsed;
+            let signal = &mut self.signal;
+            let newest = signal.newest();
+            let target = newest - LAG;
+            signal.edge += elapsed * signal.rows_per_second();
+            signal.edge += (target - signal.edge) * (elapsed * 4.0).min(1.0);
+            signal.edge = signal.edge.clamp(newest - 12.0, newest);
+        }
+    }
+
+    /// Whether spectrograms still have to scroll. A source that sends nothing stands still.
+    pub fn is_scrolling(&self) -> bool {
+        !self.is_frozen()
+            && self.signal.is_running()
+            && self.signal.received.elapsed() < Duration::from_secs(1)
+    }
+
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::Sources(sources) => self.sources = sources,
+            Event::Status(status) => self.set_status(status),
+            Event::Audit(report) => {
+                self.auditing = None;
+                self.audit_error = None;
+                self.audit = Some(report);
+            }
+            event => {
+                self.signal.received = Instant::now();
+                match event {
+                    Event::Spectrum(row) => self.signal.push_row(&row),
+                    Event::Scope(frame) => self.signal.scope = Some(frame),
+                    Event::Stereo(frame) => self.signal.push_stereo(frame),
+                    Event::Meters(meters) => self.signal.set_meters(meters),
+                    Event::Sources(_) | Event::Status(_) | Event::Audit(_) => {}
+                }
+            }
+        }
+    }
+
+    fn set_status(&mut self, status: Status) {
+        match &status {
+            Status::Auditing { path, .. } => {
+                self.auditing = Some(path.clone());
+                self.audit_error = None;
+            }
+            Status::Error(message) if self.auditing.is_some() => {
+                self.auditing = None;
+                self.audit_error = Some(message.clone());
+            }
+            _ => {}
+        }
+        self.signal.set_status(status);
+    }
+
+    /// Remembers which file was requested, so that an error can be shown next to it.
+    pub fn expect_audit(&mut self, path: PathBuf) {
+        self.audit_error = None;
+        self.auditing = Some(path);
     }
 }
 
@@ -395,20 +522,102 @@ mod tests {
         live.apply(Event::Spectrum(row(1, 1024, -10.0)));
         live.apply(Event::Spectrum(row(1, 1536, -10.0)));
         live.apply(Event::Spectrum(row(1, 1536 + 4 * 512, -10.0)));
-        let ring = live.stft.lock().unwrap();
+        let ring = live.now().stft.lock().unwrap();
         assert_eq!(ring.total(), 6);
         assert_eq!(ring.level(2, 0), None);
         assert!(ring.level(5, 0).is_some());
     }
 
+    fn total(signal: &Signal) -> u64 {
+        signal.stft.lock().unwrap().total()
+    }
+
+    fn level(signal: &Signal, row: i64) -> Option<f32> {
+        signal.stft.lock().unwrap().level(row, 0).map(f32::round)
+    }
+
     #[test]
-    fn a_frozen_picture_ignores_signal_but_not_status() {
+    fn freezing_holds_the_picture_while_the_history_goes_on() {
         let mut live = Live::new();
-        live.frozen = true;
+        assert!(!live.freeze(), "there is nothing to hold yet");
+        for index in 0..20 {
+            live.apply(Event::Spectrum(row(1, index * 512, -10.0)));
+        }
+        live.advance(0.1);
+        assert!(live.freeze());
+        let edge = live.view().edge;
+
+        // Longer than the history lasts, so that the live ring overwrites the held rows.
+        for index in 20..20 + HISTORY as u64 {
+            live.apply(Event::Spectrum(row(1, index * 512, -30.0)));
+        }
+        live.apply(Event::Status(Status::Lost {
+            label: "Player".to_owned(),
+        }));
+        live.advance(50.0);
+        assert_eq!((total(live.view()), live.view().edge), (20, edge));
+        assert_eq!(level(live.view(), 19), Some(-10.0));
+        assert_eq!(live.view().status, Status::Connecting);
+        assert!(matches!(live.now().status, Status::Lost { .. }));
+
+        live.resume();
+        let newest = 20 + HISTORY as u64;
+        assert_eq!(total(live.view()), newest);
+        assert_eq!(live.view().edge, newest as f64 - LAG);
+        // Every row since then is there: the hold itself leaves no gap.
+        for row in 20..newest as i64 {
+            assert_eq!(level(live.view(), row), Some(-30.0));
+        }
+    }
+
+    #[test]
+    fn a_real_gap_during_a_hold_stays_visible() {
+        let mut live = Live::new();
+        live.apply(Event::Spectrum(row(1, 0, -10.0)));
+        live.freeze();
+        live.apply(Event::Spectrum(row(1, 3 * 512, -10.0)));
+        live.resume();
+        assert_eq!(total(live.view()), 4);
+        assert_eq!(level(live.view(), 1), None);
+        assert_eq!(level(live.view(), 3), Some(-10.0));
+    }
+
+    #[test]
+    fn silence_is_noticed_after_a_while() {
+        let meters = |peak_dbfs| {
+            Event::Meters(Meters {
+                channels: vec![ChannelMeter {
+                    peak_dbfs,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        let mut live = Live::new();
+        let later = |live: &Live| live.now().is_silent(Instant::now() + SILENCE_AFTER);
+        assert!(!later(&live), "nothing is running yet");
+        live.apply(Event::Status(Status::Running {
+            label: "Output".to_owned(),
+            format: Format {
+                sample_rate: 48_000,
+                channels: Channels::Stereo,
+            },
+        }));
+        live.apply(meters(f32::NEG_INFINITY));
+        assert!(!live.now().is_silent(Instant::now()));
+        assert!(later(&live) && !live.now().was_heard());
+        live.apply(meters(-20.0));
+        assert!(!live.now().is_silent(Instant::now()));
+        assert!(live.now().was_heard());
+    }
+
+    #[test]
+    fn another_engine_starts_after_a_visible_gap() {
+        let mut live = Live::new();
+        live.apply(Event::Spectrum(row(1, 512, -10.0)));
+        live.reconnect();
         live.apply(Event::Spectrum(row(1, 1024, -10.0)));
-        let label = "Player".to_owned();
-        live.apply(Event::Status(Status::Lost { label }));
-        assert_eq!(live.stft.lock().unwrap().total(), 0);
-        assert!(matches!(live.status, Status::Lost { .. }));
+        assert_eq!(total(live.now()), 4);
+        assert_eq!(level(live.now(), 1), None);
     }
 }

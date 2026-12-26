@@ -21,6 +21,8 @@ const BANDS: [&str; 6] = ["20", "125", "500", "1k", "4k", "8k"];
 struct Progress {
     frame: u64,
     end: Option<(u64, u64)>,
+    size: [f32; 2],
+    pass: u64,
     clock: f64,
     /// Until when old light is still visible.
     glows_until: f64,
@@ -94,11 +96,11 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut
         }
     }
 
-    let mono = cx.live.is_mono();
+    let mono = cx.live.view().is_mono();
     if side > 20.0 && !mono {
         phosphor(ui, picture, reach, panel, view, cx);
     }
-    if mono && cx.live.is_running() {
+    if mono && cx.live.view().is_running() {
         let color = tokens.text_faint;
         ui.painter().text(
             centre,
@@ -109,8 +111,8 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut
         );
     }
 
-    let latest = cx.live.stereo.back().map(|(_, frame)| frame.clone());
-    let latest = latest.filter(|_| cx.live.is_running() || cx.live.frozen);
+    let latest = cx.live.view().stereo.back().map(|(_, frame)| frame.clone());
+    let latest = latest.filter(|_| cx.live.view().is_running() || cx.live.is_frozen());
     let mut top = info.top();
     if info.width() > 90.0 {
         if view.correlation && info.bottom() - top >= correlation - 1.0 {
@@ -137,9 +139,16 @@ fn phosphor(
     let id = Id::unique(("goniometer", panel));
     let mut progress: Progress = ui.data(|data| data.get_temp(id)).unwrap_or_default();
     let elapsed = (cx.clock - progress.clock).max(0.0);
-    progress.clock = cx.clock;
-
     let size = pixels(ui, picture);
+    let pass = ui.ctx().cumulative_pass_nr();
+    // After a resize or a time out of sight the light is drawn again from the recent frames. That
+    // also brings back a held picture.
+    let restart = progress.size != size || pass > progress.pass + 1;
+    if restart {
+        progress = Progress::default();
+    }
+    (progress.clock, progress.size, progress.pass) = (cx.clock, size, pass);
+
     let scale = size[0] / picture.width();
     let centre = [size[0] / 2.0, size[1] / 2.0];
     // Full scale in one channel reaches the middle of an edge of the diamond.
@@ -147,9 +156,10 @@ fn phosphor(
     // Left is drawn on the left, so the side axis (left minus right) points that way.
     let place = |[side, mid]: [f32; 2]| [centre[0] - side * gain, centre[1] - mid * gain];
 
-    let rate = f64::from(cx.live.sample_rate);
+    let rate = f64::from(cx.live.view().sample_rate);
     let mut segments = Vec::new();
-    for (number, frame) in &cx.live.stereo {
+    let newest = cx.live.view().stereo.back().map(|(_, frame)| frame.end);
+    for (number, frame) in &cx.live.view().stereo {
         if *number <= progress.frame {
             continue;
         }
@@ -157,8 +167,8 @@ fn phosphor(
         let points = &frame.points;
         // Frames overlap; only the part since the last one adds light.
         let new = match progress.end {
-            Some((epoch, end)) if epoch == frame.end.epoch => {
-                frame.end.frame.saturating_sub(end) as f64 / (RECORD * rate)
+            Some((epoch, end)) if epoch == frame.end.epoch && end <= frame.end.frame => {
+                (frame.end.frame - end) as f64 / (RECORD * rate)
             }
             _ => 1.0,
         };
@@ -167,7 +177,14 @@ fn phosphor(
         let start = points.len().saturating_sub(count + 1);
         let new = &points[start..];
         // Every sample carries the same energy: slow strokes glow, fast ones stay faint.
-        let energy = 260.0 / points.len().max(1) as f32 * scale;
+        // What happened before the newest frame has already faded a little.
+        let age = newest
+            .filter(|newest| newest.epoch == frame.end.epoch)
+            .map_or(0.0, |newest| {
+                newest.frame.saturating_sub(frame.end.frame) as f64 / rate
+            });
+        let faded = (-age / f64::from(view.afterglow)).exp() as f32;
+        let energy = 260.0 * faded / points.len().max(1) as f32 * scale;
         segments.extend(new.windows(2).map(|pair| {
             let (from, to) = (place(pair[0]), place(pair[1]));
             let length = (to[0] - from[0]).hypot(to[1] - from[1]);
@@ -187,7 +204,11 @@ fn phosphor(
         size: size.map(|side| side as u32),
         width: view.width * scale,
         segments,
-        fade: (-elapsed / f64::from(view.afterglow)).exp() as f32,
+        fade: if restart {
+            0.0
+        } else {
+            (-elapsed / f64::from(view.afterglow)).exp() as f32
+        },
         color: tokens.accent,
         hot: if tokens.dark {
             tokens.text
@@ -196,7 +217,7 @@ fn phosphor(
         },
     };
     ui.painter().add(paint.callback(picture));
-    if !cx.live.frozen && cx.clock < progress.glows_until {
+    if !cx.live.is_frozen() && cx.clock < progress.glows_until {
         ui.ctx().request_repaint();
     }
     ui.data_mut(|data| data.insert_temp(id, progress));
