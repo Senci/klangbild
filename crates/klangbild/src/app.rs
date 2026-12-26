@@ -938,15 +938,22 @@ impl App {
 
     fn act(&mut self, ctx: &Context, number: u32, action: Action) {
         let locked = self.workspace.locked;
-        let Some(window) = self.workspace.window_mut(number) else {
-            return;
-        };
-        let focused = window.maximized.or_else(|| window.focused());
         if locked && action.rearranges() {
             let text = "The layout is locked";
             self.notice = Some(Notice::with_action(text, "Unlock", Action::LockLayout));
             return;
         }
+        if let Some(reason) = self
+            .obstacle(action, number)
+            .filter(|_| action.needs_panel())
+        {
+            self.notice = Some(Notice::brief(reason));
+            return;
+        }
+        let Some(window) = self.workspace.window_mut(number) else {
+            return;
+        };
+        let focused = window.target();
         match action {
             Action::Freeze => {
                 let mut feed = self.feed.lock().expect("never poisoned");
@@ -1376,7 +1383,15 @@ impl Overlay {
 
 #[cfg(test)]
 pub mod tests {
+    use klangbild_core::{Channels, Event as EngineEvent};
+
     use super::*;
+    use crate::{
+        action::ACTIONS,
+        layout::{Kind, Node},
+        live::tests::{running, stereo},
+        panels::tests::Script,
+    };
 
     /// Runs one pass of a viewport and returns the viewports that remain.
     fn pass(ctx: &Context, id: ViewportId, ui: impl FnMut(&mut Ui)) -> Vec<ViewportId> {
@@ -1404,7 +1419,7 @@ pub mod tests {
     impl Engine for Mute {
         fn send(&mut self, _: EngineCommand) {}
 
-        fn poll(&mut self) -> Option<klangbild_core::Event> {
+        fn poll(&mut self) -> Option<EngineEvent> {
             None
         }
     }
@@ -1473,6 +1488,89 @@ pub mod tests {
             self.app.shut_down();
             let _ = std::fs::remove_dir_all(&self.folder);
         }
+    }
+
+    #[test]
+    fn actions_say_that_they_need_a_panel() {
+        let mut bench = Bench::new("empty");
+        let needy = || ACTIONS.iter().filter(|entry| entry.action.needs_panel());
+        for entry in needy() {
+            assert_eq!(bench.app.obstacle(entry.action, MAIN), None, "{}", entry.id);
+        }
+        while bench.app.workspace.panels().count() > 0 {
+            bench.act(Action::ClosePanel);
+        }
+        let reason = "Open or focus a panel first";
+        for entry in needy() {
+            bench.app.notice = None;
+            let obstacle = bench.app.obstacle(entry.action, MAIN);
+            assert_eq!(obstacle, Some(reason), "{}", entry.id);
+            // A shortcut does not go through the menu or the palette.
+            bench.act(entry.action);
+            assert_eq!(bench.notice(), reason, "{}", entry.id);
+        }
+        assert_eq!(bench.app.workspace.windows.len(), 1);
+        assert_eq!(bench.app.obstacle(Action::Add(Kind::Mel), MAIN), None);
+        assert_eq!(bench.app.obstacle(Action::Settings, MAIN), None);
+    }
+
+    #[test]
+    fn only_a_moving_picture_is_drawn_all_the_time() {
+        let mut bench = Bench::new("still");
+        bench.act(Action::Layout(0));
+        let mut layout = bench.app.workspace.capture();
+        let stereo_panel = Panel::new(View::new(Kind::Stereo));
+        layout.windows[0].space.root = Some(Node::tabs(vec![stereo_panel]));
+        bench.app.workspace.apply(&layout);
+        bench.settle();
+        let mut delay = |events: Vec<EngineEvent>| {
+            let mut script = Script(events.into());
+            bench.app.feed.lock().unwrap().live.drain(&mut script);
+            // Changes of the source are animated for a moment.
+            let mut delay = Duration::ZERO;
+            for _ in 0..5 {
+                delay = bench.frame();
+            }
+            delay
+        };
+        let moving = delay(vec![running("output:1.5", 1, Channels::Stereo), stereo(1)]);
+        assert!(moving < Duration::from_millis(50), "{moving:?}");
+        let meters = EngineEvent::Meters(Default::default());
+        let still = delay(vec![
+            running("input:1.6", 2, Channels::Mono),
+            stereo(2),
+            meters,
+        ]);
+        assert!(still > Duration::from_millis(500), "{still:?}");
+    }
+
+    #[test]
+    fn undo_and_reopen_do_not_bring_a_panel_back_twice() {
+        let mut bench = Bench::new("reopen");
+        let kinds = |bench: &Bench| {
+            let panels = bench.app.workspace.panels();
+            let mut kinds: Vec<_> = panels.map(|panel| panel.view.kind().label()).collect();
+            kinds.sort_unstable();
+            kinds
+        };
+        let all = kinds(&bench);
+        let window = bench.app.workspace.window(MAIN).unwrap();
+        let closed = window.target().unwrap();
+        bench.act(Action::ClosePanel);
+        assert_eq!(kinds(&bench).len(), all.len() - 1);
+        bench.act(Action::Undo);
+        assert_eq!(kinds(&bench), all);
+        // The panel is on screen again, so it cannot be reopened as well.
+        assert!(bench.app.obstacle(Action::ReopenPanel, MAIN).is_some());
+        bench.act(Action::ReopenPanel);
+        assert_eq!(kinds(&bench), all);
+
+        bench.act(Action::Redo);
+        assert_eq!(kinds(&bench).len(), all.len() - 1);
+        bench.act(Action::ReopenPanel);
+        assert_eq!(kinds(&bench), all);
+        assert!(bench.app.workspace.panels().any(|panel| panel.id == closed));
+        assert!(bench.app.obstacle(Action::ReopenPanel, MAIN).is_some());
     }
 
     #[test]

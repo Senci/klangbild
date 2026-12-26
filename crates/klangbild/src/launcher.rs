@@ -19,6 +19,7 @@ use crate::{
     settings::Choice as _,
     theme::font,
     widgets::{Look, elided, text_button},
+    workspace::Window,
 };
 
 struct Entry {
@@ -213,7 +214,7 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
 
 fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
     let window = app.workspace.window(number);
-    let focused = window.and_then(|window| window.maximized.or_else(|| window.focused()));
+    let focused = window.and_then(Window::target);
     let mut panels = app.workspace.panels();
     let target = panels.find(|panel| Some(panel.id) == focused);
     let target = target.map_or("", |panel| panel.view.kind().label());

@@ -93,6 +93,11 @@ impl Window {
     }
 
     /// The panel that keyboard actions apply to.
+    /// The panel that actions apply to.
+    pub fn target(&self) -> Option<PanelId> {
+        self.maximized.or_else(|| self.focused())
+    }
+
     pub fn focused(&self) -> Option<PanelId> {
         let leaf = self
             .dock
@@ -604,17 +609,34 @@ mod tests {
 
     #[test]
     fn restoring_keeps_the_selected_tab_of_every_group() {
-        let mut workspace = workspace("Two windows");
-        let main = ids(&workspace, MAIN);
-        workspace.detach(MAIN, main[1], true).unwrap();
-        for selected in [0, 1] {
-            for window in &mut workspace.windows {
-                let mut space = window.space();
-                space.select_tabs(selected);
-                window.show(&space, None);
-            }
-            restarted(&workspace);
-        }
+        let tabs = |active: usize| {
+            let kinds = [Kind::Mel, Kind::Scope, Kind::Stereo];
+            let tabs = kinds.map(|kind| json!({ "kind": kind }));
+            json!({ "tabs": tabs, "active": active })
+        };
+        let saved = json!({ "windows": [
+            { "number": 1, "root": {
+                "split": "row", "ratio": 0.5, "first": tabs(1), "second": tabs(2),
+            } },
+            { "number": 2, "root": tabs(2) },
+        ] });
+        let mut issues = Vec::new();
+        let layout = Layout::parse(&saved, &mut issues).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        let shown = |workspace: &Workspace| {
+            let docks = workspace.windows.iter().map(|window| &window.dock);
+            let leaves = docks.flat_map(|dock| dock.iter_leaves());
+            let kinds = leaves.map(|(_, leaf)| leaf.tabs[leaf.active.0].view.kind());
+            kinds.collect::<Vec<_>>()
+        };
+        let wanted = [Kind::Scope, Kind::Stereo, Kind::Stereo];
+        let mut workspace = Workspace::default();
+        workspace.apply(&layout);
+        assert_eq!(shown(&workspace), wanted);
+        // An edit elsewhere and a restart do not change it either.
+        workspace.edit(MAIN, Space::equalize).unwrap();
+        assert_eq!(shown(&workspace), wanted);
+        assert_eq!(shown(&restarted(&workspace)), wanted);
     }
 
     #[test]

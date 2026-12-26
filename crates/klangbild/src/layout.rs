@@ -511,21 +511,6 @@ impl Space {
         shares
     }
 
-    /// Selects the tab with this index in every group, or the last one.
-    #[cfg(test)]
-    pub fn select_tabs(&mut self, index: usize) {
-        fn select(node: &mut Node, index: usize) {
-            match node {
-                Node::Split { first, second, .. } => {
-                    select(first, index);
-                    select(second, index);
-                }
-                Node::Tabs { tabs, active } => *active = index.min(tabs.len() - 1),
-            }
-        }
-        self.nodes_mut().for_each(|node| select(node, index));
-    }
-
     pub fn single(panel: Panel) -> Self {
         Self {
             root: Some(Node::tabs(vec![panel])),
