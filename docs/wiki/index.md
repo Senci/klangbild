@@ -21,4 +21,4 @@ Read [status](status.md) first, then only what your task needs.
 | [Log](log.md) | need the history |
 | [Schema](SCHEMA.md) | edit the wiki |
 
-Outside the wiki: [architecture](../architecture.md), [rendering research](../research/rendering.md), [signal research](../research/signal.md), [shared types](../../crates/klangbild-core/src/lib.rs).
+Outside the wiki: [architecture](../architecture.md), [rendering research](../research/rendering.md), [signal research](../research/signal.md), [VISION 4X benchmark](../research/benchmark-vision4x.md), [product design](../research/product-design.md), [shared types](../../crates/klangbild-core/src/lib.rs).

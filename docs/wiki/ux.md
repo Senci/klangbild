@@ -4,6 +4,8 @@ type: concept
 updated: 2026-12-26
 sources:
   - docs/research/rendering.md
+  - docs/research/benchmark-vision4x.md
+  - docs/research/product-design.md
 ---
 
 # User experience and customization
@@ -14,7 +16,7 @@ Customization means **layout first**: arrangement, sizes and multiple windows, e
 
 ## Benchmark
 
-Excite Audio VISION 4X is the owner's benchmark for spectral analysis. Match its usefulness, then go further in UX, modularity, customization and practical value. Keep the intent; do not copy its look, palettes, names or text.
+Excite Audio VISION 4X is the owner's benchmark for spectral analysis. The [study](../research/benchmark-vision4x.md) and the resulting [product design](../research/product-design.md) hold the details. Match its usefulness, then go further in UX, modularity, customization and practical value. Keep the intent; do not copy its look, palettes, names or text.
 
 ## Principles
 
