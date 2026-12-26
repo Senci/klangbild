@@ -405,14 +405,23 @@ impl Signal {
     }
 }
 
+/// A frozen picture. There is only one, for all linked panels together, so that it takes a bounded
+/// amount of memory.
+struct Held {
+    signal: Signal,
+    /// Right edge when it was frozen. The one in the signal moves when the user looks back.
+    newest: f64,
+    clock: f64,
+}
+
 pub struct Live {
     pub sources: Vec<SourceInfo>,
     signal: Signal,
     /// The moment on screen while frozen. The signal itself goes on behind it.
-    held: Option<Signal>,
+    held: Option<Held>,
     last: f64,
-    /// Seconds of display time; stands still while frozen.
-    pub clock: f64,
+    /// Seconds of display time.
+    clock: f64,
     /// Length of the oscilloscope in milliseconds.
     pub scope_ms: f32,
     pub audit: Audit,
@@ -512,13 +521,35 @@ impl Live {
         &self.signal
     }
 
-    /// What the panels show: the held moment, or else the signal as it is now.
+    /// What linked panels show: the held moment, or else the signal as it is now.
     pub fn view(&self) -> &Signal {
-        self.held.as_ref().unwrap_or(&self.signal)
+        self.held.as_ref().map_or(&self.signal, |held| &held.signal)
     }
 
     pub fn is_frozen(&self) -> bool {
         self.held.is_some()
+    }
+
+    /// What a panel shows. Those that are not linked never stand still.
+    pub fn seen(&self, linked: bool) -> &Signal {
+        if linked { self.view() } else { &self.signal }
+    }
+
+    /// Whether a panel stands still.
+    pub fn holds(&self, linked: bool) -> bool {
+        linked && self.is_frozen()
+    }
+
+    /// Seconds of display time for a panel; stands still while it does.
+    pub fn clock(&self, linked: bool) -> f64 {
+        let held = self.held.as_ref().filter(|_| linked);
+        held.map_or(self.clock, |held| held.clock)
+    }
+
+    /// Where the newest part of a picture ends, in rows. A frozen one can show an earlier part.
+    pub fn newest_edge(&self, linked: bool) -> f64 {
+        let held = self.held.as_ref().filter(|_| linked);
+        held.map_or(self.signal.edge, |held| held.newest)
     }
 
     /// Holds the picture. Returns `false` if there is none yet.
@@ -526,14 +557,29 @@ impl Live {
         if self.signal.newest() == 0.0 {
             return false;
         }
-        self.held = Some(self.signal.snapshot());
+        self.held = Some(Held {
+            signal: self.signal.snapshot(),
+            newest: self.signal.edge,
+            clock: self.clock,
+        });
         true
+    }
+
+    /// Moves the right edge of the frozen picture. `span` is the number of rows on screen, and at
+    /// least half of them stay within what is held. A short history can be looked at closely too.
+    pub fn look_at(&mut self, edge: f64, span: f64) {
+        if let Some(held) = &mut self.held {
+            let oldest = held.signal.timeline.oldest() as f64 + span / 2.0;
+            let edge = edge.max(oldest.min(held.newest)).min(held.newest);
+            held.signal.edge = edge;
+        }
     }
 
     /// Goes back to the newest signal. What arrived in the meantime is already in the history.
     pub fn resume(&mut self) {
-        self.held = None;
-        self.signal.edge = (self.signal.newest() - LAG).max(0.0);
+        if self.held.take().is_some() {
+            self.signal.edge = (self.signal.newest() - LAG).max(0.0);
+        }
     }
 
     /// Prepares for another engine, whose stamps have nothing to do with the old ones.
@@ -547,7 +593,7 @@ impl Live {
         self.signal.engine += 1;
     }
 
-    /// Takes all pending events. Returns what changed on screen.
+    /// Takes all pending events. Returns what changed.
     pub fn drain(&mut self, engine: &mut dyn Engine) -> Parts {
         let silent = self.signal.is_silent(Instant::now());
         let mut changed = Parts::NONE;
@@ -564,25 +610,23 @@ impl Live {
     pub fn advance(&mut self, now: f64) {
         let elapsed = (now - self.last).clamp(0.0, 1.0);
         self.last = self.last.max(now);
-        if !self.is_frozen() {
-            self.clock += elapsed;
-            let signal = &mut self.signal;
-            let newest = signal.newest();
-            let target = newest - LAG;
-            signal.edge += elapsed * signal.rows_per_second();
-            signal.edge += (target - signal.edge) * (elapsed * 4.0).min(1.0);
-            signal.edge = signal.edge.clamp(newest - 12.0, newest);
-        }
+        self.clock += elapsed;
+        let signal = &mut self.signal;
+        let newest = signal.newest();
+        let target = newest - LAG;
+        signal.edge += elapsed * signal.rows_per_second();
+        signal.edge += (target - signal.edge) * (elapsed * 4.0).min(1.0);
+        signal.edge = signal.edge.clamp(newest - 12.0, newest);
     }
 
     /// Whether spectrograms still have to scroll. A source that sends nothing stands still.
-    pub fn is_scrolling(&self) -> bool {
-        !self.is_frozen()
+    pub fn is_scrolling(&self, linked: bool) -> bool {
+        !self.holds(linked)
             && self.signal.is_running()
             && self.signal.received.elapsed() < Duration::from_secs(1)
     }
 
-    /// Returns what changed on screen.
+    /// Returns what changed.
     fn apply(&mut self, event: Event) -> Parts {
         let signal = &mut self.signal;
         let changed = match event {
@@ -618,12 +662,7 @@ impl Live {
             }
         };
         signal.received = Instant::now();
-        // The signal goes on behind a frozen picture.
-        if self.is_frozen() {
-            Parts::NONE
-        } else {
-            changed
-        }
+        changed
     }
 }
 
@@ -654,6 +693,29 @@ impl std::ops::BitOrAssign for Parts {
     }
 }
 
+/// The data behind the panels of one window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub linked: Parts,
+    /// Behind panels with a time of their own, which go on while the others are frozen.
+    pub own: Parts,
+}
+
+impl Shown {
+    pub const ALL: Self = Self {
+        linked: Parts::ALL,
+        own: Parts::ALL,
+    };
+
+    pub fn add(&mut self, parts: Parts, linked: bool) {
+        if linked {
+            self.linked |= parts;
+        } else {
+            self.own |= parts;
+        }
+    }
+}
+
 /// The engine and what it delivered, shared by all windows.
 pub struct Feed {
     /// Missing only after the end.
@@ -662,7 +724,7 @@ pub struct Feed {
     files: Option<Box<dyn Engine>>,
     pub live: Live,
     /// Open windows and what each of them shows.
-    windows: Vec<(ViewportId, Parts)>,
+    windows: Vec<(ViewportId, Shown)>,
 }
 
 impl Feed {
@@ -671,7 +733,7 @@ impl Feed {
             engine: Some(engine),
             files: None,
             live: Live::new(),
-            windows: vec![(ViewportId::ROOT, Parts::ALL)],
+            windows: vec![(ViewportId::ROOT, Shown::ALL)],
         }
     }
 
@@ -691,7 +753,7 @@ impl Feed {
         let old = std::mem::take(&mut self.windows);
         let known = |id| old.iter().find(|(other, _)| *other == id);
         self.windows = windows
-            .map(|id| known(id).copied().unwrap_or((id, Parts::ALL)))
+            .map(|id| known(id).copied().unwrap_or((id, Shown::ALL)))
             .collect();
     }
 
@@ -700,18 +762,29 @@ impl Feed {
     }
 
     /// Notes what a window has just drawn.
-    pub fn set_shown(&mut self, window: ViewportId, parts: Parts) {
-        if let Some((_, shown)) = self.windows.iter_mut().find(|(id, _)| *id == window) {
-            *shown = parts;
-            *shown |= Parts::STATUS;
+    pub fn set_shown(&mut self, window: ViewportId, shown: Shown) {
+        if let Some((_, known)) = self.windows.iter_mut().find(|(id, _)| *id == window) {
+            *known = shown;
         }
     }
 
     /// Windows that show something of what changed.
     fn affected(&self, changed: Parts) -> impl Iterator<Item = ViewportId> {
+        let frozen = self.live.is_frozen();
+        let concerned = move |shown: &Shown| {
+            // The state of the source and an audit go on while the signal is frozen.
+            let mut parts = Parts::STATUS;
+            parts |= shown.own;
+            if !frozen {
+                parts |= shown.linked;
+            } else if shown.linked.overlaps(Parts::AUDIT) {
+                parts |= Parts::AUDIT;
+            }
+            parts.overlaps(changed)
+        };
         let windows = self.windows.iter();
         windows
-            .filter(move |(_, shown)| shown.overlaps(changed))
+            .filter(move |(_, shown)| concerned(shown))
             .map(|(id, _)| *id)
     }
 
@@ -953,15 +1026,18 @@ pub mod tests {
         let mut feed = Feed::new(Box::new(source.clone()));
         let [main, audit, scope] = [0, 1, 2].map(|n: u32| ViewportId::from_hash_of(n));
         feed.set_windows([main, audit, scope].into_iter());
-        let mut everything = Parts::SPECTRA;
-        everything |= Parts::METERS;
-        feed.set_shown(main, everything);
-        feed.set_shown(audit, Parts::AUDIT);
-        feed.set_shown(scope, Parts::SCOPE);
+        let linked = |parts: &[Parts]| {
+            let mut shown = Shown::default();
+            parts.iter().for_each(|part| shown.add(*part, true));
+            shown
+        };
+        feed.set_shown(main, linked(&[Parts::SPECTRA, Parts::METERS]));
+        feed.set_shown(audit, linked(&[Parts::AUDIT]));
+        feed.set_shown(scope, linked(&[Parts::SCOPE]));
         // Opening another window does not forget what the others show.
         let new = ViewportId::from_hash_of(3);
         feed.set_windows([main, audit, scope, new].into_iter());
-        feed.set_shown(new, Parts::NONE);
+        feed.set_shown(new, Shown::default());
 
         let mut redrawn = |event: Event| {
             source.emit(event);
@@ -981,7 +1057,7 @@ pub mod tests {
         assert_eq!(redrawn(Event::Meters(Meters::default())), [main]);
         assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
         // A mono source has no stereo picture, and late data changes nothing.
-        feed.set_shown(scope, Parts::STEREO);
+        feed.set_shown(scope, linked(&[Parts::STEREO]));
         let mut redrawn = |event: Event| {
             source.emit(event);
             let changed = feed.drain();
@@ -992,9 +1068,50 @@ pub mod tests {
         assert_eq!(redrawn(stereo(2)), []);
         assert_eq!(redrawn(stereo(1)), []);
 
+        // Behind a frozen picture only panels with their own time go on.
+        let mut own = Shown::default();
+        own.add(Parts::SPECTRA, false);
+        feed.set_shown(new, own);
         feed.live.freeze();
-        source.emit(Event::Spectrum(row(1, 512, -10.0)));
-        assert_eq!(feed.drain(), Parts::NONE);
+        let mut redrawn = |event: Event| {
+            source.emit(event);
+            let changed = feed.drain();
+            feed.affected(changed).collect::<Vec<_>>()
+        };
+        assert_eq!(redrawn(Event::Spectrum(row(1, 512, -10.0))), [new]);
+        assert_eq!(redrawn(Event::Meters(Meters::default())), []);
+        assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
+    }
+
+    #[test]
+    fn a_frozen_picture_can_be_looked_through_within_its_limits() {
+        let mut live = Live::new();
+        for index in 0..5000 {
+            live.apply(Event::Spectrum(row(1, index * 512, -10.0)));
+        }
+        live.advance(0.1);
+        live.look_at(3000.0, 100.0);
+        let newest = live.view().edge;
+        assert!(newest > 4980.0, "only a frozen picture can be moved");
+        live.freeze();
+        live.look_at(3000.0, 100.0);
+        assert_eq!((live.view().edge, live.newest_edge(true)), (3000.0, newest));
+        live.look_at(0.0, 100.0);
+        assert_eq!(live.view().edge, (5000 - HISTORY) as f64 + 50.0);
+        live.look_at(9999.0, 100.0);
+        assert_eq!(live.view().edge, newest);
+
+        // A panel with its own time goes on meanwhile.
+        live.look_at(3000.0, 100.0);
+        let clock = live.clock(true);
+        live.apply(Event::Spectrum(row(1, 5000 * 512, -20.0)));
+        live.advance(0.2);
+        assert!(live.seen(false).edge > newest && live.clock(false) > clock);
+        assert_eq!((live.seen(true).edge, live.clock(true)), (3000.0, clock));
+        assert!(live.is_scrolling(false) == live.now().is_running());
+        assert!(!live.is_scrolling(true));
+        live.resume();
+        assert_eq!(live.view().edge, 5001.0 - LAG);
     }
 
     /// An engine that takes its time to stop and leaves word when it did.

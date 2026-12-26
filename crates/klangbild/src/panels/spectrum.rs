@@ -1,16 +1,17 @@
 //! Spectrogram and Mel view.
 
-use eframe::egui::{Align2, Color32, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+use eframe::egui::{Align2, Color32, Mesh, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
 use klangbild_core::MEL_BANDS;
 
 use super::{PanelCx, notice, pixels, tag};
 use crate::{
     axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
+    command::Command,
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
     live::{HISTORY, STORED_DB, Signal},
     render::{self, HistoryView, Source, palette_row, premultiplied},
-    settings::{Choice as _, FFT_SIZES, Palette, Spectrum},
+    settings::{Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
     theme::{self, font},
     time::{Moment, Place},
     widgets::{choose, hertz, hertz_short, number, section, segmented, setting, slider, toggle},
@@ -184,15 +185,15 @@ pub fn show(
         plot.max -= vec2(if scale_bar { 48.0 } else { 6.0 }, 20.0);
     }
 
-    let rate = cx.live.view().sample_rate;
-    let projection = Projection::new(view, mel, cx.live.view());
+    let rate = cx.live.seen(cx.link.linked).sample_rate;
+    let projection = Projection::new(view, mel, cx.live.seen(cx.link.linked));
     let axis = projection.axis;
     let palette = view.palette.unwrap_or(cx.settings.appearance.palette);
 
     let ring = if mel {
-        &cx.live.view().mel
+        &cx.live.seen(cx.link.linked).mel
     } else {
-        &cx.live.view().stft
+        &cx.live.seen(cx.link.linked).stft
     };
     let (bins, total) = {
         let ring = ring.lock().expect("never poisoned");
@@ -205,9 +206,11 @@ pub fn show(
         gap: premultiplied(tokens.text_faint.gamma_multiply(0.35)),
         ..projection.picture(view, size, bins, total, rate)
     };
+    // It then needs its rows next to those of the frozen picture.
+    let beside = !cx.link.linked && cx.live.is_frozen();
     let source = if mel { Source::Mel } else { Source::Stft };
     ui.painter()
-        .add(render::history(plot, panel, source, ring, uniforms));
+        .add(render::history(plot, panel, source, beside, ring, uniforms));
 
     let y = |hz: f32| projection.y(plot, hz);
     let spacing = 26.0 / plot.height();
@@ -229,9 +232,21 @@ pub fn show(
             }
         }
         // Before the current source started, nobody knows how long ago something was.
-        let signal = cx.live.view();
-        let known = (signal.edge - signal.timeline.era_start() as f64) / signal.rows_per_second();
-        time_labels(ui, plot, view.seconds, known as f32, tokens.text_faint);
+        let linked = cx.link.linked;
+        let signal = cx.live.seen(linked);
+        let rate = signal.rows_per_second();
+        let newest = cx.live.newest_edge(linked);
+        let times = Times {
+            back: ((newest - signal.edge) / rate) as f32,
+            seconds: view.seconds,
+            known: ((newest - signal.timeline.era_start() as f64) / rate) as f32,
+            newest: if cx.live.holds(linked) {
+                "frozen"
+            } else {
+                "now"
+            },
+        };
+        time_labels(ui, plot, &times, tokens.text_faint);
     }
     if scale_bar {
         let bar = Rect::from_min_max(
@@ -259,11 +274,12 @@ pub fn show(
     if stopped {
         return;
     }
+    navigate(ui, plot, panel, view.seconds, &projection, &response, cx);
     let pointer = cx.link.pointer(ui, &response);
     if let Some(at) = pointer {
         let moment = cx
             .live
-            .view()
+            .seen(cx.link.linked)
             .timeline
             .moment(projection.position(plot, at.x));
         let hz = projection.hz(plot, at.y);
@@ -299,9 +315,12 @@ pub fn show(
     ui.painter().hline(plot.x_range(), at.y, line);
     ui.painter().vline(at.x, plot.y_range(), line);
     let hz = projection.hz(plot, at.y);
-    let signal = cx.live.view();
+    let signal = cx.live.seen(cx.link.linked);
     let position = projection.position(plot, at.x);
-    let when = match signal.timeline.age(position, signal.edge) {
+    let when = match signal
+        .timeline
+        .age(position, cx.live.newest_edge(cx.link.linked))
+    {
         Some(age) => format!("   {} s", number(-age as f32, 2)),
         None if signal.timeline.moment(position).is_some() => "   earlier source".to_owned(),
         None => String::new(),
@@ -324,6 +343,34 @@ pub fn show(
     tag(ui, &cx.look, at + offset, anchor, &text, plot);
 }
 
+/// The wheel over the picture changes the time span, and sideways it moves a frozen picture.
+fn navigate(
+    ui: &Ui,
+    plot: Rect,
+    panel: PanelId,
+    seconds: f32,
+    projection: &Projection,
+    response: &Response,
+    cx: &mut PanelCx<'_>,
+) {
+    let Some(at) = response.hover_pos() else {
+        return;
+    };
+    let (scroll, pinch) = ui.input(|input| (input.smooth_scroll_delta(), input.zoom_delta()));
+    let factor = pinch * (scroll.y / 240.0).exp();
+    let frozen = cx.live.holds(cx.link.linked);
+    if factor != 1.0 {
+        // The newest moment stays at the edge while the picture runs.
+        let anchor = frozen.then(|| projection.position(plot, at.x));
+        let command = Command::Span(panel, seconds / factor, anchor);
+        cx.commands.push(command);
+    }
+    if scroll.x != 0.0 && frozen {
+        let rows = f64::from(scroll.x / plot.width()) * projection.rows;
+        cx.commands.push(Command::Pan(-rows));
+    }
+}
+
 /// Range of an axis for the shader, and the factor and offset from its values to bins.
 fn mapping(axis: FrequencyAxis, bins: usize, rate: u32) -> ([f32; 2], f32, f32) {
     match axis {
@@ -337,17 +384,31 @@ fn mapping(axis: FrequencyAxis, bins: usize, rate: u32) -> ([f32; 2], f32, f32) 
     }
 }
 
-/// Labels the time that is known, in seconds before the right edge.
-fn time_labels(ui: &Ui, plot: Rect, seconds: f32, known: f32, color: Color32) {
-    let ticks = round_values(0.0, seconds, plot.width(), 70.0);
+/// Time on screen, in seconds before the newest part of the picture.
+struct Times {
+    /// At the right edge.
+    back: f32,
+    seconds: f32,
+    /// How far back it is known.
+    known: f32,
+    /// What to call the newest moment.
+    newest: &'static str,
+}
+
+fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) {
+    let end = times.back + times.seconds;
+    let ticks = round_values(times.back, end, plot.width(), 70.0);
     let y = plot.bottom() + 11.0;
-    for (index, age) in ticks.values.into_iter().enumerate() {
-        let x = plot.right() - age / seconds * plot.width();
-        if x < plot.left() + 12.0 || (index > 0 && age > known) {
+    for age in ticks.values {
+        let x = plot.right() - (age - times.back) / times.seconds * plot.width();
+        if x < plot.left() + 12.0 || (age > 0.0 && age > times.known) {
             break;
         }
-        let (anchor, text) = if index == 0 {
-            (Align2::RIGHT_CENTER, "now".to_owned())
+        let (anchor, text) = if age <= 0.0 {
+            (Align2::RIGHT_CENTER, times.newest.to_owned())
+        } else if x > plot.right() - 14.0 {
+            // It would be cut off.
+            continue;
         } else {
             let decimals = usize::from(ticks.step < 1.0);
             (
@@ -386,7 +447,7 @@ pub fn gradient(rect: Rect, palette: Palette, theme: eframe::egui::Theme, vertic
     Shape::mesh(mesh)
 }
 
-pub fn options(ui: &mut Ui, view: &mut Spectrum, mel: bool, cx: &mut PanelCx<'_>) {
+pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let default = Spectrum::default();
     if !mel {
@@ -446,18 +507,23 @@ pub fn options(ui: &mut Ui, view: &mut Spectrum, mel: bool, cx: &mut PanelCx<'_>
             slider(ui, value, (bottom + 10.0)..=10.0, false, decibels);
         },
     );
+    let mut seconds = view.seconds;
     setting(
         ui,
         &look,
         "Time shown",
-        &mut view.seconds,
+        &mut seconds,
         &default.seconds,
         |ui, value| {
-            slider(ui, value, 1.0..=40.0, true, |value| {
+            slider(ui, value, SPAN_RANGE, true, |value| {
                 format!("{} s", number(value, 1))
             });
         },
     );
+    if seconds != view.seconds {
+        // It also belongs to the other linked panels.
+        cx.commands.push(Command::Span(panel, seconds, None));
+    }
     let theme = cx.theme;
     let general = cx.settings.appearance.palette;
     setting(
@@ -553,6 +619,7 @@ mod tests {
             hz: Some([440.0; 2]),
             panel: 0,
             window: 1,
+            linked: true,
             by_key: false,
         };
         let mut seen = 0;

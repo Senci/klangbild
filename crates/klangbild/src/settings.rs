@@ -61,6 +61,8 @@ choices!(MeterItem {
 });
 
 pub const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.7..=2.0;
+/// Time that a spectrogram can show, in seconds.
+pub const SPAN_RANGE: std::ops::RangeInclusive<f32> = 1.0..=40.0;
 pub const FFT_SIZES: [usize; 4] = [1024, 2048, 4096, 8192];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -209,7 +211,7 @@ impl Checked for Spectrum {
             && self.min_db >= FLOOR_DB
             && self.max_db <= 20.0
             && self.max_db >= self.min_db + 10.0
-            && (1.0..=40.0).contains(&self.seconds)
+            && SPAN_RANGE.contains(&self.seconds)
     }
 }
 

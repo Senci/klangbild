@@ -8,7 +8,7 @@ use crate::{
         Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Places, Side, Space,
         WindowLayout, free_number, window_size,
     },
-    settings::OnClose,
+    settings::{OnClose, SPAN_RANGE},
 };
 
 const REOPENABLE: usize = 20;
@@ -200,6 +200,60 @@ impl Workspace {
         Some(window.number)
     }
 
+    fn panels_mut(&mut self) -> impl Iterator<Item = (u32, &mut Panel)> {
+        self.windows.iter_mut().flat_map(|window| {
+            let number = window.number;
+            let panels = window.dock.iter_all_tabs_mut();
+            panels.map(move |(_, panel)| (number, panel))
+        })
+    }
+
+    /// Seconds that the linked panels show.
+    pub fn span(&self) -> Option<f32> {
+        let linked = self.panels().filter(|panel| panel.linked);
+        linked.into_iter().find_map(|panel| panel.view.span())
+    }
+
+    /// Changes the span of a panel, and with it that of all linked ones if it is one of them.
+    /// Returns the windows in which something changed.
+    pub fn set_span(&mut self, id: PanelId, seconds: f32) -> Vec<u32> {
+        let mut panels = self.panels();
+        let Some(linked) = panels
+            .find(|panel| panel.id == id)
+            .map(|panel| panel.linked)
+        else {
+            return Vec::new();
+        };
+        drop(panels);
+        let seconds = seconds.clamp(*SPAN_RANGE.start(), *SPAN_RANGE.end());
+        let mut changed = Vec::new();
+        for (number, panel) in self.panels_mut() {
+            let meant = panel.id == id || (linked && panel.linked);
+            if meant
+                && let Some(span) = panel.view.span_mut()
+                && *span != seconds
+            {
+                *span = seconds;
+                changed.push(number);
+            }
+        }
+        changed.dedup();
+        changed
+    }
+
+    /// Gives a linked panel the span of the others.
+    pub fn join(&mut self, id: PanelId) {
+        let others = self.panels().filter(|panel| panel.linked && panel.id != id);
+        let Some(seconds) = others.into_iter().find_map(|panel| panel.view.span()) else {
+            return;
+        };
+        if let Some(panel) = self.panel_mut(id).filter(|panel| panel.linked)
+            && let Some(span) = panel.view.span_mut()
+        {
+            *span = seconds;
+        }
+    }
+
     pub fn panel_mut(&mut self, id: PanelId) -> Option<&mut Panel> {
         self.windows.iter_mut().find_map(|window| {
             let mut tabs = window.dock.iter_all_tabs_mut().map(|(_, panel)| panel);
@@ -265,6 +319,7 @@ impl Workspace {
             self.edit(number, |space| space.add_tab(focus, panel))?;
         }
         self.focus(number, id);
+        self.join(id);
         Ok(())
     }
 
@@ -574,6 +629,38 @@ mod tests {
             let _ = workspace.detach(MAIN, id, false);
         }
         assert_eq!(workspace.windows.len(), MAX_WINDOWS);
+        restarted(&workspace);
+    }
+
+    #[test]
+    fn linked_panels_share_one_span() {
+        let mut workspace = workspace("Two windows");
+        let spans = |workspace: &Workspace| -> Vec<f32> {
+            let spans = workspace.panels().map(|panel| panel.view.span());
+            spans.flatten().collect()
+        };
+        assert_eq!(spans(&workspace), [12.0, 12.0]);
+        let main = ids(&workspace, MAIN);
+        workspace.detach(MAIN, main[1], false).unwrap();
+        // The Mel view is in the third window now; the second one has nothing to do with it.
+        assert_eq!(workspace.set_span(main[0], 4.0), [MAIN, 3]);
+        assert_eq!(spans(&workspace), [4.0, 4.0]);
+        assert!(workspace.set_span(main[0], 4.0).is_empty());
+        // New and reopened panels join in.
+        workspace
+            .add(MAIN, Panel::new(View::new(Kind::Spectrogram)))
+            .unwrap();
+        assert_eq!(spans(&workspace), [4.0; 3]);
+
+        workspace.panel_mut(main[1]).unwrap().linked = false;
+        assert_eq!(workspace.set_span(main[1], 900.0), [3]);
+        assert_eq!(workspace.span(), Some(4.0));
+        let own = workspace.panel_mut(main[1]).unwrap();
+        assert_eq!(own.view.span(), Some(40.0), "within the limits");
+        assert_eq!(workspace.set_span(main[0], 2.0), [MAIN]);
+        workspace.panel_mut(main[1]).unwrap().linked = true;
+        workspace.join(main[1]);
+        assert_eq!(spans(&workspace), [2.0; 3]);
         restarted(&workspace);
     }
 

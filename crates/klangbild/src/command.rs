@@ -18,6 +18,11 @@ pub enum Command {
     Layout(String),
     /// Exact share of the nearest divider.
     Share(PanelId, Axis, f32),
+    /// Seconds of history that a panel shows, and with it all linked ones. In a frozen picture the
+    /// position keeps its place, in rows.
+    Span(PanelId, f32, Option<f64>),
+    /// Looks at another part of the frozen picture, so many rows later.
+    Pan(f64),
     Audit(PathBuf),
     Import(PathBuf),
     Export(PathBuf),

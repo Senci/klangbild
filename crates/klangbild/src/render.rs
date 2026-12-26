@@ -4,7 +4,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
@@ -166,6 +169,8 @@ struct HistoryTexture {
     view: wgpu::TextureView,
     generation: u32,
     seen: u64,
+    /// Different for every texture, so that panels notice when theirs was replaced.
+    id: u64,
 }
 
 struct Lines {
@@ -188,7 +193,7 @@ enum PanelResources {
     History {
         uniform: wgpu::Buffer,
         bind_group: wgpu::BindGroup,
-        generation: u32,
+        texture: u64,
     },
     Lines(Lines),
     Phosphor(Box<Phosphor>),
@@ -204,8 +209,9 @@ pub struct Gpu {
     trace_layout: wgpu::BindGroupLayout,
     phosphor_layout: wgpu::BindGroupLayout,
     palettes: wgpu::TextureView,
-    stft: Option<HistoryTexture>,
-    mel: Option<HistoryTexture>,
+    /// For the signal on screen, and for panels that go on while that is frozen.
+    stft: [Option<HistoryTexture>; 2],
+    mel: [Option<HistoryTexture>; 2],
     panels: HashMap<PanelId, PanelResources>,
 }
 
@@ -216,11 +222,15 @@ impl Gpu {
         state.renderer.write().callback_resources.insert(gpu);
     }
 
-    /// Frees what closed panels used.
-    pub fn retain(state: &RenderState, panels: &HashSet<PanelId>) {
+    /// Frees what closed panels used, and what is only needed while the picture is frozen.
+    pub fn retain(state: &RenderState, panels: &HashSet<PanelId>, frozen: bool) {
         let mut renderer = state.renderer.write();
         if let Some(gpu) = renderer.callback_resources.get_mut::<Self>() {
             gpu.panels.retain(|id, _| panels.contains(id));
+            if !frozen {
+                gpu.stft[1] = None;
+                gpu.mel[1] = None;
+            }
         }
     }
 
@@ -366,8 +376,8 @@ impl Gpu {
             trace_layout,
             phosphor_layout,
             palettes: palettes.create_view(&Default::default()),
-            stft: None,
-            mel: None,
+            stft: [None, None],
+            mel: [None, None],
             panels: HashMap::new(),
         }
     }
@@ -455,6 +465,7 @@ fn bind(
 impl HistoryTexture {
     /// Uploads the rows this texture has not seen yet.
     fn sync(slot: &mut Option<Self>, ring: &Ring, device: &wgpu::Device, queue: &wgpu::Queue) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let current = slot
             .as_ref()
             .is_some_and(|history| history.generation == ring.generation);
@@ -470,6 +481,7 @@ impl HistoryTexture {
                 texture,
                 generation: ring.generation,
                 seen: 0,
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
             });
         }
         let history = slot.as_mut().expect("just created");
@@ -584,6 +596,8 @@ pub enum Source {
 struct HistoryPaint {
     panel: PanelId,
     source: Source,
+    /// Whether it shows the running signal while others are frozen.
+    beside: bool,
     ring: Arc<Mutex<Ring>>,
     view: HistoryView,
 }
@@ -592,6 +606,7 @@ pub fn history(
     rect: Rect,
     panel: PanelId,
     source: Source,
+    beside: bool,
     ring: &Arc<Mutex<Ring>>,
     view: HistoryView,
 ) -> PaintCallback {
@@ -601,6 +616,7 @@ pub fn history(
         HistoryPaint {
             panel,
             source,
+            beside,
             ring,
             view,
         },
@@ -621,13 +637,14 @@ impl CallbackTrait for HistoryPaint {
             Source::Stft => &mut gpu.stft,
             Source::Mel => &mut gpu.mel,
         };
+        let slot = &mut slot[usize::from(self.beside)];
         {
             let ring = self.ring.lock().expect("never poisoned");
             HistoryTexture::sync(slot, &ring, device, queue);
         }
         let texture = slot.as_ref().expect("just synced");
         let current = match gpu.panels.get(&self.panel) {
-            Some(PanelResources::History { generation, .. }) => *generation == texture.generation,
+            Some(PanelResources::History { texture: id, .. }) => *id == texture.id,
             _ => false,
         };
         if !current {
@@ -644,7 +661,7 @@ impl CallbackTrait for HistoryPaint {
             let resources = PanelResources::History {
                 uniform,
                 bind_group,
-                generation: texture.generation,
+                texture: texture.id,
             };
             gpu.panels.insert(self.panel, resources);
         }
@@ -862,6 +879,19 @@ mod tests {
         }
 
         fn draw(&mut self, ring: &Arc<Mutex<Ring>>, view: HistoryView) -> Vec<u32> {
+            // Each ring is a new one.
+            self.resources.get_mut::<Gpu>().unwrap().stft = [None, None];
+            self.resources.get_mut::<Gpu>().unwrap().panels.clear();
+            self.draw_again(ring, view, false)
+        }
+
+        /// With what earlier pictures left on the GPU.
+        fn draw_again(
+            &mut self,
+            ring: &Arc<Mutex<Ring>>,
+            view: HistoryView,
+            beside: bool,
+        ) -> Vec<u32> {
             let size = [WIDTH as u32, HEIGHT as u32];
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 size: extent(size[0], size[1]),
@@ -873,6 +903,7 @@ mod tests {
             let paint = HistoryPaint {
                 panel: 1,
                 source: Source::Stft,
+                beside,
                 ring: Arc::clone(ring),
                 view,
             };
@@ -880,9 +911,6 @@ mod tests {
                 size_in_pixels: size,
                 pixels_per_point: 1.0,
             };
-            // Each ring is a new one.
-            self.resources.get_mut::<Gpu>().unwrap().stft = None;
-            self.resources.get_mut::<Gpu>().unwrap().panels.clear();
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let resources = &mut self.resources;
             paint.prepare(&self.device, &self.queue, &screen, &mut encoder, resources);
@@ -1078,6 +1106,33 @@ mod tests {
             let error = drawn.0.abs_diff(expected);
             assert!(error <= 4, "{level} dB is {expected}, but drawn {drawn:?}");
         }
+    }
+
+    #[test]
+    fn a_frozen_picture_and_a_running_one_do_not_mix() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let level = |row: usize| [-(((row * 7) % 80) as f32); BINS];
+        let mut ring = Ring::new(BINS, 1);
+        (0..HISTORY + 50).for_each(|row| ring.push(&level(row)));
+        let picture = |ring: &Ring| HistoryView {
+            newest: ((ring.total() - 1) % HISTORY as u64) as u32,
+            valid: HISTORY as u32,
+            ..view(1, 1.0)
+        };
+        let held = (Arc::new(Mutex::new(ring.clone())), picture(&ring));
+        let before = screen.draw(&held.0, held.1);
+        // The running signal overwrites every row, also those of the held picture.
+        (0..HISTORY + 3).for_each(|row| ring.push(&level(row * 3 + 1)));
+        let running = (Arc::new(Mutex::new(ring.clone())), picture(&ring));
+        let beside = screen.draw_again(&running.0, running.1, true);
+        assert_ne!(beside, before);
+        // The same panel is linked again, then the picture resumes.
+        assert_eq!(screen.draw_again(&held.0, held.1, false), before);
+        assert_eq!(screen.draw_again(&running.0, running.1, false), beside);
+        assert_eq!(screen.draw(&running.0, running.1), beside);
     }
 
     #[test]

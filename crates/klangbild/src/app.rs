@@ -26,11 +26,11 @@ use crate::{
     appearance::{Chosen, Portal},
     chrome::{self, Notice},
     command::Command,
-    cursor::{Cursor, Link, Mark},
+    cursor::{Cursor, Link, Mark, When},
     document::{self, Document, History, Loaded, Saver},
     launcher::{Launcher, Prompt, Then},
     layout::{Axis, Layout, MAIN, Panel, PanelId, Side, View},
-    live::{Feed, Live, Parts, Pump, Retired, wait_until},
+    live::{Feed, Live, Parts, Pump, Retired, Shown, wait_until},
     panels::{self, PanelCx},
     preferences::Preferences,
     render::Gpu,
@@ -107,6 +107,10 @@ pub struct App {
     /// Numbers of all windows on screen.
     shown: Vec<u32>,
     pub cursor: Option<Cursor>,
+    /// Whether the linked panels stand still.
+    frozen: bool,
+    /// The state that all windows were last drawn with.
+    spread: Document,
     /// What each window shows of the cursor since it was last drawn.
     drawn: Vec<Drawn>,
 }
@@ -323,6 +327,7 @@ impl App {
             })
             .or_else(|| first_run.then(|| Notice::welcome(welcome)));
         let transfers = Transfers::new(waker_of_windows(ctx, &feed));
+        let spread = document.clone();
         Self {
             history: History::new(document.clone()),
             keymap: Keymap::new(&document.settings.shortcuts),
@@ -360,6 +365,8 @@ impl App {
             in_use: MAIN,
             shown: vec![MAIN],
             cursor: None,
+            frozen: false,
+            spread,
             drawn: Vec::new(),
         }
     }
@@ -407,6 +414,7 @@ impl App {
         let feed = Arc::clone(&self.feed);
         let mut feed = feed.lock().expect("never poisoned");
         feed.live.advance(ctx.input(|input| input.time));
+        self.frozen = feed.live.is_frozen();
 
         let bare = self
             .workspace
@@ -418,15 +426,15 @@ impl App {
             chrome::toolbar(self, ui, bar, &look, &feed.live);
             area = rest;
         }
+        let (animated, shown) = self.panels(ui, area, number, &look, theme, &mut feed.live);
+        feed.set_shown(viewport_id(number), shown);
         // A source that sends nothing causes no redraws, so its silence needs one.
-        if !feed.live.is_frozen()
+        if (!self.frozen || shown.own != Parts::NONE)
             && let Some(wait) = feed.live.now().silent_in(Instant::now())
             && !wait.is_zero()
         {
             ctx.request_repaint_after(wait);
         }
-        let (animated, shown) = self.panels(ui, area, number, &look, theme, &mut feed.live);
-        feed.set_shown(viewport_id(number), shown);
         self.overlays(&ctx, area, number, &look, theme, &mut feed.live);
         chrome::notice(self, ui, number, &look);
         drop(feed);
@@ -475,10 +483,10 @@ impl App {
         look: &Look,
         theme: egui::Theme,
         live: &mut Live,
-    ) -> (bool, Parts) {
+    ) -> (bool, Shown) {
         let locked = self.workspace.locked;
         let Some(window) = self.workspace.window_mut(number) else {
-            return (false, Parts::NONE);
+            return (false, Shown::default());
         };
         let size = ui.ctx().content_rect().size();
         if size != window.size && size.x > 0.0 && size.y > 0.0 {
@@ -490,7 +498,7 @@ impl App {
         let ids: Vec<PanelId> = space.panels().iter().map(|panel| panel.id).collect();
         if ids.is_empty() {
             chrome::empty_window(ui, area, look, &mut self.commands);
-            return (false, Parts::NONE);
+            return (false, Shown::default());
         }
         let axes = [Axis::Row, Axis::Column];
         let shares = ids
@@ -502,7 +510,7 @@ impl App {
         } else {
             self.document.settings.appearance.headers
         };
-        let clock = live.clock;
+        let clock = live.clock(true);
         live.scope_ms = self.document.settings.analysis.scope_ms;
         let mut viewer = Viewer {
             cx: PanelCx {
@@ -533,7 +541,7 @@ impl App {
             dragged: None,
             closed: Vec::new(),
             animated: false,
-            shown: Parts::NONE,
+            shown: Shown::default(),
             marks: Vec::new(),
         };
 
@@ -609,8 +617,7 @@ impl App {
         let changed = |(id, mark): &(PanelId, Mark)| {
             let mut panels = self.workspace.panels();
             let panel = panels.find(|panel| panel.id == *id);
-            panel
-                .is_some_and(|panel| panels::mark(&panel.view, live, self.cursor.as_ref()) != *mark)
+            panel.is_some_and(|panel| panels::mark(panel, live, self.cursor.as_ref()) != *mark)
         };
         for drawn in &self.drawn {
             if !drawn.animated && drawn.marks.iter().any(changed) {
@@ -930,6 +937,11 @@ impl App {
                     .edit(number, |space| space.set_share(id, axis, share));
                 self.explain(shared);
             }
+            Command::Span(id, seconds, anchor) => self.set_span(ctx, id, seconds, anchor),
+            Command::Pan(rows) => {
+                let edge = self.feed.lock().expect("never poisoned").live.view().edge;
+                self.look_at(ctx, edge + rows);
+            }
             Command::Audit(path) => {
                 self.add(number, View::Audit);
                 let mut feed = self.feed.lock().expect("never poisoned");
@@ -967,6 +979,60 @@ impl App {
                 self.overlay = Some((number, Overlay::Launcher(Launcher::new(text))));
             }
         }
+    }
+
+    /// Changes how much time a panel shows, and with it all linked ones.
+    fn set_span(&mut self, ctx: &Context, id: PanelId, seconds: f32, anchor: Option<f64>) {
+        let before = self.workspace.panels().find(|panel| panel.id == id);
+        let Some((old, linked)) = before.and_then(|it| Some((it.view.span()?, it.linked))) else {
+            return;
+        };
+        let changed = self.workspace.set_span(id, seconds);
+        let panel = self.workspace.panels().find(|panel| panel.id == id);
+        let new = panel.and_then(|panel| panel.view.span()).unwrap_or(old);
+        if linked && self.frozen {
+            let edge = self.feed.lock().expect("never poisoned").live.view().edge;
+            let anchor = anchor.unwrap_or(edge);
+            self.look_at(ctx, anchor + (edge - anchor) * f64::from(new / old));
+        }
+        for window in changed {
+            ctx.request_repaint_of(viewport_id(window));
+        }
+    }
+
+    /// Shows another part of the frozen picture in all linked panels.
+    fn look_at(&mut self, ctx: &Context, edge: f64) {
+        let feed = Arc::clone(&self.feed);
+        let live = &mut feed.lock().expect("never poisoned").live;
+        let before = live.view().edge;
+        let seconds = self.workspace.span().unwrap_or_default();
+        live.look_at(edge, f64::from(seconds) * live.view().rows_per_second());
+        if live.view().edge == before {
+            return;
+        }
+        for window in &self.workspace.windows {
+            let mut panels = window.dock.iter_all_tabs().map(|(_, panel)| panel);
+            if panels.any(|panel| panel.linked && panel.view.span().is_some()) {
+                ctx.request_repaint_of(viewport_id(window.number));
+            }
+        }
+        self.redraw_marks(ctx, live);
+    }
+
+    /// The panel whose time the keyboard changes: the one in use, or else any linked one.
+    pub fn timed_panel(&self, number: u32) -> Option<&Panel> {
+        let target = self.workspace.window(number)?.target()?;
+        let target = self.workspace.panels().find(|panel| panel.id == target)?;
+        if target.view.span().is_some() {
+            return Some(target);
+        }
+        let mut others = self.workspace.panels();
+        let linked = target.linked && target.view != View::Audit;
+        others.find(|panel| linked && panel.linked && panel.view.span().is_some())
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
     }
 
     /// Switches between the live engine and the demo.
@@ -1013,12 +1079,20 @@ impl App {
         let focused = window.target();
         match action {
             Action::Freeze => {
+                let mut panels = self.workspace.panels();
+                let linked = panels.any(|panel| panel.linked && panel.view != View::Audit);
+                if !linked && !self.frozen {
+                    let text = "No panel is linked, so there is nothing to freeze";
+                    self.notice = Some(Notice::brief(text));
+                    return;
+                }
                 let mut feed = self.feed.lock().expect("never poisoned");
                 if feed.live.is_frozen() {
                     feed.live.resume();
                 } else if !feed.live.freeze() {
                     self.notice = Some(Notice::brief("There is nothing to freeze yet"));
                 }
+                self.frozen = feed.live.is_frozen();
                 drop(feed);
                 self.repaint_all(ctx);
             }
@@ -1027,13 +1101,14 @@ impl App {
                 let live = &feed.lock().expect("never poisoned").live;
                 let panel = focused.and_then(|id| self.workspace.panel_mut(id));
                 let Some(panel) = panel else { return };
-                let to = panels::step(&panel.view, live, self.cursor.as_ref(), side);
+                let to = panels::step(panel, live, self.cursor.as_ref(), side);
                 let Some((moment, hz)) = to else { return };
                 self.cursor = Some(Cursor {
                     moment,
                     hz,
                     panel: panel.id,
                     window: number,
+                    linked: panel.linked,
                     by_key: true,
                 });
                 self.redraw_marks(ctx, live);
@@ -1043,6 +1118,47 @@ impl App {
                 let feed = Arc::clone(&self.feed);
                 let live = &feed.lock().expect("never poisoned").live;
                 self.redraw_marks(ctx, live);
+            }
+            Action::LessTime | Action::MoreTime | Action::DefaultTime => {
+                let Some(panel) = self.timed_panel(number) else {
+                    return;
+                };
+                let (id, linked) = (panel.id, panel.linked);
+                let old = panel.view.span().unwrap_or_default();
+                let seconds = match action {
+                    Action::LessTime => old / 1.25,
+                    Action::MoreTime => old * 1.25,
+                    _ => crate::settings::Spectrum::default().seconds,
+                };
+                // Around the cursor, if it is on screen.
+                let feed = Arc::clone(&self.feed);
+                let live = &feed.lock().expect("never poisoned").live;
+                let mark = panels::mark(panel, live, self.cursor.as_ref());
+                let anchor = match mark.time {
+                    When::At(position) if live.holds(linked) => Some(position),
+                    _ => None,
+                };
+                self.commands.push(Command::Span(id, seconds, anchor));
+            }
+            Action::Pan(side) => {
+                let span = self.workspace.span().unwrap_or_default();
+                let feed = self.feed.lock().expect("never poisoned");
+                let rows = f64::from(span) * feed.live.view().rows_per_second() / 10.0;
+                let towards = if side == Side::Left { -1.0 } else { 1.0 };
+                self.commands.push(Command::Pan(towards * rows));
+            }
+            Action::LinkPanel => {
+                let Some(panel) = focused.and_then(|id| self.workspace.panel_mut(id)) else {
+                    return;
+                };
+                panel.linked = !panel.linked;
+                let (id, linked) = (panel.id, panel.linked);
+                self.workspace.join(id);
+                self.offer_undo(if linked {
+                    "Panel linked to the others"
+                } else {
+                    "Panel unlinked: it keeps its own time and does not freeze"
+                });
             }
             Action::ResetMeters => self.send(EngineCommand::ResetMeters),
             Action::OpenFile => self.choose(ctx, Then::Audit),
@@ -1098,8 +1214,12 @@ impl App {
             }
             Action::DuplicatePanel => {
                 let panel = focused.and_then(|id| self.workspace.panel_mut(id));
-                if let Some(view) = panel.map(|panel| panel.view.clone()) {
-                    self.add(number, view);
+                if let Some((view, linked)) = panel.map(|it| (it.view.clone(), it.linked)) {
+                    let panel = Panel {
+                        linked,
+                        ..Panel::new(view)
+                    };
+                    self.add_panel(number, panel);
                 }
             }
             Action::ClosePanel => {
@@ -1115,6 +1235,9 @@ impl App {
             Action::ResetPanel => {
                 if let Some(panel) = focused.and_then(|id| self.workspace.panel_mut(id)) {
                     panel.view = View::new(panel.view.kind());
+                    panel.linked = true;
+                    let id = panel.id;
+                    self.workspace.join(id);
                     self.offer_undo("Panel settings reset");
                 }
             }
@@ -1295,8 +1418,13 @@ impl App {
     }
 
     fn add(&mut self, number: u32, view: View) {
+        self.add_panel(number, Panel::new(view));
+    }
+
+    fn add_panel(&mut self, number: u32, panel: Panel) {
+        let view = &panel.view;
         // There is one audit at a time, so a second panel would only show the same.
-        if view == View::Audit
+        if *view == View::Audit
             && let Some(holder) = self.workspace.holder(|panel| panel.view == View::Audit)
         {
             let audit = self.workspace.window(holder).and_then(|window| {
@@ -1311,7 +1439,7 @@ impl App {
         if let Some(window) = self.workspace.window_mut(number) {
             window.maximized = None;
         }
-        let added = self.workspace.add(number, Panel::new(view));
+        let added = self.workspace.add(number, panel);
         self.explain(added);
     }
 
@@ -1378,12 +1506,35 @@ impl App {
             self.keymap = Keymap::new(&self.document.settings.shortcuts);
             let panels: HashSet<_> = self.workspace.panels().map(|panel| panel.id).collect();
             if let Some(gpu) = &self.gpu {
-                Gpu::retain(gpu, &panels);
+                Gpu::retain(gpu, &panels, self.frozen);
             }
+            // A message can be meant for the window in use although it came up in this one.
+            let told = self.notice.is_some().then_some(self.in_use);
             for other in self.shown.iter().filter(|other| **other != number) {
-                ctx.request_repaint_of(viewport_id(*other));
+                if told == Some(*other) || self.shows_change(*other) {
+                    ctx.request_repaint_of(viewport_id(*other));
+                }
+            }
+            if self.document != self.spread {
+                self.spread = self.document.clone();
             }
         }
+    }
+
+    /// Whether something that a window shows of the document changed since all were last drawn.
+    fn shows_change(&self, number: u32) -> bool {
+        if self.document == self.spread {
+            return false;
+        }
+        let overlay = self.overlay.as_ref().is_some_and(|(at, _)| *at == number);
+        // Only the main window shows the name of the layout and whether it is modified.
+        let everything = number == MAIN || overlay;
+        let (old, new) = (&self.spread, &self.document);
+        let own = |document: &Document| {
+            let windows = document.current().working().windows;
+            windows.into_iter().find(|window| window.number == number)
+        };
+        everything || old.settings != new.settings || own(old) != own(new)
     }
 
     /// Opens, keeps and closes system windows to match the workspace.
@@ -1549,6 +1700,10 @@ pub mod tests {
             self.pass(MAIN, Vec::new()).1
         }
 
+        pub fn feed_lock(&self) -> std::sync::MutexGuard<'_, Feed> {
+            self.app.feed.lock().unwrap()
+        }
+
         /// Delivers events of the engine, as the pump does.
         pub fn feed(&mut self, events: Vec<EngineEvent>) {
             let mut script = Script(events.into());
@@ -1656,7 +1811,9 @@ pub mod tests {
     #[test]
     fn actions_say_that_they_need_a_panel() {
         let mut bench = Bench::new("empty");
-        let needy = || ACTIONS.iter().filter(|entry| entry.action.needs_panel());
+        // Only a frozen picture can be moved.
+        let needs = |action: Action| action.needs_panel() && !matches!(action, Action::Pan(_));
+        let needy = || ACTIONS.iter().filter(|entry| needs(entry.action));
         for entry in needy() {
             assert_eq!(bench.app.obstacle(entry.action, MAIN), None, "{}", entry.id);
         }

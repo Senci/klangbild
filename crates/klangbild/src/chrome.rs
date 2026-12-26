@@ -12,7 +12,7 @@ use crate::{
     action::Action,
     app::{App, Overlay},
     command::Command,
-    layout::{Kind, MAIN},
+    layout::{Kind, MAIN, View},
     live::{Live, source_name},
     panels,
     settings::Choice as _,
@@ -540,11 +540,29 @@ impl App {
                 let mut panels = self.workspace.panels();
                 let view = panels.find(|panel| Some(panel.id) == target);
                 let view = view.map(|panel| &panel.view);
-                if matches!(action, Action::Cursor(_)) && view.is_some() {
+                let timed = self.timed_panel(number);
+                if view.is_none() {
+                    (false, "Open or focus a panel first")
+                } else if action == Action::LinkPanel {
+                    let audit = view == Some(&View::Audit);
+                    (!audit, "A file audit has no time to share")
+                } else if matches!(
+                    action,
+                    Action::LessTime | Action::MoreTime | Action::DefaultTime
+                ) {
+                    (timed.is_some(), "Focus a spectrogram first")
+                } else if matches!(action, Action::Pan(_)) {
+                    let own = timed.is_some_and(|panel| !panel.linked);
+                    match (own, self.is_frozen()) {
+                        (true, _) => (false, "An unlinked panel does not freeze"),
+                        (_, false) => (false, "Freeze the picture first"),
+                        _ => (timed.is_some(), "Focus a spectrogram first"),
+                    }
+                } else if matches!(action, Action::Cursor(_)) {
                     let steerable = view.is_some_and(panels::has_cursor);
                     (steerable, "Focus a spectrogram or the oscilloscope first")
                 } else {
-                    (view.is_some(), "Open or focus a panel first")
+                    (true, "")
                 }
             }
             Action::HideCursor => (self.cursor.is_some(), "There is no cursor"),

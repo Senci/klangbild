@@ -13,6 +13,13 @@ pub enum Action {
     /// Left and right in time, above and below in frequency.
     Cursor(Side),
     HideCursor,
+    /// Shows less or more time.
+    LessTime,
+    MoreTime,
+    DefaultTime,
+    /// Moves a frozen picture, left to earlier and right to later.
+    Pan(Side),
+    LinkPanel,
     OpenFile,
     FollowDefault,
     PlayDemo,
@@ -92,6 +99,12 @@ pub const ACTIONS: &[Entry] = &[
     entry(Action::Cursor(Side::Above), "cursor-higher", "Cursor: higher frequency", "Signal", Some("Up")),
     entry(Action::Cursor(Side::Below), "cursor-lower", "Cursor: lower frequency", "Signal", Some("Down")),
     entry(Action::HideCursor, "cursor-hide", "Cursor: hide", "Signal", None),
+    entry(Action::LessTime, "time-less", "Time: show less", "Signal", Some("Plus")),
+    entry(Action::MoreTime, "time-more", "Time: show more", "Signal", Some("Minus")),
+    entry(Action::DefaultTime, "time-default", "Time: default span", "Signal", Some("0")),
+    entry(Action::Pan(Side::Left), "pan-earlier", "Time: look further back", "Signal", Some("Shift+Left")),
+    entry(Action::Pan(Side::Right), "pan-later", "Time: look further ahead", "Signal", Some("Shift+Right")),
+    entry(Action::LinkPanel, "link", "Link or unlink panel", "Panels", Some("L")),
     entry(Action::OpenFile, "open-file", "Audit an audio file…", "Signal", Some("Ctrl+O")),
     entry(Action::FollowDefault, "follow-default", "Source: default output", "Signal", None),
     entry(Action::PlayDemo, "demo", "Source: demo signal", "Signal", None),
@@ -197,6 +210,11 @@ impl Action {
             Self::Freeze => "pause hold stop continue",
             Self::ResetMeters => "clear peaks loudness",
             Self::Cursor(_) | Self::HideCursor => "crosshair inspect readout step",
+            Self::LessTime => "zoom in seconds span",
+            Self::MoreTime => "zoom out seconds span",
+            Self::DefaultTime => "zoom reset seconds span",
+            Self::Pan(_) => "scroll history move past",
+            Self::LinkPanel => "independent own time sync follow",
             Self::OpenFile => "analyse analyze measure check",
             Self::FollowDefault => "system live real listen",
             Self::PlayDemo => "example test",
@@ -230,6 +248,11 @@ impl Action {
         matches!(
             self,
             Self::Cursor(_)
+                | Self::LessTime
+                | Self::MoreTime
+                | Self::DefaultTime
+                | Self::Pan(_)
+                | Self::LinkPanel
                 | Self::PanelOptions
                 | Self::Maximize
                 | Self::DuplicatePanel
@@ -255,6 +278,9 @@ impl Action {
             self,
             Self::Resize(_)
                 | Self::Cursor(_)
+                | Self::LessTime
+                | Self::MoreTime
+                | Self::Pan(_)
                 | Self::Focus(_)
                 | Self::ZoomIn
                 | Self::ZoomOut

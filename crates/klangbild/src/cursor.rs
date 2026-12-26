@@ -5,7 +5,12 @@
 
 use eframe::egui::{Align2, Rect, Response, Ui, Vec2, vec2};
 
-use crate::{layout::PanelId, theme::font, time::Moment, widgets::Look};
+use crate::{
+    layout::{Panel, PanelId},
+    theme::font,
+    time::Moment,
+    widgets::Look,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cursor {
@@ -16,8 +21,16 @@ pub struct Cursor {
     /// The panel it was set in.
     pub panel: PanelId,
     pub window: u32,
+    /// Whether it was set in a linked panel. Otherwise it stays in its own.
+    pub linked: bool,
     /// Set with the keyboard. It then stays with its moment until it is hidden or the pointer moves.
     pub by_key: bool,
+}
+
+impl Cursor {
+    pub fn reaches(&self, panel: &Panel) -> bool {
+        self.panel == panel.id || (self.linked && panel.linked)
+    }
 }
 
 /// What one panel shows of the cursor. A window is only drawn again if one of these changes.
@@ -48,6 +61,8 @@ pub struct Link {
     pub hovered: Option<Cursor>,
     /// For the panel being drawn.
     pub mark: Mark,
+    /// Whether that panel shares its time with others.
+    pub linked: bool,
     pub window: u32,
 }
 
@@ -66,6 +81,7 @@ impl Link {
             hz,
             panel,
             window: self.window,
+            linked: self.linked,
             by_key: false,
         });
         self.cursor = self.hovered;
@@ -115,6 +131,7 @@ mod tests {
     use crate::{
         action::Action,
         app::tests::Bench,
+        command::Command,
         layout::{MAIN, Side},
         live::tests::{row, running, stereo},
         time::Era,
@@ -413,6 +430,192 @@ mod tests {
         assert_eq!(obstacle(&bench), None);
         bench.app.workspace.focus(2, panel(&bench, 2, 1));
         assert!(obstacle(&bench).unwrap().contains("spectrogram"));
+    }
+
+    fn spans(bench: &Bench) -> Vec<f32> {
+        let panels = bench.app.workspace.panels();
+        panels.filter_map(|panel| panel.view.span()).collect()
+    }
+
+    fn wheel(delta: Vec2) -> Event {
+        Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Point,
+            delta,
+            phase: eframe::egui::TouchPhase::Move,
+            source: eframe::egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// More of the signal: rows from `from` on.
+    fn more(bench: &mut Bench, from: u64) {
+        let rows = (from..from + 100).map(|at| EngineEvent::Spectrum(row(1, at * 512, -30.0)));
+        bench.feed(rows.collect());
+    }
+
+    #[test]
+    fn freezing_holds_linked_panels_everywhere_and_nothing_else() {
+        let mut bench = bench("link-freeze");
+        let edge = |bench: &Bench, linked: bool| {
+            let feed = bench.feed_lock();
+            let signal = feed.live.seen(linked);
+            (signal.edge, signal.stft.lock().unwrap().total())
+        };
+        let own = panel(&bench, 2, 0);
+        let held = edge(&bench, true);
+
+        // The history goes on behind the picture, and an unlinked panel shows it.
+        bench.app.workspace.focus(2, own);
+        bench.pass(2, press(Key::L));
+        assert!(!bench.app.workspace.panel_mut(own).unwrap().linked);
+        more(&mut bench, 600);
+        for _ in 0..80 {
+            bench.pass(2, Vec::new());
+        }
+        assert_eq!(edge(&bench, true), held);
+        assert_eq!(edge(&bench, false).1, held.1 + 100);
+        assert!(edge(&bench, false).0 > held.0 + 90.0);
+        let (_, running) = bench.pass(2, Vec::new());
+        // It has to catch up with the change of the layout first.
+        for _ in 0..5 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let (_, still) = bench.pass(MAIN, Vec::new());
+        assert!(running < Duration::from_millis(50), "{running:?}");
+        assert!(still > Duration::from_millis(500), "{still:?}");
+        let (second, _) = bench.pass(2, Vec::new());
+        assert!(texts(&second).iter().any(|text| text.ends_with("own time")));
+        assert!(texts(&second).contains(&"now"));
+        assert!(texts(&bench.pass(MAIN, Vec::new()).0).contains(&"frozen"));
+
+        // Its cursor is its own, too.
+        let mel = plot(&second, 0);
+        bench.pass(2, vec![Event::PointerMoved(at(mel, 0.5, 0.5))]);
+        assert!(bench.app.cursor.is_some());
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        assert_eq!(lines(&main, plot(&main, 0)), (vec![], vec![]));
+        bench.pass(2, vec![Event::PointerGone]);
+
+        // Linked again it stands still with the others, and undo takes the link back.
+        bench.pass(2, press(Key::L));
+        bench.settle();
+        assert!(bench.rest(), "everything stands still again");
+        assert!(texts(&bench.pass(2, Vec::new()).0).contains(&"frozen"));
+        bench.act(Action::Undo);
+        assert!(!bench.app.workspace.panel_mut(own).unwrap().linked);
+        bench.act(Action::Redo);
+
+        bench.act(Action::Freeze);
+        assert_eq!(edge(&bench, true).1, held.1 + 100, "nothing was lost");
+    }
+
+    #[test]
+    fn the_wheel_changes_the_time_of_all_linked_panels() {
+        let mut bench = bench("link-zoom");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        assert_eq!(
+            spans(&bench),
+            [12.0, 5.0],
+            "files keep the spans they were saved with"
+        );
+        let pointer = at(picture, 0.7, 0.5);
+        bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+        let moment = bench.app.cursor.unwrap().moment.unwrap();
+        assert!(bench.rest());
+
+        bench.pass(MAIN, vec![wheel(vec2(0.0, 120.0))]);
+        for _ in 0..30 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let zoomed = spans(&bench);
+        assert!(zoomed[0] < 10.0 && zoomed[0] == zoomed[1], "{zoomed:?}");
+        // The moment under the pointer stayed there.
+        let now = bench.app.cursor.unwrap().moment.unwrap();
+        assert_eq!(now.era, moment.era);
+        assert!(
+            now.frame.abs_diff(moment.frame) < 1024,
+            "{now:?} {moment:?}"
+        );
+        assert!(bench.is_asked(2));
+        assert!(!bench.is_asked(3), "a file audit has no time span");
+        bench.settle();
+        assert!(bench.rest());
+
+        // One turn of the wheel is one step to undo.
+        bench.act(Action::Undo);
+        assert_eq!(spans(&bench), [12.0, 5.0]);
+        bench.act(Action::Redo);
+        assert_eq!(spans(&bench), zoomed);
+        assert!(bench.rest());
+
+        // Sideways it looks through the frozen picture, but never past its end.
+        let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+        let newest = edge(&bench);
+        bench.pass(MAIN, vec![wheel(vec2(200.0, 0.0))]);
+        for _ in 0..30 {
+            bench.pass(MAIN, Vec::new());
+        }
+        assert!(edge(&bench) < newest - 10.0);
+        assert!(bench.is_asked(2) && !bench.is_asked(3));
+        bench.pass(MAIN, vec![wheel(vec2(-900.0, 0.0))]);
+        for _ in 0..30 {
+            bench.pass(MAIN, Vec::new());
+        }
+        assert_eq!(edge(&bench), bench.feed_lock().live.newest_edge(true));
+    }
+
+    #[test]
+    fn time_is_reachable_with_the_keyboard() {
+        let mut bench = bench("link-keys");
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.pass(MAIN, press(Key::Minus));
+        assert_eq!(spans(&bench), [15.0, 15.0]);
+        bench.pass(MAIN, press(Key::Plus));
+        bench.pass(MAIN, press(Key::Plus));
+        assert_eq!(spans(&bench), [9.6, 9.6]);
+        // The oscilloscope has no span of its own, but shares the time of the others.
+        bench.app.workspace.focus(MAIN, panel(&bench, MAIN, 1));
+        bench.pass(MAIN, press(Key::Num0));
+        assert_eq!(spans(&bench), [12.0, 12.0]);
+
+        let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+        let newest = edge(&bench);
+        let shift = |key| {
+            let event = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            };
+            vec![event]
+        };
+        bench.run(Command::Action(Action::Pan(Side::Left)));
+        // The signal is shorter than the span, so half of the picture is the limit.
+        assert_eq!(edge(&bench), 12.0 * 93.75 / 2.0);
+        bench.run(Command::Action(Action::Pan(Side::Right)));
+        assert_eq!(edge(&bench), newest);
+        bench.pass(MAIN, press(Key::Plus));
+        bench.app.workspace.set_span(picture, 2.0);
+        bench.pass(MAIN, shift(Key::ArrowLeft));
+        assert!(
+            (edge(&bench) - (newest - 18.75)).abs() < 0.01,
+            "{}",
+            edge(&bench)
+        );
+        bench.pass(MAIN, shift(Key::ArrowRight));
+        assert_eq!(edge(&bench), newest);
+
+        // Every reason is told instead of doing nothing.
+        let why = |bench: &Bench, action| bench.app.obstacle(action, MAIN).unwrap_or("");
+        assert_eq!(why(&bench, Action::Pan(Side::Left)), "");
+        bench.act(Action::Freeze);
+        assert!(why(&bench, Action::Pan(Side::Left)).contains("Freeze"));
+        bench.app.workspace.focus(MAIN, picture);
+        bench.act(Action::LinkPanel);
+        bench.act(Action::Freeze);
+        assert!(why(&bench, Action::Pan(Side::Left)).contains("unlinked"));
     }
 
     fn panel(bench: &Bench, window: u32, index: usize) -> PanelId {

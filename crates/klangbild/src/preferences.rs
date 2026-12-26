@@ -495,7 +495,7 @@ fn windows(ui: &mut Ui, look: &Look, app: &mut App) {
 }
 
 fn analysis(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App, live: &mut Live) {
-    let clock = live.clock;
+    let clock = live.clock(true);
     let mut cx = PanelCx {
         live,
         settings: &mut app.document.settings,

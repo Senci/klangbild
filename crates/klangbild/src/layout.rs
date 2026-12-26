@@ -97,6 +97,21 @@ impl View {
         }
     }
 
+    /// Seconds of history on screen, if it shows any.
+    pub fn span(&self) -> Option<f32> {
+        match self {
+            Self::Spectrogram(view) | Self::Mel(view) => Some(view.seconds),
+            _ => None,
+        }
+    }
+
+    pub fn span_mut(&mut self) -> Option<&mut f32> {
+        match self {
+            Self::Spectrogram(view) | Self::Mel(view) => Some(&mut view.seconds),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
             Self::Spectrogram(_) => Kind::Spectrogram,
@@ -133,13 +148,25 @@ pub type PanelId = u64;
 pub struct Panel {
     #[serde(skip)]
     pub id: PanelId,
+    /// Whether it shares time with the other linked panels: cursor, freeze and span. Only saved if
+    /// it does not, so that files of earlier versions mean the same as before.
+    #[serde(skip_serializing_if = "is_true")]
+    pub linked: bool,
     #[serde(flatten)]
     pub view: View,
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 impl PartialEq for Panel {
     fn eq(&self, other: &Self) -> bool {
-        self.view == other.view
+        self.view == other.view && self.linked == other.linked
     }
 }
 
@@ -148,8 +175,18 @@ impl Panel {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
+            linked: true,
             view,
         }
+    }
+
+    /// Whether resetting it would change anything. The span belongs to all linked panels.
+    pub fn is_default(&self) -> bool {
+        let mut default = View::new(self.view.kind());
+        if let (Some(seconds), Some(own)) = (self.view.span(), default.span_mut()) {
+            *own = seconds;
+        }
+        self.linked && self.view == default
     }
 }
 
@@ -445,7 +482,14 @@ impl Node {
                 match View::parse(tab, issues) {
                     Some(view) if *budget > 0 => {
                         *budget -= 1;
-                        panels.push(Panel::new(view));
+                        let linked = tab.get("linked").map(Value::as_bool);
+                        if linked == Some(None) {
+                            issues.push("a linked panel".to_owned());
+                        }
+                        panels.push(Panel {
+                            linked: linked.flatten().unwrap_or(true),
+                            ..Panel::new(view)
+                        });
                     }
                     _ => issues.push("a panel".to_owned()),
                 }
@@ -1039,6 +1083,33 @@ mod tests {
                 assert_eq!(Space::from_dock(&dock, &places), window.space);
             }
         }
+    }
+
+    #[test]
+    fn panels_of_earlier_versions_are_linked() {
+        let read = |tab: Value| {
+            let layout = json!({ "windows": [{ "number": 1, "root": { "tabs": [tab] } }] });
+            let mut issues = Vec::new();
+            let layout = Layout::parse(&layout, &mut issues).unwrap();
+            (layout.panels()[0].clone(), issues)
+        };
+        let old = json!({ "kind": "mel", "settings": { "seconds": 5.0 } });
+        let (panel, issues) = read(old);
+        assert!(panel.linked && issues.is_empty(), "{issues:?}");
+        assert_eq!(panel.view.span(), Some(5.0));
+        // And an earlier version can read what is written now.
+        let written = serde_json::to_value(&panel).unwrap();
+        assert_eq!(written.get("linked"), None);
+
+        let own = Panel {
+            linked: false,
+            ..panel
+        };
+        let (read_back, issues) = read(serde_json::to_value(&own).unwrap());
+        assert!(!read_back.linked && read_back == own && issues.is_empty());
+        let (panel, issues) = read(json!({ "kind": "mel", "linked": "perhaps" }));
+        assert!(panel.linked);
+        assert_eq!(issues, ["a linked panel"]);
     }
 
     #[test]

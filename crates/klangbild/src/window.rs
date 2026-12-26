@@ -11,7 +11,7 @@ use crate::{
     command::Command,
     cursor::Mark,
     layout::{Axis, MAIN, Panel, PanelId, View},
-    live::Parts,
+    live::Shown,
     panels::{self, PanelCx},
     settings::{Choice as _, Headers, Scale},
     theme::font,
@@ -40,12 +40,21 @@ pub struct Viewer<'a> {
     /// Whether anything on screen needs a frame on every refresh.
     pub animated: bool,
     /// The data behind the panels on screen.
-    pub shown: Parts,
+    pub shown: Shown,
     /// What the panels on screen show of the cursor.
     pub marks: Vec<(PanelId, Mark)>,
 }
 
-fn title(view: &View) -> String {
+fn title(panel: &Panel) -> String {
+    let title = kind_title(&panel.view);
+    if panel.linked {
+        title
+    } else {
+        format!("{title} \u{b7} own time")
+    }
+}
+
+fn kind_title(view: &View) -> String {
     match view {
         View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => {
             "Spectrogram (linear)".to_owned()
@@ -62,9 +71,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn title(&mut self, panel: &mut Panel) -> WidgetText {
-        RichText::new(title(&panel.view))
-            .font(font::strong())
-            .into()
+        RichText::new(title(panel)).font(font::strong()).into()
     }
 
     fn ui(&mut self, ui: &mut Ui, panel: &mut Panel) {
@@ -145,8 +152,9 @@ impl Viewer<'_> {
     /// Draws a panel that fills `whole`, of which `body` is what the header leaves free.
     pub fn panel(&mut self, ui: &mut Ui, whole: Rect, body: Rect, panel: &mut Panel) {
         let id = panel.id;
-        self.animated |= panels::is_animated(&panel.view, self.cx.live);
-        self.shown |= panels::parts(&panel.view);
+        self.animated |= panels::is_animated(panel, self.cx.live);
+        self.shown.add(panels::parts(&panel.view), panel.linked);
+        self.cx.clock = self.cx.live.clock(panel.linked);
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let on_top = |at: egui::Pos2| ui.ctx().layer_id_at(at) == Some(ui.layer_id());
         let inside = pointer.is_some_and(|at| whole.contains(at) && on_top(at));
@@ -178,14 +186,13 @@ impl Viewer<'_> {
         let background = content.interact(clip, content.scope_id().with("menu"), Sense::click());
         self.cx.in_use = self.focused == Some(id);
         let link = &mut self.cx.link;
-        link.mark = panels::mark(&panel.view, self.cx.live, link.cursor.as_ref());
+        link.linked = panel.linked;
+        link.mark = panels::mark(panel, self.cx.live, link.cursor.as_ref());
         panels::show(&mut content, rect, panel, &mut self.cx);
         // The panel under the pointer has just moved the cursor.
         let link = &self.cx.link;
         let mark = match &link.hovered {
-            Some(cursor) if cursor.panel == id => {
-                panels::mark(&panel.view, self.cx.live, Some(cursor))
-            }
+            Some(cursor) if cursor.panel == id => panels::mark(panel, self.cx.live, Some(cursor)),
             _ => link.mark,
         };
         self.marks.push((id, mark));
@@ -270,15 +277,14 @@ impl Viewer<'_> {
                 let width = 372.0f32.min(available.width() - 40.0);
                 ui.set_width(width);
                 egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
-                    let heading = RichText::new(title(&panel.view)).font(font::title());
+                    let heading = RichText::new(title(panel)).font(font::title());
                     let heading = heading.color(look.tokens.text);
                     let mut reset = |ui: &mut Ui| {
-                        let kind = panel.view.kind();
-                        let changed = panel.view != View::new(kind);
-                        ui.add_enabled_ui(changed, |ui| {
+                        ui.add_enabled_ui(!panel.is_default(), |ui| {
                             let text = "Reset panel";
                             if crate::widgets::text_button(ui, &look, text, false).clicked() {
-                                panel.view = View::new(kind);
+                                let reset = Command::On(panel.id, Action::ResetPanel);
+                                self.cx.commands.push(reset);
                             }
                         });
                     };
@@ -330,6 +336,14 @@ impl Viewer<'_> {
         if panels::has_options(&panel.view) {
             let icon = Some(Icon::Sliders);
             item(ui, icon, "Options", Action::PanelOptions, true);
+        }
+        if panel.view != View::Audit {
+            let label = if panel.linked {
+                "Unlink: keep its own time"
+            } else {
+                "Link to the other panels"
+            };
+            item(ui, None, label, Action::LinkPanel, true);
         }
         let icon = Some(Icon::Expand);
         item(ui, icon, "Maximize or restore", Action::Maximize, true);
@@ -440,7 +454,7 @@ impl Viewer<'_> {
                 .layout(UiLayout::left_to_right(Align::Center)),
         );
         bar.label(
-            RichText::new(title(&panel.view))
+            RichText::new(title(panel))
                 .font(font::strong())
                 .color(look.tokens.text),
         );

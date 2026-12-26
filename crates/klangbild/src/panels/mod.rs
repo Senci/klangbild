@@ -20,7 +20,7 @@ use crate::{
     settings::Settings,
     theme::font,
     time::Moment,
-    widgets::{Look, elided},
+    widgets::{Look, elided, section, setting, toggle},
 };
 
 /// What a panel may read and change while it draws.
@@ -36,7 +36,7 @@ pub struct PanelCx<'a> {
     /// Whether the panel being drawn is the one in use. Only that one offers a way out when the
     /// source is missing; the others just say so.
     pub in_use: bool,
-    /// Seconds, standing still while frozen.
+    /// Seconds of display time, standing still while the panel does.
     pub clock: f64,
     /// Text of the path field in the file audit.
     pub audit_path: &'a mut String,
@@ -61,12 +61,12 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
 }
 
 /// What a panel shows of the cursor.
-pub fn mark(view: &View, live: &Live, cursor: Option<&Cursor>) -> Mark {
-    let signal = live.view();
-    let Some(cursor) = cursor else {
+pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
+    let signal = live.seen(panel.linked);
+    let Some(cursor) = cursor.filter(|cursor| cursor.reaches(panel)) else {
         return Mark::default();
     };
-    match view {
+    match &panel.view {
         View::Spectrogram(view) => spectrum::mark(view, false, signal, cursor),
         View::Mel(view) => spectrum::mark(view, true, signal, cursor),
         View::Scope(_) => scope::mark(live.scope_ms, signal, cursor),
@@ -80,14 +80,14 @@ pub fn mark(view: &View, live: &Live, cursor: Option<&Cursor>) -> Mark {
 /// Moves the cursor by one step inside a panel, or sets it if it is not there yet. Returns what it
 /// points at.
 pub fn step(
-    view: &View,
+    panel: &Panel,
     live: &Live,
     cursor: Option<&Cursor>,
     side: Side,
 ) -> Option<(Option<Moment>, Option<[f32; 2]>)> {
-    let from = mark(view, live, cursor);
-    let signal = live.view();
-    match view {
+    let from = mark(panel, live, cursor);
+    let signal = live.seen(panel.linked);
+    match &panel.view {
         View::Spectrogram(view) => Some(spectrum::step(view, false, signal, from, side)),
         View::Mel(view) => Some(spectrum::step(view, true, signal, from, side)),
         View::Scope(_) => scope::step(live.scope_ms, signal, from, side),
@@ -103,13 +103,24 @@ pub fn has_cursor(view: &View) -> bool {
 /// Settings of one panel, for its options menu.
 pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let look = cx.look;
+    let id = panel.id;
     match &mut panel.view {
-        View::Spectrogram(view) => spectrum::options(ui, view, false, cx),
-        View::Mel(view) => spectrum::options(ui, view, true, cx),
+        View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
+        View::Mel(view) => spectrum::options(ui, id, view, true, cx),
         View::Scope(view) => scope::options(ui, view, cx),
         View::Stereo(view) => stereo::options(ui, &look, view),
         View::Meters(view) => meters::options(ui, &look, view),
-        View::Audit => {}
+        View::Audit => return,
+    }
+    let note = "Linked panels share cursor, freeze and time span. An unlinked one keeps running \
+                while the others are frozen.";
+    section(ui, &look, "Shared time", note);
+    let mut linked = panel.linked;
+    setting(ui, &look, "Linked", &mut linked, &true, |ui, value| {
+        toggle(ui, &look, value, "Linked");
+    });
+    if linked != panel.linked {
+        cx.commands.push(Command::On(id, Action::LinkPanel));
     }
 }
 
@@ -118,11 +129,12 @@ pub fn has_options(view: &View) -> bool {
 }
 
 /// Whether the panel moves by itself and needs a frame on every refresh.
-pub fn is_animated(view: &View, live: &Live) -> bool {
-    match view {
-        View::Spectrogram(_) | View::Mel(_) => live.is_scrolling(),
+pub fn is_animated(panel: &Panel, live: &Live) -> bool {
+    let scrolling = live.is_scrolling(panel.linked);
+    match panel.view {
+        View::Spectrogram(_) | View::Mel(_) => scrolling,
         // The light also has to fade.
-        View::Stereo(_) => live.is_scrolling() && live.view().stereo_reading().is_some(),
+        View::Stereo(_) => scrolling && live.seen(panel.linked).stereo_reading().is_some(),
         _ => false,
     }
 }
@@ -140,7 +152,7 @@ pub fn parts(view: &View) -> Parts {
 
 /// Explains why nothing moves and offers a way on. Returns whether it covers the picture.
 fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
-    let signal = cx.live.view();
+    let signal = cx.live.seen(cx.link.linked);
     let choose = ("Choose a source", Command::Search("source ".to_owned()));
     let output = ("Default output", Command::Action(Action::FollowDefault));
     let demo = ("Demo signal", Command::Action(Action::PlayDemo));
@@ -149,7 +161,7 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
     let (title, links) = match &signal.status {
         // Only the panel in use speaks up, and only if there was no sound at all.
         Status::Running { label, .. } => {
-            let silent = !cx.live.is_frozen() && signal.is_silent(Instant::now());
+            let silent = !cx.live.holds(cx.link.linked) && signal.is_silent(Instant::now());
             if !silent || signal.was_heard() || !cx.in_use {
                 return false;
             }
@@ -408,7 +420,10 @@ pub mod tests {
                 in_use: true,
                 clock: 0.0,
                 audit_path: &mut String::new(),
-                link: Link::default(),
+                link: Link {
+                    linked: panel.linked,
+                    ..Link::default()
+                },
             };
             show(ui, rect, &mut panel, &mut cx);
         });
