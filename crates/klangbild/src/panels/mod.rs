@@ -15,7 +15,7 @@ use crate::{
     action::Action,
     command::Command,
     layout::{Panel, View},
-    live::Live,
+    live::{Live, Parts},
     settings::Settings,
     theme::font,
     widgets::{Look, elided},
@@ -82,6 +82,17 @@ pub fn is_animated(view: &View, live: &Live) -> bool {
     }
 }
 
+/// The data that a panel draws.
+pub fn parts(view: &View) -> Parts {
+    match view {
+        View::Spectrogram(_) | View::Mel(_) => Parts::SPECTRA,
+        View::Scope(_) => Parts::SCOPE,
+        View::Stereo(_) => Parts::STEREO,
+        View::Meters(_) => Parts::METERS,
+        View::Audit => Parts::AUDIT,
+    }
+}
+
 /// Explains why nothing moves and offers a way on. Returns whether it covers the picture.
 fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
     let signal = cx.live.view();
@@ -107,7 +118,8 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
         Status::Connecting => ("Connecting\u{2026}".to_owned(), Vec::new()),
         Status::Lost { label } if cx.in_use => (format!("{label} is gone"), vec![choose, output]),
         Status::Lost { .. } => ("Source is gone".to_owned(), Vec::new()),
-        Status::Auditing { .. } => ("Auditing a file\u{2026}".to_owned(), Vec::new()),
+        // Files have an engine of their own and a panel that shows its state.
+        Status::Auditing { .. } | Status::AuditFailed { .. } => return false,
         Status::Error(message) => (message.clone(), vec![choose, other]),
     };
     let tokens = cx.look.tokens;
@@ -230,10 +242,10 @@ fn pixels(ui: &Ui, rect: Rect) -> [f32; 2] {
 mod tests {
     use std::collections::VecDeque;
 
-    use eframe::egui::{Context, RawInput};
+    use eframe::egui::{Context, RawInput, Shape, epaint::ClippedShape};
     use klangbild_core::{
         AuditReport, ChannelMeter, Channels, Command as EngineCommand, Engine, Event, Format,
-        Meters, Reading, ScopeFrame, StereoFrame,
+        Meters, Reading, ScopeFrame, SourceId, StereoFrame,
     };
 
     use super::*;
@@ -241,6 +253,7 @@ mod tests {
         layout::Kind,
         settings::{Accent, Choice as _, Density, Scale},
         theme::{self, Metrics, Tokens},
+        widgets::tests::{assert_reachable, look},
     };
 
     /// Hands out prepared events.
@@ -280,6 +293,8 @@ mod tests {
             Event::Status(Status::Running {
                 label: "Test".to_owned(),
                 format,
+                source: SourceId("test".to_owned()),
+                epoch: 0,
             }),
             Event::Scope(ScopeFrame {
                 start: Default::default(),
@@ -294,20 +309,40 @@ mod tests {
                 width: [Reading::Valid(0.2); 6],
             }),
             Event::Meters(meters.clone()),
-            Event::Audit(AuditReport {
-                path: "/music/file.wav".into(),
-                format,
-                frames: 480_000,
-                incomplete: true,
-                meters,
-                bandwidth: Default::default(),
-            }),
         ])));
+        live.audit.report = Some(AuditReport {
+            path: "/music/file.wav".into(),
+            format,
+            frames: 480_000,
+            incomplete: true,
+            meters,
+            bandwidth: Default::default(),
+        });
         live
     }
 
     /// Paints one panel and returns the number of shapes.
     fn paint(ctx: &Context, rect: Rect, view: &View, live: &mut Live, look: Look) -> usize {
+        draw(ctx, rect, view, live, look).len()
+    }
+
+    /// All texts of one panel in the order of painting.
+    fn painted(ctx: &Context, rect: Rect, view: &View, live: &mut Live, look: Look) -> Vec<String> {
+        let shapes = draw(ctx, rect, view, live, look);
+        let text = |shape: &ClippedShape| match &shape.shape {
+            Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        };
+        shapes.iter().filter_map(text).collect()
+    }
+
+    fn draw(
+        ctx: &Context,
+        rect: Rect,
+        view: &View,
+        live: &mut Live,
+        look: Look,
+    ) -> Vec<ClippedShape> {
         let theme = if look.tokens.dark {
             Theme::Dark
         } else {
@@ -330,9 +365,106 @@ mod tests {
             };
             show(ui, rect, &mut panel, &mut cx);
         });
-        let shapes = output.shapes.len();
+        let shapes = output.shapes.clone();
         output.drop_without_applying_deltas();
         shapes
+    }
+
+    #[test]
+    fn panel_options_are_reachable_in_a_narrow_window() {
+        let mut live = live(2);
+        for kind in Kind::ALL {
+            let mut panel = Panel::new(View::new(*kind));
+            if !has_options(&panel.view) {
+                continue;
+            }
+            for width in [94.0, 130.0, 230.0, 346.0] {
+                assert_reachable(kind.label(), width, |ui| {
+                    let mut cx = PanelCx {
+                        live: &mut live,
+                        settings: &mut Settings::default(),
+                        look: look(),
+                        theme: Theme::Dark,
+                        commands: &mut Vec::new(),
+                        demo: false,
+                        target: "",
+                        in_use: true,
+                        clock: 0.0,
+                        audit_path: &mut String::new(),
+                    };
+                    options(ui, &mut panel, &mut cx);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn every_channel_is_drawn_in_a_narrow_panel() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut live = live(6);
+        for (kind, width) in [
+            (Kind::Meters, 180.0),
+            (Kind::Audit, 230.0),
+            (Kind::Audit, 480.0),
+        ] {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 2000.0));
+            let texts = painted(&ctx, rect, &View::new(kind), &mut live, look());
+            for channel in 1..=6 {
+                let name = channel.to_string();
+                assert!(
+                    texts.contains(&name),
+                    "{kind:?} at {width}: {channel} in {texts:?}"
+                );
+            }
+            let first = texts
+                .iter()
+                .position(|text| text.contains("Highest peak: channel 6"));
+            let table = texts.iter().position(|text| text == "6");
+            assert!(first.is_some() && first < table, "{kind:?}: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn a_mono_source_has_one_bar() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 900.0));
+        let meters = View::new(Kind::Meters);
+        let texts = painted(&ctx, rect, &meters, &mut live(1), look());
+        assert_eq!(texts.iter().filter(|text| *text == "M").count(), 1);
+    }
+
+    #[test]
+    fn a_failed_audit_names_its_file_above_the_previous_result() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut live = live(2);
+        live.audit.failed = Some(("/music/missing.wav".into(), "not found".to_owned()));
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 900.0));
+        let texts = painted(&ctx, rect, &View::Audit, &mut live, look());
+        let at = |wanted: &str| texts.iter().position(|text| text == wanted);
+        let order = [
+            "missing.wav was not audited",
+            "not found",
+            "Try again",
+            "Previous result",
+            "file.wav",
+        ]
+        .map(at);
+        assert!(
+            order.iter().all(Option::is_some) && order.is_sorted(),
+            "{texts:?}"
+        );
+
+        live.audit.report = None;
+        let texts = painted(&ctx, rect, &View::Audit, &mut live, look());
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "missing.wav was not audited")
+        );
+        assert!(texts.iter().all(|text| text != "Previous result"));
     }
 
     #[test]

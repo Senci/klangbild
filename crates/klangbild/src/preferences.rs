@@ -118,13 +118,15 @@ impl Preferences {
             (Tab::Analysis, "Analysis"),
             (Tab::Shortcuts, "Shortcuts"),
         ];
-        ui.horizontal(|ui| segmented(ui, look, &mut self.tab, &tabs));
+        segmented(ui, look, &mut self.tab, &tabs);
         if before != self.tab {
             self.recording = None;
         }
         ui.add_space(2.0);
 
-        let footer = look.metrics.control + 20.0;
+        let narrow = ui.available_width() < 250.0;
+        let rows = if narrow { 2.0 } else { 1.0 };
+        let footer = (look.metrics.control + 4.0) * rows + 16.0;
         egui::ScrollArea::vertical()
             .id_salt(self.tab)
             .max_height((ui.available_height() - footer).max(40.0))
@@ -133,7 +135,11 @@ impl Preferences {
                 // Keeps controls clear of the scroll bar.
                 ui.set_max_width(ui.available_width() - 10.0);
                 match self.tab {
-                    Tab::Appearance => appearance(ui, look, theme, app),
+                    Tab::Appearance => {
+                        let keys = app.keys(Action::PanelOptions);
+                        let settings = &mut app.document.settings.appearance;
+                        appearance(ui, look, theme, settings, &keys);
+                    }
                     Tab::Windows => windows(ui, look, app),
                     Tab::Analysis => analysis(ui, look, theme, app, live),
                     Tab::Shortcuts => self.shortcuts(ui, look, app),
@@ -148,15 +154,14 @@ impl Preferences {
                     }
                 });
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let changed = app.document.settings != Settings::default();
-                ui.add_enabled_ui(changed, |ui| {
-                    if text_button(ui, look, "Reset all", false).clicked() {
-                        app.commands.push(Command::Action(Action::ResetSettings));
-                    }
-                });
-            });
+            if !narrow {
+                let layout = Layout::right_to_left(Align::Center);
+                ui.with_layout(layout, |ui| reset_all(ui, look, app));
+            }
         });
+        if narrow {
+            reset_all(ui, look, app);
+        }
         open
     }
 
@@ -173,7 +178,13 @@ impl Preferences {
         let filter = self.filter.to_lowercase();
         let mut group = "";
         for entry in ACTIONS {
-            if !entry.title.to_lowercase().contains(&filter) {
+            let keys = keymap.text(entry.action);
+            let named = entry.title.to_lowercase().contains(&filter);
+            if !named
+                && entry
+                    .score(&filter, &keys, "")
+                    .is_none_or(|score| score > 3)
+            {
                 continue;
             }
             if entry.group != group {
@@ -194,9 +205,10 @@ impl Preferences {
                 }
                 let text = chord.map_or("Set".to_owned(), Chord::label);
                 let name = format!("Change the shortcut for: {}", entry.title);
-                record = key_button(ui, look, &text, chord.is_some(), &name).clicked();
-                if chord.is_some() && ui.rect_contains_pointer(ui.max_rect()) {
-                    clear = icon_button(ui, look, Icon::Close, "Remove shortcut", false).clicked();
+                let key = key_button(ui, look, &text, chord.is_some(), &name);
+                record = key.clicked();
+                if chord.is_some() {
+                    clear = clear_button(ui, look, &key, entry.title);
                 }
             });
             if changed && value.is_none() {
@@ -274,7 +286,7 @@ fn conflict(ui: &mut Ui, look: &Look, chord: Chord, others: &[Action]) -> Option
         ui.label(RichText::new(text).color(look.tokens.warning));
     });
     let mut answer = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if text_button(ui, look, "Use it here instead", true).clicked() {
             answer = Some(true);
         }
@@ -284,6 +296,23 @@ fn conflict(ui: &mut Ui, look: &Look, chord: Chord, others: &[Action]) -> Option
     });
     ui.add_space(8.0);
     answer
+}
+
+/// Quiet until the pointer or the keyboard focus is near, but always there.
+fn clear_button(ui: &mut Ui, look: &Look, key: &egui::Response, title: &str) -> bool {
+    let id = ui.scope_id().with("clear");
+    let focused = ui.data(|data| data.get_temp(id).unwrap_or(false));
+    let near = focused || key.has_focus() || ui.rect_contains_pointer(ui.max_rect());
+    let name = format!("Remove the shortcut for: {title}");
+    let button = ui.scope(|ui| {
+        ui.multiply_opacity(if near { 1.0 } else { 0.35 });
+        icon_button(ui, look, Icon::Close, &name, false)
+    });
+    let button = button.inner;
+    // Asked first, because the closure holds the lock of the context.
+    let focused = button.has_focus();
+    ui.data_mut(|data| data.insert_temp(id, focused));
+    button.clicked()
 }
 
 fn key_button(ui: &mut Ui, look: &Look, text: &str, set: bool, name: &str) -> egui::Response {
@@ -313,9 +342,17 @@ fn note(ui: &mut Ui, look: &Look, text: &str) {
     ui.add(Label::new(text.color(look.tokens.text_faint)).wrap());
 }
 
-fn appearance(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App) {
+fn reset_all(ui: &mut Ui, look: &Look, app: &mut App) {
+    let changed = app.document.settings != Settings::default();
+    ui.add_enabled_ui(changed, |ui| {
+        if text_button(ui, look, "Reset all", false).clicked() {
+            app.commands.push(Command::Action(Action::ResetSettings));
+        }
+    });
+}
+
+fn appearance(ui: &mut Ui, look: &Look, theme: egui::Theme, settings: &mut Appearance, keys: &str) {
     let default = Appearance::default();
-    let settings = &mut app.document.settings.appearance;
     ui.add_space(6.0);
 
     let value = &mut settings.theme;
@@ -390,7 +427,6 @@ fn appearance(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App) {
         },
     );
     ui.add_space(8.0);
-    let keys = app.keys(Action::PanelOptions);
     let keys = if keys.is_empty() {
         String::new()
     } else {
@@ -448,21 +484,13 @@ fn windows(ui: &mut Ui, look: &Look, app: &mut App) {
     section(ui, look, "Open windows", text);
     for window in &app.workspace.windows {
         let id = app_id(window.number);
-        let size = vec2(ui.available_width(), look.metrics.row);
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        ui.painter().text(
-            rect.left_center(),
-            Align2::LEFT_CENTER,
-            window_title(window.number),
-            font::body(),
-            look.tokens.text_muted,
-        );
-        let layout = Layout::right_to_left(Align::Center);
-        let mut row = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
-        let copy = key_button(&mut row, look, &id, true, &format!("Copy {id}"));
-        if copy.on_hover_text("Click to copy").clicked() {
-            row.ctx().copy_text(id);
-        }
+        let title = window_title(window.number);
+        setting(ui, look, &title, &mut (), &(), |ui, _| {
+            let copy = key_button(ui, look, &id, true, &format!("Copy {id}"));
+            if copy.on_hover_text("Click to copy").clicked() {
+                ui.ctx().copy_text(id.clone());
+            }
+        });
     }
 }
 
@@ -488,4 +516,39 @@ fn analysis(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App, live: &
     fft_setting(ui, &mut cx);
     section(ui, look, "Oscilloscope", "");
     trigger_settings(ui, &mut cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widgets::tests::{assert_reachable, look};
+
+    #[test]
+    fn every_appearance_setting_is_reachable_in_a_narrow_window() {
+        for width in [130.0, 212.0, 230.0, 384.0] {
+            assert_reachable("appearance", width, |ui| {
+                let mut settings = Appearance {
+                    scale: 1.2,
+                    ..Appearance::default()
+                };
+                appearance(ui, &look(), egui::Theme::Dark, &mut settings, "O");
+                let tabs = ["Appearance", "Windows", "Analysis", "Shortcuts"];
+                let tabs: Vec<_> = tabs.iter().map(|tab| (*tab, *tab)).collect();
+                segmented(ui, &look(), &mut "Windows", &tabs);
+            });
+        }
+    }
+
+    #[test]
+    fn a_shortcut_can_be_removed_without_a_pointer() {
+        assert_reachable("shortcut", 230.0, |ui| {
+            let title = Action::ReturnWindow.entry().title;
+            setting(ui, &look(), title, &mut (), &(), |ui, _| {
+                let before = ui.min_rect().width();
+                let key = key_button(ui, &look(), "Ctrl+Shift+M", true, "key");
+                clear_button(ui, &look(), &key, title);
+                assert!(ui.min_rect().width() - before >= key.rect.width() + 20.0);
+            });
+        });
+    }
 }

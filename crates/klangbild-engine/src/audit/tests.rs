@@ -1,4 +1,11 @@
-use std::{f64::consts::TAU, sync::Arc};
+use std::{
+    f64::consts::TAU,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use klangbild_core::{Command, Engine, Reading};
 
@@ -47,7 +54,7 @@ pub(crate) fn float_wav(name: &str, channels: u16, samples: &[f32]) -> Wav {
 }
 
 fn report(file: &Wav) -> AuditReport {
-    audit(&file.0, 1, |_| true)
+    audit(&file.0, 1, || false, |_| ())
         .expect("decodable")
         .expect("not cancelled")
 }
@@ -112,12 +119,9 @@ pub(crate) fn programme(seconds: usize) -> Vec<f32> {
 fn whole_file_report() {
     let file = float_wav("programme", 2, &programme(10));
     let mut progress = Vec::new();
-    let report = audit(&file.0, 7, |p| {
-        progress.extend(p);
-        true
-    })
-    .unwrap()
-    .unwrap();
+    let report = audit(&file.0, 7, || false, |p| progress.extend(p))
+        .unwrap()
+        .unwrap();
 
     assert_eq!(report.frames, 480_000);
     assert_eq!(report.format.sample_rate, 48_000);
@@ -173,9 +177,9 @@ fn damaged_files_are_partial_or_rejected() {
     assert!(damaged.meters.channels[0].max_peak_dbfs < 0.0);
 
     std::fs::write(&file.0, b"not audio at all").unwrap();
-    assert!(audit(&file.0, 1, |_| true).is_err());
-    assert!(audit(Path::new("/nonexistent"), 1, |_| true).is_err());
-    assert!(audit(&std::env::temp_dir(), 1, |_| true).is_err());
+    assert!(audit(&file.0, 1, || false, |_| ()).is_err());
+    assert!(audit(Path::new("/nonexistent"), 1, || false, |_| ()).is_err());
+    assert!(audit(&std::env::temp_dir(), 1, || false, |_| ()).is_err());
 }
 
 /// Four seconds of silence, then 89 ms of a loud tone: all of it after the last
@@ -272,11 +276,23 @@ fn a_complete_file_is_measured_to_its_end() {
 }
 
 #[test]
+fn a_damaged_file_at_another_rate_keeps_both_qualifiers() {
+    let mut x = programme(5);
+    x[1000] = f32::NAN;
+    let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let file = wav_at(44_100, "partial-44k", 3, 32, 2, &bytes);
+    let meters = report(&file).meters;
+    let peak = meters.channels[0].true_peak_dbtp;
+    assert!(matches!(peak, Reading::Partial(_)), "{peak:?}");
+    assert!(meters.unvalidated);
+}
+
+#[test]
 fn unsupported_sample_rates_are_refused() {
     let data = vec![0; 2 * 4096];
     for rate in [1, 400, 7_999, 768_001, 500_000_000, u32::MAX] {
         let file = wav_at(rate, "rate", 1, 16, 1, &data);
-        let error = audit(&file.0, 1, |_| true).expect_err("out of range");
+        let error = audit(&file.0, 1, || false, |_| ()).expect_err("out of range");
         assert!(error.contains("sample rate"), "{rate}: {error}");
     }
     for rate in [8_000, 384_000, 768_000] {
@@ -296,7 +312,7 @@ fn a_fifo_is_rejected_without_blocking() {
     let (done, result) = std::sync::mpsc::channel();
     let audited = fifo.0.clone();
     std::thread::spawn(move || {
-        done.send(audit(&audited, 1, |_| true).map(|report| report.is_some()))
+        done.send(audit(&audited, 1, || false, |_| ()).map(|report| report.is_some()))
     });
     let result = result.recv_timeout(Duration::from_secs(2));
     if result.is_err() {
@@ -311,20 +327,17 @@ fn a_fifo_is_rejected_without_blocking() {
 
 #[test]
 fn a_cancelled_audit_touches_no_file() {
-    let result = audit(Path::new("/nonexistent"), 1, |_| false);
+    let result = audit(Path::new("/nonexistent"), 1, || true, |_| ());
     assert!(matches!(result, Ok(None)));
 }
 
 #[test]
 fn cancellation_stops_without_a_report() {
     let file = float_wav("cancel", 2, &programme(2));
-    let mut calls = 0;
-    let result = audit(&file.0, 1, |_| {
-        calls += 1;
-        calls < 3
-    });
+    let calls = AtomicUsize::new(0);
+    let cancelled = || calls.fetch_add(1, Ordering::Relaxed) >= 8;
+    let result = audit(&file.0, 1, cancelled, |_| ());
     assert!(matches!(result, Ok(None)));
-    assert_eq!(calls, 3);
 }
 
 #[test]
@@ -371,7 +384,11 @@ fn engine_audits_cancels_and_shuts_down() {
     engine.send(Command::AuditFile(file.0.clone()));
     engine.send(Command::AuditFile("/nonexistent".into()));
     wait_for(&mut engine, |e| match e {
-        Event::Status(Status::Error(message)) if message.contains("/nonexistent") => Some(message),
+        Event::Status(Status::AuditFailed { path, reason }) => {
+            assert_eq!(path, Path::new("/nonexistent"));
+            assert!(!reason.is_empty() && !reason.contains("/nonexistent"));
+            Some(())
+        }
         Event::Audit(_) => panic!("replaced audit reported"),
         _ => None,
     });

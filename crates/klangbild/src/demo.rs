@@ -5,7 +5,6 @@
 
 use std::{
     f32::consts::{SQRT_2, TAU},
-    path::PathBuf,
     sync::{
         Arc,
         mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
@@ -15,9 +14,9 @@ use std::{
 
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{
-    AnalysisConfig, AuditReport, Bandwidth, ChannelMeter, Channels, Command, Edge, Engine, Event,
-    FLOOR_DB, Format, Loudness, MEL_BANDS, Meters, Reading, ScopeFrame, SourceId, SourceInfo,
-    SourceKind, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WIDTH_BAND_EDGES, Waker,
+    AnalysisConfig, ChannelMeter, Channels, Command, Edge, Engine, Event, FLOOR_DB, Format,
+    Loudness, MEL_BANDS, Meters, Reading, ScopeFrame, SourceId, SourceInfo, SourceKind,
+    SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WIDTH_BAND_EDGES, Waker,
 };
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
@@ -122,6 +121,8 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
         }
         send(Event::Status(Status::Running {
             label: SOURCES[source].2.to_owned(),
+            source: SourceId(SOURCES[source].0.to_owned()),
+            epoch,
             format: Format {
                 sample_rate: RATE as u32,
                 channels,
@@ -184,22 +185,9 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                 }
             }
             Some(Command::AuditFile(path)) => {
-                match audit(&path, &send) {
-                    Ok(report) => send(Event::Audit(report)),
-                    Err(message) => send(Event::Status(Status::Error(message))),
-                };
-                job = match job {
-                    Job::Play { source, frame, .. } => {
-                        play(source, config, frame as f32 / RATE as f32)
-                    }
-                    Job::Idle => {
-                        send(Event::Status(Status::Idle));
-                        Job::Idle
-                    }
-                };
-                if let Job::Play { frame, .. } = &job {
-                    origin = *frame;
-                }
+                // Generated numbers must never stand next to the name of a real file.
+                let reason = "the demo does not read files".to_owned();
+                send(Event::Status(Status::AuditFailed { path, reason }));
             }
             None => {}
         }
@@ -363,45 +351,6 @@ fn noise(frame: usize, seed: u32) -> f32 {
     x = (x ^ (x >> 12)).wrapping_mul(0x297A_2D39);
     x ^= x >> 15;
     x as f32 / u32::MAX as f32 * 2.0 - 1.0
-}
-
-/// Measures the demo programme. The file itself is not decoded, and the interface says so.
-fn audit(path: &PathBuf, send: &dyn Fn(Event) -> bool) -> Result<AuditReport, String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("{} is not a file", path.display()));
-    }
-    let mut analyzer = Analyzer::new(0, AnalysisConfig::default(), false);
-    let frames = 43 * RATE;
-    for (index, start) in (0..frames).step_by(BLOCK).enumerate() {
-        let samples: Vec<_> = (start..start + BLOCK)
-            .map(|frame| sample(0, frame))
-            .collect();
-        analyzer.measure(&samples);
-        if index % 400 == 0 {
-            send(Event::Status(Status::Auditing {
-                path: path.clone(),
-                progress: Some(start as f32 / frames as f32),
-            }));
-            std::thread::sleep(Duration::from_millis(60));
-        }
-    }
-    Ok(AuditReport {
-        path: path.clone(),
-        format: Format {
-            sample_rate: RATE as u32,
-            channels: Channels::Stereo,
-        },
-        frames: frames as u64,
-        incomplete: false,
-        meters: analyzer.meters(0),
-        bandwidth: Reading::Valid(Bandwidth {
-            energy_99_hz: 12_400.0,
-            possible_edge_hz: Some(16_000.0),
-            edge_drop_db: Some(38.0),
-        }),
-    })
 }
 
 fn db(amplitude: f32) -> f32 {
@@ -796,6 +745,8 @@ impl Analyzer {
                 integrated: reading(self.ebu.loudness_global(), 0.4),
             },
             dropped_frames,
+            // The demo programme runs at 48 kHz.
+            unvalidated: false,
         }
     }
 }
@@ -844,8 +795,24 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_does_not_exist_is_an_error() {
-        let path = PathBuf::from("/nonexistent/file.wav");
-        assert!(audit(&path, &|_| true).is_err());
+    fn the_demo_never_reports_on_a_file() {
+        let file = std::env::temp_dir().join(format!("klangbild-demo-{}", std::process::id()));
+        std::fs::write(&file, "not audio").unwrap();
+        let mut demo = Demo::start(Arc::new(|| {}));
+        demo.send(Command::AuditFile(file.clone()));
+        let started = Instant::now();
+        let answer = loop {
+            match demo.poll() {
+                Some(Event::Audit(report)) => panic!("invented a report: {report:?}"),
+                Some(Event::Status(Status::AuditFailed { path, reason })) => {
+                    assert_eq!(path, file);
+                    break reason;
+                }
+                _ => assert!(started.elapsed() < Duration::from_secs(5), "no answer"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(answer.contains("does not read files"));
+        std::fs::remove_file(file).unwrap();
     }
 }

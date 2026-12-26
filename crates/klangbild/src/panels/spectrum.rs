@@ -5,7 +5,7 @@ use klangbild_core::MEL_BANDS;
 
 use super::{PanelCx, notice, pixels, tag};
 use crate::{
-    axis::{FrequencyAxis, hz_to_mel, mel_band, mel_range, round_values, stft_bin},
+    axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
     layout::PanelId,
     live::{HISTORY, STORED_DB},
     render::{self, HistoryView, Source, palette_row, premultiplied},
@@ -60,15 +60,7 @@ pub fn show(
     let size = pixels(ui, plot);
     let rows = f64::from(view.seconds) * cx.live.view().rows_per_second();
     let rows_per_px = (rows / f64::from(size[0])) as f32;
-    let (axis_range, bin_scale, bin_offset) = match axis {
-        FrequencyAxis::Linear { min, max } => ([min, max], stft_bin(1.0, bins, rate), 0.0),
-        FrequencyAxis::Log { min, max } => ([min.ln(), max.ln()], stft_bin(1.0, bins, rate), 0.0),
-        FrequencyAxis::Mel { min, max } => {
-            let (low, high) = mel_range(rate);
-            let bands = (MEL_BANDS + 1) as f32 / (high - low);
-            ([hz_to_mel(min), hz_to_mel(max)], bands, -low * bands - 1.0)
-        }
-    };
+    let (axis_range, bin_scale, bin_offset) = mapping(axis, bins, rate);
     let (stored_low, stored_high) = STORED_DB;
     let decibels = (stored_high - stored_low) / 65_535.0;
     let range = view.max_db - view.min_db;
@@ -144,26 +136,16 @@ pub fn show(
         ui.painter().vline(at.x, plot.y_range(), line);
         let hz = axis.hz((plot.bottom() - at.y) / plot.height());
         let age = (plot.right() - at.x) / plot.width() * view.seconds;
-        let row = cx.live.view().edge - f64::from(age) * cx.live.view().rows_per_second() - 1.0;
-        let bin = if mel {
-            mel_band(hz, rate)
-        } else {
-            stft_bin(hz, bins, rate)
-        };
-        let bin = bin.round().max(0.0) as usize;
         let ring = if mel {
             &cx.live.view().mel
         } else {
             &cx.live.view().stft
         };
-        let level = ring
-            .lock()
-            .expect("never poisoned")
-            .level(row.round() as i64, bin);
-        let unit = if mel { "dB in band" } else { "dBFS" };
-        let level = level.map_or("no data".to_owned(), |level| {
-            format!("{} {unit}", number(level, 1))
-        });
+        // Exactly what the pixel under the pointer stands for.
+        let pixel = (at - plot.min) / plot.size() * vec2(size[0], size[1]);
+        let footprint = uniforms.footprint(pixel.x, pixel.y, bins);
+        let peak = ring.lock().expect("never poisoned").peak(&footprint);
+        let level = peak.text(if mel { "dB in band" } else { "dBFS" });
         let text = format!("{}   {level}   {} s", hertz(hz), number(-age, 2));
         let left = at.x > plot.center().x;
         let anchor = if left {
@@ -173,6 +155,19 @@ pub fn show(
         };
         let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
         tag(ui, &cx.look, at + offset, anchor, &text, plot);
+    }
+}
+
+/// Range of an axis for the shader, and the factor and offset from its values to bins.
+fn mapping(axis: FrequencyAxis, bins: usize, rate: u32) -> ([f32; 2], f32, f32) {
+    match axis {
+        FrequencyAxis::Linear { min, max } => ([min, max], stft_bin(1.0, bins, rate), 0.0),
+        FrequencyAxis::Log { min, max } => ([min.ln(), max.ln()], stft_bin(1.0, bins, rate), 0.0),
+        FrequencyAxis::Mel { min, max } => {
+            let (low, high) = mel_range(rate);
+            let bands = (MEL_BANDS + 1) as f32 / (high - low);
+            ([hz_to_mel(min), hz_to_mel(max)], bands, -low * bands - 1.0)
+        }
     }
 }
 
@@ -362,4 +357,22 @@ pub fn swatch(
     ui.painter()
         .rect_stroke(rect, 4.0, stroke, StrokeKind::Inside);
     response.on_hover_text(palette.label()).clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mel_bands_match_the_signal_definition() {
+        // Band 26 is centred at 1505.69 Hz at 48 kHz.
+        let axis = FrequencyAxis::Mel {
+            min: 30.0,
+            max: 20_000.0,
+        };
+        let (_, scale, offset) = mapping(axis, MEL_BANDS, 48_000);
+        let band = |hz: f32| hz_to_mel(hz) * scale + offset;
+        assert!((band(1505.69) - 26.0).abs() < 0.01);
+        assert_eq!(band(1500.0).round(), 26.0);
+    }
 }

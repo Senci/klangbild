@@ -4,6 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ops::{Range, RangeInclusive},
     sync::{Arc, Mutex},
 };
 
@@ -40,6 +41,47 @@ pub struct HistoryView {
     pub palette: u32,
     pub _padding: [f32; 2],
     pub gap: [f32; 4],
+}
+
+/// Rows, counted back from the newest one, and bins that one pixel stands for. The shader does the
+/// same, so what the pointer reads is what the pixel shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Footprint {
+    pub ages: Range<i64>,
+    pub bins: RangeInclusive<usize>,
+}
+
+impl HistoryView {
+    /// The footprint of the pixel at `x`, `y`, counted from the top left.
+    pub fn footprint(&self, x: f32, y: f32, bins: usize) -> Footprint {
+        let age = |x: f32| (self.size[0] - x) * self.rows_per_px + self.lag - 0.5;
+        let ages = if self.rows_per_px < 1.0 {
+            let nearest = age(x.floor() + 0.5).round() as i64;
+            nearest..nearest + 1
+        } else {
+            age(x.floor() + 1.0).ceil() as i64..age(x.floor()).ceil() as i64
+        };
+        let bin = |y: f32| {
+            let unit = 1.0 - y / self.size[1];
+            let value = self.axis[0] + (self.axis[1] - self.axis[0]) * unit;
+            let value = if self.logarithmic == 1 {
+                value.exp()
+            } else {
+                value
+            };
+            value * self.bin_scale + self.bin_offset
+        };
+        let (low, high) = (bin(y.floor() + 1.0), bin(y.floor()));
+        let clamp = |bin: f32| bin.clamp(0.0, bins as f32 - 1.0) as usize;
+        let bins = if high - low < 1.0 {
+            let nearest = clamp(((low + high) / 2.0).round());
+            nearest..=nearest
+        } else {
+            let first = clamp(low.ceil());
+            first..=clamp(high.ceil() - 1.0).max(first)
+        };
+        Footprint { ages, bins }
+    }
 }
 
 #[repr(C)]
@@ -741,6 +783,215 @@ impl CallbackTrait for PhosphorPaint {
 #[cfg(test)]
 mod tests {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    use super::*;
+
+    const WIDTH: usize = 16;
+    const HEIGHT: usize = 8;
+    const BINS: usize = 60;
+
+    /// Draws a ring with the real shader and returns the brightness of every pixel, row by row.
+    /// `None` without a Vulkan device.
+    struct Screen {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        resources: CallbackResources,
+    }
+
+    impl Screen {
+        fn new() -> Option<Self> {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            let adapter = instance.request_adapter(&Default::default());
+            let adapter = futures_lite::future::block_on(adapter).ok()?;
+            let device = adapter.request_device(&Default::default());
+            let (device, queue) = futures_lite::future::block_on(device).ok()?;
+            let mut resources = CallbackResources::default();
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            resources.insert(Gpu::new(&device, &queue, format));
+            Some(Self {
+                device,
+                queue,
+                resources,
+            })
+        }
+
+        fn draw(&mut self, ring: &Arc<Mutex<Ring>>, view: HistoryView) -> Vec<u32> {
+            let size = [WIDTH as u32, HEIGHT as u32];
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                size: extent(size[0], size[1]),
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                ..texture_defaults()
+            });
+            let target = texture.create_view(&Default::default());
+            let paint = HistoryPaint {
+                panel: 1,
+                source: Source::Stft,
+                ring: Arc::clone(ring),
+                view,
+            };
+            let screen = ScreenDescriptor {
+                size_in_pixels: size,
+                pixels_per_point: 1.0,
+            };
+            // Each ring is a new one.
+            self.resources.get_mut::<Gpu>().unwrap().stft = None;
+            self.resources.get_mut::<Gpu>().unwrap().panels.clear();
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let resources = &mut self.resources;
+            paint.prepare(&self.device, &self.queue, &screen, &mut encoder, resources);
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Default::default(),
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            let area = Rect::from_min_size(Default::default(), [16.0, 8.0].into());
+            let info = PaintCallbackInfo {
+                viewport: area,
+                clip_rect: area,
+                pixels_per_point: 1.0,
+                screen_size_px: size,
+            };
+            paint.paint(info, &mut pass, resources);
+            drop(pass);
+            // Rows of a copy are aligned to 256 bytes.
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256 * HEIGHT as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: None,
+                    },
+                },
+                extent(size[0], size[1]),
+            );
+            self.queue.submit([encoder.finish()]);
+            buffer.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let bytes = buffer.get_mapped_range(..).unwrap();
+            let line = |y: usize| &bytes[256 * y..][..4 * WIDTH];
+            let pixels = (0..HEIGHT).flat_map(|y| line(y).as_chunks::<4>().0);
+            pixels
+                .map(|pixel| pixel[..3].iter().map(|part| u32::from(*part)).sum())
+                .collect()
+        }
+    }
+
+    fn view(rows: usize, rows_per_px: f32) -> HistoryView {
+        let (low, high) = crate::live::STORED_DB;
+        let range = 100.0;
+        HistoryView {
+            size: [WIDTH as f32, HEIGHT as f32],
+            rows_per_px,
+            lag: 0.0,
+            axis: [0.0, BINS as f32],
+            bin_scale: 1.0,
+            bin_offset: 0.0,
+            level_scale: (high - low) / 65_535.0 / range,
+            level_offset: (low + 100.0) / range,
+            newest: rows as u32 - 1,
+            valid: rows as u32,
+            logarithmic: 0,
+            palette: palette_row(Palette::ALL[0], Theme::Dark),
+            _padding: [0.0; 2],
+            gap: [0.3, 0.3, 0.3, 0.35],
+        }
+    }
+
+    /// A quiet ring with one loud value, or with one missing row.
+    fn ring(rows: usize, special: usize, loud_bin: Option<usize>) -> Arc<Mutex<Ring>> {
+        let mut ring = Ring::new(BINS, 1);
+        for row in 0..rows {
+            let mut levels = [-80.0; BINS];
+            match loud_bin {
+                Some(bin) if row == special => levels[bin] = -5.0,
+                None if row == special => {
+                    ring.push_gap(1);
+                    continue;
+                }
+                _ => {}
+            }
+            ring.push(&levels);
+        }
+        Arc::new(Mutex::new(ring))
+    }
+
+    #[test]
+    fn a_compressed_picture_keeps_every_peak_and_every_gap() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let per_px = 12;
+        let rows = WIDTH * per_px;
+        let view = view(rows, per_px as f32);
+        let quiet = screen.draw(&ring(rows, usize::MAX, None), view)[0];
+        for phase in 0..2 * per_px {
+            let row = rows / 2 + phase;
+            let age = (rows - 1 - row) as i64;
+            // A peak at every place within a pixel, in time and in frequency.
+            let bin = 21 + phase % 16;
+            let peak = ring(rows, row, Some(bin));
+            let pixels = screen.draw(&peak, view);
+            let changed: Vec<_> = (0..pixels.len())
+                .filter(|at| pixels[*at] != quiet)
+                .collect();
+            assert_eq!(changed.len(), 1, "row {row}, bin {bin}: {changed:?}");
+            let (x, y) = (changed[0] % WIDTH, changed[0] / WIDTH);
+            // The pointer reads the same pixel.
+            let footprint = view.footprint(x as f32 + 0.5, y as f32 + 0.5, BINS);
+            assert!(footprint.ages.contains(&age), "{age} in {footprint:?}");
+            assert!(footprint.bins.contains(&bin), "{bin} in {footprint:?}");
+            let reading = peak.lock().unwrap().peak(&footprint);
+            assert_eq!(reading.level.map(f32::round), Some(-5.0));
+            assert!(!reading.missing);
+
+            // One missing row marks its whole column, and only that.
+            let gap = ring(rows, row, None);
+            let pixels = screen.draw(&gap, view);
+            for (at, pixel) in pixels.iter().enumerate() {
+                assert_eq!(*pixel != quiet, at % WIDTH == x, "row {row}, pixel {at}");
+            }
+            assert!(gap.lock().unwrap().peak(&footprint).missing);
+        }
+    }
+
+    #[test]
+    fn a_magnified_picture_shows_every_row_where_the_pointer_reads_it() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let rows = 4;
+        let view = view(rows, 0.25);
+        for row in 0..rows {
+            let pixels = screen.draw(&ring(rows, row, Some(30)), view);
+            let brightest = (0..pixels.len()).max_by_key(|at| pixels[*at]).unwrap();
+            let (x, y) = (brightest % WIDTH, brightest / WIDTH);
+            let footprint = view.footprint(x as f32 + 0.5, y as f32 + 0.5, BINS);
+            assert_eq!(footprint.ages.start, (rows - 1 - row) as i64);
+            assert!(footprint.bins.contains(&30));
+        }
+    }
 
     #[test]
     fn shaders_are_valid() {

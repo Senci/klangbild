@@ -4,15 +4,22 @@ use std::{
     collections::VecDeque,
     ops::Range,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc::Receiver},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
-    AuditReport, ChannelMeter, Channels, Engine, Event, Format, MEL_BANDS, Meters, ScopeFrame,
-    SourceInfo, SpectrumRow, Status, StereoFrame,
+    AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS, Meters,
+    ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame, Waker,
 };
+
+use crate::{render::Footprint, widgets::number};
 
 /// Rows kept per spectrogram, about 43 s at 48 kHz.
 pub const HISTORY: usize = 4096;
@@ -33,7 +40,7 @@ pub struct Ring {
 }
 
 impl Ring {
-    fn new(bins: usize, generation: u32) -> Self {
+    pub fn new(bins: usize, generation: u32) -> Self {
         Self {
             bins,
             data: vec![0; bins * HISTORY],
@@ -54,7 +61,7 @@ impl Ring {
         &self.data[slots.start * self.bins..slots.end * self.bins]
     }
 
-    fn push(&mut self, levels: &[f32]) {
+    pub fn push(&mut self, levels: &[f32]) {
         let slot = slot(self.total);
         let row = &mut self.data[slot * self.bins..][..self.bins];
         for (stored, level) in row.iter_mut().zip(levels) {
@@ -64,7 +71,7 @@ impl Ring {
     }
 
     /// Empty rows keep missing time visible instead of closing the gap.
-    fn push_gap(&mut self, rows: u64) {
+    pub fn push_gap(&mut self, rows: u64) {
         for _ in 0..rows.min(HISTORY as u64) {
             let slot = slot(self.total);
             self.data[slot * self.bins..][..self.bins].fill(0);
@@ -80,6 +87,28 @@ impl Ring {
         [start..start + before_wrap, 0..count - before_wrap]
     }
 
+    /// The loudest level within the footprint of a pixel, and whether time is missing there.
+    pub fn peak(&self, footprint: &Footprint) -> Peak {
+        let mut peak = Peak {
+            level: None,
+            missing: false,
+        };
+        let newest = self.total as i64 - 1;
+        for age in footprint.ages.clone() {
+            let row = newest - age;
+            if age < 0 || row < 0 || age >= HISTORY as i64 {
+                continue;
+            }
+            for bin in footprint.bins.clone() {
+                match self.level(row, bin) {
+                    Some(level) => peak.level = Some(peak.level.unwrap_or(level).max(level)),
+                    None => peak.missing = true,
+                }
+            }
+        }
+        peak
+    }
+
     /// Level at a row counted from the first one ever, or `None` if it is gone or missing.
     pub fn level(&self, row: i64, bin: usize) -> Option<f32> {
         let row = u64::try_from(row).ok()?;
@@ -89,6 +118,35 @@ impl Ring {
         }
         let stored = self.data[slot(row) * self.bins + bin];
         (stored > 0).then(|| dequantize(stored))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Peak {
+    pub level: Option<f32>,
+    pub missing: bool,
+}
+
+impl Peak {
+    /// For people. What lies at the ends of the stored range is only known to be beyond them, so
+    /// it does not get an exact number.
+    pub fn text(self, unit: &str) -> String {
+        let (low, high) = STORED_DB;
+        match self.level {
+            None if self.missing => "missing".to_owned(),
+            None => "no data".to_owned(),
+            Some(level) => {
+                let text = if level <= low + 0.01 {
+                    format!("\u{2264} {}", number(low, 0))
+                } else if level >= high - 0.01 {
+                    format!("\u{2265} {}", number(high, 0))
+                } else {
+                    number(level, 1)
+                };
+                let note = if self.missing { ", partly missing" } else { "" };
+                format!("{text} {unit}{note}")
+            }
+        }
     }
 }
 
@@ -113,9 +171,19 @@ const SILENCE_DB: f32 = -90.0;
 /// How long a source must be silent before it is worth mentioning.
 const SILENCE_AFTER: Duration = Duration::from_secs(2);
 
+/// One run of one source. Labels are no identity: two devices can share one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stream {
+    pub source: SourceId,
+    pub epoch: u64,
+    pub format: Format,
+}
+
 /// Everything the panels draw. A copy of it is a held moment.
 pub struct Signal {
     pub status: Status,
+    /// The run that all readings below belong to. It outlasts the loss of its source.
+    pub stream: Option<Stream>,
     pub stft: Arc<Mutex<Ring>>,
     pub mel: Arc<Mutex<Ring>>,
     pub sample_rate: u32,
@@ -139,6 +207,7 @@ impl Signal {
         let now = Instant::now();
         Self {
             status: Status::Connecting,
+            stream: None,
             stft: Arc::new(Mutex::new(Ring::new(1025, 0))),
             mel: Arc::new(Mutex::new(Ring::new(MEL_BANDS, 0))),
             sample_rate: 48_000,
@@ -163,6 +232,7 @@ impl Signal {
         };
         Self {
             status: self.status.clone(),
+            stream: self.stream.clone(),
             stft: copy(&self.stft),
             mel: copy(&self.mel),
             scope: self.scope.clone(),
@@ -199,8 +269,27 @@ impl Signal {
     }
 
     pub fn is_mono(&self) -> bool {
-        self.format()
-            .is_some_and(|format| format.channels == Channels::Mono)
+        let stream = self.stream.as_ref();
+        stream.is_some_and(|stream| stream.format.channels == Channels::Mono)
+    }
+
+    /// The source being captured right now.
+    pub fn source(&self) -> Option<&SourceId> {
+        match &self.status {
+            Status::Running { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
+    /// The newest stereo readings, if the source has two channels.
+    pub fn stereo_reading(&self) -> Option<&StereoFrame> {
+        self.stereo.back().map(|(_, frame)| frame)
+    }
+
+    /// Whether data belongs to the current run. Late data of an earlier one does not.
+    fn belongs(&self, stamp: Stamp) -> bool {
+        let stream = self.stream.as_ref();
+        stream.is_some_and(|stream| stream.epoch == stamp.epoch)
     }
 
     /// Time until the source counts as silent, zero if it does, `None` if nothing is running.
@@ -220,12 +309,24 @@ impl Signal {
     }
 
     fn set_status(&mut self, status: Status) {
-        if let Status::Running { label, .. } = &status {
-            let same = matches!(&self.status, Status::Running { label: old, .. } if old == label);
-            if !same {
-                // Readings of another source would be misleading.
+        if let Status::Running {
+            source,
+            epoch,
+            format,
+            ..
+        } = &status
+        {
+            let stream = Some(Stream {
+                source: source.clone(),
+                epoch: *epoch,
+                format: *format,
+            });
+            if self.stream != stream {
+                // Readings of another run would be misleading.
+                self.stream = stream;
                 self.meters = None;
                 self.scope = None;
+                self.stereo.clear();
                 self.heard = None;
                 self.started = Instant::now();
             }
@@ -263,6 +364,11 @@ impl Signal {
     }
 
     fn push_stereo(&mut self, frame: StereoFrame) {
+        let stream = self.stream.as_ref();
+        let two = stream.is_some_and(|stream| stream.format.channels == Channels::Stereo);
+        if !two || !self.belongs(frame.end) {
+            return;
+        }
         self.stereo_frames += 1;
         self.stereo.push_back((self.stereo_frames, frame));
         if self.stereo.len() > 32 {
@@ -287,12 +393,82 @@ pub struct Live {
     last: f64,
     /// Seconds of display time; stands still while frozen.
     pub clock: f64,
-    pub audit: Option<AuditReport>,
-    pub audit_error: Option<String>,
-    auditing: Option<PathBuf>,
+    pub audit: Audit,
+}
+
+/// The file audit. It belongs to an engine of its own, so it does not depend on the source: a
+/// report always comes from decoding the file it names, also while the demo plays.
+#[derive(Default)]
+pub struct Audit {
+    /// The file being read and how far it is.
+    pub running: Option<(PathBuf, Option<f32>)>,
+    /// The last file that could be read. It stays when a later one fails.
+    pub report: Option<AuditReport>,
+    /// The last request, if it failed, and why.
+    pub failed: Option<(PathBuf, String)>,
+}
+
+impl Audit {
+    fn request(&mut self, path: PathBuf) {
+        self.failed = None;
+        self.running = Some((path, None));
+    }
+
+    /// Takes the events of the file engine. Returns whether anything visible changed.
+    fn drain(&mut self, engine: &mut dyn Engine) -> bool {
+        let mut changed = false;
+        while let Some(event) = engine.poll() {
+            changed |= self.apply(event);
+        }
+        changed
+    }
+
+    fn apply(&mut self, event: Event) -> bool {
+        // Anything about another file belongs to a request that was replaced.
+        let Some((wanted, progress)) = &mut self.running else {
+            return false;
+        };
+        match event {
+            Event::Status(Status::Auditing {
+                path,
+                progress: now,
+            }) if path == *wanted => {
+                *progress = now;
+            }
+            Event::Audit(report) if report.path == *wanted => {
+                self.running = None;
+                self.report = Some(report);
+            }
+            Event::Status(Status::AuditFailed { path, reason }) if path == *wanted => {
+                self.running = None;
+                self.failed = Some((path, reason));
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The name of a source in lists. Sources that share a label also show the number that PipeWire
+/// gave them.
+pub fn source_name(sources: &[SourceInfo], source: &SourceInfo) -> String {
+    let same = |other: &&SourceInfo| other.kind == source.kind && other.label == source.label;
+    if sources.iter().filter(same).count() < 2 {
+        return source.label.clone();
+    }
+    let number = source.id.0.rsplit([':', '.']).next().unwrap_or_default();
+    format!("{} (#{number})", source.label)
 }
 
 impl Live {
+    /// What to call a source on screen, or its label if it is no longer listed.
+    pub fn name_of(&self, id: &SourceId, label: &str) -> String {
+        let source = self.sources.iter().find(|source| source.id == *id);
+        source.map_or(label.to_owned(), |source| {
+            source_name(&self.sources, source)
+        })
+    }
+
     pub fn new() -> Self {
         Self {
             sources: Vec::new(),
@@ -300,9 +476,7 @@ impl Live {
             held: None,
             last: 0.0,
             clock: 0.0,
-            audit: None,
-            audit_error: None,
-            auditing: None,
+            audit: Audit::default(),
         }
     }
 
@@ -339,22 +513,32 @@ impl Live {
     pub fn reconnect(&mut self) {
         self.resume();
         self.sources.clear();
-        self.auditing = None;
         self.signal.status = Status::Connecting;
+        // The next engine counts its epochs from the start again.
+        self.signal.stream = None;
         self.signal.stereo.clear();
         self.signal.last_row = self.signal.last_row.map(|_| (u64::MAX, 0));
     }
 
-    /// Takes all pending events. Returns whether anything visible changed.
-    pub fn drain(&mut self, engine: &mut dyn Engine) -> bool {
-        let mut changed = false;
+    /// Takes all pending events. Returns what changed on screen.
+    pub fn drain(&mut self, engine: &mut dyn Engine) -> Parts {
+        let silent = self.signal.is_silent(Instant::now());
+        let mut changed = Parts::NONE;
         while let Some(event) = engine.poll() {
-            let about_signal = !matches!(
-                event,
-                Event::Sources(_) | Event::Status(_) | Event::Audit(_)
-            );
-            changed |= !(self.is_frozen() && about_signal);
+            changed |= match event {
+                Event::Sources(_) | Event::Status(_) => Parts::STATUS,
+                // The signal goes on behind a frozen picture.
+                _ if self.is_frozen() => Parts::NONE,
+                Event::Spectrum(_) => Parts::SPECTRA,
+                Event::Scope(_) => Parts::SCOPE,
+                Event::Stereo(_) => Parts::STEREO,
+                Event::Meters(_) => Parts::METERS,
+                Event::Audit(_) => Parts::NONE,
+            };
             self.apply(event);
+        }
+        if silent != self.signal.is_silent(Instant::now()) {
+            changed |= Parts::STATUS;
         }
         changed
     }
@@ -384,17 +568,18 @@ impl Live {
     fn apply(&mut self, event: Event) {
         match event {
             Event::Sources(sources) => self.sources = sources,
-            Event::Status(status) => self.set_status(status),
-            Event::Audit(report) => {
-                self.auditing = None;
-                self.audit_error = None;
-                self.audit = Some(report);
-            }
+            Event::Status(status) => self.signal.set_status(status),
+            // Only the file engine is asked for audits.
+            Event::Audit(_) => {}
             event => {
                 self.signal.received = Instant::now();
                 match event {
                     Event::Spectrum(row) => self.signal.push_row(&row),
-                    Event::Scope(frame) => self.signal.scope = Some(frame),
+                    Event::Scope(frame) => {
+                        if self.signal.belongs(frame.start) {
+                            self.signal.scope = Some(frame);
+                        }
+                    }
                     Event::Stereo(frame) => self.signal.push_stereo(frame),
                     Event::Meters(meters) => self.signal.set_meters(meters),
                     Event::Sources(_) | Event::Status(_) | Event::Audit(_) => {}
@@ -402,61 +587,191 @@ impl Live {
             }
         }
     }
+}
 
-    fn set_status(&mut self, status: Status) {
-        match &status {
-            Status::Auditing { path, .. } => {
-                self.auditing = Some(path.clone());
-                self.audit_error = None;
-            }
-            Status::Error(message) if self.auditing.is_some() => {
-                self.auditing = None;
-                self.audit_error = Some(message.clone());
-            }
-            _ => {}
-        }
-        self.signal.set_status(status);
+/// Kinds of data, so that only windows that show something new are drawn again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Parts(u8);
+
+impl Parts {
+    pub const NONE: Self = Self(0);
+    pub const SPECTRA: Self = Self(1);
+    pub const SCOPE: Self = Self(2);
+    pub const STEREO: Self = Self(4);
+    pub const METERS: Self = Self(8);
+    pub const AUDIT: Self = Self(16);
+    /// The source, its state and the list of sources. Every window reacts to these.
+    pub const STATUS: Self = Self(32);
+    /// For a window that was not drawn yet.
+    pub const ALL: Self = Self(63);
+
+    fn overlaps(self, other: Self) -> bool {
+        self.0 & other.0 != 0
     }
+}
 
-    /// Remembers which file was requested, so that an error can be shown next to it.
-    pub fn expect_audit(&mut self, path: PathBuf) {
-        self.audit_error = None;
-        self.auditing = Some(path);
+impl std::ops::BitOrAssign for Parts {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
     }
 }
 
 /// The engine and what it delivered, shared by all windows.
 pub struct Feed {
-    pub engine: Box<dyn Engine>,
+    /// Missing only after the end.
+    engine: Option<Box<dyn Engine>>,
+    /// Decodes files. Started by the first audit and never replaced by the demo.
+    files: Option<Box<dyn Engine>>,
     pub live: Live,
-    /// Open windows, to be redrawn when data arrives.
-    pub viewports: Vec<ViewportId>,
+    /// Open windows and what each of them shows.
+    windows: Vec<(ViewportId, Parts)>,
+}
+
+impl Feed {
+    pub fn new(engine: Box<dyn Engine>) -> Self {
+        Self {
+            engine: Some(engine),
+            files: None,
+            live: Live::new(),
+            windows: vec![(ViewportId::ROOT, Parts::ALL)],
+        }
+    }
+
+    pub fn send(&mut self, command: Command) {
+        if let Some(engine) = &mut self.engine {
+            engine.send(command);
+        }
+    }
+
+    /// Continues with another engine and returns the old one, which may need a while to stop.
+    pub fn replace(&mut self, engine: Box<dyn Engine>) -> Option<Box<dyn Engine>> {
+        self.live.reconnect();
+        self.engine.replace(engine)
+    }
+
+    pub fn set_windows(&mut self, windows: impl Iterator<Item = ViewportId>) {
+        let old = std::mem::take(&mut self.windows);
+        let known = |id| old.iter().find(|(other, _)| *other == id);
+        self.windows = windows
+            .map(|id| known(id).copied().unwrap_or((id, Parts::ALL)))
+            .collect();
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = ViewportId> {
+        self.windows.iter().map(|(id, _)| *id)
+    }
+
+    /// Notes what a window has just drawn.
+    pub fn set_shown(&mut self, window: ViewportId, parts: Parts) {
+        if let Some((_, shown)) = self.windows.iter_mut().find(|(id, _)| *id == window) {
+            *shown = parts;
+            *shown |= Parts::STATUS;
+        }
+    }
+
+    /// Windows that show something of what changed.
+    fn affected(&self, changed: Parts) -> impl Iterator<Item = ViewportId> {
+        let windows = self.windows.iter();
+        windows
+            .filter(move |(_, shown)| shown.overlaps(changed))
+            .map(|(id, _)| *id)
+    }
+
+    /// Has a file decoded and measured. The source keeps playing.
+    pub fn audit(&mut self, path: PathBuf, start: impl FnOnce() -> Box<dyn Engine>) {
+        self.live.audit.request(path.clone());
+        let files = self.files.get_or_insert_with(start);
+        files.send(Command::AuditFile(path));
+    }
+
+    /// Takes all pending events. Returns what changed on screen.
+    fn drain(&mut self) -> Parts {
+        let mut changed = Parts::NONE;
+        if let Some(engine) = &mut self.engine {
+            changed |= self.live.drain(engine.as_mut());
+        }
+        if let Some(files) = &mut self.files
+            && self.live.audit.drain(files.as_mut())
+        {
+            changed |= Parts::AUDIT;
+        }
+        changed
+    }
 }
 
 /// Collects events on a thread of its own, so that the queue is emptied even while every window
 /// is hidden, and a frozen picture causes no redraws.
-pub fn pump(feed: Arc<Mutex<Feed>>, wake: Receiver<()>, ctx: Context) {
-    std::thread::spawn(move || {
-        while wake.recv().is_ok() {
-            let mut feed = feed.lock().expect("never poisoned");
-            let Feed {
-                engine,
-                live,
-                viewports,
-            } = &mut *feed;
-            if live.drain(engine.as_mut()) {
+pub struct Pump {
+    waker: Waker,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Pump {
+    /// `waker` makes `wake` receive.
+    pub fn start(feed: Arc<Mutex<Feed>>, waker: Waker, wake: Receiver<()>, ctx: Context) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while wake.recv().is_ok() && !stopped.load(Ordering::Acquire) {
+                let mut feed = feed.lock().expect("never poisoned");
+                let changed = feed.drain();
                 // The lock is still held: asking for a window that just closed would revive it.
-                for viewport in viewports {
+                for window in feed.affected(changed) {
                     // Moving pictures redraw by themselves; numbers need no more than this.
-                    ctx.request_repaint_after_for(Duration::from_millis(33), *viewport);
+                    ctx.request_repaint_after_for(Duration::from_millis(33), window);
                 }
             }
+        });
+        Self {
+            waker,
+            stop,
+            thread: Some(thread),
         }
-    });
+    }
+
+    /// Ends the thread, then the engines. Returns whether they ended within `limit`.
+    pub fn shut_down(&mut self, feed: &Mutex<Feed>, mut retired: Retired, limit: Duration) -> bool {
+        self.stop.store(true, Ordering::Release);
+        (self.waker)();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let mut feed = feed.lock().expect("never poisoned");
+        let engines = [feed.engine.take(), feed.files.take()];
+        drop(feed);
+        engines.into_iter().flatten().for_each(|it| retired.add(it));
+        retired.wait(limit)
+    }
+}
+
+/// Engines on their way out. Stopping one can take a moment, which must not hold up the interface.
+#[derive(Default)]
+pub struct Retired(Vec<JoinHandle<()>>);
+
+impl Retired {
+    pub fn add(&mut self, engine: Box<dyn Engine>) {
+        self.0.retain(|thread| !thread.is_finished());
+        self.0.push(std::thread::spawn(move || drop(engine)));
+    }
+
+    /// Whether all of them ended within `limit`.
+    fn wait(self, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while !self.0.iter().all(JoinHandle::is_finished) {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use klangbild_core::{Reading, SourceKind};
+
     use super::*;
     use klangbild_core::Stamp;
 
@@ -514,6 +829,233 @@ mod tests {
         }
         assert_eq!(ring.level(0, 0), None);
         assert!(ring.level(1, 0).is_some());
+    }
+
+    /// Records commands and hands out prepared events.
+    #[derive(Clone, Default)]
+    struct Fake {
+        sent: Arc<Mutex<Vec<Command>>>,
+        events: Arc<Mutex<VecDeque<Event>>>,
+    }
+
+    impl Engine for Fake {
+        fn send(&mut self, command: Command) {
+            self.sent.lock().unwrap().push(command);
+        }
+
+        fn poll(&mut self) -> Option<Event> {
+            self.events.lock().unwrap().pop_front()
+        }
+    }
+
+    impl Fake {
+        fn emit(&self, event: Event) {
+            self.events.lock().unwrap().push_back(event);
+        }
+    }
+
+    fn report(path: &str, frames: u64) -> Event {
+        Event::Audit(AuditReport {
+            path: path.into(),
+            format: Format {
+                sample_rate: 44_100,
+                channels: Channels::Mono,
+            },
+            frames,
+            incomplete: false,
+            meters: Meters::default(),
+            bandwidth: Default::default(),
+        })
+    }
+
+    #[test]
+    fn reports_come_from_the_file_engine_whatever_the_source_is() {
+        let (source, files) = (Fake::default(), Fake::default());
+        let mut feed = Feed::new(Box::new(source.clone()));
+        let start = || Box::new(files.clone()) as Box<dyn Engine>;
+        let frames = |feed: &Feed| feed.live.audit.report.as_ref().map(|report| report.frames);
+
+        feed.audit("/tone.wav".into(), start);
+        assert!(source.sent.lock().unwrap().is_empty());
+        assert!(matches!(
+            &files.sent.lock().unwrap()[..],
+            [Command::AuditFile(_)]
+        ));
+        source.emit(report("/tone.wav", 43 * 48_000));
+        feed.drain();
+        assert_eq!(frames(&feed), None, "a source must not answer for a file");
+        files.emit(report("/tone.wav", 2 * 44_100));
+        assert_eq!(feed.drain(), Parts::AUDIT);
+        assert_eq!(frames(&feed), Some(2 * 44_100));
+
+        // Switching to the demo and back changes neither the report nor who makes the next one.
+        for _ in 0..2 {
+            let demo = Fake::default();
+            feed.replace(Box::new(demo.clone()));
+            assert_eq!(frames(&feed), Some(2 * 44_100));
+            feed.audit("/tone.wav".into(), || panic!("already started"));
+            demo.emit(report("/tone.wav", 1));
+            files.emit(report("/tone.wav", 2 * 44_100));
+            feed.drain();
+            assert_eq!(frames(&feed), Some(2 * 44_100));
+            assert!(demo.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn only_windows_that_show_a_change_are_drawn_again() {
+        let source = Fake::default();
+        let mut feed = Feed::new(Box::new(source.clone()));
+        let [main, audit, scope] = [0, 1, 2].map(|n: u32| ViewportId::from_hash_of(n));
+        feed.set_windows([main, audit, scope].into_iter());
+        let mut everything = Parts::SPECTRA;
+        everything |= Parts::METERS;
+        feed.set_shown(main, everything);
+        feed.set_shown(audit, Parts::AUDIT);
+        feed.set_shown(scope, Parts::SCOPE);
+        // Opening another window does not forget what the others show.
+        let new = ViewportId::from_hash_of(3);
+        feed.set_windows([main, audit, scope, new].into_iter());
+        feed.set_shown(new, Parts::NONE);
+
+        let mut redrawn = |event: Event| {
+            source.emit(event);
+            let changed = feed.drain();
+            feed.affected(changed).collect::<Vec<_>>()
+        };
+        assert_eq!(redrawn(running("output:1.5", 1, Channels::Stereo)).len(), 4);
+        assert_eq!(redrawn(Event::Spectrum(row(1, 0, -10.0))), [main]);
+        assert_eq!(redrawn(stereo(1)), []);
+        let frame = ScopeFrame {
+            start: Stamp { epoch: 1, frame: 0 },
+            sample_rate: 48_000,
+            trigger: None,
+            samples: vec![[0.0; 2]; 4].into(),
+        };
+        assert_eq!(redrawn(Event::Scope(frame)), [scope]);
+        assert_eq!(redrawn(Event::Meters(Meters::default())), [main]);
+        assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
+
+        feed.live.freeze();
+        source.emit(Event::Spectrum(row(1, 512, -10.0)));
+        assert_eq!(feed.drain(), Parts::NONE);
+    }
+
+    /// An engine that takes its time to stop and leaves word when it did.
+    struct Slow {
+        ended: Arc<AtomicBool>,
+        waker: Waker,
+        delay: Duration,
+    }
+
+    impl Engine for Slow {
+        fn send(&mut self, _: Command) {
+            (self.waker)();
+        }
+
+        fn poll(&mut self) -> Option<Event> {
+            None
+        }
+    }
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            std::thread::sleep(self.delay);
+            self.ended.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn everything_ends_in_order_without_holding_up_a_switch() {
+        let (sender, wake) = std::sync::mpsc::sync_channel(1);
+        let waker: Waker = Arc::new(move || {
+            let _ = sender.try_send(());
+        });
+        let slow = |delay| {
+            let ended = Arc::new(AtomicBool::new(false));
+            let engine: Box<dyn Engine> = Box::new(Slow {
+                ended: Arc::clone(&ended),
+                waker: Arc::clone(&waker),
+                delay: Duration::from_millis(delay),
+            });
+            (engine, ended)
+        };
+        let ((first, first_ended), (second, second_ended)) = (slow(150), slow(50));
+        let (files, files_ended) = slow(50);
+        let feed = Arc::new(Mutex::new(Feed::new(first)));
+        let context = Context::default();
+        let mut pump = Pump::start(Arc::clone(&feed), Arc::clone(&waker), wake, context);
+
+        // An audit is still running at the end.
+        feed.lock().unwrap().audit("/a.wav".into(), || files);
+        let started = Instant::now();
+        let mut retired = Retired::default();
+        let old = feed.lock().unwrap().replace(second);
+        retired.add(old.unwrap());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the switch waited"
+        );
+        assert!(!first_ended.load(Ordering::Acquire));
+
+        assert!(pump.shut_down(&feed, retired, Duration::from_secs(5)));
+        for ended in [first_ended, second_ended, files_ended] {
+            assert!(ended.load(Ordering::Acquire));
+        }
+        // Only this test still holds the feed: the thread of the pump is gone.
+        assert_eq!(Arc::strong_count(&feed), 1);
+        feed.lock().unwrap().send(Command::Stop);
+
+        let mut stuck = Retired::default();
+        stuck.add(slow(400).0);
+        assert!(
+            !stuck.wait(Duration::from_millis(10)),
+            "an engine cannot hold up the end"
+        );
+    }
+
+    #[test]
+    fn an_audit_ignores_capture_problems_and_replaced_requests() {
+        let mut audit = Audit::default();
+        audit.request("/a.wav".into());
+        audit.request("/b.wav".into());
+        assert!(!audit.apply(report("/a.wav", 1)));
+        let problem = Status::Error("capture is unavailable: no PipeWire".to_owned());
+        assert!(!audit.apply(Event::Status(problem)));
+        let failed = |path: &str| {
+            Event::Status(Status::AuditFailed {
+                path: path.into(),
+                reason: "not found".to_owned(),
+            })
+        };
+        assert!(!audit.apply(failed("/a.wav")));
+        assert!(audit.running.is_some());
+        assert!(audit.apply(failed("/b.wav")));
+        let (path, reason) = audit.failed.clone().unwrap();
+        assert_eq!((path, &reason[..]), (PathBuf::from("/b.wav"), "not found"));
+        assert!(audit.running.is_none());
+        audit.request("/c.wav".into());
+        assert!(audit.failed.is_none(), "a new request replaces the failure");
+    }
+
+    #[test]
+    fn silence_is_read_as_a_bound_instead_of_a_number() {
+        let mut ring = Ring::new(3, 1);
+        ring.push(&[f32::NEG_INFINITY, -140.0, -42.04]);
+        let read = |bin: usize| {
+            let bins = bin..=bin;
+            ring.peak(&Footprint { ages: 0..1, bins }).text("dBFS")
+        };
+        assert_eq!(read(0), "\u{2264} \u{2212}110 dBFS");
+        assert_eq!(read(1), read(0));
+        assert_eq!(read(2), "\u{2212}42.0 dBFS");
+        let ages = 5..6;
+        let before = ring.peak(&Footprint { ages, bins: 0..=0 });
+        assert_eq!(before.text("dBFS"), "no data");
+        ring.push_gap(1);
+        let read = |ages| ring.peak(&Footprint { ages, bins: 2..=2 }).text("dBFS");
+        assert_eq!(read(0..1), "missing");
+        assert_eq!(read(0..2), "\u{2212}42.0 dBFS, partly missing");
     }
 
     #[test]
@@ -598,6 +1140,8 @@ mod tests {
         assert!(!later(&live), "nothing is running yet");
         live.apply(Event::Status(Status::Running {
             label: "Output".to_owned(),
+            source: klangbild_core::SourceId("output".to_owned()),
+            epoch: 1,
             format: Format {
                 sample_rate: 48_000,
                 channels: Channels::Stereo,
@@ -609,6 +1153,103 @@ mod tests {
         live.apply(meters(-20.0));
         assert!(!live.now().is_silent(Instant::now()));
         assert!(live.now().was_heard());
+    }
+
+    fn running(id: &str, epoch: u64, channels: Channels) -> Event {
+        Event::Status(Status::Running {
+            label: "Review".to_owned(),
+            source: SourceId(id.to_owned()),
+            epoch,
+            format: Format {
+                sample_rate: 48_000,
+                channels,
+            },
+        })
+    }
+
+    fn stereo(epoch: u64) -> Event {
+        Event::Stereo(StereoFrame {
+            end: Stamp { epoch, frame: 1 },
+            points: vec![[0.1, 0.2]; 4].into(),
+            correlation: Reading::Valid(0.5),
+            width: [Reading::Valid(0.1); 6],
+        })
+    }
+
+    #[test]
+    fn mono_never_shows_stereo_readings_of_an_earlier_source() {
+        let mut live = Live::new();
+        live.apply(stereo(1));
+        assert!(
+            live.now().stereo_reading().is_none(),
+            "nothing is running yet"
+        );
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(stereo(1));
+        live.apply(Event::Meters(Meters::default()));
+        live.apply(Event::Spectrum(row(1, 0, -10.0)));
+        assert!(live.now().stereo_reading().is_some());
+        assert!(live.freeze());
+
+        // The same label, another run.
+        live.apply(running("input:1.6", 2, Channels::Mono));
+        for epoch in [1, 2] {
+            live.apply(stereo(epoch));
+            assert!(live.now().stereo_reading().is_none(), "epoch {epoch}");
+        }
+        assert!(live.now().meters.is_none() && live.now().is_mono());
+        assert!(
+            live.view().stereo_reading().is_some(),
+            "the held moment is stereo"
+        );
+        assert!(!live.view().is_mono());
+        live.resume();
+        assert!(live.view().stereo_reading().is_none());
+
+        live.apply(running("output:1.5", 3, Channels::Stereo));
+        live.apply(stereo(2));
+        assert!(
+            live.now().stereo_reading().is_none(),
+            "late data of the mono run"
+        );
+        live.apply(stereo(3));
+        assert!(live.now().stereo_reading().is_some());
+        // Only the format changed.
+        live.apply(running("output:1.5", 4, Channels::Mono));
+        assert!(live.now().stereo_reading().is_none());
+    }
+
+    #[test]
+    fn sources_with_the_same_label_stay_apart() {
+        let source = |id: &str, label: &str| SourceInfo {
+            id: SourceId(id.to_owned()),
+            kind: SourceKind::Output,
+            label: label.to_owned(),
+            is_default: false,
+        };
+        let (first, second) = (
+            source("output:1.70", "Review"),
+            source("output:1.71", "Review"),
+        );
+        let mut live = Live::new();
+        let all = vec![
+            first.clone(),
+            second.clone(),
+            source("output:1.4", "Speakers"),
+        ];
+        live.apply(Event::Sources(all.clone()));
+        let names: Vec<_> = all.iter().map(|it| source_name(&all, it)).collect();
+        assert_eq!(names, ["Review (#70)", "Review (#71)", "Speakers"]);
+
+        live.apply(running("output:1.70", 1, Channels::Stereo));
+        assert_eq!(live.now().source(), Some(&first.id));
+        assert_eq!(live.name_of(&first.id, "Review"), "Review (#70)");
+        // Its namesake is not what was lost, so nothing is selected.
+        live.apply(Event::Sources(vec![second]));
+        live.apply(Event::Status(Status::Lost {
+            label: "Review".to_owned(),
+        }));
+        assert_eq!(live.now().source(), None);
     }
 
     #[test]

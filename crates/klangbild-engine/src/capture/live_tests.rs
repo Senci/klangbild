@@ -16,7 +16,7 @@ use klangbild_core::{
 
 use crate::{
     alloc_check::{SECTIONS, VIOLATIONS},
-    test_env::{empty_dir, rerun, wait_for},
+    test_env::{drops_promptly, empty_dir, rerun, wait_for, witnessed},
 };
 
 /// A child process that is killed when dropped.
@@ -196,19 +196,29 @@ impl<E: Engine> Ui<E> {
     fn await_running(&mut self, label: &str) -> (Channels, Vec<SpectrumRow>) {
         let running = |ui: &Self| {
             ui.statuses.iter().rev().find_map(|s| match s {
-                Status::Running { label: l, format } if l.contains(label) => Some(*format),
+                Status::Running {
+                    label: l,
+                    format,
+                    source,
+                    epoch,
+                } if l.contains(label) => Some((*format, source.clone(), *epoch)),
                 _ => None,
             })
         };
         self.until(label, |ui| running(ui).is_some());
-        let format = running(self).unwrap();
+        let (format, source, announced) = running(self).unwrap();
         assert_eq!(format.sample_rate, 48_000);
+        // The resolved source is one of the listed ones, not display text.
+        let listed = self.sources.iter().find(|s| s.id == source);
+        let listed = listed.unwrap_or_else(|| panic!("{source:?} is not listed"));
+        assert!(listed.label.contains(label), "{label}: {listed:?}");
         self.rows.clear();
         self.meters = None;
         self.stereo_frames = 0;
         self.settle(Duration::from_millis(700));
         assert!(self.rows.len() > 20, "no audio from {label}");
         let epoch = self.rows.last().unwrap().centre.epoch;
+        assert_eq!(epoch, announced, "{label}");
         let rows = self
             .rows
             .iter()
@@ -257,6 +267,41 @@ fn replug(ui: &mut Ui<impl Engine>, name: &str, replacement: &str) -> bool {
         ui.source(SourceKind::Output, name).is_none()
     });
     taken
+}
+
+#[test]
+#[ignore = "needs the private graph of tests/isolated-graph.sh"]
+fn a_format_reset_is_verified_anew() {
+    let dir = private_graph();
+    create_node("kb_reset", "Audio/Sink", "FL FR");
+    let tone = play(&dir, "kb_tone", "kb_reset", 750.0, 0.1, 2);
+    let (engine, witness) = witnessed();
+    let mut ui = Ui::new(engine);
+    ui.until("the source", |ui| {
+        ui.source(SourceKind::Output, "kb_reset").is_some()
+    });
+    let id = ui.id(SourceKind::Output, "kb_reset");
+    let (_, rows) = ui.capture(Command::Select(id), "kb_reset");
+    let before = rows[0].centre.epoch;
+
+    // Suspending clears the format; the same one is negotiated again over the
+    // links that stayed. Whichever end is suspended, audio must come back.
+    for node in ["klangbild.capture", "kb_reset"] {
+        ui.statuses.clear();
+        run("pw-cli", &["send-command", node, "Suspend", "{}"]);
+        ui.settle(Duration::from_millis(1500));
+        ui.rows.clear();
+        ui.settle(Duration::from_millis(700));
+        println!("  suspended {node}: {:?}", ui.statuses);
+        assert!(ui.rows.len() > 20, "silently gated after suspending {node}");
+        let now = ui.rows.last().unwrap().centre.epoch;
+        assert!(node != "klangbild.capture" || now > before, "no new epoch");
+    }
+
+    // With a capture running.
+    drops_promptly(ui.engine, &witness);
+    drop(tone);
+    run("pw-cli", &["destroy", "kb_reset"]);
 }
 
 #[test]
@@ -376,7 +421,8 @@ fn live_capture_in_an_isolated_graph() {
     });
     assert!(linked, "cannot feed the virtual microphone");
 
-    let mut ui = Ui::new(crate::start(Arc::new(|| {})));
+    let (engine, witness) = witnessed();
+    let mut ui = Ui::new(engine);
     ui.until("the source list", |ui| {
         ui.source(SourceKind::Output, "kb_a")
             .is_some_and(|s| s.is_default)
@@ -520,7 +566,7 @@ fn live_capture_in_an_isolated_graph() {
         ui.source(SourceKind::Output, "kb_c").is_some()
     });
     ui.engine.send(Command::Stop);
-    drop(ui);
+    drops_promptly(ui.engine, &witness);
 
     let sections = SECTIONS.load(Ordering::SeqCst);
     let violations = VIOLATIONS.load(Ordering::SeqCst);

@@ -51,6 +51,7 @@ pub enum Action {
     ZoomOut,
     ZoomReset,
     ResetSettings,
+    SaveSettings,
     Quit,
 }
 
@@ -97,6 +98,7 @@ pub const ACTIONS: &[Entry] = &[
     entry(Action::ZoomOut, "zoom-out", "Smaller interface", "General", Some("Ctrl+Minus")),
     entry(Action::ZoomReset, "zoom-reset", "Default interface size", "General", Some("Ctrl+0")),
     entry(Action::ResetSettings, "reset-settings", "Reset all settings", "General", None),
+    entry(Action::SaveSettings, "save-settings", "Save settings now", "General", None),
     entry(Action::Quit, "quit", "Quit", "General", Some("Ctrl+Q")),
 
     entry(Action::Add(Kind::Spectrogram), "add-spectrogram", "Add spectrogram", "Panels", None),
@@ -152,7 +154,84 @@ pub const ACTIONS: &[Entry] = &[
     entry(Action::Layout(8), "layout-9", "Switch to layout 9", "Layout", Some("Ctrl+9")),
 ];
 
+impl Entry {
+    /// How well this fits a search, lower is better. `keys` is its shortcut and `target` what it
+    /// would act on. Besides the title, whole words of the ID and common other names count.
+    pub fn score(&self, query: &str, keys: &str, target: &str) -> Option<usize> {
+        let query = query.trim().to_lowercase();
+        if !query.is_empty() && query == keys.to_lowercase() {
+            return Some(0);
+        }
+        let words = format!(
+            "{} {} {} {} {target}",
+            self.title,
+            self.id,
+            self.action.aliases(),
+            self.group
+        )
+        .to_lowercase();
+        let split = |c: char| !c.is_alphanumeric();
+        let starts = |wanted: &str| words.split(split).any(|word| word.starts_with(wanted));
+        let mut wanted = query
+            .split(split)
+            .filter(|word| !word.is_empty())
+            .peekable();
+        let named = (wanted.peek().is_some() && wanted.all(starts)).then_some(3);
+        let title = fuzzy(&query, self.title);
+        named.into_iter().chain(title).min()
+    }
+}
+
 impl Action {
+    /// Other words that people may search for.
+    fn aliases(self) -> &'static str {
+        match self {
+            Self::Freeze => "pause hold stop continue",
+            Self::ResetMeters => "clear peaks loudness",
+            Self::OpenFile => "analyse analyze measure check",
+            Self::FollowDefault => "system live real listen",
+            Self::PlayDemo => "example test",
+            Self::StopSource => "disconnect off",
+            Self::CommandPalette => "search find commands",
+            Self::Settings => "preferences configuration",
+            Self::CycleTheme => "dark light colours colors appearance",
+            Self::ZoomIn | Self::ZoomOut | Self::ZoomReset => "scale font text",
+            Self::SaveSettings => "write configuration",
+            Self::PanelOptions => "settings range palette grid",
+            Self::Maximize => "fullscreen zoom",
+            Self::DuplicatePanel => "copy clone split",
+            Self::ClosePanel => "remove delete",
+            Self::ReopenPanel => "restore bring back",
+            Self::Move(_) => "split arrange",
+            Self::Resize(_) => "size resize",
+            Self::DetachPanel | Self::DetachGroup => "detach undock separate pop out float",
+            Self::ReturnWindow => "attach reattach dock merge",
+            Self::BareMode => "minimal hide toolbar",
+            Self::CycleHeaders => "titles tabs hide",
+            Self::Equalize => "balance same",
+            Self::ImportLayout => "load open",
+            Self::ExportLayout => "share",
+            Self::DeleteLayout => "remove",
+            _ => "",
+        }
+    }
+
+    /// Whether this acts on the panel in use.
+    pub fn needs_panel(self) -> bool {
+        matches!(
+            self,
+            Self::PanelOptions
+                | Self::Maximize
+                | Self::DuplicatePanel
+                | Self::ClosePanel
+                | Self::ResetPanel
+                | Self::Move(_)
+                | Self::Resize(_)
+                | Self::DetachPanel
+                | Self::DetachGroup
+        )
+    }
+
     pub fn entry(self) -> &'static Entry {
         ACTIONS
             .iter()
@@ -440,6 +519,41 @@ mod tests {
         assert!(chord("Ctrl+Z").is_typing());
         assert!(!chord("Ctrl+K").is_typing());
         assert!(!chord("F6").is_typing());
+    }
+
+    #[test]
+    fn actions_are_found_by_other_names_and_shortcuts() {
+        let keymap = Keymap::new(&BTreeMap::new());
+        let best = |query: &str| {
+            let score = |entry: &Entry| {
+                let keys = keymap.text(entry.action);
+                Some((entry.score(query, &keys, "Meters")?, entry.action))
+            };
+            let found = ACTIONS.iter().filter_map(score);
+            found
+                .min_by_key(|(score, _)| *score)
+                .map(|(_, action)| action)
+        };
+        for (query, action) in [
+            ("detach", Action::DetachPanel),
+            ("undock", Action::DetachPanel),
+            ("reattach", Action::ReturnWindow),
+            ("return", Action::ReturnWindow),
+            ("split", Action::DuplicatePanel),
+            ("ctrl+n", Action::DetachPanel),
+            ("pause", Action::Freeze),
+            ("dark", Action::CycleTheme),
+            ("preferences", Action::Settings),
+            ("close meters", Action::ClosePanel),
+        ] {
+            assert_eq!(best(query), Some(action), "{query}");
+        }
+        // The name of every action leads to it.
+        for entry in ACTIONS {
+            assert_eq!(best(entry.title), Some(entry.action), "{}", entry.title);
+            assert!(entry.score(entry.id, "", "").is_some(), "{}", entry.id);
+        }
+        assert_eq!(best("xyzzy"), None);
     }
 
     #[test]

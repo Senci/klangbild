@@ -47,20 +47,17 @@ fn main() {
             Command::Select(SourceId(id.clone()))
         }
         [path] if !path.starts_with('-') => {
-            let audited = path.clone();
             engine.send(Command::AuditFile(path.into()));
             let finished = listen(&mut engine, Duration::from_secs(3600), &mut |event| {
                 match event {
                     Event::Status(Status::Auditing {
                         progress: Some(p), ..
                     }) => println!("auditing {:3.0} %", p * 100.0),
-                    Event::Status(Status::Error(message)) => {
-                        eprintln!("{message}");
-                        // Only the audit's own errors name the file; capture
-                        // being unavailable does not stop it.
-                        if message.starts_with(&audited) {
-                            std::process::exit(1);
-                        }
+                    // Capture being unavailable does not stop an audit.
+                    Event::Status(Status::Error(message)) => eprintln!("{message}"),
+                    Event::Status(Status::AuditFailed { path, reason }) => {
+                        eprintln!("{}: {reason}", path.display());
+                        std::process::exit(1);
                     }
                     Event::Audit(report) => {
                         println!(

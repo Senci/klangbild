@@ -4,11 +4,22 @@ use eframe::egui::{Rect, Vec2, vec2};
 use egui_dock::DockState;
 
 use crate::{
-    layout::{Layout, MAIN, Node, Panel, PanelId, Side, Space, WindowLayout, free_number},
+    layout::{
+        Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Side, Space, WindowLayout,
+        free_number, window_size,
+    },
     settings::OnClose,
 };
 
 const REOPENABLE: usize = 20;
+
+/// Why a change was refused. Nothing has changed then.
+pub type Refused = &'static str;
+
+const TOO_DEEP: Refused = "There are too many splits inside each other here";
+const TOO_MANY_PANELS: Refused = "A layout holds up to 48 panels";
+const TOO_MANY_WINDOWS: Refused = "A layout holds up to 16 windows";
+const NO_WINDOW: Refused = "This window is closed";
 
 pub struct Window {
     pub number: u32,
@@ -53,6 +64,22 @@ impl Window {
         Some(leaf.tabs.get(leaf.active.0)?.id)
     }
 
+    /// Checks the arrangement after the dock let the user drag tabs, and undoes a drop that goes
+    /// beyond the limits.
+    pub fn check(&mut self, before: &Space) -> Result<(), Refused> {
+        let focus = self.focused();
+        let mut space = self.space();
+        let dropped = space.clone();
+        if !space.fit() {
+            self.show(before, focus);
+            return Err(TOO_DEEP);
+        }
+        if space != dropped {
+            self.show(&space, focus);
+        }
+        Ok(())
+    }
+
     fn show(&mut self, space: &Space, focus: Option<PanelId>) {
         self.dock = space.to_dock(focus);
         let exists = |id| space.group(id).is_some();
@@ -65,14 +92,14 @@ pub struct Workspace {
     pub windows: Vec<Window>,
     pub locked: bool,
     /// Closed panels and the windows they were in, newest last.
-    closed: Vec<(u32, Panel)>,
+    pub closed: Vec<(u32, Panel)>,
 }
 
 impl Workspace {
     pub fn capture(&self) -> Layout {
         let window = |window: &Window| WindowLayout {
             number: window.number,
-            size: window.size.into(),
+            size: window_size(window.size),
             bare: window.bare,
             space: window.space(),
         };
@@ -96,14 +123,14 @@ impl Workspace {
                     window.adopted = old.adopted;
                     window.requested = old.requested;
                     window.size = old.size;
-                    let focus = old.focused();
-                    window.dock = new
-                        .space
-                        .to_dock(focus.filter(|id| new.space.group(*id).is_some()));
+                    window.dock = new.space.to_dock(old.focused());
                 }
                 window
             })
             .collect();
+        // A panel that is on screen again is no longer closed.
+        let shown: Vec<PanelId> = self.panels().map(|panel| panel.id).collect();
+        self.closed.retain(|(_, panel)| !shown.contains(&panel.id));
     }
 
     pub fn window(&self, number: u32) -> Option<&Window> {
@@ -150,52 +177,70 @@ impl Workspace {
         }
     }
 
-    /// Changes the arrangement of one window and keeps the focus where it was.
-    pub fn edit<T>(&mut self, number: u32, change: impl FnOnce(&mut Space) -> T) -> Option<T> {
-        let window = self.window_mut(number)?;
+    /// Changes the arrangement of one window and keeps the focus where it was. A result beyond the
+    /// limits is refused as a whole.
+    pub fn edit<T>(
+        &mut self,
+        number: u32,
+        change: impl FnOnce(&mut Space) -> T,
+    ) -> Result<T, Refused> {
+        let window = self.window_mut(number).ok_or(NO_WINDOW)?;
         let focus = window.focused();
         let mut space = window.space();
         let result = change(&mut space);
-        let focus = focus.filter(|id| space.group(*id).is_some());
+        if !space.fit() {
+            return Err(TOO_DEEP);
+        }
         window.show(&space, focus);
-        Some(result)
+        Ok(result)
     }
 
     /// Adds a panel next to the focused one: beside it if there is room, otherwise as a tab.
-    pub fn add(&mut self, number: u32, panel: Panel) {
+    pub fn add(&mut self, number: u32, panel: Panel) -> Result<(), Refused> {
         let id = panel.id;
-        let Some(window) = self.window(number) else {
-            return;
-        };
+        let window = self.window(number).ok_or(NO_WINDOW)?;
+        if self.panels().count() >= MAX_PANELS {
+            return Err(TOO_MANY_PANELS);
+        }
         let focus = window.focused();
         let leaf = window.dock.focused_leaf();
         let room = leaf
             .and_then(|path| window.dock.leaf(path).ok())
             .map_or(Vec2::ZERO, |leaf| leaf.rect.size());
-        self.edit(number, |space| match focus {
-            Some(target) if room.x > 560.0 && room.x >= room.y => {
-                space.add_beside(target, Side::Right, panel);
-            }
-            Some(target) if room.y > 420.0 => space.add_beside(target, Side::Below, panel),
-            focus => space.add_tab(focus, panel),
+        let side = if room.x > 560.0 && room.x >= room.y {
+            Some(Side::Right)
+        } else {
+            (room.y > 420.0).then_some(Side::Below)
+        };
+        let beside = focus.zip(side).is_some_and(|(target, side)| {
+            let panel = panel.clone();
+            self.edit(number, |space| space.add_beside(target, side, panel))
+                .is_ok()
         });
+        if !beside {
+            self.edit(number, |space| space.add_tab(focus, panel))?;
+        }
         self.focus(number, id);
+        Ok(())
     }
 
     pub fn close_panel(&mut self, number: u32, id: PanelId) {
-        let panel = self.edit(number, |space| space.take(id)).flatten();
-        if let Some(panel) = panel {
+        if let Ok(Some(panel)) = self.edit(number, |space| space.take(id)) {
             self.remember_closed(number, panel);
         }
     }
 
     /// Keeps a closed panel for reopening and drops a detached window that became empty.
     pub fn remember_closed(&mut self, number: u32, panel: Panel) {
+        self.push_closed(number, panel);
+        self.drop_if_empty(number);
+    }
+
+    fn push_closed(&mut self, number: u32, panel: Panel) {
         self.closed.push((number, panel));
         if self.closed.len() > REOPENABLE {
             self.closed.remove(0);
         }
-        self.drop_if_empty(number);
     }
 
     fn drop_if_empty(&mut self, number: u32) {
@@ -207,30 +252,34 @@ impl Workspace {
     }
 
     /// Brings back the panel closed last, in its old window if that still exists.
-    pub fn reopen(&mut self, current: u32) -> Option<u32> {
-        let (number, panel) = self.closed.pop()?;
+    pub fn reopen(&mut self, current: u32) -> Result<u32, Refused> {
+        let closed = self.closed.last().cloned();
+        let (number, panel) = closed.ok_or("There is no closed panel")?;
         let number = if self.window(number).is_some() {
             number
         } else {
             current
         };
-        self.add(number, panel);
-        Some(number)
+        self.add(number, panel)?;
+        self.closed.pop();
+        Ok(number)
     }
 
-    /// Moves a panel, or its whole tab group, into a new window. Returns the window's number, or
-    /// `None` if that would only replace a detached window by itself.
-    pub fn detach(&mut self, number: u32, id: PanelId, group: bool) -> Option<u32> {
-        let window = self.window(number)?;
+    /// Moves a panel, or its whole tab group, into a new window. Returns the window's number.
+    pub fn detach(&mut self, number: u32, id: PanelId, group: bool) -> Result<u32, Refused> {
+        let window = self.window(number).ok_or(NO_WINDOW)?;
         let space = window.space();
         let moved: Vec<PanelId> = if group {
-            let group = space.group(id)?;
+            let group = space.group(id).ok_or("This panel is closed")?;
             group.panels().iter().map(|panel| panel.id).collect()
         } else {
             vec![id]
         };
         if number != MAIN && space.panels().len() == moved.len() {
-            return None;
+            return Err("This panel already has its own window");
+        }
+        if self.windows.len() >= MAX_WINDOWS {
+            return Err(TOO_MANY_WINDOWS);
         }
         let shown = window
             .dock
@@ -255,7 +304,7 @@ impl Workspace {
             },
         }));
         self.focus(new, id);
-        Some(new)
+        Ok(new)
     }
 
     /// Moves everything in a detached window to the main window, keeping its arrangement.
@@ -278,7 +327,16 @@ impl Workspace {
         } else {
             Side::Below
         };
-        self.edit(MAIN, |space| space.attach(window.space(), side));
+        let returned = window.space();
+        let attached = self.edit(MAIN, |space| space.attach(returned.clone(), side));
+        if attached.is_err() {
+            // Tabs always fit, and no panel may get lost.
+            let _ = self.edit(MAIN, |space| {
+                for panel in returned.panels() {
+                    space.add_tab(None, panel.clone());
+                }
+            });
+        }
         if let Some(focus) = focus {
             self.focus(MAIN, focus);
         }
@@ -295,7 +353,7 @@ impl Workspace {
                 let window = self.window(number);
                 let panels = window.map(|window| window.space()).unwrap_or_default();
                 for panel in panels.panels() {
-                    self.closed.push((number, panel.clone()));
+                    self.push_closed(number, panel.clone());
                 }
                 self.windows.retain(|window| window.number != number);
             }
@@ -307,7 +365,10 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{Kind, View, builtin};
+    use crate::{
+        layout::{Kind, View, builtin},
+        settings::Choice as _,
+    };
     use serde_json::json;
 
     fn workspace(name: &str) -> Workspace {
@@ -357,9 +418,9 @@ mod tests {
         let number = workspace.detach(MAIN, group[1], true).unwrap();
         assert_eq!(ids(&workspace, number), group);
         // The only group of a detached window has nowhere better to go.
-        assert_eq!(workspace.detach(number, group[0], true), None);
+        assert!(workspace.detach(number, group[0], true).is_err());
         // One of its tabs does, and gets the next number.
-        assert_eq!(workspace.detach(number, group[0], false), Some(3));
+        assert_eq!(workspace.detach(number, group[0], false), Ok(3));
         assert_eq!(workspace.windows.len(), 3);
     }
 
@@ -367,10 +428,10 @@ mod tests {
     fn numbers_are_reused_so_that_window_rules_keep_matching() {
         let mut workspace = workspace("Overview");
         let panels = ids(&workspace, MAIN);
-        workspace.detach(MAIN, panels[0], false);
-        workspace.detach(MAIN, panels[1], false);
+        workspace.detach(MAIN, panels[0], false).unwrap();
+        workspace.detach(MAIN, panels[1], false).unwrap();
         workspace.return_window(2);
-        assert_eq!(workspace.detach(MAIN, panels[2], false), Some(2));
+        assert_eq!(workspace.detach(MAIN, panels[2], false), Ok(2));
     }
 
     #[test]
@@ -389,9 +450,9 @@ mod tests {
             main.sort_unstable();
             main
         });
-        assert_eq!(closed.reopen(MAIN), Some(MAIN));
-        assert_eq!(closed.reopen(MAIN), Some(MAIN));
-        assert_eq!(closed.reopen(MAIN), None);
+        assert_eq!(closed.reopen(MAIN), Ok(MAIN));
+        assert_eq!(closed.reopen(MAIN), Ok(MAIN));
+        assert!(closed.reopen(MAIN).is_err());
         assert_eq!(closed.panels().count(), all.len());
     }
 
@@ -406,8 +467,142 @@ mod tests {
             workspace.close_panel(MAIN, id);
         }
         assert_eq!(workspace.panels().count(), 0);
-        workspace.add(MAIN, Panel::new(View::new(Kind::Mel)));
+        workspace
+            .add(MAIN, Panel::new(View::new(Kind::Mel)))
+            .unwrap();
         assert_eq!(workspace.panels().count(), 1);
+    }
+
+    /// What a restart does to a workspace.
+    fn restarted(workspace: &Workspace) -> Workspace {
+        let saved = serde_json::to_string(&workspace.capture()).unwrap();
+        let mut issues = Vec::new();
+        let layout = Layout::parse(&serde_json::from_str(&saved).unwrap(), &mut issues).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(layout, workspace.capture());
+        let mut restored = Workspace::default();
+        restored.apply(&layout);
+        assert_eq!(restored.capture(), layout);
+        restored
+    }
+
+    #[test]
+    fn every_edit_can_be_saved_and_read_again() {
+        let mut workspace = workspace("Overview");
+        let sides = [Side::Right, Side::Below, Side::Left, Side::Above];
+        for step in 0..120 {
+            // Focus stays on the newest panel, which nests as deeply as possible.
+            let number = workspace.windows[step / 7 % workspace.windows.len()].number;
+            let id = workspace.window(number).unwrap().focused().unwrap();
+            let _ = workspace.add(number, Panel::new(View::new(Kind::ALL[step % 6])));
+            let newest = workspace.window(number).unwrap().focused().unwrap();
+            let side = sides[step / (1 + step % 3) % 4];
+            let before = workspace.capture();
+            if workspace
+                .edit(number, |space| space.shift(newest, side))
+                .is_err()
+            {
+                assert_eq!(workspace.capture(), before, "a refusal changes nothing");
+            }
+            match step % 11 {
+                3 => drop(workspace.edit(number, |space| space.set_share(id, side.axis(), 0.01))),
+                5 => drop(workspace.edit(number, Space::equalize)),
+                7 => drop(workspace.detach(number, newest, step % 2 == 0)),
+                10 => drop(workspace.return_window(2)),
+                _ => {}
+            }
+            restarted(&workspace);
+        }
+        assert_eq!(workspace.panels().count(), MAX_PANELS);
+        assert!(
+            workspace
+                .add(MAIN, Panel::new(View::new(Kind::Mel)))
+                .is_err()
+        );
+        while workspace.windows.len() > 1 {
+            let last = workspace.windows.last().unwrap().number;
+            assert!(workspace.return_window(last));
+        }
+        assert_eq!(workspace.panels().count(), MAX_PANELS);
+        for id in ids(&workspace, MAIN) {
+            let _ = workspace.detach(MAIN, id, false);
+        }
+        assert_eq!(workspace.windows.len(), MAX_WINDOWS);
+        restarted(&workspace);
+    }
+
+    #[test]
+    fn a_drop_beyond_the_limits_is_undone() {
+        let mut workspace = workspace("Stereo");
+        let mut depth = 0;
+        loop {
+            let window = &mut workspace.windows[0];
+            let before = window.space();
+            // What the dock does when a tab is dropped on an edge.
+            let mut after = before.clone();
+            let target = after.panels().last().unwrap().id;
+            let side = [Side::Right, Side::Below][depth % 2];
+            after.add_beside(target, side, Panel::new(View::new(Kind::Scope)));
+            window.dock = after.to_dock(None);
+            if window.check(&before).is_err() {
+                assert_eq!(window.space(), before);
+                break;
+            }
+            depth += 1;
+            assert!(depth < 20);
+        }
+        restarted(&workspace);
+    }
+
+    #[test]
+    fn tiny_windows_can_be_read_again() {
+        let mut workspace = workspace("Overview");
+        workspace.windows[0].size = vec2(84.0, 20_000.0);
+        restarted(&workspace);
+    }
+
+    #[test]
+    fn restoring_keeps_the_selected_tab_of_every_group() {
+        let mut workspace = workspace("Two windows");
+        let main = ids(&workspace, MAIN);
+        workspace.detach(MAIN, main[1], true).unwrap();
+        for selected in [0, 1] {
+            for window in &mut workspace.windows {
+                let mut space = window.space();
+                space.select_tabs(selected);
+                window.dock = space.to_dock(None);
+            }
+            restarted(&workspace);
+        }
+    }
+
+    #[test]
+    fn closing_a_tab_keeps_the_selected_one() {
+        let mut space = Space::single(Panel::new(View::new(Kind::Mel)));
+        let first = space.panels()[0].id;
+        space.add_tab(None, Panel::new(View::new(Kind::Scope)));
+        space.add_tab(None, Panel::new(View::new(Kind::Stereo)));
+        let selected = space.to_dock(None);
+        let last = space.panels()[2].id;
+        assert_eq!(selected.iter_leaves().next().unwrap().1.active.0, 2);
+        space.take(first);
+        let dock = space.to_dock(None);
+        let leaf = dock.iter_leaves().next().unwrap().1;
+        assert_eq!(leaf.tabs[leaf.active.0].id, last);
+    }
+
+    #[test]
+    fn closing_many_windows_keeps_a_bounded_list() {
+        let mut workspace = workspace("Overview");
+        for _ in 0..3 * REOPENABLE {
+            workspace
+                .add(MAIN, Panel::new(View::new(Kind::Mel)))
+                .unwrap();
+            let id = workspace.window(MAIN).unwrap().focused().unwrap();
+            let number = workspace.detach(MAIN, id, false).unwrap();
+            workspace.close_window(number, OnClose::ClosePanels);
+        }
+        assert_eq!(workspace.closed.len(), REOPENABLE);
     }
 
     #[test]

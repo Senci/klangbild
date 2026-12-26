@@ -124,6 +124,11 @@ pub enum Status {
     Running {
         label: String,
         format: Format,
+        /// The source actually captured, as listed in [`Event::Sources`]; when
+        /// following the default output, the output it resolved to.
+        source: SourceId,
+        /// The epoch of every stamp that belongs to this run.
+        epoch: u64,
     },
     /// The source went away. Never silently replaced by another one.
     Lost {
@@ -133,6 +138,12 @@ pub enum Status {
         path: PathBuf,
         progress: Option<f32>,
     },
+    /// The audit of `path` ended without a report. Capture is not affected.
+    AuditFailed {
+        path: PathBuf,
+        reason: String,
+    },
+    /// A capture problem.
     Error(String),
 }
 
@@ -198,6 +209,10 @@ pub struct Meters {
     pub channels: Vec<ChannelMeter>,
     pub loudness: Loudness,
     pub dropped_frames: u64,
+    /// True peak and loudness are not validated for this sample rate. They say
+    /// so as [`Reading::Provisional`], but a reading that is also
+    /// [`Reading::Partial`] can only carry this here.
+    pub unvalidated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

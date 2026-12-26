@@ -3,11 +3,11 @@
 use eframe::egui::{
     self, Align2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
-use klangbild_core::{AuditReport, Channels, Reading, Status};
+use klangbild_core::{AuditReport, Bandwidth, Channels, Reading};
 
 use super::{
     PanelCx,
-    meters::{shown, table_head, table_row},
+    meters::{rated, remark, shown, table, worst},
 };
 use crate::{
     action::Action,
@@ -15,21 +15,25 @@ use crate::{
     command::Command,
     settings::{MeterItem, Meters},
     theme::font,
-    widgets::{Icon, elided, hertz, level, number, text_button},
+    widgets::{Icon, elided, hertz, number, text_button},
 };
 
 pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
     let area = rect.shrink2(vec2(14.0, 8.0));
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
-    if let Status::Auditing { path, progress } = cx.live.now().status.clone() {
+    if let Some((path, progress)) = cx.live.audit.running.clone() {
         progress_view(&mut content, area, &path, progress, cx);
-    } else if cx.live.audit.is_some() {
+    } else if let Some(report) = cx.live.audit.report.clone() {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(&mut content, |ui| {
-                if let Some(report) = cx.live.audit.clone() {
-                    report_view(ui, &report, cx);
+                if cx.live.audit.failed.is_some() {
+                    failure(ui, cx);
+                    ui.add_space(10.0);
+                    let previous = RichText::new("Previous result").font(font::label());
+                    ui.label(previous.color(cx.look.tokens.text_faint));
                 }
+                report_view(ui, &report, cx);
             });
     } else {
         empty_view(&mut content, area, cx);
@@ -55,16 +59,21 @@ pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
 }
 
 fn empty_view(ui: &mut Ui, area: Rect, cx: &mut PanelCx<'_>) {
-    let look = cx.look;
-    let tokens = look.tokens;
-    let roomy = area.height() > 210.0;
-    let height = if roomy { 190.0 } else { 100.0 };
-    let block = Rect::from_center_size(area.center(), vec2(area.width().min(340.0), height));
-    let mut ui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(block)
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-    );
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let roomy = area.height() > 210.0;
+            let height = if roomy { 190.0 } else { 100.0 };
+            ui.add_space(((area.height() - height) / 2.0).max(0.0));
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(area.width().min(340.0));
+                invitation(ui, roomy, cx);
+            });
+        });
+}
+
+fn invitation(ui: &mut Ui, roomy: bool, cx: &mut PanelCx<'_>) {
+    let tokens = cx.look.tokens;
     if roomy {
         let (at, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
         ui.painter()
@@ -82,39 +91,58 @@ fn empty_view(ui: &mut Ui, area: Rect, cx: &mut PanelCx<'_>) {
             .font(font::label())
             .color(tokens.text_faint),
     );
-    if let Some(error) = &cx.live.audit_error {
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(error)
-                .font(font::label())
-                .color(tokens.warning),
-        );
+    if cx.live.audit.failed.is_some() {
+        ui.add_space(6.0);
+        failure(ui, cx);
     }
     ui.add_space(8.0);
-    path_field(&mut ui, cx);
+    path_field(ui, cx);
+}
+
+/// Names the file that could not be audited, so that no other result is taken for its own.
+fn failure(ui: &mut Ui, cx: &mut PanelCx<'_>) {
+    let Some((path, reason)) = &cx.live.audit.failed else {
+        return;
+    };
+    let tokens = cx.look.tokens;
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let title = format!("{} was not audited", name.to_string_lossy());
+    let title = RichText::new(title).font(font::strong());
+    ui.add(egui::Label::new(title.color(tokens.warning)).wrap())
+        .on_hover_text(path.display().to_string());
+    remark(ui, reason, tokens.text_muted);
+    if text_button(ui, &cx.look, "Try again", false).clicked() {
+        cx.commands.push(Command::Audit(path.clone()));
+    }
 }
 
 /// Path entry that also accepts pasted `file://` addresses.
 fn path_field(ui: &mut Ui, cx: &mut PanelCx<'_>) {
+    let button = 76.0;
+    let room = ui.available_width() - button - 8.0;
+    if room >= 100.0 {
+        ui.horizontal(|ui| path_controls(ui, room, cx));
+    } else {
+        path_controls(ui, ui.available_width(), cx);
+    }
+}
+
+fn path_controls(ui: &mut Ui, width: f32, cx: &mut PanelCx<'_>) {
     let look = cx.look;
-    ui.horizontal(|ui| {
-        let button = 76.0;
-        let field = egui::TextEdit::singleline(cx.audit_path)
-            .hint_text("Path, or drop a file here")
-            .desired_width(ui.available_width() - button - 8.0)
-            .margin(egui::Margin::symmetric(8, 5));
-        let response = ui.add(field);
-        let entered =
-            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let path = parse_path(cx.audit_path);
-        if path.is_some() {
-            if text_button(ui, &look, "Audit", true).clicked() || entered {
-                cx.commands.extend(path.map(Command::Audit));
-            }
-        } else if text_button(ui, &look, "Browse", false).clicked() {
-            cx.commands.push(Command::Action(Action::OpenFile));
+    let field = egui::TextEdit::singleline(cx.audit_path)
+        .hint_text("Path to an audio file")
+        .desired_width(width)
+        .margin(egui::Margin::symmetric(8, 5));
+    let response = ui.add(field);
+    let entered = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let path = parse_path(cx.audit_path);
+    if path.is_some() {
+        if text_button(ui, &look, "Audit", true).clicked() || entered {
+            cx.commands.extend(path.map(Command::Audit));
         }
-    });
+    } else if text_button(ui, &look, "Browse", false).clicked() {
+        cx.commands.push(Command::Action(Action::OpenFile));
+    }
 }
 
 fn progress_view(
@@ -189,36 +217,16 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
         hertz(report.format.sample_rate as f32),
     );
     note(ui, &facts, tokens.text_faint);
-    if cx.demo {
-        let text = "Demo: these are readings of the demo signal. The file was not analysed.";
-        note(ui, text, tokens.warning);
-    }
     if report.incomplete {
         let text = "Parts of the file could not be decoded. Readings marked * cover the rest.";
         note(ui, text, tokens.warning);
     }
 
-    ui.add_space(8.0);
-    let integrated = shown(report.meters.loudness.integrated, level);
-    line(
-        ui,
-        cx,
-        "Integrated loudness",
-        &format!("{} LUFS", integrated.text),
-    );
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    // What needs attention comes first, because a small panel shows little more.
     let channels = &report.meters.channels;
-    table_head(ui, &look, channels.len());
     let limit = Meters::default().peak_limit;
-    for item in [
-        MeterItem::TruePeak,
-        MeterItem::SamplePeak,
-        MeterItem::Clipping,
-        MeterItem::DcOffset,
-        MeterItem::QuietRms,
-    ] {
-        table_row(ui, &look, item, channels, limit);
-    }
+    worst(ui, &look, channels, limit);
     if channels.iter().any(|channel| channel.longest_rail_run >= 2) {
         let longest = channels
             .iter()
@@ -229,34 +237,70 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
              down later cannot be seen here.",
             longest.unwrap_or(0)
         );
-        note(ui, &text, tokens.text_faint);
+        remark(ui, &text, tokens.warning);
     }
+    ui.add_space(8.0);
+    let integrated = rated(report.meters.loudness.integrated, report.meters.unvalidated);
+    line(
+        ui,
+        cx,
+        "Integrated loudness",
+        &format!("{} LUFS", integrated.text),
+    );
+    ui.add_space(4.0);
+    let items = [
+        MeterItem::TruePeak,
+        MeterItem::SamplePeak,
+        MeterItem::Clipping,
+        MeterItem::DcOffset,
+        MeterItem::QuietRms,
+    ];
+    table(ui, &look, &items, &report.meters, limit);
 
     ui.add_space(8.0);
-    match report.bandwidth {
-        Reading::Valid(bandwidth)
-        | Reading::Provisional(bandwidth)
-        | Reading::Partial(bandwidth) => {
-            let text = format!("up to {}", hertz(bandwidth.energy_99_hz));
-            line(ui, cx, "99 % of the energy", &text);
-            if let Some(edge) = bandwidth.possible_edge_hz {
-                let drop = bandwidth.edge_drop_db.map_or(String::new(), |drop| {
-                    format!(", dropping by about {} dB", number(drop, 0))
-                });
-                let text = format!(
-                    "The level falls sharply near {}{drop}. Lossy encoding can cause this, and so \
-                     can mastering, filtering or resampling. It proves none of them.",
-                    hertz(edge)
-                );
-                note(ui, &text, tokens.text_faint);
-            } else {
-                note(ui, "No sharp high-frequency edge found.", tokens.text_faint);
-            }
-        }
-        _ => line(ui, cx, "Bandwidth", "not enough signal"),
+    let (value, conclusion) = bandwidth(&report.bandwidth);
+    line(ui, cx, "99 % of the energy", &value);
+    if !conclusion.is_empty() {
+        note(ui, &conclusion, tokens.text_faint);
     }
     ui.add_space(12.0);
     path_field(ui, cx);
+}
+
+/// The bandwidth and what follows from it. Both are only as certain as the reading.
+fn bandwidth(reading: &Reading<Bandwidth>) -> (String, String) {
+    let (bandwidth, same, limits): (_, fn(f32) -> Reading<f32>, _) = match reading {
+        Reading::Valid(bandwidth) => (bandwidth, Reading::Valid, ""),
+        Reading::Provisional(bandwidth) => (
+            bandwidth,
+            Reading::Provisional,
+            " This is not validated for the sample rate or layout of this file.",
+        ),
+        Reading::Partial(bandwidth) => (
+            bandwidth,
+            Reading::Partial,
+            " This covers only the part that could be decoded; the rest may differ.",
+        ),
+        Reading::Pending | Reading::Unavailable => {
+            return ("not enough signal".to_owned(), String::new());
+        }
+    };
+    let hz = |hz: f32| shown(same(hz), hertz).text;
+    let value = format!("up to {}", hz(bandwidth.energy_99_hz));
+    let conclusion = match bandwidth.possible_edge_hz {
+        Some(edge) => {
+            let drop = bandwidth.edge_drop_db.map_or(String::new(), |drop| {
+                format!(", dropping by about {} dB", number(drop, 0))
+            });
+            format!(
+                "The level falls sharply near {}{drop}. Lossy encoding can cause this, and so can \
+                 mastering, filtering or resampling. It proves none of them.{limits}",
+                hz(edge)
+            )
+        }
+        None => format!("No sharp high-frequency edge found.{limits}"),
+    };
+    (value, conclusion)
 }
 
 fn line(ui: &mut Ui, cx: &PanelCx<'_>, name: &str, value: &str) {
@@ -277,4 +321,30 @@ fn line(ui: &mut Ui, cx: &PanelCx<'_>, name: &str, value: &str) {
         font::strong(),
         tokens.text,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bandwidth_keeps_its_uncertainty_in_value_and_conclusion() {
+        for edge in [None, Some(16_000.0)] {
+            let found = Bandwidth {
+                energy_99_hz: 1010.0,
+                possible_edge_hz: edge,
+                edge_drop_db: None,
+            };
+            let (value, conclusion) = bandwidth(&Reading::Valid(found));
+            assert_eq!(value, "up to 1.01 kHz");
+            let (partial, limited) = bandwidth(&Reading::Partial(found));
+            assert_eq!(partial, "up to 1.01 kHz *");
+            assert!(limited.contains("only the part that could be decoded"));
+            let (provisional, unsure) = bandwidth(&Reading::Provisional(found));
+            assert_eq!(provisional, "up to \u{2248} 1.01 kHz");
+            assert!(unsure.contains("not validated"));
+            assert!(limited != conclusion && unsure != conclusion);
+        }
+        assert_eq!(bandwidth(&Reading::Pending).0, "not enough signal");
+    }
 }

@@ -32,5 +32,7 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 17 | 2026-12-26 | First start follows the default system output; demo stays one click away; never a microphone | Useful immediately. Differs from the design study, which starts with the demo | Silence needs a helpful empty state |
 | 18 | 2026-12-26 | A chosen device reconnects only on an exact hardware match | Never capture something the user did not choose | Virtual devices need a new selection |
 | 19 | 2026-12-26 | True peak is provisional except at 48 kHz | Review measured errors above 1 dB at 96 kHz | A better interpolator is needed later |
+| 20 | 2026-12-26 | The contract names the running source, its epoch, the file of a failed audit and unvalidated rates | The final review found results and sources mixed up because the app had to guess | App and engine must be updated together |
+| 21 | 2026-12-26 | Files are always audited by the real engine, also while the demo plays | A demo number must never appear under a real file's name | A second engine instance during the demo |
 
 Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).

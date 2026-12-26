@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{ChannelMeter, Loudness, Reading};
 
-use super::{Ring, db_amplitude, loudness::Lufs, partial_if};
+use super::{Ring, db_amplitude, loudness::Lufs, partial_if, validated};
 
 /// Per-sample rail classification, decided in the source's own number format.
 pub(crate) const RAIL_POSITIVE: u8 = 1;
@@ -249,9 +249,7 @@ impl TruePeak {
             return Reading::Unavailable;
         }
         let db = db_amplitude(self.peak(channel).max(sample_peak as f64)) as f32;
-        // Validated at 48 kHz only. Above it the 2× and 4× interpolators can
-        // under-read by more than 1 dB, below it they miss the 192 kHz target.
-        if self.rate == 48_000 {
+        if validated(self.rate) {
             Reading::Valid(db)
         } else {
             Reading::Provisional(db)

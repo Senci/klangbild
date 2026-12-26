@@ -12,13 +12,7 @@ sources:
 
 ## Now
 
-- [ ] Fix the findings of the final review; the first one, a freeze in very small tiles, is fixed
-    - [ ] A demo result can appear under a real file's name after switching sources
-    - [ ] Undo is not saved, deeply nested layouts lose panels on reload, and failed saves are not shown
-    - [ ] Outputs with the same name both look selected
-    - [ ] File audit hides channels in small panels and keeps an old result after a failure
-    - [ ] Settings and some controls are cut off in small tiles
-    - [ ] Smaller engine, repaint and spectrogram findings
+- [ ] Independent check of the final-review fixes in code
 
 ## Next
 
@@ -48,6 +42,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Fixes for all findings of the final review
 - [x] Install and update script with launcher entry and icon
 - [x] App: panels, separate windows, layouts, themes and demo, connected to the engine
 - [x] Engine: capture, analysis, meters and file audit, independently measured and merged
@@ -63,4 +58,6 @@ Order and acceptance checks: [product design](../research/product-design.md).
 - Window input can be lost when a detached window redraws late, and there is no file drop on Wayland; see [rendering](rendering.md).
 - Capture is tested only in a private PipeWire graph at 48 kHz. Real devices, physical hot-plug and long sessions are **Unverified**.
 - True peak at 96 kHz can read more than 1 dB low (1.24 dB for a 32 kHz tone), so it is marked provisional.
+- GPU load with 40 s of history and FFT 8192, redraw counts of hidden windows and screen readers are **Unverified**.
+- A file read that hangs on a slow network drive can still delay closing.
 - AAC files can decode with extra samples at the end.

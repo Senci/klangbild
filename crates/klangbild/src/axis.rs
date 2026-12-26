@@ -1,6 +1,6 @@
 //! Mapping between panel positions, frequencies and texture bins, and axis ticks.
 
-use klangbild_core::{MEL_BANDS, WIDTH_BAND_EDGES};
+use klangbild_core::WIDTH_BAND_EDGES;
 
 use crate::settings::Scale;
 
@@ -132,12 +132,6 @@ pub fn stft_bin(hz: f32, bins: usize, sample_rate: u32) -> f32 {
     hz * 2.0 * (bins - 1) as f32 / sample_rate as f32
 }
 
-/// Fractional Mel band of a frequency; the centre of band `k` is `k`.
-pub fn mel_band(hz: f32, sample_rate: u32) -> f32 {
-    let (low, high) = mel_range(sample_rate);
-    (hz_to_mel(hz) - low) / (high - low) * (MEL_BANDS + 1) as f32 - 1.0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,8 +170,6 @@ mod tests {
     fn bins_match_the_signal_definition() {
         // 1500 Hz at 48 kHz: STFT bin 64, and Mel band 26 centred at 1505.69 Hz.
         assert_eq!(stft_bin(1500.0, 1025, 48_000), 64.0);
-        assert!((mel_band(1505.69, 48_000) - 26.0).abs() < 0.01);
-        assert_eq!(mel_band(1500.0, 48_000).round(), 26.0);
     }
 
     #[test]
