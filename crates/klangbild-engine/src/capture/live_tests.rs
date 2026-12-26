@@ -14,7 +14,10 @@ use klangbild_core::{
     Channels, Command, Engine, Event, Meters, SourceId, SourceInfo, SourceKind, SpectrumRow, Status,
 };
 
-use crate::alloc_check::{SECTIONS, VIOLATIONS};
+use crate::{
+    alloc_check::{SECTIONS, VIOLATIONS},
+    test_env::{empty_dir, rerun, wait_for},
+};
 
 /// A child process that is killed when dropped.
 struct Spawned(Child);
@@ -222,15 +225,62 @@ fn expect_absent(rows: &[SpectrumRow], hz: f64, reference: f32) {
     );
 }
 
-#[test]
-#[ignore = "needs the private graph of tests/isolated-graph.sh"]
-fn live_capture_in_an_isolated_graph() {
+/// The private graph's directory; panics anywhere else.
+fn private_graph() -> String {
     let dir = std::env::var("KLANGBILD_ISOLATED_GRAPH").expect("run tests/isolated-graph.sh");
     assert!(
         std::env::var("XDG_RUNTIME_DIR").is_ok_and(|r| r.starts_with(&dir))
             && std::env::var("PIPEWIRE_RUNTIME_DIR").is_ok_and(|r| r.starts_with(&dir)),
         "refusing to capture outside the private graph"
     );
+    dir
+}
+
+#[test]
+#[ignore = "needs the private graph of tests/isolated-graph.sh"]
+fn capture_recovers_when_pipewire_becomes_usable() {
+    private_graph();
+    let system = std::path::Path::new("/usr/share/pipewire/client.conf");
+    let config = match std::env::var_os("KLANGBILD_TEST_CONFIG") {
+        Some(dir) => PathBuf::from(dir),
+        None => empty_dir("live-recovery"),
+    };
+    let vars = [
+        ("KLANGBILD_TEST_CONFIG", Some(config.as_os_str())),
+        ("PIPEWIRE_CONFIG_DIR", Some(config.as_os_str())),
+    ];
+    if !rerun(
+        module_path!(),
+        "capture_recovers_when_pipewire_becomes_usable",
+        &vars,
+    ) {
+        let _ = std::fs::remove_dir_all(&config);
+        return;
+    }
+    let mut engine = crate::start(Arc::new(|| {}));
+    wait_for(&mut engine, |e| match e {
+        Event::Status(Status::Error(m)) if m.contains("capture is unavailable") => Some(()),
+        _ => None,
+    });
+    // The command line tools inherit this configuration directory too.
+    std::fs::copy(system, config.join("client.conf")).unwrap();
+    wait_for(&mut engine, |e| match e {
+        Event::Status(Status::Idle) => Some(()),
+        _ => None,
+    });
+    create_node("kb_recovered", "Audio/Sink", "FL FR");
+    wait_for(&mut engine, |e| match e {
+        Event::Sources(s) => s.iter().any(|s| s.label == "kb_recovered").then_some(()),
+        _ => None,
+    });
+    drop(engine);
+    run("pw-cli", &["destroy", "kb_recovered"]);
+}
+
+#[test]
+#[ignore = "needs the private graph of tests/isolated-graph.sh"]
+fn live_capture_in_an_isolated_graph() {
+    let dir = private_graph();
 
     create_node("kb_a", "Audio/Sink", "FL FR");
     create_node("kb_b", "Audio/Sink", "FL FR");

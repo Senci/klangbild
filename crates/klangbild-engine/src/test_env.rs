@@ -21,11 +21,26 @@ pub(crate) fn empty_dir(name: &str) -> PathBuf {
     path
 }
 
+/// [`rerun`] with every way to a PipeWire daemon cut off.
+pub(crate) fn offline(module: &str, test: &str, vars: &[(&str, Option<&OsStr>)]) -> bool {
+    let nowhere = Some(OsStr::new("/nonexistent"));
+    let mut all = vec![
+        (
+            "PIPEWIRE_REMOTE",
+            Some(OsStr::new("klangbild-test-offline")),
+        ),
+        ("PIPEWIRE_RUNTIME_DIR", nowhere),
+        ("XDG_RUNTIME_DIR", nowhere),
+    ];
+    all.extend_from_slice(vars);
+    rerun(module, test, &all)
+}
+
 /// True in the child, which then runs the test body. The parent runs the named
 /// test again with `vars` set or removed, and fails if the child does.
 ///
 /// `module` is the caller's `module_path!()`.
-pub(crate) fn offline(module: &str, test: &str, vars: &[(&str, Option<&OsStr>)]) -> bool {
+pub(crate) fn rerun(module: &str, test: &str, vars: &[(&str, Option<&OsStr>)]) -> bool {
     let module = module.split_once("::").expect("crate::module").1;
     let name = format!("{module}::{test}");
     if std::env::var(CHILD).is_ok_and(|child| child == name) {
@@ -34,10 +49,7 @@ pub(crate) fn offline(module: &str, test: &str, vars: &[(&str, Option<&OsStr>)])
     let mut child = Process::new(std::env::current_exe().unwrap());
     child
         .args([&name, "--exact", "--nocapture", "--include-ignored"])
-        .env(CHILD, &name)
-        .env("PIPEWIRE_REMOTE", "klangbild-test-offline")
-        .env("PIPEWIRE_RUNTIME_DIR", "/nonexistent")
-        .env("XDG_RUNTIME_DIR", "/nonexistent");
+        .env(CHILD, &name);
     for &(key, value) in vars {
         match value {
             Some(value) => child.env(key, value),

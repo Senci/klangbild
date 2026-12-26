@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 
 if (($# == 0)); then
     cargo test -p klangbild-engine --lib -j 4 --no-run
-    set -- cargo test -p klangbild-engine --lib -j 4 -- --ignored --nocapture live_
+    set -- cargo test -p klangbild-engine --lib -j 4 -- --ignored --nocapture --test-threads=1 live_
 fi
 
 base="$(mktemp -d "${TMPDIR:-/tmp}/klangbild-graph.XXXXXX")"

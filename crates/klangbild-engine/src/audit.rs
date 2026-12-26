@@ -306,4 +306,4 @@ pub(crate) fn audit(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

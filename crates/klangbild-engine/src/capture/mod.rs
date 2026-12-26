@@ -566,6 +566,10 @@ struct Control {
     waiting: Option<(u64, Instant)>,
     /// Label already reported as lost.
     lost: Option<String>,
+    /// Why capture is unavailable, while it is.
+    problem: Option<String>,
+    /// The last command asked for a file audit, whose statuses are the worker's.
+    auditing: bool,
     sources: Vec<SourceInfo>,
 }
 
@@ -600,6 +604,30 @@ impl Control {
         self.intent = intent;
         self.failed = None;
         self.lost = None;
+        self.auditing = false;
+    }
+
+    fn report_problem(&self) {
+        let why = self
+            .problem
+            .as_deref()
+            .unwrap_or("PipeWire is not reachable");
+        self.status(Status::Error(format!("capture is unavailable: {why}")));
+    }
+
+    /// Reports a problem once, until it changes or is over.
+    fn unavailable(&mut self, why: String) {
+        if self.problem.as_ref() != Some(&why) {
+            self.problem = Some(why);
+            self.report_problem();
+        }
+    }
+
+    fn recovered(&mut self) {
+        // With a selection, the connection attempt reports the progress.
+        if self.problem.take().is_some() && self.intent == Intent::Idle && !self.auditing {
+            self.status(Status::Idle);
+        }
     }
 
     /// Acts on what has arrived; false to shut down.
@@ -624,7 +652,7 @@ impl Control {
             Command::FollowDefaultOutput => {
                 self.choose(Intent::DefaultOutput);
                 if connection.is_none() {
-                    self.status(Status::Error("PipeWire is not reachable".into()));
+                    self.report_problem();
                 }
             }
             Command::Select(id) => self.select(&id, connection),
@@ -641,7 +669,12 @@ impl Control {
     }
 
     fn select(&mut self, id: &SourceId, connection: Option<&Connection>) {
-        match connection.and_then(|c| c.seen.graph.borrow().pin(id)) {
+        let Some(connection) = connection else {
+            self.choose(Intent::Idle);
+            return self.report_problem();
+        };
+        let pinned = connection.seen.graph.borrow().pin(id);
+        match pinned {
             Some(intent) => self.choose(intent),
             None => {
                 self.choose(Intent::Idle);
@@ -652,6 +685,7 @@ impl Control {
 
     fn audit(&mut self, path: PathBuf) {
         self.choose(Intent::Idle);
+        self.auditing = true;
         let epoch = self.events.epoch();
         self.job(Job::Audit { epoch, path });
     }
@@ -824,6 +858,7 @@ impl Control {
     fn disconnected(&mut self) {
         self.failed = None;
         self.publish_sources(Vec::new());
+        self.problem = Some("lost the connection to PipeWire".into());
         let label = match &mut self.intent {
             Intent::Idle => None,
             Intent::DefaultOutput => Some("Default output".to_owned()),
@@ -841,7 +876,26 @@ impl Control {
                 self.lost = Some(label.clone());
                 self.status(Status::Lost { label });
             }
-            None => self.status(Status::Error("lost the connection to PipeWire".into())),
+            None => self.report_problem(),
+        }
+    }
+}
+
+/// Sets PipeWire up, retrying for as long as that fails, and serves commands
+/// meanwhile: audits do not need it. `None` to shut down.
+fn set_up(control: &mut Control, inbox: &Inbox) -> Option<(ContextRc, MainLoopRc)> {
+    loop {
+        let setup = MainLoopRc::new(None)
+            .and_then(|mainloop| Ok((ContextRc::new(&mainloop, None)?, mainloop)));
+        match setup {
+            Ok(setup) => return Some(setup),
+            Err(error) => control.unavailable(format!("cannot initialize PipeWire: {error}")),
+        }
+        let retry_at = Instant::now() + RECONNECT_DELAY;
+        while let Some(wait) = retry_at.checked_duration_since(Instant::now()) {
+            if !control.handle(inbox.mailbox.wait(Some(wait)), None) {
+                return None;
+            }
         }
     }
 }
@@ -862,18 +916,12 @@ pub(crate) fn run(
         failed: None,
         waiting: None,
         lost: None,
+        problem: None,
+        auditing: false,
         sources: Vec::new(),
     };
-    let setup =
-        MainLoopRc::new(None).and_then(|mainloop| Ok((ContextRc::new(&mainloop, None)?, mainloop)));
-    let (context, mainloop) = match setup {
-        Ok(setup) => setup,
-        Err(error) => {
-            control.status(Status::Error(format!(
-                "cannot initialize PipeWire: {error}"
-            )));
-            return;
-        }
+    let Some((context, mainloop)) = set_up(&mut control, &inbox) else {
+        return;
     };
     let _signals = signals.attach(mainloop.loop_(), {
         let inbox = inbox.clone();
@@ -882,20 +930,16 @@ pub(crate) fn run(
 
     let mut connection: Option<Connection> = None;
     let mut retry_at = Instant::now();
-    let mut reported = false;
     loop {
         if connection.is_none() && Instant::now() >= retry_at {
             match Connection::open(&context) {
                 Ok(new) => {
                     connection = Some(new);
-                    reported = false;
+                    control.recovered();
                 }
                 Err(error) => {
                     retry_at = Instant::now() + RECONNECT_DELAY;
-                    if !std::mem::replace(&mut reported, true) {
-                        control
-                            .status(Status::Error(format!("PipeWire is not reachable: {error}")));
-                    }
+                    control.unavailable(format!("PipeWire is not reachable: {error}"));
                 }
             }
         }
