@@ -294,15 +294,15 @@ mod tests {
                 width: [Reading::Valid(0.2); 6],
             }),
             Event::Meters(meters.clone()),
-            Event::Audit(AuditReport {
-                path: "/music/file.wav".into(),
-                format,
-                frames: 480_000,
-                incomplete: true,
-                meters,
-                bandwidth: Default::default(),
-            }),
         ])));
+        live.audit.report = Some(AuditReport {
+            path: "/music/file.wav".into(),
+            format,
+            frames: 480_000,
+            incomplete: true,
+            meters,
+            bandwidth: Default::default(),
+        });
         live
     }
 

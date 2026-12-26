@@ -10,8 +10,8 @@ use std::{
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
-    AuditReport, ChannelMeter, Channels, Engine, Event, Format, MEL_BANDS, Meters, ScopeFrame,
-    SourceInfo, SpectrumRow, Status, StereoFrame,
+    AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS, Meters,
+    ScopeFrame, SourceInfo, SpectrumRow, Status, StereoFrame,
 };
 
 /// Rows kept per spectrogram, about 43 s at 48 kHz.
@@ -287,9 +287,61 @@ pub struct Live {
     last: f64,
     /// Seconds of display time; stands still while frozen.
     pub clock: f64,
-    pub audit: Option<AuditReport>,
-    pub audit_error: Option<String>,
-    auditing: Option<PathBuf>,
+    pub audit: Audit,
+}
+
+/// The file audit. It belongs to an engine of its own, so it does not depend on the source: a
+/// report always comes from decoding the file it names, also while the demo plays.
+#[derive(Default)]
+pub struct Audit {
+    /// The file being read and how far it is.
+    pub running: Option<(PathBuf, Option<f32>)>,
+    pub report: Option<AuditReport>,
+    pub error: Option<String>,
+}
+
+impl Audit {
+    fn request(&mut self, path: PathBuf) {
+        self.error = None;
+        self.running = Some((path, None));
+    }
+
+    /// Takes the events of the file engine. Returns whether anything visible changed.
+    fn drain(&mut self, engine: &mut dyn Engine) -> bool {
+        let mut changed = false;
+        while let Some(event) = engine.poll() {
+            changed |= self.apply(event);
+        }
+        changed
+    }
+
+    fn apply(&mut self, event: Event) -> bool {
+        // Anything about another file belongs to a request that was replaced.
+        let Some((wanted, progress)) = &mut self.running else {
+            return false;
+        };
+        match event {
+            Event::Status(Status::Auditing {
+                path,
+                progress: now,
+            }) if path == *wanted => {
+                *progress = now;
+            }
+            Event::Audit(report) if report.path == *wanted => {
+                self.running = None;
+                self.report = Some(report);
+            }
+            // The same engine also reports problems with capture, which do not concern files.
+            Event::Status(Status::Error(message))
+                if message.starts_with(&format!("{}: ", wanted.display())) =>
+            {
+                self.running = None;
+                self.error = Some(message);
+            }
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl Live {
@@ -300,9 +352,7 @@ impl Live {
             held: None,
             last: 0.0,
             clock: 0.0,
-            audit: None,
-            audit_error: None,
-            auditing: None,
+            audit: Audit::default(),
         }
     }
 
@@ -339,7 +389,6 @@ impl Live {
     pub fn reconnect(&mut self) {
         self.resume();
         self.sources.clear();
-        self.auditing = None;
         self.signal.status = Status::Connecting;
         self.signal.stereo.clear();
         self.signal.last_row = self.signal.last_row.map(|_| (u64::MAX, 0));
@@ -349,10 +398,7 @@ impl Live {
     pub fn drain(&mut self, engine: &mut dyn Engine) -> bool {
         let mut changed = false;
         while let Some(event) = engine.poll() {
-            let about_signal = !matches!(
-                event,
-                Event::Sources(_) | Event::Status(_) | Event::Audit(_)
-            );
+            let about_signal = !matches!(event, Event::Sources(_) | Event::Status(_));
             changed |= !(self.is_frozen() && about_signal);
             self.apply(event);
         }
@@ -384,12 +430,9 @@ impl Live {
     fn apply(&mut self, event: Event) {
         match event {
             Event::Sources(sources) => self.sources = sources,
-            Event::Status(status) => self.set_status(status),
-            Event::Audit(report) => {
-                self.auditing = None;
-                self.audit_error = None;
-                self.audit = Some(report);
-            }
+            Event::Status(status) => self.signal.set_status(status),
+            // Only the file engine is asked for audits.
+            Event::Audit(_) => {}
             event => {
                 self.signal.received = Instant::now();
                 match event {
@@ -402,35 +445,33 @@ impl Live {
             }
         }
     }
-
-    fn set_status(&mut self, status: Status) {
-        match &status {
-            Status::Auditing { path, .. } => {
-                self.auditing = Some(path.clone());
-                self.audit_error = None;
-            }
-            Status::Error(message) if self.auditing.is_some() => {
-                self.auditing = None;
-                self.audit_error = Some(message.clone());
-            }
-            _ => {}
-        }
-        self.signal.set_status(status);
-    }
-
-    /// Remembers which file was requested, so that an error can be shown next to it.
-    pub fn expect_audit(&mut self, path: PathBuf) {
-        self.audit_error = None;
-        self.auditing = Some(path);
-    }
 }
 
 /// The engine and what it delivered, shared by all windows.
 pub struct Feed {
     pub engine: Box<dyn Engine>,
+    /// Decodes files. Started by the first audit and never replaced by the demo.
+    pub files: Option<Box<dyn Engine>>,
     pub live: Live,
     /// Open windows, to be redrawn when data arrives.
     pub viewports: Vec<ViewportId>,
+}
+
+impl Feed {
+    /// Has a file decoded and measured. The source keeps playing.
+    pub fn audit(&mut self, path: PathBuf, start: impl FnOnce() -> Box<dyn Engine>) {
+        self.live.audit.request(path.clone());
+        let files = self.files.get_or_insert_with(start);
+        files.send(Command::AuditFile(path));
+    }
+
+    /// Takes all pending events. Returns whether anything visible changed.
+    fn drain(&mut self) -> bool {
+        let signal = self.live.drain(self.engine.as_mut());
+        let files = self.files.as_mut();
+        let audit = files.is_some_and(|files| self.live.audit.drain(files.as_mut()));
+        signal || audit
+    }
 }
 
 /// Collects events on a thread of its own, so that the queue is emptied even while every window
@@ -439,14 +480,9 @@ pub fn pump(feed: Arc<Mutex<Feed>>, wake: Receiver<()>, ctx: Context) {
     std::thread::spawn(move || {
         while wake.recv().is_ok() {
             let mut feed = feed.lock().expect("never poisoned");
-            let Feed {
-                engine,
-                live,
-                viewports,
-            } = &mut *feed;
-            if live.drain(engine.as_mut()) {
+            if feed.drain() {
                 // The lock is still held: asking for a window that just closed would revive it.
-                for viewport in viewports {
+                for viewport in &feed.viewports {
                     // Moving pictures redraw by themselves; numbers need no more than this.
                     ctx.request_repaint_after_for(Duration::from_millis(33), *viewport);
                 }
@@ -514,6 +550,96 @@ mod tests {
         }
         assert_eq!(ring.level(0, 0), None);
         assert!(ring.level(1, 0).is_some());
+    }
+
+    /// Records commands and hands out prepared events.
+    #[derive(Clone, Default)]
+    struct Fake {
+        sent: Arc<Mutex<Vec<Command>>>,
+        events: Arc<Mutex<VecDeque<Event>>>,
+    }
+
+    impl Engine for Fake {
+        fn send(&mut self, command: Command) {
+            self.sent.lock().unwrap().push(command);
+        }
+
+        fn poll(&mut self) -> Option<Event> {
+            self.events.lock().unwrap().pop_front()
+        }
+    }
+
+    impl Fake {
+        fn emit(&self, event: Event) {
+            self.events.lock().unwrap().push_back(event);
+        }
+    }
+
+    fn report(path: &str, frames: u64) -> Event {
+        Event::Audit(AuditReport {
+            path: path.into(),
+            format: Format {
+                sample_rate: 44_100,
+                channels: Channels::Mono,
+            },
+            frames,
+            incomplete: false,
+            meters: Meters::default(),
+            bandwidth: Default::default(),
+        })
+    }
+
+    #[test]
+    fn reports_come_from_the_file_engine_whatever_the_source_is() {
+        let (source, files) = (Fake::default(), Fake::default());
+        let mut feed = Feed {
+            engine: Box::new(source.clone()),
+            files: None,
+            live: Live::new(),
+            viewports: Vec::new(),
+        };
+        let start = || Box::new(files.clone()) as Box<dyn Engine>;
+        let frames = |feed: &Feed| feed.live.audit.report.as_ref().map(|report| report.frames);
+
+        feed.audit("/tone.wav".into(), start);
+        assert!(source.sent.lock().unwrap().is_empty());
+        assert!(matches!(
+            &files.sent.lock().unwrap()[..],
+            [Command::AuditFile(_)]
+        ));
+        source.emit(report("/tone.wav", 43 * 48_000));
+        feed.drain();
+        assert_eq!(frames(&feed), None, "a source must not answer for a file");
+        files.emit(report("/tone.wav", 2 * 44_100));
+        assert!(feed.drain());
+        assert_eq!(frames(&feed), Some(2 * 44_100));
+
+        // Switching to the demo and back changes neither the report nor who makes the next one.
+        for _ in 0..2 {
+            let demo = Fake::default();
+            feed.engine = Box::new(demo.clone());
+            feed.live.reconnect();
+            assert_eq!(frames(&feed), Some(2 * 44_100));
+            feed.audit("/tone.wav".into(), || panic!("already started"));
+            demo.emit(report("/tone.wav", 1));
+            files.emit(report("/tone.wav", 2 * 44_100));
+            feed.drain();
+            assert_eq!(frames(&feed), Some(2 * 44_100));
+            assert!(demo.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_audit_ignores_capture_problems_and_replaced_requests() {
+        let mut audit = Audit::default();
+        audit.request("/a.wav".into());
+        audit.request("/b.wav".into());
+        assert!(!audit.apply(report("/a.wav", 1)));
+        let error = |text: &str| Event::Status(Status::Error(text.to_owned()));
+        assert!(!audit.apply(error("capture is unavailable: no PipeWire")));
+        assert!(audit.running.is_some());
+        assert!(audit.apply(error("/b.wav: not found")));
+        assert!(audit.running.is_none() && audit.error.is_some());
     }
 
     #[test]

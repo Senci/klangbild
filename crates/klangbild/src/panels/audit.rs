@@ -3,7 +3,7 @@
 use eframe::egui::{
     self, Align2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
-use klangbild_core::{AuditReport, Channels, Reading, Status};
+use klangbild_core::{AuditReport, Channels, Reading};
 
 use super::{
     PanelCx,
@@ -21,13 +21,13 @@ use crate::{
 pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
     let area = rect.shrink2(vec2(14.0, 8.0));
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
-    if let Status::Auditing { path, progress } = cx.live.now().status.clone() {
+    if let Some((path, progress)) = cx.live.audit.running.clone() {
         progress_view(&mut content, area, &path, progress, cx);
-    } else if cx.live.audit.is_some() {
+    } else if cx.live.audit.report.is_some() {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(&mut content, |ui| {
-                if let Some(report) = cx.live.audit.clone() {
+                if let Some(report) = cx.live.audit.report.clone() {
                     report_view(ui, &report, cx);
                 }
             });
@@ -82,7 +82,7 @@ fn empty_view(ui: &mut Ui, area: Rect, cx: &mut PanelCx<'_>) {
             .font(font::label())
             .color(tokens.text_faint),
     );
-    if let Some(error) = &cx.live.audit_error {
+    if let Some(error) = &cx.live.audit.error {
         ui.add_space(4.0);
         ui.label(
             RichText::new(error)
@@ -189,10 +189,6 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
         hertz(report.format.sample_rate as f32),
     );
     note(ui, &facts, tokens.text_faint);
-    if cx.demo {
-        let text = "Demo: these are readings of the demo signal. The file was not analysed.";
-        note(ui, text, tokens.warning);
-    }
     if report.incomplete {
         let text = "Parts of the file could not be decoded. Readings marked * cover the rest.";
         note(ui, text, tokens.warning);

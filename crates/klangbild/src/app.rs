@@ -227,6 +227,7 @@ impl App {
         engine.send(EngineCommand::FollowDefaultOutput);
         let feed = Arc::new(Mutex::new(Feed {
             engine,
+            files: None,
             live: Live::new(),
             viewports: vec![ViewportId::ROOT],
         }));
@@ -654,8 +655,8 @@ impl App {
             Command::Audit(path) => {
                 self.add(number, View::Audit);
                 let mut feed = self.feed.lock().expect("never poisoned");
-                feed.live.expect_audit(path.clone());
-                feed.engine.send(EngineCommand::AuditFile(path));
+                // Files are always decoded for real, also while the demo plays.
+                feed.audit(path, || (self.start)(false, Arc::clone(&self.waker)).0);
             }
             Command::Import(path) => self.import(&path),
             Command::Export(path) => {
