@@ -365,7 +365,23 @@ fn watch_defaults(seen: &Rc<Seen>, id: u32, metadata: Metadata) {
 struct StreamFacts {
     /// Negotiated `(rate, channels)`, or why it cannot be used.
     format: RefCell<Option<Result<(u32, u32), String>>>,
+    /// Counts changes of `format`, so that one which is undone before
+    /// [`Control::reconcile`] looks is not missed. A verification holds only for
+    /// the revision it saw.
+    revision: Cell<u64>,
     error: RefCell<Option<String>>,
+}
+
+impl StreamFacts {
+    fn negotiated(&self, format: Option<Result<(u32, u32), String>>, shared: &StreamShared) {
+        if *self.format.borrow() == format {
+            return;
+        }
+        // Stop before anything in a different layout is read.
+        shared.ready.store(false, Ordering::Release);
+        self.revision.set(self.revision.get() + 1);
+        *self.format.borrow_mut() = format;
+    }
 }
 
 /// One capture stream. Field order is drop order: listeners before the stream.
@@ -380,8 +396,8 @@ struct Session {
     /// Channel count requested, from the source's ports.
     channels: u32,
     opened: Instant,
-    /// The format published with `Status::Running`.
-    running: Option<(u32, u32)>,
+    /// The format revision published with `Status::Running`.
+    running: Option<u64>,
 }
 
 impl Drop for Session {
@@ -538,17 +554,13 @@ fn open_stream(
                     return;
                 }
                 let format = param.and_then(parse_format);
-                if *facts.format.borrow() != format {
-                    // Stop before anything in a different layout is read.
-                    shared.ready.store(false, Ordering::Release);
-                }
                 if matches!(format, Some(Ok(_))) {
                     let meta = header_meta();
                     if let Some(meta) = Pod::from_bytes(&meta) {
                         let _ = stream.update_params(&mut [meta]);
                     }
                 }
-                *facts.format.borrow_mut() = format;
+                facts.negotiated(format, &shared);
             }
         })
         .register()?;
@@ -832,8 +844,12 @@ impl Control {
                 let message = format!("{}: {message}", session.label);
                 return self.fail(serial, message);
             }
-            // Renegotiated: the next pass opens a stream with a new epoch.
-            Some(Ok(format)) if session.running.is_some_and(|f| f != format) => {
+            // Renegotiated, even if back to the same format: the next pass opens
+            // a stream that is verified again, with a new epoch.
+            _ if session
+                .running
+                .is_some_and(|seen| seen != session.facts.revision.get()) =>
+            {
                 return self.end_session();
             }
             Some(Ok((rate, channels))) => {
@@ -844,7 +860,7 @@ impl Control {
                         return self.fail(serial, message);
                     }
                     Linked::Verified if session.running.is_none() => {
-                        session.running = Some((rate, channels));
+                        session.running = Some(session.facts.revision.get());
                         let label = match self.intent {
                             Intent::DefaultOutput => format!("Default output: {}", session.label),
                             _ => session.label.clone(),
@@ -1054,6 +1070,26 @@ mod tests {
             },
         });
         parse_format(Pod::from_bytes(&bytes).unwrap()).expect("an audio format")
+    }
+
+    #[test]
+    fn a_format_that_returns_still_needs_a_new_verification() {
+        let (facts, shared) = (StreamFacts::default(), StreamShared::default());
+        let a = Some(Ok((48_000, 2)));
+        facts.negotiated(a.clone(), &shared);
+        for between in [None, Some(Ok((44_100, 2)))] {
+            shared.ready.store(true, Ordering::Release);
+            let verified = facts.revision.get();
+            // Announcing the same format again changes nothing.
+            facts.negotiated(a.clone(), &shared);
+            assert!(shared.ready.load(Ordering::Acquire));
+            assert_eq!(facts.revision.get(), verified);
+            // Gone and back before anyone looked.
+            facts.negotiated(between, &shared);
+            facts.negotiated(a.clone(), &shared);
+            assert!(!shared.ready.load(Ordering::Acquire));
+            assert_ne!(facts.revision.get(), verified);
+        }
     }
 
     #[test]

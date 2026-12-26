@@ -271,6 +271,39 @@ fn replug(ui: &mut Ui<impl Engine>, name: &str, replacement: &str) -> bool {
 
 #[test]
 #[ignore = "needs the private graph of tests/isolated-graph.sh"]
+fn a_format_reset_is_verified_anew() {
+    let dir = private_graph();
+    create_node("kb_reset", "Audio/Sink", "FL FR");
+    let tone = play(&dir, "kb_tone", "kb_reset", 750.0, 0.1, 2);
+    let mut ui = Ui::new(crate::start(Arc::new(|| {})));
+    ui.until("the source", |ui| {
+        ui.source(SourceKind::Output, "kb_reset").is_some()
+    });
+    let id = ui.id(SourceKind::Output, "kb_reset");
+    let (_, rows) = ui.capture(Command::Select(id), "kb_reset");
+    let before = rows[0].centre.epoch;
+
+    // Suspending clears the format; the same one is negotiated again over the
+    // links that stayed. Whichever end is suspended, audio must come back.
+    for node in ["klangbild.capture", "kb_reset"] {
+        ui.statuses.clear();
+        run("pw-cli", &["send-command", node, "Suspend", "{}"]);
+        ui.settle(Duration::from_millis(1500));
+        ui.rows.clear();
+        ui.settle(Duration::from_millis(700));
+        println!("  suspended {node}: {:?}", ui.statuses);
+        assert!(ui.rows.len() > 20, "silently gated after suspending {node}");
+        let now = ui.rows.last().unwrap().centre.epoch;
+        assert!(node != "klangbild.capture" || now > before, "no new epoch");
+    }
+
+    drop(ui);
+    drop(tone);
+    run("pw-cli", &["destroy", "kb_reset"]);
+}
+
+#[test]
+#[ignore = "needs the private graph of tests/isolated-graph.sh"]
 fn a_pinned_device_returns_only_as_itself() {
     private_graph();
     let mut ui = Ui::new(crate::start(Arc::new(|| {})));
