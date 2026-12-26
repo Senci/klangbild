@@ -497,6 +497,7 @@ impl App {
                 .show_leaf_collapse_buttons(false)
                 .window_bounds(area)
                 .show_inside(&mut content, &mut viewer);
+            window.note_places(&content);
         }
         let Viewer {
             closed,

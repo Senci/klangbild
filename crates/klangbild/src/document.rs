@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    layout::{BUILTIN, Layout, Panel, builtin},
+    layout::{BUILTIN, Layout, NESTED_TOO_DEEPLY, Panel, builtin},
     lenient,
     settings::Settings,
 };
@@ -305,7 +305,12 @@ pub fn import(text: &str, issues: &mut Vec<String>) -> Result<(String, Layout), 
     let name = value.get("name").and_then(Value::as_str);
     let layout = value
         .get("layout")
-        .and_then(|layout| Layout::parse(layout, issues))
+        .and_then(|layout| Layout::parse(layout, issues));
+    if issues.iter().any(|issue| issue == NESTED_TOO_DEEPLY) {
+        // Without some of its groups, the others would have other sizes as well.
+        return Err("its panels are split too often to keep their sizes".to_owned());
+    }
+    let layout = layout
         .filter(|layout| !layout.panels().is_empty())
         .ok_or("it contains no usable panels")?;
     Ok((name.unwrap_or("Imported layout").to_owned(), layout))
@@ -1122,6 +1127,57 @@ mod tests {
         assert!(!document.current().is_modified());
         assert!(!history.can_undo());
         assert_eq!(document.current().working().windows[0].size, [900.0, 500.0]);
+    }
+
+    #[test]
+    fn an_import_keeps_the_proportions_or_is_refused() {
+        use crate::{
+            layout::{Axis, Kind, Node, View},
+            settings::Choice as _,
+            workspace::Workspace,
+        };
+        let group = |index: usize| {
+            let kind = Kind::ALL[index % Kind::ALL.len()];
+            Node::tabs(vec![Panel::new(View::new(kind))])
+        };
+        let mut accepted = Vec::new();
+        for (ratio, splits) in [
+            (0.05, 40),
+            (0.5, 9),
+            (0.2, 9),
+            (0.8, 9),
+            (0.7, 20),
+            (0.95, 40),
+            (0.02, 47),
+        ] {
+            let row = (1..=splits).fold(group(0), |row, index| {
+                Node::split(Axis::Row, ratio, row, group(index))
+            });
+            let mut layout = builtin("Stereo").unwrap();
+            layout.windows[0].space.root = Some(row);
+            let wanted = layout.windows[0].space.shares();
+
+            let mut issues = Vec::new();
+            let Ok((name, layout)) = import(&export("Deep", &layout), &mut issues) else {
+                continue;
+            };
+            assert!(issues.is_empty(), "{ratio}: {issues:?}");
+            let mut document = Document::default();
+            document.add(&name, layout);
+            let mut workspace = Workspace::default();
+            workspace.apply(&document.current().working());
+            let shown = workspace.windows[0].space().shares();
+            assert_eq!(shown.len(), wanted.len());
+            for (shown, wanted) in shown.iter().zip(&wanted) {
+                assert_eq!(shown.0, wanted.0);
+                let error = (shown.1 / wanted.1 - 1.0).abs();
+                assert!(error < 0.01, "{ratio} x {splits}: {shown:?} for {wanted:?}");
+            }
+            accepted.push((ratio, splits));
+        }
+        for wanted in [(0.5, 9), (0.2, 9), (0.8, 9)] {
+            assert!(accepted.contains(&wanted), "{wanted:?} fits: {accepted:?}");
+        }
     }
 
     #[test]

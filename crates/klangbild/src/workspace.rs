@@ -1,12 +1,12 @@
 //! The windows on screen and the operations on them.
 
-use eframe::egui::{Rect, Vec2, vec2};
+use eframe::egui::{Id, LayerId, Order, Rect, Ui, Vec2, pos2, vec2};
 use egui_dock::DockState;
 
 use crate::{
     layout::{
-        Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Side, Space, WindowLayout,
-        free_number, window_size,
+        Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Places, Side, Space,
+        WindowLayout, free_number, window_size,
     },
     settings::OnClose,
 };
@@ -24,6 +24,9 @@ const NO_WINDOW: Refused = "This window is closed";
 pub struct Window {
     pub number: u32,
     pub dock: DockState<Panel>,
+    places: Places,
+    /// Whether the floating groups were drawn at their real size already.
+    placed: bool,
     /// Size asked for when the window opens. It stays constant, so that a resize by the
     /// compositor is never undone.
     pub requested: Vec2,
@@ -39,9 +42,12 @@ pub struct Window {
 impl Window {
     fn new(layout: &WindowLayout) -> Self {
         let size = Vec2::from(layout.size);
+        let (dock, places) = layout.space.to_dock(None);
         Self {
             number: layout.number,
-            dock: layout.space.to_dock(None),
+            dock,
+            places,
+            placed: false,
             requested: size,
             size,
             bare: layout.bare,
@@ -51,7 +57,39 @@ impl Window {
     }
 
     pub fn space(&self) -> Space {
-        Space::from_dock(&self.dock)
+        Space::from_dock(&self.dock, &self.places)
+    }
+
+    /// Notes where the floating groups are. Called right after the dock was drawn into `ui`.
+    pub fn note_places(&mut self, ui: &Ui) {
+        if !std::mem::replace(&mut self.placed, true) {
+            // egui does not know the size of a new window at first and can move it away from an
+            // edge, so it is placed once more.
+            for (surface, [x, y, ..]) in &self.places {
+                if let Some(state) = self.dock.get_window_state_mut(*surface) {
+                    state.set_position(pos2(*x, *y));
+                    ui.ctx().request_repaint();
+                }
+            }
+            return;
+        }
+        let mut places = Places::new();
+        for (surface, _) in self.dock.iter_surfaces_indexed() {
+            // The dock draws them as egui windows with this ID.
+            let id = Id::unique(format!("window {surface:?}"));
+            let drawn = ui.memory(|memory| {
+                // egui also remembers windows that are gone.
+                let layer = LayerId::new(Order::Middle, id);
+                let visible = memory.areas().is_visible(&layer);
+                memory.area_rect(id).filter(|_| visible)
+            });
+            let drawn = drawn.filter(|rect| rect.is_finite() && rect.is_positive());
+            let place = drawn.map(|rect| [rect.left(), rect.top(), rect.width(), rect.height()]);
+            if let Some(place) = place.or(self.places.get(&surface).copied()) {
+                places.insert(surface, place);
+            }
+        }
+        self.places = places;
     }
 
     /// The panel that keyboard actions apply to.
@@ -81,7 +119,8 @@ impl Window {
     }
 
     fn show(&mut self, space: &Space, focus: Option<PanelId>) {
-        self.dock = space.to_dock(focus);
+        (self.dock, self.places) = space.to_dock(focus);
+        self.placed = false;
         let exists = |id| space.group(id).is_some();
         self.maximized = self.maximized.filter(|id| exists(*id));
     }
@@ -123,7 +162,7 @@ impl Workspace {
                     window.adopted = old.adopted;
                     window.requested = old.requested;
                     window.size = old.size;
-                    window.dock = new.space.to_dock(old.focused());
+                    window.show(&new.space, old.focused());
                 }
                 window
             })
@@ -366,9 +405,11 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::{
-        layout::{Kind, View, builtin},
+        layout::{Floating, Kind, View, builtin},
         settings::Choice as _,
     };
+    use eframe::egui::{Context, RawInput, WidgetText};
+    use egui_dock::{DockArea, TabViewer};
     use serde_json::json;
 
     fn workspace(name: &str) -> Workspace {
@@ -543,7 +584,7 @@ mod tests {
             let target = after.panels().last().unwrap().id;
             let side = [Side::Right, Side::Below][depth % 2];
             after.add_beside(target, side, Panel::new(View::new(Kind::Scope)));
-            window.dock = after.to_dock(None);
+            window.show(&after, None);
             if window.check(&before).is_err() {
                 assert_eq!(window.space(), before);
                 break;
@@ -570,7 +611,7 @@ mod tests {
             for window in &mut workspace.windows {
                 let mut space = window.space();
                 space.select_tabs(selected);
-                window.dock = space.to_dock(None);
+                window.show(&space, None);
             }
             restarted(&workspace);
         }
@@ -582,13 +623,86 @@ mod tests {
         let first = space.panels()[0].id;
         space.add_tab(None, Panel::new(View::new(Kind::Scope)));
         space.add_tab(None, Panel::new(View::new(Kind::Stereo)));
-        let selected = space.to_dock(None);
+        let (selected, _) = space.to_dock(None);
         let last = space.panels()[2].id;
         assert_eq!(selected.iter_leaves().next().unwrap().1.active.0, 2);
         space.take(first);
-        let dock = space.to_dock(None);
+        let (dock, _) = space.to_dock(None);
         let leaf = dock.iter_leaves().next().unwrap().1;
         assert_eq!(leaf.tabs[leaf.active.0].id, last);
+    }
+
+    #[test]
+    fn floating_groups_keep_their_place_before_they_are_painted() {
+        let mut layout = builtin("Overview").unwrap();
+        layout.windows[0].space.floating.push(Floating {
+            rect: [30.0, 40.0, 360.0, 210.0],
+            root: Node::tabs(vec![Panel::new(View::new(Kind::Mel))]),
+        });
+        let mut workspace = Workspace::default();
+        workspace.apply(&layout);
+        assert_eq!(workspace.capture(), layout);
+        // An edit elsewhere in the window builds the dock anew.
+        workspace.edit(MAIN, Space::equalize).unwrap();
+        let floating = &workspace.capture().windows[0].space.floating;
+        assert_eq!(floating[0].rect, [30.0, 40.0, 360.0, 210.0]);
+        restarted(&workspace);
+    }
+
+    #[test]
+    fn floating_groups_keep_the_place_where_they_are_painted() {
+        struct Blank;
+        impl TabViewer for Blank {
+            type Tab = Panel;
+            fn id(&mut self, panel: &mut Panel) -> Id {
+                Id::unique(panel.id)
+            }
+            fn title(&mut self, _: &mut Panel) -> WidgetText {
+                "Panel".into()
+            }
+            fn ui(&mut self, ui: &mut Ui, _: &mut Panel) {
+                ui.take_available_space();
+            }
+        }
+        let mut layout = builtin("Overview").unwrap();
+        layout.windows[0].space.floating.push(Floating {
+            rect: [900.0, 40.0, 360.0, 210.0],
+            root: Node::tabs(vec![Panel::new(View::new(Kind::Mel))]),
+        });
+        let mut workspace = Workspace::default();
+        workspace.apply(&layout);
+        let ctx = Context::default();
+        let paint = |workspace: &mut Workspace, width: f32| {
+            let window = &mut workspace.windows[0];
+            for _ in 0..3 {
+                let screen = Rect::from_min_size(Default::default(), vec2(width, 700.0));
+                let input = RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    DockArea::new(&mut window.dock)
+                        .window_bounds(screen)
+                        .show_inside(ui, &mut Blank);
+                    window.note_places(ui);
+                });
+                output.drop_without_applying_deltas();
+            }
+            window.space().floating[0].rect
+        };
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1.5);
+        let wide = paint(&mut workspace, 1400.0);
+        assert!(near(wide, [900.0, 40.0, 360.0, 210.0]), "{wide:?}");
+        // A smaller window pushes the group to the left, and that is where it is saved.
+        let narrow = paint(&mut workspace, 1000.0);
+        assert!(narrow[0] < 700.0 && narrow[2..] == wide[2..], "{narrow:?}");
+        // Drawing, editing and restarting do not make it creep.
+        for _ in 0..5 {
+            workspace.edit(MAIN, Space::equalize).unwrap();
+            workspace = restarted(&workspace);
+            let again = paint(&mut workspace, 1000.0);
+            assert!(near(again, narrow), "{again:?} {narrow:?}");
+        }
     }
 
     #[test]
