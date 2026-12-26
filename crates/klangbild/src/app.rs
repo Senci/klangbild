@@ -26,11 +26,12 @@ use crate::{
     appearance::{Chosen, Portal},
     chrome::{self, Notice},
     command::Command,
+    cursor::{Cursor, Link, Mark},
     document::{self, Document, History, Loaded, Saver},
     launcher::{Launcher, Prompt, Then},
     layout::{Axis, Layout, MAIN, Panel, PanelId, Side, View},
     live::{Feed, Live, Parts, Pump, Retired, wait_until},
-    panels::PanelCx,
+    panels::{self, PanelCx},
     preferences::Preferences,
     render::Gpu,
     settings::{Choice as _, Headers, SCALE_RANGE, ThemeChoice},
@@ -105,6 +106,16 @@ pub struct App {
     pub in_use: u32,
     /// Numbers of all windows on screen.
     shown: Vec<u32>,
+    pub cursor: Option<Cursor>,
+    /// What each window shows of the cursor since it was last drawn.
+    drawn: Vec<Drawn>,
+}
+
+struct Drawn {
+    window: u32,
+    /// Whether the window is drawn all the time anyway.
+    animated: bool,
+    marks: Vec<(PanelId, Mark)>,
 }
 
 /// A success message, and the layout that has to be in the file for it to be true.
@@ -348,6 +359,8 @@ impl App {
             leaving: Vec::new(),
             in_use: MAIN,
             shown: vec![MAIN],
+            cursor: None,
+            drawn: Vec::new(),
         }
     }
 
@@ -490,6 +503,7 @@ impl App {
             self.document.settings.appearance.headers
         };
         let clock = live.clock;
+        live.scope_ms = self.document.settings.analysis.scope_ms;
         let mut viewer = Viewer {
             cx: PanelCx {
                 live,
@@ -502,6 +516,11 @@ impl App {
                 target: &self.target,
                 clock,
                 audit_path: &mut self.audit_path,
+                link: Link {
+                    cursor: self.cursor,
+                    window: number,
+                    ..Link::default()
+                },
             },
             keymap: &self.keymap,
             window: number,
@@ -515,6 +534,7 @@ impl App {
             closed: Vec::new(),
             animated: false,
             shown: Parts::NONE,
+            marks: Vec::new(),
         };
 
         let mut content = ui.new_child(UiBuilder::new().max_rect(area));
@@ -548,8 +568,11 @@ impl App {
             dragged,
             animated,
             shown,
+            marks,
+            cx,
             ..
         } = viewer;
+        let hovered = cx.link.hovered;
         let dropped = window.check(&before);
         self.explain(dropped);
         self.drag_out(ui.ctx(), dragged);
@@ -561,7 +584,39 @@ impl App {
             self.offer_undo("Panel closed");
             self.changed();
         }
+        let drawn = Drawn {
+            window: number,
+            animated,
+            marks,
+        };
+        self.move_cursor(ui.ctx(), hovered, drawn, live);
         (animated, shown)
+    }
+
+    /// Takes over what the pointer in the window that was just drawn points at, and redraws the
+    /// windows for which that makes a difference.
+    fn move_cursor(&mut self, ctx: &Context, hovered: Option<Cursor>, drawn: Drawn, live: &Live) {
+        // The pointer has left the view if this window set the cursor and no longer does.
+        let stays = |cursor: &Cursor| cursor.by_key || cursor.window != drawn.window;
+        self.cursor = hovered.or(self.cursor.filter(stays));
+        self.drawn
+            .retain(|other| other.window != drawn.window && self.shown.contains(&other.window));
+        self.drawn.push(drawn);
+        self.redraw_marks(ctx, live);
+    }
+
+    fn redraw_marks(&self, ctx: &Context, live: &Live) {
+        let changed = |(id, mark): &(PanelId, Mark)| {
+            let mut panels = self.workspace.panels();
+            let panel = panels.find(|panel| panel.id == *id);
+            panel
+                .is_some_and(|panel| panels::mark(&panel.view, live, self.cursor.as_ref()) != *mark)
+        };
+        for drawn in &self.drawn {
+            if !drawn.animated && drawn.marks.iter().any(changed) {
+                ctx.request_repaint_of(viewport_id(drawn.window));
+            }
+        }
     }
 
     /// Opens a panel in its own window when its tab is dropped outside of this one.
@@ -804,6 +859,8 @@ impl App {
         if !handled && ctx.input(|input| input.key_pressed(Key::Escape)) {
             if modal.is_some() {
                 self.overlay = None;
+            } else if self.cursor.is_some_and(|cursor| cursor.by_key) {
+                self.commands.push(Command::Action(Action::HideCursor));
             } else if let Some(window) = self.workspace.window_mut(number)
                 && window.maximized.take().is_none()
                 && window.bare
@@ -964,6 +1021,28 @@ impl App {
                 }
                 drop(feed);
                 self.repaint_all(ctx);
+            }
+            Action::Cursor(side) => {
+                let feed = Arc::clone(&self.feed);
+                let live = &feed.lock().expect("never poisoned").live;
+                let panel = focused.and_then(|id| self.workspace.panel_mut(id));
+                let Some(panel) = panel else { return };
+                let to = panels::step(&panel.view, live, self.cursor.as_ref(), side);
+                let Some((moment, hz)) = to else { return };
+                self.cursor = Some(Cursor {
+                    moment,
+                    hz,
+                    panel: panel.id,
+                    window: number,
+                    by_key: true,
+                });
+                self.redraw_marks(ctx, live);
+            }
+            Action::HideCursor => {
+                self.cursor = None;
+                let feed = Arc::clone(&self.feed);
+                let live = &feed.lock().expect("never poisoned").live;
+                self.redraw_marks(ctx, live);
             }
             Action::ResetMeters => self.send(EngineCommand::ResetMeters),
             Action::OpenFile => self.choose(ctx, Then::Audit),
@@ -1383,6 +1462,7 @@ impl Overlay {
 
 #[cfg(test)]
 pub mod tests {
+    use eframe::egui::epaint::ClippedShape;
     use klangbild_core::{Channels, Event as EngineEvent};
 
     use super::*;
@@ -1411,6 +1491,9 @@ pub mod tests {
         pub ctx: Context,
         pub app: App,
         pub folder: PathBuf,
+        time: f64,
+        /// Windows that something wants to have drawn soon. Timers for later do not count.
+        asked: Arc<Mutex<HashSet<ViewportId>>>,
     }
 
     /// An engine that never sends anything.
@@ -1430,6 +1513,7 @@ pub mod tests {
             let folder = std::env::temp_dir().join(name);
             std::fs::create_dir_all(&folder).unwrap();
             let ctx = Context::default();
+            ctx.set_embed_viewports(false);
             let path = folder.join("workspace.json");
             let launch = Launch {
                 loaded: document::load(&path),
@@ -1439,7 +1523,19 @@ pub mod tests {
                 start: |demo, _| (Box::new(Mute), demo),
             };
             let app = App::assemble(&ctx, None, Portal::default(), launch);
-            let mut bench = Self { ctx, app, folder };
+            let mut bench = Self {
+                ctx,
+                app,
+                folder,
+                time: 0.0,
+                asked: Arc::default(),
+            };
+            let asked = Arc::clone(&bench.asked);
+            bench.ctx.set_request_repaint_callback(move |request| {
+                if request.delay < Duration::from_millis(500) {
+                    asked.lock().unwrap().insert(request.viewport_id);
+                }
+            });
             bench.settle();
             bench
         }
@@ -1450,15 +1546,82 @@ pub mod tests {
 
         /// Draws the main window once and returns when it wants to be drawn again.
         pub fn frame(&mut self) -> Duration {
-            let screen = Rect::from_min_size(Default::default(), vec2(1280.0, 800.0));
+            self.pass(MAIN, Vec::new()).1
+        }
+
+        /// Delivers events of the engine, as the pump does.
+        pub fn feed(&mut self, events: Vec<EngineEvent>) {
+            let mut script = Script(events.into());
+            self.app.feed.lock().unwrap().live.drain(&mut script);
+        }
+
+        /// Draws one window with this input. Returns what it painted and when it wants to be
+        /// drawn again.
+        pub fn pass(&mut self, number: u32, events: Vec<Event>) -> (Vec<ClippedShape>, Duration) {
+            let size = if number == MAIN {
+                vec2(1280.0, 800.0)
+            } else {
+                vec2(420.0, 700.0)
+            };
+            self.time += 0.02;
+            self.asked.lock().unwrap().remove(&viewport_id(number));
+            let numbers = self.app.shown.iter().chain([&number]);
             let input = egui::RawInput {
-                screen_rect: Some(screen),
+                viewport_id: viewport_id(number),
+                viewports: numbers
+                    .map(|number| (viewport_id(*number), Default::default()))
+                    .collect(),
+                screen_rect: Some(Rect::from_min_size(Default::default(), size)),
+                time: Some(self.time),
+                events,
                 ..Default::default()
             };
-            let output = self.ctx.run_ui(input, |ui| self.app.frame(ui, MAIN));
-            let delay = output.viewport_output[&ViewportId::ROOT].repaint_delay;
+            let output = self.ctx.run_ui(input, |ui| {
+                self.app.frame(ui, number);
+                // Keeps the windows known to egui, as `sync_windows` does.
+                for other in self.app.shown.iter().filter(|other| **other != MAIN) {
+                    let builder = viewport(*other, size);
+                    ui.ctx()
+                        .show_viewport_deferred(viewport_id(*other), builder, |_, _| {});
+                }
+            });
+            let shapes = output.shapes.clone();
+            let delay = output
+                .viewport_output
+                .get(&viewport_id(number))
+                .map_or(Duration::MAX, |output| output.repaint_delay);
             output.drop_without_applying_deltas();
-            delay
+            (shapes, delay)
+        }
+
+        /// Whether a window was asked to draw since it last did.
+        pub fn is_asked(&self, number: u32) -> bool {
+            self.asked.lock().unwrap().contains(&viewport_id(number))
+        }
+
+        /// Shows these windows and draws them until nothing changes any longer.
+        pub fn arrange(&mut self, layout: serde_json::Value) {
+            let mut issues = Vec::new();
+            let layout = Layout::parse(&layout, &mut issues).unwrap();
+            assert!(issues.is_empty(), "{issues:?}");
+            self.app.workspace.apply(&layout);
+            self.app.shown = layout.windows.iter().map(|window| window.number).collect();
+            self.app.changed();
+            self.rest();
+        }
+
+        /// Draws all windows until none of them asks for more, and returns whether that happened.
+        pub fn rest(&mut self) -> bool {
+            for _ in 0..20 {
+                for number in self.app.shown.clone() {
+                    self.pass(number, Vec::new());
+                }
+                let asked = |number: &u32| self.is_asked(*number);
+                if self.app.settle == 0 && !self.app.shown.iter().any(asked) {
+                    return true;
+                }
+            }
+            false
         }
 
         /// Draws until all changes are recorded.

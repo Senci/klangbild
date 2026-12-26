@@ -8,6 +8,8 @@ use klangbild_core::{ChannelMeter, Meters as Values, Reading};
 use super::{PanelCx, notice};
 use crate::{
     axis::round_values,
+    cursor::{Cursor, ELSEWHERE, Mark, When},
+    live::Signal,
     settings::{Choice as _, MeterItem, Meters},
     theme::font,
     widgets::{
@@ -87,6 +89,27 @@ fn value(reading: Reading<f32>) -> Option<f32> {
     }
 }
 
+/// Longest time that a reading which follows the signal looks back, in seconds.
+const MOMENTARY: f64 = 0.4;
+
+/// Readings are only known for the newest moment.
+pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
+    let shown = signal.meters.as_ref().zip(cursor.moment);
+    let shown = shown.is_some_and(|(meters, moment)| {
+        let end = signal.moment(meters.end);
+        let length = (MOMENTARY * f64::from(signal.sample_rate)) as u64;
+        let range = end.frame.saturating_sub(length)..=end.frame;
+        moment.era == end.era && range.contains(&moment.frame)
+    });
+    Mark {
+        time: match cursor.moment {
+            Some(_) if !shown => ELSEWHERE,
+            _ => When::Unmarked,
+        },
+        hz: None,
+    }
+}
+
 pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let area = rect.shrink2(vec2(14.0, 8.0));
@@ -132,7 +155,9 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
                 ui.label(egui::RichText::new("All readings are hidden.").color(color));
             }
         });
-    notice(ui, rect, cx);
+    if !notice(ui, rect, cx) {
+        cx.link.caption(ui, &look, rect, Align2::RIGHT_BOTTOM);
+    }
 }
 
 pub fn remark(ui: &mut Ui, text: &str, color: Color32) {

@@ -507,6 +507,7 @@ fn analysis(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App, live: &
         target: "",
         clock,
         audit_path: &mut String::new(),
+        link: Default::default(),
     };
     ui.add_space(8.0);
     let text = "One analysis feeds every panel in every window, so these apply everywhere.";

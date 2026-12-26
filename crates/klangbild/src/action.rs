@@ -10,6 +10,9 @@ use crate::layout::{Kind, Side};
 pub enum Action {
     Freeze,
     ResetMeters,
+    /// Left and right in time, above and below in frequency.
+    Cursor(Side),
+    HideCursor,
     OpenFile,
     FollowDefault,
     PlayDemo,
@@ -84,6 +87,11 @@ const fn entry(
 pub const ACTIONS: &[Entry] = &[
     entry(Action::Freeze, "freeze", "Freeze or resume", "Signal", Some("Space")),
     entry(Action::ResetMeters, "reset-meters", "Reset meters", "Signal", Some("R")),
+    entry(Action::Cursor(Side::Left), "cursor-earlier", "Cursor: earlier", "Signal", Some("Left")),
+    entry(Action::Cursor(Side::Right), "cursor-later", "Cursor: later", "Signal", Some("Right")),
+    entry(Action::Cursor(Side::Above), "cursor-higher", "Cursor: higher frequency", "Signal", Some("Up")),
+    entry(Action::Cursor(Side::Below), "cursor-lower", "Cursor: lower frequency", "Signal", Some("Down")),
+    entry(Action::HideCursor, "cursor-hide", "Cursor: hide", "Signal", None),
     entry(Action::OpenFile, "open-file", "Audit an audio file…", "Signal", Some("Ctrl+O")),
     entry(Action::FollowDefault, "follow-default", "Source: default output", "Signal", None),
     entry(Action::PlayDemo, "demo", "Source: demo signal", "Signal", None),
@@ -188,6 +196,7 @@ impl Action {
         match self {
             Self::Freeze => "pause hold stop continue",
             Self::ResetMeters => "clear peaks loudness",
+            Self::Cursor(_) | Self::HideCursor => "crosshair inspect readout step",
             Self::OpenFile => "analyse analyze measure check",
             Self::FollowDefault => "system live real listen",
             Self::PlayDemo => "example test",
@@ -220,7 +229,8 @@ impl Action {
     pub fn needs_panel(self) -> bool {
         matches!(
             self,
-            Self::PanelOptions
+            Self::Cursor(_)
+                | Self::PanelOptions
                 | Self::Maximize
                 | Self::DuplicatePanel
                 | Self::ClosePanel
@@ -244,6 +254,7 @@ impl Action {
         matches!(
             self,
             Self::Resize(_)
+                | Self::Cursor(_)
                 | Self::Focus(_)
                 | Self::ZoomIn
                 | Self::ZoomOut

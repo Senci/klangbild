@@ -6,6 +6,7 @@ mod appearance;
 mod axis;
 mod chrome;
 mod command;
+mod cursor;
 mod demo;
 mod document;
 mod launcher;

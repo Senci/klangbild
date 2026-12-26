@@ -32,6 +32,19 @@ struct Run {
     start: Moment,
 }
 
+/// Where a moment lies in the history.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// Position in rows.
+    Row(f64),
+    /// There is no data for it, although there is for the time around it.
+    Missing,
+    /// It belongs to time that was forgotten.
+    Earlier,
+    /// It was not analysed yet.
+    Later,
+}
+
 /// Rows left empty between two sources. How much time passed there is unknown.
 const BORDER: u64 = 2;
 
@@ -110,6 +123,40 @@ impl Timeline {
         })
     }
 
+    /// The opposite of [`Self::moment`].
+    pub fn find(&self, moment: Moment) -> Place {
+        let half = self.hop as f64 / 2.0;
+        let mut same = false;
+        for run in self.runs.iter().rev() {
+            if run.start.era != moment.era {
+                continue;
+            }
+            let after = moment.frame as f64 - run.start.frame as f64;
+            let last = ((run.rows - 1) * self.hop) as f64;
+            if after > last + half {
+                // Behind this run and before the next one, if there is any.
+                let newest = !same && self.runs.back() == Some(run);
+                return if newest { Place::Later } else { Place::Missing };
+            }
+            same = true;
+            if after >= -half {
+                let position = run.row as f64 + 0.5 + after / self.hop as f64;
+                let held = position >= self.oldest() as f64;
+                return if held {
+                    Place::Row(position)
+                } else {
+                    Place::Earlier
+                };
+            }
+        }
+        let later = |run: &Run| moment.era > run.start.era;
+        if self.runs.back().is_none_or(later) {
+            Place::Later
+        } else {
+            Place::Earlier
+        }
+    }
+
     /// Seconds from the moment at `position` to the one at `edge`, or `None` if that is unknown
     /// because one of them has no time or belongs to another source.
     pub fn age(&self, position: f64, edge: f64) -> Option<f64> {
@@ -174,6 +221,41 @@ mod tests {
         let long = self::timeline(&long);
         let age = long.age(199.0 - one_second, 199.0).unwrap();
         assert!((age - 1.0).abs() < 1e-4, "{age}");
+    }
+
+    #[test]
+    fn moments_are_found_where_they_came_from() {
+        let mut timeline = timeline(&[(1, 0), (1, 512), (1, 1024)]);
+        timeline.push(at(1, 512 * 7), true);
+        timeline.push(at(3, 0), false);
+        timeline.push(at(3, 512), false);
+        let mut found = 0;
+        for step in 0..timeline.total * 16 {
+            let position = step as f64 / 16.0;
+            if let Some(moment) = timeline.moment(position) {
+                // Before the first sample there is nothing to find.
+                let start = moment.frame == 0;
+                let near = |other: f64| (other - position).abs() <= 0.002;
+                let place = timeline.find(moment);
+                let back = matches!(place, Place::Row(other) if start || near(other));
+                assert!(back, "{position}: {moment:?} at {place:?}");
+                found += 1;
+            }
+        }
+        assert_eq!(found, 6 * 16);
+        assert_eq!(timeline.find(at(1, 512 * 5)), Place::Missing, "in the gap");
+        let end = timeline.find(at(1, 512 * 9));
+        assert_eq!(end, Place::Missing, "the source ended before that");
+        assert_eq!(timeline.find(at(2, 0)), Place::Earlier, "never analysed");
+        assert_eq!(timeline.find(at(3, 512 * 3)), Place::Later);
+        assert_eq!(timeline.find(at(4, 0)), Place::Later);
+        assert_eq!(Timeline::new(512, 48_000).find(at(1, 0)), Place::Later);
+
+        for row in 0..HISTORY as u64 {
+            timeline.push(at(3, 1024 + row * HOP), false);
+        }
+        assert_eq!(timeline.find(at(3, 512)), Place::Earlier, "forgotten");
+        assert_eq!(timeline.find(at(1, 512)), Place::Earlier);
     }
 
     #[test]

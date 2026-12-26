@@ -14,6 +14,7 @@ use crate::{
     command::Command,
     layout::{Kind, MAIN},
     live::{Live, source_name},
+    panels,
     settings::Choice as _,
     theme::font,
     widgets::{
@@ -536,8 +537,17 @@ impl App {
         let (possible, reason) = match action {
             action if action.needs_panel() => {
                 let target = window.and_then(Window::target);
-                (target.is_some(), "Open or focus a panel first")
+                let mut panels = self.workspace.panels();
+                let view = panels.find(|panel| Some(panel.id) == target);
+                let view = view.map(|panel| &panel.view);
+                if matches!(action, Action::Cursor(_)) && view.is_some() {
+                    let steerable = view.is_some_and(panels::has_cursor);
+                    (steerable, "Focus a spectrogram or the oscilloscope first")
+                } else {
+                    (view.is_some(), "Open or focus a panel first")
+                }
             }
+            Action::HideCursor => (self.cursor.is_some(), "There is no cursor"),
             Action::Undo => (self.history.can_undo(), "Nothing to undo"),
             Action::Redo => (self.history.can_redo(), "Nothing to redo"),
             Action::SaveLayout | Action::ResetLayout => {

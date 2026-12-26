@@ -9,6 +9,7 @@ use egui_dock::{TabViewer, tab_viewer::OnCloseResponse};
 use crate::{
     action::{Action, Keymap},
     command::Command,
+    cursor::Mark,
     layout::{Axis, MAIN, Panel, PanelId, View},
     live::Parts,
     panels::{self, PanelCx},
@@ -40,6 +41,8 @@ pub struct Viewer<'a> {
     pub animated: bool,
     /// The data behind the panels on screen.
     pub shown: Parts,
+    /// What the panels on screen show of the cursor.
+    pub marks: Vec<(PanelId, Mark)>,
 }
 
 fn title(view: &View) -> String {
@@ -174,7 +177,18 @@ impl Viewer<'_> {
             .rect_filled(clip, 0.0, self.cx.look.tokens.panel);
         let background = content.interact(clip, content.scope_id().with("menu"), Sense::click());
         self.cx.in_use = self.focused == Some(id);
+        let link = &mut self.cx.link;
+        link.mark = panels::mark(&panel.view, self.cx.live, link.cursor.as_ref());
         panels::show(&mut content, rect, panel, &mut self.cx);
+        // The panel under the pointer has just moved the cursor.
+        let link = &self.cx.link;
+        let mark = match &link.hovered {
+            Some(cursor) if cursor.panel == id => {
+                panels::mark(&panel.view, self.cx.live, Some(cursor))
+            }
+            _ => link.mark,
+        };
+        self.marks.push((id, mark));
         background.context_menu(|ui| self.menu(ui, panel));
 
         if self.headers == Headers::Hidden {

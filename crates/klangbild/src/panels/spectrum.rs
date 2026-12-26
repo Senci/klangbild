@@ -6,13 +6,166 @@ use klangbild_core::MEL_BANDS;
 use super::{PanelCx, notice, pixels, tag};
 use crate::{
     axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
-    layout::PanelId,
-    live::{HISTORY, STORED_DB},
+    cursor::{Cursor, Mark, When},
+    layout::{PanelId, Side},
+    live::{HISTORY, STORED_DB, Signal},
     render::{self, HistoryView, Source, palette_row, premultiplied},
     settings::{Choice as _, FFT_SIZES, Palette, Spectrum},
     theme::{self, font},
+    time::{Moment, Place},
     widgets::{choose, hertz, hertz_short, number, section, segmented, setting, slider, toggle},
 };
+
+/// Where time and frequency lie in a picture.
+struct Projection {
+    axis: FrequencyAxis,
+    /// Right edge and width in rows of the history.
+    edge: f64,
+    rows: f64,
+}
+
+impl Projection {
+    fn new(view: &Spectrum, mel: bool, signal: &Signal) -> Self {
+        let rate = signal.sample_rate;
+        let nyquist = rate as f32 / 2.0;
+        let (min, max) = if mel {
+            let (low, high) = mel_range(rate);
+            let (low, high) = (crate::axis::mel_to_hz(low), crate::axis::mel_to_hz(high));
+            (view.min_hz.max(low), view.max_hz.min(high))
+        } else {
+            (view.min_hz, view.max_hz.min(nyquist))
+        };
+        let min = min.min(max * 0.6);
+        Self {
+            axis: if mel {
+                FrequencyAxis::Mel { min, max }
+            } else {
+                FrequencyAxis::new(view.scale, min, max)
+            },
+            edge: signal.edge,
+            rows: f64::from(view.seconds) * signal.rows_per_second(),
+        }
+    }
+
+    /// What the shader needs to draw this, without its colours.
+    fn picture(
+        &self,
+        view: &Spectrum,
+        size: [f32; 2],
+        bins: usize,
+        total: u64,
+        rate: u32,
+    ) -> HistoryView {
+        let (axis, bin_scale, bin_offset) = mapping(self.axis, bins, rate);
+        let (stored_low, stored_high) = STORED_DB;
+        let decibels = (stored_high - stored_low) / 65_535.0;
+        let range = view.max_db - view.min_db;
+        HistoryView {
+            size,
+            rows_per_px: (self.rows / f64::from(size[0])) as f32,
+            lag: (total as f64 - self.edge) as f32,
+            axis,
+            bin_scale,
+            bin_offset,
+            level_scale: decibels / range,
+            level_offset: (stored_low - view.min_db) / range,
+            newest: ((total + HISTORY as u64 - 1) % HISTORY as u64) as u32,
+            valid: total.min(HISTORY as u64) as u32,
+            logarithmic: u32::from(matches!(self.axis, FrequencyAxis::Log { .. })),
+            palette: 0,
+            _padding: [0.0; 2],
+            gap: [0.0; 4],
+        }
+    }
+
+    fn x(&self, plot: Rect, position: f64) -> f32 {
+        plot.right() - ((self.edge - position) / self.rows) as f32 * plot.width()
+    }
+
+    fn position(&self, plot: Rect, x: f32) -> f64 {
+        self.edge - f64::from((plot.right() - x) / plot.width()) * self.rows
+    }
+
+    fn y(&self, plot: Rect, hz: f32) -> f32 {
+        plot.bottom() - self.axis.position(hz) * plot.height()
+    }
+
+    fn hz(&self, plot: Rect, y: f32) -> f32 {
+        self.axis.hz((plot.bottom() - y) / plot.height())
+    }
+}
+
+pub fn mark(view: &Spectrum, mel: bool, signal: &Signal, cursor: &Cursor) -> Mark {
+    let projection = Projection::new(view, mel, signal);
+    let start = projection.edge - projection.rows;
+    let time = cursor
+        .moment
+        .map(|moment| match signal.timeline.find(moment) {
+            Place::Row(row) if row < start => When::Absent("Cursor is earlier"),
+            Place::Row(row) if row <= projection.edge => When::At(row),
+            Place::Row(_) | Place::Later => When::Absent("Cursor is later"),
+            Place::Missing => When::Absent("No data at the cursor"),
+            Place::Earlier => When::Absent("Cursor is earlier"),
+        });
+    let unit = |hz: f32| projection.axis.position(hz);
+    // A range that is only partly on screen is cut off at the edge.
+    let hz = cursor
+        .hz
+        .filter(|[low, high]| unit(*high) >= 0.0 && unit(*low) <= 1.0);
+    let (bottom, top) = (projection.axis.hz(0.0), projection.axis.hz(1.0));
+    Mark {
+        time: time.unwrap_or_default(),
+        hz: hz.map(|range| range.map(|hz| hz.clamp(bottom, top))),
+    }
+}
+
+/// One hundredth of the picture, but never less than one row.
+pub fn step(
+    view: &Spectrum,
+    mel: bool,
+    signal: &Signal,
+    from: Mark,
+    side: Side,
+) -> (Option<Moment>, Option<[f32; 2]>) {
+    let projection = Projection::new(view, mel, signal);
+    let timeline = &signal.timeline;
+    let known = match from.time {
+        When::At(position) => Some(position),
+        _ => None,
+    };
+    let is_set = known.is_some() || from.hz.is_some();
+    let (towards, up) = match side {
+        Side::Left => (-1.0, 0.0),
+        Side::Right => (1.0, 0.0),
+        Side::Above => (0.0, 1.0),
+        Side::Below => (0.0, -1.0),
+    };
+    // The first step only brings the cursor to the middle.
+    let (towards, up) = if is_set { (towards, up) } else { (0.0, 0.0) };
+
+    let first = (projection.edge - projection.rows).max(timeline.oldest() as f64);
+    let start = known.unwrap_or((first + projection.edge) / 2.0);
+    let far = (projection.rows / 100.0).round().max(1.0);
+    let centre = |position: f64| position.floor() + 0.5;
+    let mut position = centre(start + towards * far);
+    // Gaps are stepped over. Without a direction, the way back is as good as any.
+    let onwards = if towards > 0.0 { 1.0 } else { -1.0 };
+    while timeline.moment(position).is_none() && (first..=projection.edge).contains(&position) {
+        position += onwards;
+    }
+    let inside = (first..=projection.edge).contains(&position);
+    let found = timeline
+        .moment(position)
+        .filter(|_| inside && towards != 0.0 || known.is_none());
+    let moment = found.or_else(|| timeline.moment(start));
+
+    let unit = from.hz.map_or(0.5, |[low, high]| {
+        let axis = projection.axis;
+        (axis.position(low) + axis.position(high)) / 2.0
+    });
+    let hz = projection.axis.hz((unit + up * 0.01).clamp(0.0, 1.0));
+    (moment, Some([hz, hz]))
+}
 
 pub fn show(
     ui: &mut Ui,
@@ -32,20 +185,8 @@ pub fn show(
     }
 
     let rate = cx.live.view().sample_rate;
-    let nyquist = rate as f32 / 2.0;
-    let (min, max) = if mel {
-        let (low, high) = mel_range(rate);
-        let (low, high) = (crate::axis::mel_to_hz(low), crate::axis::mel_to_hz(high));
-        (view.min_hz.max(low), view.max_hz.min(high))
-    } else {
-        (view.min_hz, view.max_hz.min(nyquist))
-    };
-    let min = min.min(max * 0.6);
-    let axis = if mel {
-        FrequencyAxis::Mel { min, max }
-    } else {
-        FrequencyAxis::new(view.scale, min, max)
-    };
+    let projection = Projection::new(view, mel, cx.live.view());
+    let axis = projection.axis;
     let palette = view.palette.unwrap_or(cx.settings.appearance.palette);
 
     let ring = if mel {
@@ -58,33 +199,17 @@ pub fn show(
         (ring.bins(), ring.total())
     };
     let size = pixels(ui, plot);
-    let rows = f64::from(view.seconds) * cx.live.view().rows_per_second();
-    let rows_per_px = (rows / f64::from(size[0])) as f32;
-    let (axis_range, bin_scale, bin_offset) = mapping(axis, bins, rate);
-    let (stored_low, stored_high) = STORED_DB;
-    let decibels = (stored_high - stored_low) / 65_535.0;
     let range = view.max_db - view.min_db;
     let uniforms = HistoryView {
-        size,
-        rows_per_px,
-        lag: (total as f64 - cx.live.view().edge) as f32,
-        axis: axis_range,
-        bin_scale,
-        bin_offset,
-        level_scale: decibels / range,
-        level_offset: (stored_low - view.min_db) / range,
-        newest: ((total + HISTORY as u64 - 1) % HISTORY as u64) as u32,
-        valid: total.min(HISTORY as u64) as u32,
-        logarithmic: u32::from(matches!(axis, FrequencyAxis::Log { .. })),
         palette: palette_row(palette, cx.theme),
-        _padding: [0.0; 2],
         gap: premultiplied(tokens.text_faint.gamma_multiply(0.35)),
+        ..projection.picture(view, size, bins, total, rate)
     };
     let source = if mel { Source::Mel } else { Source::Stft };
     ui.painter()
         .add(render::history(plot, panel, source, ring, uniforms));
 
-    let y = |hz: f32| plot.bottom() - axis.position(hz) * plot.height();
+    let y = |hz: f32| projection.y(plot, hz);
     let spacing = 26.0 / plot.height();
     let ticks = axis.ticks(spacing);
     if view.grid {
@@ -130,42 +255,73 @@ pub fn show(
     }
 
     let stopped = notice(ui, plot, cx);
-    let pointer = ui
-        .interact(plot, ui.scope_id().with("plot"), Sense::hover())
-        .hover_pos();
-    if let Some(at) = pointer.filter(|_| view.readout && !stopped) {
-        let line = Stroke::new(1.0, tokens.text.gamma_multiply(0.35));
-        ui.painter().hline(plot.x_range(), at.y, line);
-        ui.painter().vline(at.x, plot.y_range(), line);
-        let hz = axis.hz((plot.bottom() - at.y) / plot.height());
-        let signal = cx.live.view();
-        let position = signal.edge - f64::from((plot.right() - at.x) / plot.width()) * rows;
-        let when = match signal.timeline.age(position, signal.edge) {
-            Some(age) => format!("   {} s", number(-age as f32, 2)),
-            None if signal.timeline.moment(position).is_some() => "   earlier source".to_owned(),
-            None => String::new(),
-        };
-        let ring = if mel {
-            &cx.live.view().mel
-        } else {
-            &cx.live.view().stft
-        };
-        // Exactly what the pixel under the pointer shows.
-        let pixel = (at - plot.min) / plot.size() * vec2(size[0], size[1]);
-        let ring = ring.lock().expect("never poisoned");
-        let peak = uniforms.read(&ring, pixel.x, pixel.y);
-        drop(ring);
-        let level = peak.text(if mel { "dB in band" } else { "dBFS" });
-        let text = format!("{}   {level}{when}", hertz(hz));
-        let left = at.x > plot.center().x;
-        let anchor = if left {
-            Align2::RIGHT_BOTTOM
-        } else {
-            Align2::LEFT_BOTTOM
-        };
-        let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
-        tag(ui, &cx.look, at + offset, anchor, &text, plot);
+    let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
+    if stopped {
+        return;
     }
+    let pointer = cx.link.pointer(ui, &response);
+    if let Some(at) = pointer {
+        let moment = cx
+            .live
+            .view()
+            .timeline
+            .moment(projection.position(plot, at.x));
+        let hz = projection.hz(plot, at.y);
+        cx.link.point(panel, moment, Some([hz, hz]));
+    }
+    let mark = cx.link.mark;
+    let steered = cx.link.is_steered(panel);
+    let steered = match (mark.time, mark.hz) {
+        (When::At(position), Some([hz, _])) if steered => {
+            Some(pos2(projection.x(plot, position), y(hz)))
+        }
+        _ => None,
+    };
+    let line = Stroke::new(1.0, tokens.text.gamma_multiply(0.35));
+    let Some(at) = pointer.or(steered) else {
+        // The cursor is somewhere else.
+        if let When::At(position) = mark.time {
+            let x = projection.x(plot, position);
+            ui.painter().vline(x, plot.y_range(), line);
+        }
+        if let Some([low, high]) = mark.hz {
+            ui.painter().hline(plot.x_range(), y(low), line);
+            if high > low {
+                ui.painter().hline(plot.x_range(), y(high), line);
+            }
+        }
+        cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_TOP);
+        return;
+    };
+    if !view.readout && pointer.is_some() {
+        return;
+    }
+    ui.painter().hline(plot.x_range(), at.y, line);
+    ui.painter().vline(at.x, plot.y_range(), line);
+    let hz = projection.hz(plot, at.y);
+    let signal = cx.live.view();
+    let position = projection.position(plot, at.x);
+    let when = match signal.timeline.age(position, signal.edge) {
+        Some(age) => format!("   {} s", number(-age as f32, 2)),
+        None if signal.timeline.moment(position).is_some() => "   earlier source".to_owned(),
+        None => String::new(),
+    };
+    let ring = if mel { &signal.mel } else { &signal.stft };
+    // Exactly what the pixel under the pointer shows.
+    let pixel = (at - plot.min) / plot.size() * vec2(size[0], size[1]);
+    let ring = ring.lock().expect("never poisoned");
+    let peak = uniforms.read(&ring, pixel.x, pixel.y);
+    drop(ring);
+    let level = peak.text(if mel { "dB in band" } else { "dBFS" });
+    let text = format!("{}   {level}{when}", hertz(hz));
+    let left = at.x > plot.center().x;
+    let anchor = if left {
+        Align2::RIGHT_BOTTOM
+    } else {
+        Align2::LEFT_BOTTOM
+    };
+    let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
+    tag(ui, &cx.look, at + offset, anchor, &text, plot);
 }
 
 /// Range of an axis for the shader, and the factor and offset from its values to bins.
@@ -372,7 +528,79 @@ pub fn swatch(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
+    use klangbild_core::Event;
+
     use super::*;
+    use crate::{
+        live::{Live, tests::row},
+        panels::tests::Script,
+    };
+
+    #[test]
+    fn the_cursor_lies_on_the_pixel_that_shows_its_moment() {
+        let loud = 700;
+        let mut live = Live::new();
+        let level = |index| if index == loud { -10.0 } else { -80.0 };
+        let rows = (0..900u64).map(|index| Event::Spectrum(row(1, index * 512, level(index))));
+        live.drain(&mut Script(rows.collect::<VecDeque<_>>()));
+        live.advance(0.02);
+        let signal = live.view();
+        let moment = signal.timeline.moment(loud as f64 + 0.5);
+        let cursor = Cursor {
+            moment,
+            hz: Some([440.0; 2]),
+            panel: 0,
+            window: 1,
+            by_key: false,
+        };
+        let mut seen = 0;
+        for mel in [false, true] {
+            // Panels of different sizes and time spans, from many rows per pixel to many pixels
+            // per row.
+            for width in [97.0, 333.0, 1021.0] {
+                for seconds in [2.2, 5.0, 12.0, 40.0] {
+                    let view = Spectrum {
+                        seconds,
+                        ..Spectrum::default()
+                    };
+                    let mark = mark(&view, mel, signal, &cursor);
+                    let When::At(position) = mark.time else {
+                        panic!("{seconds} s: {mark:?}");
+                    };
+                    let projection = Projection::new(&view, mel, signal);
+                    let plot = Rect::from_min_size(pos2(50.0, 20.0), vec2(width, 200.0));
+                    let ring = if mel { &signal.mel } else { &signal.stft };
+                    let ring = ring.lock().unwrap();
+                    let size = [width, 200.0];
+                    let picture = projection.picture(&view, size, ring.bins(), 900, 48_000);
+                    let level = |x: f32| picture.read(&ring, x, 100.0).level.unwrap_or(-200.0);
+                    let x = projection.x(plot, position) - plot.left();
+                    let near = [x - 1.0, x, x + 1.0].map(level);
+                    let loudest = near.into_iter().fold(f32::MIN, f32::max);
+                    assert!(loudest > -30.0, "{width} px, {seconds} s: {near:?}");
+                    if self::level_step(&projection, width) {
+                        assert!(level(x) > -30.0, "{width} px, {seconds} s");
+                    }
+                    // And back: the pointer at this place means the same moment.
+                    let back = projection.position(plot, plot.left() + x);
+                    let back = signal.timeline.moment(back).unwrap();
+                    let wanted = moment.unwrap();
+                    let samples_per_px = projection.rows * 512.0 / f64::from(width);
+                    let error = back.frame.abs_diff(wanted.frame) as f64;
+                    assert!(back.era == wanted.era && error < samples_per_px.max(2.0));
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 24);
+    }
+
+    /// Whether a row is wider than a pixel, so that its own pixel must show it.
+    fn level_step(projection: &Projection, width: f32) -> bool {
+        projection.rows < f64::from(width)
+    }
 
     #[test]
     fn mel_bands_match_the_signal_definition() {

@@ -1,19 +1,82 @@
 //! Oscilloscope.
 
-use eframe::egui::{Align2, Color32, Rect, Shape, Stroke, Ui, pos2, vec2};
+use eframe::egui::{Align2, Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+use klangbild_core::ScopeFrame;
 
-use super::{PanelCx, notice, pixels};
+use super::{PanelCx, notice, pixels, tag};
 use crate::{
     axis::round_values,
-    layout::PanelId,
+    cursor::{Cursor, ELSEWHERE, Mark, When},
+    layout::{PanelId, Side},
+    live::Signal,
     render::{self, Segment, premultiplied},
     settings::{Analysis, Lanes, Scope, Trigger},
     theme::font,
+    time::Moment,
     widgets::{choose, number, section, setting, slider, toggle},
 };
 
 /// Where the trigger sits, as a share of the width; matches the engine's pre-trigger.
 const TRIGGER_AT: f32 = 0.25;
+
+/// Sample at the left edge, and number of samples across the picture.
+fn span(frame: &ScopeFrame, milliseconds: f32) -> (f64, f64) {
+    let length = f64::from(milliseconds) / 1000.0 * f64::from(frame.sample_rate);
+    // The trigger point, not a sample, stays in place; that removes jitter.
+    let origin = frame.trigger.unwrap_or(length * f64::from(TRIGGER_AT));
+    (origin - length * f64::from(TRIGGER_AT), length)
+}
+
+/// The part of a record that is on screen, in samples.
+fn visible(frame: &ScopeFrame, milliseconds: f32) -> std::ops::RangeInclusive<f64> {
+    let (start, length) = span(frame, milliseconds);
+    let last = frame.samples.len() as f64 - 1.0;
+    start.max(0.0)..=(start + length).min(last)
+}
+
+pub fn mark(milliseconds: f32, signal: &Signal, cursor: &Cursor) -> Mark {
+    let time = match (cursor.moment, &signal.scope) {
+        (Some(moment), Some(frame)) => {
+            let start = signal.moment(frame.start);
+            let sample = moment.frame as f64 - start.frame as f64;
+            let here = moment.era == start.era && visible(frame, milliseconds).contains(&sample);
+            if here { When::At(sample) } else { ELSEWHERE }
+        }
+        (Some(_), None) => ELSEWHERE,
+        (None, _) => When::Unmarked,
+    };
+    Mark { time, hz: None }
+}
+
+/// The moment of a sample in the record.
+fn moment(signal: &Signal, frame: &ScopeFrame, sample: f64) -> Moment {
+    let start = signal.moment(frame.start);
+    Moment {
+        frame: start.frame + sample.max(0.0).round() as u64,
+        ..start
+    }
+}
+
+/// One hundredth of the picture, but never less than one sample. There is no frequency to change.
+pub fn step(
+    milliseconds: f32,
+    signal: &Signal,
+    from: Mark,
+    side: Side,
+) -> Option<(Option<Moment>, Option<[f32; 2]>)> {
+    let frame = signal.scope.as_ref()?;
+    let visible = visible(frame, milliseconds);
+    let (first, last) = (visible.start().ceil(), visible.end().floor());
+    let far = ((last - first) / 100.0).round().max(1.0);
+    let sample = match (from.time, side) {
+        (When::At(sample), Side::Left) => sample - far,
+        (When::At(sample), Side::Right) => sample + far,
+        (When::At(sample), _) => sample,
+        _ => (first + last) / 2.0,
+    };
+    let sample = sample.min(last).max(first);
+    Some((Some(moment(signal, frame, sample)), None))
+}
 
 pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut PanelCx<'_>) {
     let tokens = cx.look.tokens;
@@ -123,15 +186,14 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
         let size = pixels(ui, plot);
         let scale = size[0] / plot.width();
         let mut segments = Vec::new();
-        let length = milliseconds / 1000.0 * frame.sample_rate as f32;
-        let dx = size[0] / length;
-        // The trigger point, not a sample, stays in place; that removes jitter.
-        let origin = frame.trigger.unwrap_or(f64::from(length * TRIGGER_AT)) as f32;
+        let (start, length) = span(frame, milliseconds);
+        let dx = size[0] / length as f32;
+        let start = start as f32;
         for (lane, channels) in &lanes {
             let centre = (lane.center().y - plot.top()) * scale;
             let half = (lane.height() / 2.0 - 3.0) * scale;
             for channel in channels {
-                let x = |index: f32| (index - origin) * dx + size[0] * TRIGGER_AT;
+                let x = |index: f32| (index - start) * dx;
                 let y = |value: f32| {
                     let value = (value * view.gain).clamp(-1.2, 1.2);
                     centre - value * half
@@ -188,7 +250,51 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
             color,
         );
     }
-    notice(ui, plot, cx);
+    if !notice(ui, plot, cx) {
+        cursor(ui, plot, panel, milliseconds, cx);
+    }
+}
+
+fn cursor(ui: &Ui, plot: Rect, panel: PanelId, milliseconds: f32, cx: &mut PanelCx<'_>) {
+    let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
+    let pointer = cx.link.pointer(ui, &response);
+    let signal = cx.live.view();
+    let Some(frame) = &signal.scope else {
+        cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_BOTTOM);
+        return;
+    };
+    let (start, length) = span(frame, milliseconds);
+    let x = |sample: f64| plot.left() + ((sample - start) / length) as f32 * plot.width();
+    let line = Stroke::new(1.0, cx.look.tokens.text.gamma_multiply(0.35));
+    let mut own = cx.link.is_steered(panel);
+    let mut time = cx.link.mark.time;
+    if let Some(at) = pointer {
+        let sample = start + f64::from((at.x - plot.left()) / plot.width()) * length;
+        if !visible(frame, milliseconds).contains(&sample) {
+            return;
+        }
+        (own, time) = (true, When::At(sample));
+        let moment = moment(signal, frame, sample);
+        cx.link.point(panel, Some(moment), None);
+    }
+    let When::At(sample) = time else {
+        cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_BOTTOM);
+        return;
+    };
+    let x = x(sample);
+    ui.painter().vline(x, plot.y_range(), line);
+    if own {
+        let after = (sample - start) / length - f64::from(TRIGGER_AT);
+        let text = format!("{} ms", number(after as f32 * milliseconds, 2));
+        let left = x > plot.center().x;
+        let (anchor, offset) = if left {
+            (Align2::RIGHT_BOTTOM, -8.0)
+        } else {
+            (Align2::LEFT_BOTTOM, 8.0)
+        };
+        let at = pos2(x + offset, pointer.map_or(plot.center().y, |at| at.y) - 8.0);
+        tag(ui, &cx.look, at, anchor, &text, plot);
+    }
 }
 
 /// Turns samples into points. Where several share a pixel, both extremes stay visible.

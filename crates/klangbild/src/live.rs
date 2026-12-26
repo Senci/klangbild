@@ -15,8 +15,9 @@ use std::{
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
-    AuditId, AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS,
-    Meters, ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame, Waker,
+    AnalysisConfig, AuditId, AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format,
+    MEL_BANDS, Meters, ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame,
+    Waker,
 };
 
 use crate::{
@@ -412,6 +413,8 @@ pub struct Live {
     last: f64,
     /// Seconds of display time; stands still while frozen.
     pub clock: f64,
+    /// Length of the oscilloscope in milliseconds.
+    pub scope_ms: f32,
     pub audit: Audit,
 }
 
@@ -499,6 +502,7 @@ impl Live {
             held: None,
             last: 0.0,
             clock: 0.0,
+            scope_ms: AnalysisConfig::default().scope_ms,
             audit: Audit::default(),
         }
     }
@@ -814,7 +818,7 @@ pub mod tests {
     use super::*;
     use klangbild_core::Stamp;
 
-    fn row(epoch: u64, frame: u64, level: f32) -> SpectrumRow {
+    pub fn row(epoch: u64, frame: u64, level: f32) -> SpectrumRow {
         SpectrumRow {
             centre: Stamp { epoch, frame },
             sample_rate: 48_000,

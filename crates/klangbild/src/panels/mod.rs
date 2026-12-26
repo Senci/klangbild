@@ -14,10 +14,12 @@ use klangbild_core::Status;
 use crate::{
     action::Action,
     command::Command,
-    layout::{Panel, View},
+    cursor::{Cursor, Link, Mark},
+    layout::{Panel, Side, View},
     live::{Live, Parts},
     settings::Settings,
     theme::font,
+    time::Moment,
     widgets::{Look, elided},
 };
 
@@ -38,6 +40,7 @@ pub struct PanelCx<'a> {
     pub clock: f64,
     /// Text of the path field in the file audit.
     pub audit_path: &'a mut String,
+    pub link: Link,
 }
 
 /// Draws a panel into `rect`. The ui may be clipped to less when a header covers the top.
@@ -55,6 +58,46 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         View::Meters(view) => meters::show(ui, rect, view, cx),
         View::Audit => audit::show(ui, rect, cx),
     }
+}
+
+/// What a panel shows of the cursor.
+pub fn mark(view: &View, live: &Live, cursor: Option<&Cursor>) -> Mark {
+    let signal = live.view();
+    let Some(cursor) = cursor else {
+        return Mark::default();
+    };
+    match view {
+        View::Spectrogram(view) => spectrum::mark(view, false, signal, cursor),
+        View::Mel(view) => spectrum::mark(view, true, signal, cursor),
+        View::Scope(_) => scope::mark(live.scope_ms, signal, cursor),
+        View::Stereo(_) => stereo::mark(signal, cursor),
+        View::Meters(_) => meters::mark(signal, cursor),
+        // A file has nothing to do with the signal.
+        View::Audit => Mark::default(),
+    }
+}
+
+/// Moves the cursor by one step inside a panel, or sets it if it is not there yet. Returns what it
+/// points at.
+pub fn step(
+    view: &View,
+    live: &Live,
+    cursor: Option<&Cursor>,
+    side: Side,
+) -> Option<(Option<Moment>, Option<[f32; 2]>)> {
+    let from = mark(view, live, cursor);
+    let signal = live.view();
+    match view {
+        View::Spectrogram(view) => Some(spectrum::step(view, false, signal, from, side)),
+        View::Mel(view) => Some(spectrum::step(view, true, signal, from, side)),
+        View::Scope(_) => scope::step(live.scope_ms, signal, from, side),
+        _ => None,
+    }
+}
+
+/// Whether the keyboard can move the cursor in this view.
+pub fn has_cursor(view: &View) -> bool {
+    matches!(view, View::Spectrogram(_) | View::Mel(_) | View::Scope(_))
 }
 
 /// Settings of one panel, for its options menu.
@@ -365,6 +408,7 @@ pub mod tests {
                 in_use: true,
                 clock: 0.0,
                 audit_path: &mut String::new(),
+                link: Link::default(),
             };
             show(ui, rect, &mut panel, &mut cx);
         });
@@ -394,6 +438,7 @@ pub mod tests {
                         in_use: true,
                         clock: 0.0,
                         audit_path: &mut String::new(),
+                        link: Link::default(),
                     };
                     options(ui, &mut panel, &mut cx);
                 });
