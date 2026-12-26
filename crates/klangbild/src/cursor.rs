@@ -461,6 +461,45 @@ mod tests {
     }
 
     #[test]
+    fn two_scopes_point_at_the_same_sample() {
+        let mut bench = bench("cursor-samples");
+        bench.act(Action::Freeze);
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("scope") },
+            { "number": 2, "root": tabs("scope") },
+        ] }));
+        bench.app.document.settings.analysis.scope_ms = 1.0;
+        bench.size = Some(vec2(1100.0, 400.0));
+        bench.feed(vec![EngineEvent::Scope(ScopeFrame {
+            start: Stamp {
+                epoch: 1,
+                frame: 590 * 512,
+            },
+            sample_rate: 48_000,
+            // The trigger lies between two samples.
+            trigger: Some(12.3),
+            samples: vec![[0.5, -0.5]; 48].into(),
+        })]);
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        let plot_1 = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        // The record ends a little before the picture does.
+        for step in 1..=48 {
+            let x = step as f32 / 50.0;
+            let pointer = Event::PointerMoved(at(plot_1, x, 0.5));
+            let (main, _) = bench.pass(MAIN, vec![pointer]);
+            let (second, _) = bench.pass(2, Vec::new());
+            let own = lines(&main, plot_1).0[0] - plot_1.left();
+            let plot_2 = plot(&second, 0);
+            let other = lines(&second, plot_2).0[0] - plot_2.left();
+            assert!((own - other).abs() < 0.01, "{x}: {own} and {other}");
+            // The nearest one of 48, except at the very ends of the record.
+            let near = (own / plot_1.width() - x).abs();
+            assert!(near < 1.02 / 48.0, "{x}: {near}");
+        }
+    }
+
+    #[test]
     fn the_keyboard_moves_the_cursor_and_escape_hides_it() {
         let mut bench = bench("cursor-keys");
         let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);

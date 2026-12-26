@@ -48,11 +48,19 @@ pub fn mark(milliseconds: f32, signal: &Signal, cursor: &Cursor) -> Mark {
     Mark { time, hz: None }
 }
 
+/// The nearest sample on screen. Every view points at whole samples, so that two of them never
+/// disagree about a fraction.
+fn snap(frame: &ScopeFrame, milliseconds: f32, sample: f64) -> Option<f64> {
+    let visible = visible(frame, milliseconds);
+    let (first, last) = (visible.start().ceil(), visible.end().floor());
+    (first <= last).then(|| sample.round().clamp(first, last))
+}
+
 /// The moment of a sample in the record.
 fn moment(signal: &Signal, frame: &ScopeFrame, sample: f64) -> Moment {
     let start = signal.moment(frame.start);
     Moment {
-        frame: start.frame + sample.max(0.0).round() as u64,
+        frame: start.frame + sample as u64,
         ..start
     }
 }
@@ -74,7 +82,7 @@ pub fn step(
         (When::At(sample), _) => sample,
         _ => (first + last) / 2.0,
     };
-    let sample = sample.min(last).max(first);
+    let sample = snap(frame, milliseconds, sample)?;
     Some((Some(moment(signal, frame, sample)), None))
 }
 
@@ -273,6 +281,9 @@ fn cursor(ui: &Ui, plot: Rect, panel: PanelId, milliseconds: f32, cx: &mut Panel
         if !visible(frame, milliseconds).contains(&sample) {
             return;
         }
+        let Some(sample) = snap(frame, milliseconds, sample) else {
+            return;
+        };
         (own, time) = (true, When::At(sample));
         let moment = moment(signal, frame, sample);
         cx.link.point(panel, Some(moment), None);
