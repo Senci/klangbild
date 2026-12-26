@@ -234,7 +234,7 @@ mod tests {
     use eframe::egui::{Context, RawInput};
     use klangbild_core::{
         AuditReport, ChannelMeter, Channels, Command as EngineCommand, Engine, Event, Format,
-        Meters, Reading, ScopeFrame, StereoFrame,
+        Meters, Reading, ScopeFrame, SourceId, StereoFrame,
     };
 
     use super::*;
@@ -280,6 +280,8 @@ mod tests {
         live.drain(&mut Script(VecDeque::from([
             Event::Status(Status::Running {
                 label: "Test".to_owned(),
+                source: SourceId("test".to_owned()),
+                epoch: 0,
                 format,
             }),
             Event::Scope(ScopeFrame {
