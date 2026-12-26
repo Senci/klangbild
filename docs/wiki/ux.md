@@ -10,6 +10,8 @@ sources:
 
 Owner requirement: **a highly customizable interface and impeccable UX.** Treat both as acceptance criteria, not polish for later.
 
+Customization means **layout first**: arrangement, sizes and multiple windows, especially on Hyprland. Colours and other options come second.
+
 ## Principles
 
 - **Good before configured.** Defaults must look finished and work without opening settings.
@@ -24,7 +26,10 @@ Owner requirement: **a highly customizable interface and impeccable UX.** Treat 
 
 | Area | Options |
 |---|---|
-| Layout | Split, tab, float and resize panels; several panels of one kind with their own settings; named layouts to save, rename, duplicate, delete, import and export |
+| Arrangement | Split, tab and resize panels freely; several panels of one kind with their own settings; maximize one panel temporarily; lock a layout against accidental changes |
+| Sizes | Drag dividers, or set equal and exact proportions; small minimum sizes, with panels that simplify as they shrink |
+| Windows | Detach any panel or tab group into its own system window and bring it back; each window holds a full layout of its own |
+| Layouts | Named layouts covering all windows: save, rename, duplicate, delete, import, export, switch by shortcut |
 | Panels | Ranges, scales, speed, palette, grid, labels, trace width, afterglow, visible readouts |
 | Appearance | System, light or dark; accent; signal palettes; interface scale; density; panel headers shown, on hover or hidden |
 | Controls | Rebindable shortcuts with conflict warnings |
@@ -32,9 +37,19 @@ Owner requirement: **a highly customizable interface and impeccable UX.** Treat 
 
 Settings are readable, versioned files. Unknown or invalid values fall back one by one, never by discarding the whole file.
 
+## Windows on Hyprland
+
+- Detached panels are real top-level windows, so Hyprland can tile, float, group, pin and move them between workspaces and monitors.
+- Each window has a stable, distinct app ID or title for window rules, documented for users. Titles do not change with the signal.
+- A bare mode hides all chrome, so a tiled window shows only the signal.
+- All windows share one engine, one set of settings and one GPU device. Closing a detached window returns its panels or closes them, as the user chooses; it never stops the app unexpectedly.
+- Wayland does not let an app place its own windows. Restore windows, contents and requested sizes; leave position and workspace to Hyprland rules, and give examples.
+- Follow the tile size the compositor assigns. Never fight it with large minimum sizes.
+
 ## Acceptance
 
 - A first-time user sees a moving signal and can change source, theme and layout without help.
+- Detach, tile, move to another workspace, reattach and restart work on Hyprland without losing panels or settings.
 - Rearranging, restarting and resetting behave exactly as expected.
 - Everything stays usable in a narrow tiled window, at fractional scale and in both themes.
 

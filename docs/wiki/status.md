@@ -13,7 +13,7 @@ sources:
 ## Now
 
 - [ ] App crate `klangbild`: panels, GPU views, themes, layouts, demo mode (branch `build/app`)
-- [ ] High customizability and impeccable UX in the app, per [user experience](ux.md)
+- [ ] Flexible layouts, sizes and multiple windows, and impeccable UX, per [user experience](ux.md)
 - [ ] Engine crate `klangbild-engine`: capture, analysis, meters, file audit (branch `build/engine`)
 
 ## Next
@@ -21,7 +21,7 @@ sources:
 - [ ] Merge both branches and connect the engine to the app
 - [ ] Verify measurements independently against the [signal research](../research/signal.md)
 - [ ] Final review of the combined code
-- [ ] Run on Hyprland: fractional scale, live theme switch, frame time, idle load
+- [ ] Run on Hyprland: detached windows and window rules, fractional scale, live theme switch, frame time, idle load
 - [ ] UX review of the running app against [user experience](ux.md)
 - [ ] Real screenshots and install steps in the README
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia

@@ -21,5 +21,6 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 6 | 2026-12-26 | Name: Klangbild ("sound picture") | Owner's choice; free on crates.io and the AUR when checked | An Android TV app uses the same name |
 | 7 | 2026-12-26 | Wiki inside the repository, with a lint | Knowledge changes in the same commit as the code | Needs upkeep with each change |
 | 8 | 2026-12-26 | Customization and UX are acceptance criteria | Owner requirement; see [user experience](ux.md) | More settings to design, test and migrate |
+| 9 | 2026-12-26 | Panels can detach into real system windows | Owner requirement: multi-window use on Hyprland. Replaces the in-window-only floating proposed in the rendering research | Multi-window rendering and restore need testing on Hyprland |
 
 Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md).

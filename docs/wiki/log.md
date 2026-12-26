@@ -42,3 +42,7 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 ## 2026-12-26 | decision | Customization and UX made acceptance criteria
 
 - Owner requirement, recorded in [user experience](ux.md) while the app was being built.
+
+## 2026-12-26 | decision | Layout and multiple windows come first
+
+- The owner clarified that customization mainly means arrangement, sizes and multi-window use on Hyprland: [user experience](ux.md).
