@@ -1,1 +1,97 @@
-fn main() {}
+//! Klangbild: see, inspect and audit audio signals.
+
+mod action;
+mod app;
+mod appearance;
+mod axis;
+mod chrome;
+mod command;
+mod demo;
+mod document;
+mod launcher;
+mod layout;
+mod lenient;
+mod live;
+mod panels;
+mod preferences;
+mod render;
+mod settings;
+mod theme;
+mod widgets;
+mod window;
+mod workspace;
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+use klangbild_core::{Engine, Waker};
+
+const HELP: &str = "\
+Klangbild: see, inspect and audit audio signals
+
+Usage: klangbild [options]
+
+  --demo           use generated signals instead of real audio
+  --config <file>  use this settings file
+  --no-vsync       do not wait for the display; for remote and virtual screens
+  --help           show this help
+  --version        show the version";
+
+/// The one place that decides where the data comes from. Returns the engine and whether its
+/// signals are generated.
+fn start_engine(_demo: bool, waker: Waker) -> (Box<dyn Engine>, bool) {
+    // Until the real engine is connected, everything is a demo.
+    (Box::new(demo::Demo::start(waker)), true)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut demo = false;
+    let mut vsync = true;
+    let mut config = document::directory().join("workspace.json");
+    let mut arguments = std::env::args_os().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.to_str() {
+            Some("--demo") => demo = true,
+            Some("--no-vsync") => vsync = false,
+            Some("--config") => {
+                config = PathBuf::from(arguments.next().ok_or("--config needs a file")?);
+            }
+            Some("--help" | "-h") => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            Some("--version" | "-V") => {
+                println!("klangbild {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ => return Err(format!("unknown option {}\n\n{HELP}", argument.display()).into()),
+        }
+    }
+
+    let loaded = document::load(&config);
+    let mut wgpu_options = WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends = wgpu::Backends::VULKAN;
+    }
+    if !vsync {
+        wgpu_options.surface.present_mode = wgpu::PresentMode::AutoNoVsync;
+    }
+    let options = eframe::NativeOptions {
+        viewport: app::main_viewport(&loaded.document),
+        wgpu_options,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "klangbild",
+        options,
+        Box::new(move |creation| {
+            let start = |waker| start_engine(demo, waker);
+            let app = app::App::new(creation, loaded, config, vsync, start)?;
+            Ok(Box::new(app::Main(Arc::new(Mutex::new(app)))))
+        }),
+    )?;
+    Ok(())
+}

@@ -1,0 +1,361 @@
+//! Command palette, and the small dialogs that ask for one line of text.
+
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, Context, Id, Key, Layout, Margin, Modal, RichText, Sense, Stroke,
+    TextEdit, Ui, UiBuilder,
+    text::{CCursor, CCursorRange},
+    vec2,
+};
+
+use crate::{
+    action::{ACTIONS, Action, fuzzy},
+    app::App,
+    appearance::parse_path,
+    chrome::kind_label,
+    command::Command,
+    live::Live,
+    theme::font,
+    widgets::{Look, elided, text_button},
+};
+
+struct Entry {
+    title: String,
+    /// Shown on the right: its shortcut, or what kind of thing it is.
+    detail: String,
+    command: Command,
+}
+
+pub struct Launcher {
+    query: String,
+    selected: usize,
+    /// Whether the selection moved by keyboard and must be scrolled into view.
+    follow: bool,
+}
+
+impl Launcher {
+    pub fn new(query: String) -> Self {
+        Self {
+            query,
+            selected: 0,
+            follow: true,
+        }
+    }
+
+    /// Returns whether it stays open.
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        look: &Look,
+        app: &mut App,
+        number: u32,
+        live: &Live,
+    ) -> bool {
+        let screen = ctx.content_rect();
+        let width = 520.0f32.min(screen.width() - 24.0);
+        let top = (screen.height() * 0.12).min(90.0);
+        let mut run = None;
+        let modal = dialog(look, "command palette", top).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let (up, down, enter) = ui.input_mut(|input| {
+                let none = egui::Modifiers::NONE;
+                (
+                    input.count_and_consume_key(none, Key::ArrowUp),
+                    input.count_and_consume_key(none, Key::ArrowDown),
+                    input.consume_key(none, Key::Enter),
+                )
+            });
+
+            let field = TextEdit::singleline(&mut self.query)
+                .id(Id::unique("command palette query"))
+                .hint_text("Search actions, layouts and sources")
+                .font(font::title())
+                .frame(egui::Frame::new().inner_margin(Margin::symmetric(16, 13)))
+                .desired_width(width);
+            let response = ui.add(field);
+            response.request_focus();
+            if response.changed() {
+                self.selected = 0;
+                self.follow = true;
+            }
+            let line = Stroke::new(1.0, look.tokens.hairline);
+            let rect = response.rect;
+            ui.painter().hline(rect.x_range(), rect.bottom(), line);
+
+            let entries = search(&self.query, app, number, live);
+            if up + down > 0 {
+                self.selected = (self.selected + down).saturating_sub(up);
+                self.follow = true;
+            }
+            self.selected = self.selected.min(entries.len().saturating_sub(1));
+
+            let height = (screen.height() - top - 90.0).clamp(80.0, 380.0);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Frame::new().inner_margin(6.0).show(ui, |ui| {
+                        if entries.is_empty() {
+                            ui.add_space(10.0);
+                            ui.vertical_centered(|ui| {
+                                let text = RichText::new("Nothing matches");
+                                ui.label(text.color(look.tokens.text_faint));
+                            });
+                            ui.add_space(12.0);
+                        }
+                        // Only a moving pointer takes the selection from the keyboard.
+                        let moving = ui.input(|input| input.pointer.is_moving());
+                        for (index, entry) in entries.iter().enumerate() {
+                            let selected = index == self.selected;
+                            let response = row(ui, look, entry, selected);
+                            if selected && self.follow {
+                                response.scroll_to_me(None);
+                            }
+                            if response.hovered() && moving {
+                                self.selected = index;
+                            }
+                            if response.clicked() || (selected && enter) {
+                                run = Some(entry.command.clone());
+                            }
+                        }
+                        self.follow = false;
+                    });
+                });
+        });
+        let done = run.is_some();
+        app.commands.extend(run);
+        !done && !modal.should_close()
+    }
+}
+
+/// A dialog near the top of the window.
+fn dialog(look: &Look, name: &str, top: f32) -> Modal {
+    let id = Id::unique(name);
+    let area = Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0.0, top));
+    let tokens = &look.tokens;
+    let frame = egui::Frame::new()
+        .fill(tokens.raised)
+        .stroke(Stroke::new(1.0, tokens.hairline))
+        .corner_radius(10.0)
+        .shadow(egui::Shadow {
+            offset: [0, 10],
+            blur: 36,
+            spread: 0,
+            color: Color32::from_black_alpha(if tokens.dark { 130 } else { 50 }),
+        });
+    let veil = Color32::from_black_alpha(if tokens.dark { 90 } else { 40 });
+    Modal::new(id).area(area).frame(frame).backdrop_color(veil)
+}
+
+fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Response {
+    let tokens = &look.tokens;
+    let size = vec2(ui.available_width(), look.metrics.row - 4.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, &entry.title)
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    if selected {
+        ui.painter().rect_filled(rect, 6.0, tokens.control_hover);
+    }
+    let detail = ui.painter().text(
+        rect.right_center() - vec2(10.0, 0.0),
+        Align2::RIGHT_CENTER,
+        &entry.detail,
+        font::label(),
+        tokens.text_faint,
+    );
+    let color = if selected {
+        tokens.text
+    } else {
+        tokens.text_muted
+    };
+    let left = rect.left_center() + vec2(10.0, 0.0);
+    elided(
+        ui.painter(),
+        left,
+        Align2::LEFT_CENTER,
+        detail.left() - left.x - 12.0,
+        &entry.title,
+        font::body(),
+        color,
+    );
+    response
+}
+
+fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
+    let listed = |action: Action| {
+        // Layouts are listed by name instead of by number.
+        !matches!(action, Action::CommandPalette | Action::Layout(_)) && app.can(action, number)
+    };
+    let actions = ACTIONS.iter().filter(|entry| listed(entry.action));
+    let actions = actions.map(|entry| Entry {
+        title: entry.title.to_owned(),
+        detail: app.keys(entry.action),
+        command: Command::Action(entry.action),
+    });
+    let layouts = app.document.layouts.iter().map(|layout| Entry {
+        title: format!("Layout: {}", layout.name),
+        detail: if layout.name == app.document.current().name {
+            "Current".to_owned()
+        } else {
+            String::new()
+        },
+        command: Command::Layout(layout.name.clone()),
+    });
+    let sources = live.sources.iter().map(|source| Entry {
+        title: format!("Source: {}", source.label),
+        detail: kind_label(source.kind).to_owned(),
+        command: Command::Source(source.id.clone()),
+    });
+
+    let mut scored: Vec<(usize, Entry)> = actions
+        .chain(layouts)
+        .chain(sources)
+        .filter_map(|entry| Some((fuzzy(query, &entry.title)?, entry)))
+        .collect();
+    // Stable, so equal matches keep the order of the registry.
+    scored.sort_by_key(|(score, _)| *score);
+    scored.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// What happens with a line of text or a chosen file.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Then {
+    SaveAs,
+    Rename,
+    Audit,
+    Import,
+    Export,
+}
+
+impl Then {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::SaveAs => "Save layout as",
+            Self::Rename => "Rename layout",
+            Self::Audit => "Audit an audio file",
+            Self::Import => "Import a layout",
+            Self::Export => "Export this layout",
+        }
+    }
+
+    fn confirm(self) -> &'static str {
+        match self {
+            Self::SaveAs => "Save",
+            Self::Rename => "Rename",
+            Self::Audit => "Audit",
+            Self::Import => "Import",
+            Self::Export => "Export",
+        }
+    }
+
+    pub fn with_path(self, path: PathBuf) -> Option<Command> {
+        match self {
+            Self::Audit => Some(Command::Audit(path)),
+            Self::Import => Some(Command::Import(path)),
+            Self::Export => Some(Command::Export(path)),
+            Self::SaveAs | Self::Rename => None,
+        }
+    }
+
+    fn with_text(self, text: &str) -> Option<Command> {
+        let name = text.trim();
+        match self {
+            Self::SaveAs | Self::Rename if name.is_empty() => None,
+            Self::SaveAs => Some(Command::SaveAs(name.to_owned())),
+            Self::Rename => Some(Command::Rename(name.to_owned())),
+            Self::Audit | Self::Import | Self::Export => self.with_path(parse_path(text)?),
+        }
+    }
+}
+
+pub struct Prompt {
+    then: Then,
+    text: String,
+    note: &'static str,
+    fresh: bool,
+}
+
+impl Prompt {
+    pub fn new(then: Then, text: String) -> Self {
+        Self {
+            then,
+            text,
+            note: "",
+            fresh: true,
+        }
+    }
+
+    /// Asks for a path because the desktop offers no file dialog.
+    pub fn path(then: Then, layout: &str) -> Self {
+        let text = if then == Then::Export {
+            format!("~/{layout}.json")
+        } else {
+            String::new()
+        };
+        Self {
+            note: "This desktop offers no file dialog. Enter a path instead.",
+            ..Self::new(then, text)
+        }
+    }
+
+    /// Returns whether it stays open.
+    pub fn show(&mut self, ctx: &Context, look: &Look, commands: &mut Vec<Command>) -> bool {
+        let tokens = look.tokens;
+        let screen = ctx.content_rect();
+        let width = 380.0f32.min(screen.width() - 24.0);
+        let top = (screen.height() * 0.2).min(150.0);
+        let mut done = false;
+        let modal = dialog(look, "prompt", top).show(ctx, |ui| {
+            ui.set_width(width);
+            egui::Frame::new().inner_margin(16.0).show(ui, |ui| {
+                let title = RichText::new(self.then.title()).font(font::title());
+                ui.label(title.color(tokens.text));
+                if !self.note.is_empty() {
+                    let note = RichText::new(self.note).font(font::label());
+                    ui.label(note.color(tokens.text_faint));
+                }
+                ui.add_space(8.0);
+                let id = Id::unique("prompt text");
+                let output = TextEdit::singleline(&mut self.text)
+                    .id(id)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(9, 7))
+                    .show(ui);
+                if std::mem::take(&mut self.fresh) {
+                    output.response.request_focus();
+                    // Select everything, so that typing replaces the suggestion.
+                    let mut state = output.state;
+                    let end = CCursor::new(self.text.chars().count());
+                    let all = CCursorRange::two(CCursor::new(0), end);
+                    state.cursor.set_char_range(Some(all));
+                    state.store(ui.ctx(), id);
+                }
+                ui.add_space(12.0);
+
+                let command = self.then.with_text(&self.text);
+                let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                let size = vec2(ui.available_width(), look.metrics.control + 2.0);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let layout = Layout::right_to_left(Align::Center);
+                let mut row = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
+                let confirmed = row
+                    .add_enabled_ui(command.is_some(), |ui| {
+                        text_button(ui, look, self.then.confirm(), true).clicked()
+                    })
+                    .inner;
+                if command.is_some() && (confirmed || enter) {
+                    commands.extend(command);
+                    done = true;
+                }
+                done |= text_button(&mut row, look, "Cancel", false).clicked();
+            });
+        });
+        !done && !modal.should_close()
+    }
+}
