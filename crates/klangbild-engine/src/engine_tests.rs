@@ -10,7 +10,7 @@ use std::{
 use klangbild_core::{AuditId, Command, Engine, Event, Status};
 
 use crate::{
-    audit::tests::{Wav, float_wav, programme},
+    audit::tests::{Wav, float_wav, programme, wav},
     test_env::{drops_promptly, empty_dir, offline, wait_for, witnessed},
 };
 
@@ -228,6 +228,35 @@ fn a_retry_of_the_same_path_gets_its_own_outcome() {
         _ => None,
     });
     assert!(failed, "the first request had its own outcome");
+}
+
+#[test]
+fn a_decoder_crash_fails_only_its_own_audit() {
+    let test = "a_decoder_crash_fails_only_its_own_audit";
+    if !offline(module_path!(), test, &[]) {
+        return;
+    }
+    // 40 000 channels of 16-bit samples overflow the header parser of the
+    // pinned symphonia, which panics where arithmetic is checked.
+    let bad = wav("crash", 1, 16, 40_000, &[0; 4]);
+    let good = float_wav("after-crash", 2, &programme(1));
+    let (mut engine, witness) = witnessed();
+    engine.send(audit_of(1, &bad));
+    let reason = wait_for(&mut engine, |event| match event {
+        Event::Status(Status::AuditFailed { id, reason, .. }) => {
+            assert_eq!(id, AuditId(1));
+            Some(reason)
+        }
+        _ => None,
+    });
+    assert!(reason.contains("decoder crashed"), "{reason}");
+    engine.send(audit_of(2, &good));
+    let answered = wait_for(&mut engine, |event| match event {
+        Event::Audit(report) => Some(report.id),
+        _ => None,
+    });
+    assert_eq!(answered, AuditId(2));
+    drops_promptly(engine, &witness);
 }
 
 #[test]

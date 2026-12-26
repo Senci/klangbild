@@ -4,6 +4,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     os::unix::fs::OpenOptionsExt,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -49,7 +50,14 @@ pub(crate) fn run(id: AuditId, path: PathBuf, epoch: u64, events: &Events) {
         }
     };
     let cancelled = || events.epoch() != epoch;
-    match audit(id, &path, epoch, cancelled, progress) {
+    // Decoders can panic on a malformed file. That must not take the analysis
+    // thread, and every later request, with it. Nothing the unwound audit held
+    // is used again.
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        audit(id, &path, epoch, cancelled, progress)
+    }))
+    .unwrap_or_else(|_| Err("the decoder crashed on this file".into()));
+    match outcome {
         Ok(Some(report)) => {
             events.push_current(epoch, Event::Audit(report));
             events.push_current(epoch, Event::Status(Status::Idle));

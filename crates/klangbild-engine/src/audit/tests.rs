@@ -28,7 +28,7 @@ pub(crate) fn wav(name: &str, format: u16, bits: u16, channels: u16, data: &[u8]
 }
 
 fn wav_at(rate: u32, name: &str, format: u16, bits: u16, channels: u16, data: &[u8]) -> Wav {
-    let block = channels * bits / 8;
+    let block = channels.wrapping_mul(bits / 8);
     let mut file = Vec::new();
     file.extend(b"RIFF");
     file.extend((36 + data.len() as u32).to_le_bytes());
