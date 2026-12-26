@@ -96,3 +96,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - 146 tests had passed without catching them, so each fix needs a test that paints or operates the real interface.
 - Fixed first and released alone: small tiles with meters could freeze the app and use memory without limit.
 - Before linked cursors: history needs a time index with epochs and gaps, and cursors must use time and frequency, not pixels.
+
+## 2026-12-26 | build | Findings of the final review fixed
+
+- Opus 5.6 fixed the app and Sonnet 5.6 the engine, with regression tests. 107 app and 82 engine tests pass.
+- The lead reran the reviewer's reproductions for sources, file audits, small windows and saved layouts on the combined build, with synthetic audio on a virtual screen.
+- For most fixes the new test was not run against the old code. No second model has read the fixes yet.
+- One early test of the freeze ran without a memory limit while the computer ran out of memory. Reproduce unbounded memory use only under a hard limit.

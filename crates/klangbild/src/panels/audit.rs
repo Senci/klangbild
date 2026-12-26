@@ -130,7 +130,7 @@ fn path_field(ui: &mut Ui, cx: &mut PanelCx<'_>) {
 fn path_controls(ui: &mut Ui, width: f32, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let field = egui::TextEdit::singleline(cx.audit_path)
-        .hint_text("Path, or drop a file here")
+        .hint_text("Path to an audio file")
         .desired_width(width)
         .margin(egui::Margin::symmetric(8, 5));
     let response = ui.add(field);

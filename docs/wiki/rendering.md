@@ -15,10 +15,11 @@ Implemented in `crates/klangbild`. Open points are in [status](status.md).
 - **Traces:** anti-aliased segments. Afterglow uses two targets that decay by elapsed time, not by frame count.
 - **Freeze:** holds a snapshot of the picture while the history keeps running. Resuming returns to the live edge without an invented gap.
 - **Palettes:** quiet levels recede into the background in both themes; the default range is -90 to 0 dBFS.
-- **Repaint:** only while something visible is moving. A frozen or idle window requests no frames.
+- **Repaint:** only windows that show something that changed. A frozen or idle window requests no frames.
+- **Bounded frames:** ticks and bars per frame are capped, whatever the panel size. Every new panel joins the test that paints all panels at many sizes.
 - **Windows:** detached panels are system windows sharing one GPU device; see [user experience](ux.md). This replaces the research's in-window-only floating.
 - **Theme:** `System`, `Light` or `Dark`. System follows the desktop portal's `color-scheme` live. On Hyprland a backend such as the GTK portal must supply it, so handle its absence.
-- **Workspace:** versioned JSON under `$XDG_CONFIG_HOME/klangbild/`. Validate on load, write through a temporary file, keep unreadable files.
+- **Workspace:** versioned JSON under `$XDG_CONFIG_HOME/klangbild/`. Validate on load, write through a temporary file, keep unreadable files. Failed saves are shown and tried again.
 - Signal colours stay calibrated and separate from interface colours. Never rely on colour alone.
 
 ## Pitfalls
