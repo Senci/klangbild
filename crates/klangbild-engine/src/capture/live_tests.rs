@@ -50,9 +50,13 @@ fn run(program: &str, args: &[&str]) {
 }
 
 fn create_node(name: &str, class: &str, positions: &str) {
+    create_node_with(name, class, positions, "");
+}
+
+fn create_node_with(name: &str, class: &str, positions: &str, extra: &str) {
     let spec = format!(
         "{{ factory.name=support.null-audio-sink node.name={name} node.description={name} \
-         media.class={class} audio.position=[ {positions} ] object.linger=true }}"
+         media.class={class} audio.position=[ {positions} ] object.linger=true {extra} }}"
     );
     run("pw-cli", &["create-node", "adapter", &spec]);
 }
@@ -116,6 +120,17 @@ struct Ui<E> {
 }
 
 impl<E: Engine> Ui<E> {
+    fn new(engine: E) -> Self {
+        Self {
+            engine,
+            sources: Vec::new(),
+            statuses: Vec::new(),
+            rows: Vec::new(),
+            meters: None,
+            stereo_frames: 0,
+        }
+    }
+
     fn pump(&mut self) {
         while let Some(event) = self.engine.poll() {
             match event {
@@ -204,6 +219,65 @@ impl<E: Engine> Ui<E> {
     }
 }
 
+/// Selects the output called `name`, unplugs it, plugs `replacement` in under
+/// the same name and reports whether the engine took it.
+fn replug(ui: &mut Ui<impl Engine>, name: &str, replacement: &str) -> bool {
+    ui.until("the source", |ui| {
+        ui.source(SourceKind::Output, name).is_some()
+    });
+    let id = ui.id(SourceKind::Output, name);
+    let running = |ui: &Ui<_>| {
+        ui.statuses
+            .iter()
+            .any(|s| matches!(s, Status::Running { label, .. } if label == name))
+    };
+    ui.statuses.clear();
+    ui.engine.send(Command::Select(id));
+    ui.until("running", running);
+    ui.statuses.clear();
+    run("pw-cli", &["destroy", name]);
+    ui.until("the loss", |ui| {
+        ui.statuses
+            .iter()
+            .any(|s| matches!(s, Status::Lost { label } if label == name))
+    });
+    ui.statuses.clear();
+    create_node_with(name, "Audio/Sink", "FL FR", replacement);
+    ui.until("the new node", |ui| {
+        ui.source(SourceKind::Output, name).is_some()
+    });
+    ui.settle(Duration::from_millis(1500));
+    let taken = running(ui);
+    println!("  {name} replaced by [{replacement}]: {:?}", ui.statuses);
+    ui.statuses.clear();
+    ui.engine.send(Command::Stop);
+    ui.until("idle", |ui| ui.statuses.contains(&Status::Idle));
+    run("pw-cli", &["destroy", name]);
+    ui.until("removal", |ui| {
+        ui.source(SourceKind::Output, name).is_none()
+    });
+    taken
+}
+
+#[test]
+#[ignore = "needs the private graph of tests/isolated-graph.sh"]
+fn a_pinned_device_returns_only_as_itself() {
+    private_graph();
+    let mut ui = Ui::new(crate::start(Arc::new(|| {})));
+    let mut taken = |first: &str, second: &str| {
+        create_node_with("kb_pin", "Audio/Sink", "FL FR", first);
+        replug(&mut ui, "kb_pin", second)
+    };
+    assert!(taken("device.serial=KB-1", "device.serial=KB-1"));
+    assert!(!taken("device.serial=KB-1", "device.serial=KB-2"));
+    assert!(!taken(
+        "device.serial=KB-1",
+        "device.serial=KB-1 device.product.id=7"
+    ));
+    // Nothing tells a virtual device from another one of the same name.
+    assert!(!taken("", ""));
+}
+
 /// Level of a bin in the last row.
 fn level(rows: &[SpectrumRow], hz: f64) -> f32 {
     let bin = (hz * 2048.0 / 48_000.0).round() as usize;
@@ -282,7 +356,7 @@ fn capture_recovers_when_pipewire_becomes_usable() {
 fn live_capture_in_an_isolated_graph() {
     let dir = private_graph();
 
-    create_node("kb_a", "Audio/Sink", "FL FR");
+    create_node_with("kb_a", "Audio/Sink", "FL FR", "device.serial=KB-A");
     create_node("kb_b", "Audio/Sink", "FL FR");
     create_node("kb_six", "Audio/Sink", "FL FR FC LFE RL RR");
     create_node("kb_mic", "Audio/Source/Virtual", "MONO");
@@ -302,14 +376,7 @@ fn live_capture_in_an_isolated_graph() {
     });
     assert!(linked, "cannot feed the virtual microphone");
 
-    let mut ui = Ui {
-        engine: crate::start(Arc::new(|| {})),
-        sources: Vec::new(),
-        statuses: Vec::new(),
-        rows: Vec::new(),
-        meters: None,
-        stereo_frames: 0,
-    };
+    let mut ui = Ui::new(crate::start(Arc::new(|| {})));
     ui.until("the source list", |ui| {
         ui.source(SourceKind::Output, "kb_a")
             .is_some_and(|s| s.is_default)
@@ -376,7 +443,7 @@ fn live_capture_in_an_isolated_graph() {
         "nothing else may take its place: {:?}",
         ui.statuses
     );
-    create_node("kb_a", "Audio/Sink", "FL FR");
+    create_node_with("kb_a", "Audio/Sink", "FL FR", "device.serial=KB-A");
     ui.await_running("kb_a");
 
     println!("an application goes away and a new instance appears");

@@ -28,6 +28,7 @@ use pipewire::{
     self as pw,
     context::ContextRc,
     core::CoreRc,
+    device::Device,
     loop_::Timeout,
     main_loop::MainLoopRc,
     metadata::Metadata,
@@ -58,7 +59,7 @@ use crate::{
     mailbox::{Mailbox, Pending},
     worker::Job,
 };
-use graph::{Graph, Intent, Linked, Node, OWN_PREFIX, Resolution, classify};
+use graph::{Graph, Identity, Intent, Linked, Node, OWN_PREFIX, Resolution, classify};
 use rt::{Broken, RtWriter, StreamShared};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -129,10 +130,12 @@ struct Connection {
 }
 
 impl Connection {
-    fn open(context: &ContextRc) -> Result<Self, pw::Error> {
+    /// `number` counts the connections made so far.
+    fn open(context: &ContextRc, number: u32) -> Result<Self, pw::Error> {
         let core = context.connect_rc(None)?;
         let registry = core.get_registry_rc()?;
         let seen = Rc::new(Seen::default());
+        seen.graph.borrow_mut().connection = number;
 
         let core_listener = core
             .add_listener_local()
@@ -221,12 +224,19 @@ fn add_global(seen: &Rc<Seen>, registry: &RegistryRc, global: &GlobalObject<&Dic
                 app_name: props.get("application.name").map(Into::into),
                 media_name: props.get("media.name").map(Into::into),
                 outputs: 0,
+                identity: Identity::read(|key| props.get(key)),
+                device: props.get("device.id").and_then(|v| v.parse().ok()),
             };
             seen.graph.borrow_mut().nodes.insert(id, node);
             seen.changed.set(true);
             // The registry carries only a few properties; the bound node has all.
             if let Ok(proxy) = registry.bind::<NodeProxy, _>(global) {
                 watch_node(seen, id, proxy);
+            }
+        }
+        ObjectType::Device if props.get("media.class") == Some("Audio/Device") => {
+            if let Ok(device) = registry.bind::<Device, _>(global) {
+                watch_device(seen, id, device);
             }
         }
         ObjectType::Link => {
@@ -273,6 +283,12 @@ fn watch_node(seen: &Rc<Seen>, id: u32, proxy: NodeProxy) {
             }
             let mut updated = node.clone();
             updated.outputs = info.n_output_ports();
+            updated
+                .identity
+                .update(Identity::read(|key| props.and_then(|p| p.get(key))));
+            if let Some(device) = get("device.id").and_then(|v| v.parse().ok()) {
+                updated.device = Some(device);
+            }
             if let Some(v) = get("application.name") {
                 updated.app_name = Some(v.into());
             }
@@ -292,6 +308,26 @@ fn watch_node(seen: &Rc<Seen>, id: u32, proxy: NodeProxy) {
     seen.proxies
         .borrow_mut()
         .insert(id, Box::new((listener, proxy)));
+}
+
+/// The hardware serial and bus path live on the device, not on its nodes.
+fn watch_device(seen: &Rc<Seen>, id: u32, device: Device) {
+    let weak = Rc::downgrade(seen);
+    let listener = device
+        .add_listener_local()
+        .info(move |info| {
+            let (Some(seen), Some(props)) = (weak.upgrade(), info.props()) else {
+                return;
+            };
+            let identity = Identity::read(|key| props.get(key));
+            let mut graph = seen.graph.borrow_mut();
+            graph.devices.entry(id).or_default().update(identity);
+            seen.changed.set(true);
+        })
+        .register();
+    seen.proxies
+        .borrow_mut()
+        .insert(id, Box::new((listener, device)));
 }
 
 fn watch_defaults(seen: &Rc<Seen>, id: u32, metadata: Metadata) {
@@ -734,6 +770,7 @@ impl Control {
             }
             Some(Resolution::Target(global, kind)) => (global, kind),
         };
+        graph.follow(&mut self.intent, global);
         let node = &graph.nodes[&global];
         // A failure only concerns that node: another target, and later a return
         // to this one, gets a fresh attempt.
@@ -868,7 +905,7 @@ impl Control {
         let label = match &mut self.intent {
             Intent::Idle => None,
             Intent::DefaultOutput => Some("Default output".to_owned()),
-            // Serials restart with the daemon; devices are found again by name.
+            // Serials restart with the daemon; only the identity can tell.
             Intent::Pinned { serial, label, .. } => {
                 *serial = u64::MAX;
                 Some(label.clone())
@@ -936,10 +973,12 @@ pub(crate) fn run(
 
     let mut connection: Option<Connection> = None;
     let mut retry_at = Instant::now();
+    let mut connections = 0;
     loop {
         if connection.is_none() && Instant::now() >= retry_at {
-            match Connection::open(&context) {
+            match Connection::open(&context, connections + 1) {
                 Ok(new) => {
+                    connections += 1;
                     connection = Some(new);
                     control.recovered();
                 }

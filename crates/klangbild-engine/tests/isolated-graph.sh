@@ -21,6 +21,8 @@ export XDG_RUNTIME_DIR="$base/runtime" PIPEWIRE_RUNTIME_DIR="$base/runtime" \
     XDG_CONFIG_HOME="$base/config" XDG_STATE_HOME="$base/state" \
     XDG_CACHE_HOME="$base/cache" XDG_DATA_HOME="$base/data" \
     PIPEWIRE_REMOTE=pipewire-0 KLANGBILD_ISOLATED_GRAPH="$base"
+# Services on the private bus must not mount anything into the runtime directory.
+export GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix GVFS_DISABLE_FUSE=1
 unset PULSE_SERVER
 
 daemon=""
