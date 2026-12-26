@@ -89,3 +89,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 ## 2026-12-26 | release | Installed on the owner's Omarchy desktop
 
 - `scripts/install.sh` builds and installs for the current user. Agents rerun it after every merge to `main`.
+
+## 2026-12-26 | verify | Final review: changes required
+
+- Astra 6.3 used the app with mouse, keyboard and synthetic audio and read the code. It found two blockers, eight serious and seven medium problems, listed in [status](status.md).
+- 146 tests had passed without catching them, so each fix needs a test that paints or operates the real interface.
+- Fixed first and released alone: small tiles with meters could freeze the app and use memory without limit.
+- Before linked cursors: history needs a time index with epochs and gaps, and cursors must use time and frequency, not pixels.

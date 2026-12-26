@@ -13,7 +13,7 @@ Implemented in `klangbild-engine`. Open points are in [status](status.md).
 - **Path:** PipeWire callback, lock-free ring, analysis worker, bounded event queue, interface.
 - **Callback:** copies samples into preallocated blocks. No allocation, locks, logging or waiting.
 - **Overload:** when the ring is full the newest audio is dropped and counted. When the interface is slow only display events are dropped.
-- **Epoch:** changes with every source or format change. Analysis never spans a gap or an epoch.
+- **Epoch:** changes with every source or format change, even when the same format returns. Each new epoch needs a newly verified connection. `Status::Running` names the captured source and its epoch. Analysis never spans a gap or an epoch.
 
 ## Sources
 
@@ -32,7 +32,9 @@ If PipeWire is missing or broken, the status says capture is unavailable and the
 
 - Sample rates from 8 to 768 kHz are accepted; others are refused before any memory is reserved.
 - Waiting commands and results are bounded: the newest source command, setting and audit result win.
-- A loss is shown at once, even when no more audio follows.
+- A loss is shown at once, even when no more audio follows. This includes samples that are not finite numbers.
+- A failed file audit reports `AuditFailed` with its path; `Error` is only for capture.
+- An audit can be stopped at every read, also while it searches a damaged file.
 - Only regular files can be audited. A read that hangs on a slow network drive can still delay closing.
 
 ## Pitfalls

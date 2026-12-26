@@ -237,6 +237,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
         Status::Connecting => ("Connecting\u{2026}".to_owned(), tokens.text_faint),
         Status::Lost { label } => (format!("{label}: gone"), tokens.warning),
         Status::Auditing { .. } => ("Auditing a file".to_owned(), tokens.accent),
+        Status::AuditFailed { .. } => ("Audit failed".to_owned(), tokens.warning),
         Status::Error(_) => ("Source error".to_owned(), tokens.warning),
     };
     let room = left.available_width().min(260.0);

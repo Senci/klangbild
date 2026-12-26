@@ -5,7 +5,7 @@
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{Loudness, Reading};
 
-use super::partial_if;
+use super::{partial_if, validated};
 
 const OFFSET: f64 = -0.691;
 /// Gating blocks arrive at 10 Hz; the whole-programme reading ends after 8 h.
@@ -112,7 +112,7 @@ impl Lufs {
     }
 
     fn reading(&self, value: f64) -> Reading<f32> {
-        if self.rate == 48_000 {
+        if validated(self.rate) {
             Reading::Valid(value as f32)
         } else {
             Reading::Provisional(value as f32)

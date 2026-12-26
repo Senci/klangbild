@@ -121,6 +121,8 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
         }
         send(Event::Status(Status::Running {
             label: SOURCES[source].2.to_owned(),
+            source: SourceId(SOURCES[source].0.to_owned()),
+            epoch,
             format: Format {
                 sample_rate: RATE as u32,
                 channels,
@@ -184,10 +186,8 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
             }
             Some(Command::AuditFile(path)) => {
                 // Generated numbers must never stand next to the name of a real file.
-                send(Event::Status(Status::Error(format!(
-                    "{}: the demo does not read files",
-                    path.display()
-                ))));
+                let reason = "the demo does not read files".to_owned();
+                send(Event::Status(Status::AuditFailed { path, reason }));
             }
             None => {}
         }
@@ -745,6 +745,8 @@ impl Analyzer {
                 integrated: reading(self.ebu.loudness_global(), 0.4),
             },
             dropped_frames,
+            // The demo programme runs at 48 kHz.
+            unvalidated: false,
         }
     }
 }
@@ -802,7 +804,10 @@ mod tests {
         let answer = loop {
             match demo.poll() {
                 Some(Event::Audit(report)) => panic!("invented a report: {report:?}"),
-                Some(Event::Status(Status::Error(message))) => break message,
+                Some(Event::Status(Status::AuditFailed { path, reason })) => {
+                    assert_eq!(path, file);
+                    break reason;
+                }
                 _ => assert!(started.elapsed() < Duration::from_secs(5), "no answer"),
             }
             std::thread::sleep(Duration::from_millis(1));

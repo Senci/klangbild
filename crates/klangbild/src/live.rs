@@ -331,12 +331,9 @@ impl Audit {
                 self.running = None;
                 self.report = Some(report);
             }
-            // The same engine also reports problems with capture, which do not concern files.
-            Event::Status(Status::Error(message))
-                if message.starts_with(&format!("{}: ", wanted.display())) =>
-            {
+            Event::Status(Status::AuditFailed { path, reason }) if path == *wanted => {
                 self.running = None;
-                self.error = Some(message);
+                self.error = Some(format!("{}: {reason}", path.display()));
             }
             _ => return false,
         }
@@ -635,10 +632,17 @@ mod tests {
         audit.request("/a.wav".into());
         audit.request("/b.wav".into());
         assert!(!audit.apply(report("/a.wav", 1)));
-        let error = |text: &str| Event::Status(Status::Error(text.to_owned()));
-        assert!(!audit.apply(error("capture is unavailable: no PipeWire")));
+        let problem = Status::Error("capture is unavailable: no PipeWire".to_owned());
+        assert!(!audit.apply(Event::Status(problem)));
+        let failed = |path: &str| {
+            Event::Status(Status::AuditFailed {
+                path: path.into(),
+                reason: "not found".to_owned(),
+            })
+        };
+        assert!(!audit.apply(failed("/a.wav")));
         assert!(audit.running.is_some());
-        assert!(audit.apply(error("/b.wav: not found")));
+        assert!(audit.apply(failed("/b.wav")));
         assert!(audit.running.is_none() && audit.error.is_some());
     }
 
@@ -724,6 +728,8 @@ mod tests {
         assert!(!later(&live), "nothing is running yet");
         live.apply(Event::Status(Status::Running {
             label: "Output".to_owned(),
+            source: klangbild_core::SourceId("output".to_owned()),
+            epoch: 1,
             format: Format {
                 sample_rate: 48_000,
                 channels: Channels::Stereo,

@@ -12,7 +12,13 @@ sources:
 
 ## Now
 
-- [ ] Final review of the combined code and UX, including the engine fixes
+- [ ] Fix the findings of the final review; the first one, a freeze in very small tiles, is fixed
+    - [ ] A demo result can appear under a real file's name after switching sources
+    - [ ] Undo is not saved, deeply nested layouts lose panels on reload, and failed saves are not shown
+    - [ ] Outputs with the same name both look selected
+    - [ ] File audit hides channels in small panels and keeps an old result after a failure
+    - [ ] Settings and some controls are cut off in small tiles
+    - [ ] Smaller engine, repaint and spectrogram findings
 
 ## Next
 

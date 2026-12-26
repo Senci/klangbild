@@ -6,6 +6,7 @@ use std::{
     ffi::OsStr,
     path::PathBuf,
     process::Command as Process,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -67,6 +68,29 @@ pub(crate) fn rerun(module: &str, test: &str, vars: &[(&str, Option<&OsStr>)]) -
         "{name} failed:\n{text}"
     );
     false
+}
+
+/// An engine and a witness that it is gone: every engine thread holds the
+/// waker, so the witness dies only once they all have ended.
+pub(crate) fn witnessed() -> (impl Engine, Weak<()>) {
+    let alive = Arc::new(());
+    let witness = Arc::downgrade(&alive);
+    let engine = crate::start(Arc::new(move || {
+        let _ = &alive;
+    }));
+    (engine, witness)
+}
+
+/// Dropping the engine ends and joins its threads without a noticeable wait.
+pub(crate) fn drops_promptly(engine: impl Engine, witness: &Weak<()>) {
+    let started = Instant::now();
+    drop(engine);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "drop took {took:?}");
+    assert!(
+        witness.upgrade().is_none(),
+        "an engine thread is still alive"
+    );
 }
 
 /// Polls until `done` returns something or ten seconds pass.

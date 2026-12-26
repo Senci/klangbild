@@ -108,6 +108,7 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
         Status::Lost { label } if cx.in_use => (format!("{label} is gone"), vec![choose, output]),
         Status::Lost { .. } => ("Source is gone".to_owned(), Vec::new()),
         Status::Auditing { .. } => ("Auditing a file\u{2026}".to_owned(), Vec::new()),
+        Status::AuditFailed { reason, .. } => (reason.clone(), vec![choose, other]),
         Status::Error(message) => (message.clone(), vec![choose, other]),
     };
     let tokens = cx.look.tokens;
@@ -233,7 +234,7 @@ mod tests {
     use eframe::egui::{Context, RawInput, Shape, epaint::ClippedShape};
     use klangbild_core::{
         AuditReport, ChannelMeter, Channels, Command as EngineCommand, Engine, Event, Format,
-        Meters, Reading, ScopeFrame, StereoFrame,
+        Meters, Reading, ScopeFrame, SourceId, StereoFrame,
     };
 
     use super::*;
@@ -281,6 +282,8 @@ mod tests {
             Event::Status(Status::Running {
                 label: "Test".to_owned(),
                 format,
+                source: SourceId("test".to_owned()),
+                epoch: 0,
             }),
             Event::Scope(ScopeFrame {
                 start: Default::default(),
