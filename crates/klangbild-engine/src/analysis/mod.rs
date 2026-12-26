@@ -8,11 +8,30 @@ pub(crate) mod scope;
 pub(crate) mod spectrum;
 pub(crate) mod stereo;
 
+use std::ops::RangeInclusive;
+
 use klangbild_core::{AnalysisConfig, Event, Meters, Reading, Stamp, StereoFrame};
 
 use levels::{Meter, Span};
 use scope::Scope;
 use spectrum::Spectrum;
+
+/// Sample rates the engine accepts, live and from files. Below this the analysis
+/// bands run out; above it lies no real PCM, while a forged header could make
+/// rate-sized buffers take gigabytes.
+pub(crate) const SAMPLE_RATES: RangeInclusive<u32> = 8_000..=768_000;
+
+/// Must be called before anything is sized by a rate from outside.
+pub(crate) fn check_rate(rate: u32) -> Result<(), String> {
+    if SAMPLE_RATES.contains(&rate) {
+        return Ok(());
+    }
+    Err(format!(
+        "unsupported sample rate {rate} Hz; {} to {} Hz are supported",
+        SAMPLE_RATES.start(),
+        SAMPLE_RATES.end()
+    ))
+}
 
 /// Amplitude to dB; silence is −∞.
 pub(crate) fn db_amplitude(a: f64) -> f64 {

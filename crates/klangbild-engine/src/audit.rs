@@ -20,6 +20,7 @@ use symphonia::core::{
 use crate::{
     analysis::{
         bandwidth::BandwidthMeter,
+        check_rate,
         levels::{Meter, RAIL_NEGATIVE, RAIL_POSITIVE, Span, float_flags},
     },
     events::Events,
@@ -247,6 +248,10 @@ pub(crate) fn audit(
         .as_ref()
         .and_then(|p| p.audio())
         .ok_or("no audio codec parameters")?;
+    // Refuse what the header declares before a decoder sizes anything by it.
+    if let Some(rate) = params.sample_rate {
+        check_rate(rate)?;
+    }
     // ALAC in MP4 declares its precision only in the codec's own cookie.
     let bits = params
         .bits_per_coded_sample
@@ -299,10 +304,9 @@ pub(crate) fn audit(
             continue;
         }
         let (rate, channels) = (buffer.spec().rate(), buffer.spec().channels().count());
-        if rate == 0 || !(1..=MAX_CHANNELS).contains(&channels) {
-            return Err(format!(
-                "unsupported layout: {channels} channels at {rate} Hz"
-            ));
+        check_rate(rate)?;
+        if !(1..=MAX_CHANNELS).contains(&channels) {
+            return Err(format!("unsupported layout: {channels} channels"));
         }
         let analysis = analysis.get_or_insert_with(|| Analysis::new(rate, channels));
         let expected_channels = analysis.meter.per_channel.len();

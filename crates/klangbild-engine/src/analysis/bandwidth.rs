@@ -114,6 +114,10 @@ impl BandwidthMeter {
         // Only full 250 Hz bands; Nyquist joins the last one if it is its upper edge.
         let nyquist = self.rate as f64 / 2.0;
         let count = (nyquist / BAND_HZ).floor() as usize;
+        // Without the 2–8 kHz reference bands there is nothing to compare with.
+        if count < 8 * KHZ {
+            return None;
+        }
         let mut bands = vec![0.0; count];
         for (k, p) in power.iter().enumerate() {
             let f = k as f64 * bin_hz;
@@ -127,7 +131,7 @@ impl BandwidthMeter {
         let db: Vec<f64> = bands.iter().map(|p| 10.0 * p.max(1e-30).log10()).collect();
 
         // 2–8 kHz is the reference.
-        let reference = db.get(8..32)?;
+        let reference = &db[2 * KHZ..8 * KHZ];
         let max = reference.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         if reference.iter().filter(|&&b| b >= max - 25.0).count() < 18 {
             return None;

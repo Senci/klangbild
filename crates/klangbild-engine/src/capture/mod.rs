@@ -53,6 +53,7 @@ use pipewire::{
 };
 
 use crate::{
+    analysis::check_rate,
     events::Events,
     mailbox::{Mailbox, Pending},
     worker::Job,
@@ -396,8 +397,10 @@ fn parse_format(param: &Pod) -> Option<Result<(u32, u32), String>> {
         2 => positions[..2] == POSITIONS_STEREO,
         _ => false,
     };
-    Some(if info.format() != AudioFormat::F32LE || info.rate() == 0 {
+    Some(if info.format() != AudioFormat::F32LE {
         Err("the source did not negotiate 32-bit float audio".into())
+    } else if let Err(error) = check_rate(info.rate()) {
+        Err(error)
     } else if !(positioned && layout) {
         Err(unsupported(channels as usize))
     } else {
@@ -974,3 +977,47 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod live_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn negotiated(rate: u32) -> Result<(u32, u32), String> {
+        let mut info = AudioInfoRaw::new();
+        info.set_format(AudioFormat::F32LE);
+        info.set_rate(rate);
+        info.set_channels(1);
+        let mut positions = info.position();
+        positions[..1].copy_from_slice(&POSITIONS_MONO);
+        info.set_position(positions);
+        let bytes = pod_bytes(Object {
+            type_: SpaTypes::ObjectParamFormat.as_raw(),
+            id: ParamType::Format.as_raw(),
+            properties: {
+                let mut properties: Vec<Property> = info.into();
+                for (key, id) in [
+                    (spa::sys::SPA_FORMAT_mediaType, MediaType::Audio.as_raw()),
+                    (
+                        spa::sys::SPA_FORMAT_mediaSubtype,
+                        MediaSubtype::Raw.as_raw(),
+                    ),
+                ] {
+                    properties.insert(0, Property::new(key, Value::Id(Id(id))));
+                }
+                properties
+            },
+        });
+        parse_format(Pod::from_bytes(&bytes).unwrap()).expect("an audio format")
+    }
+
+    #[test]
+    fn negotiated_sample_rates_are_checked() {
+        assert_eq!(negotiated(48_000), Ok((48_000, 1)));
+        assert_eq!(negotiated(8_000), Ok((8_000, 1)));
+        assert_eq!(negotiated(768_000), Ok((768_000, 1)));
+        for rate in [400, 1_000_000] {
+            let error = negotiated(rate).unwrap_err();
+            assert!(error.contains("sample rate"), "{rate}: {error}");
+        }
+    }
+}

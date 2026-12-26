@@ -17,7 +17,10 @@ impl Drop for Wav {
 
 /// `format` is 1 for integer PCM and 3 for float; `data` is little-endian.
 pub(crate) fn wav(name: &str, format: u16, bits: u16, channels: u16, data: &[u8]) -> Wav {
-    let rate = 48_000u32;
+    wav_at(48_000, name, format, bits, channels, data)
+}
+
+fn wav_at(rate: u32, name: &str, format: u16, bits: u16, channels: u16, data: &[u8]) -> Wav {
     let block = channels * bits / 8;
     let mut file = Vec::new();
     file.extend(b"RIFF");
@@ -27,7 +30,7 @@ pub(crate) fn wav(name: &str, format: u16, bits: u16, channels: u16, data: &[u8]
     file.extend(format.to_le_bytes());
     file.extend(channels.to_le_bytes());
     file.extend(rate.to_le_bytes());
-    file.extend((rate * block as u32).to_le_bytes());
+    file.extend(rate.saturating_mul(block as u32).to_le_bytes());
     file.extend(block.to_le_bytes());
     file.extend(bits.to_le_bytes());
     file.extend(b"data");
@@ -173,6 +176,20 @@ fn damaged_files_are_partial_or_rejected() {
     assert!(audit(&file.0, 1, |_| true).is_err());
     assert!(audit(Path::new("/nonexistent"), 1, |_| true).is_err());
     assert!(audit(&std::env::temp_dir(), 1, |_| true).is_err());
+}
+
+#[test]
+fn unsupported_sample_rates_are_refused() {
+    let data = vec![0; 2 * 4096];
+    for rate in [1, 400, 7_999, 768_001, 500_000_000, u32::MAX] {
+        let file = wav_at(rate, "rate", 1, 16, 1, &data);
+        let error = audit(&file.0, 1, |_| true).expect_err("out of range");
+        assert!(error.contains("sample rate"), "{rate}: {error}");
+    }
+    for rate in [8_000, 384_000, 768_000] {
+        let file = wav_at(rate, "rate", 1, 16, 1, &data);
+        assert_eq!(report(&file).format.sample_rate, rate);
+    }
 }
 
 #[test]

@@ -784,6 +784,16 @@ fn effective_bandwidth() {
     assert_eq!(bandwidth(&white[..90_000]), Reading::Unavailable);
 }
 
+#[test]
+fn bandwidth_without_a_full_band_has_no_edge() {
+    let mut meter = BandwidthMeter::new(400, 1);
+    meter.push(&sine_at(400, 20.0, 0.5, 0.0, 4096 * 2));
+    match meter.finish() {
+        Reading::Valid(b) => assert_eq!(b.possible_edge_hz, None),
+        other => panic!("{other:?}"),
+    }
+}
+
 // --- Partition and gaps ---
 
 #[test]
