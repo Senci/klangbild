@@ -171,6 +171,9 @@ pub struct SpectrumRow {
     pub stft_db: Arc<[f32]>,
     /// `MEL_BANDS` integrated band powers in dB. Not comparable to tone dBFS.
     pub mel_db: Arc<[f32]>,
+    /// For each Mel band, whether any FFT bin falls inside it. Where none does
+    /// there is no data: its `mel_db` entry is not a level and not silence.
+    pub mel_supported: Arc<[bool]>,
 }
 
 #[derive(Clone, Debug)]

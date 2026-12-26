@@ -608,6 +608,11 @@ impl Analyzer {
             gap_before: std::mem::take(&mut self.gap_before),
             stft_db: stft.into(),
             mel_db: mel.into(),
+            mel_supported: self
+                .mel
+                .iter()
+                .map(|(_, weights)| weights.iter().any(|&weight| weight > 0.0))
+                .collect(),
         }
     }
 

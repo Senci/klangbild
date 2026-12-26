@@ -178,6 +178,7 @@ mod tests {
             gap_before,
             stft_db: Arc::new([]),
             mel_db: Arc::new([]),
+            mel_supported: Arc::new([]),
         })
     }
 

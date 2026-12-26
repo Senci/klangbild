@@ -787,6 +787,7 @@ mod tests {
             gap_before: false,
             stft_db: vec![level; 1025].into(),
             mel_db: vec![level; MEL_BANDS].into(),
+            mel_supported: vec![true; MEL_BANDS].into(),
         }
     }
 
