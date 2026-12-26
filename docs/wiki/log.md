@@ -52,3 +52,7 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Sonnet 5.6 finished capture, analysis, meters and file audit. 53 tests and the private-graph capture test pass locally.
 - CI failed one test: without PipeWire's client configuration the engine stops handling commands. Reproduced locally; fix pending.
 - Sol 6.2 started an independent review of measurements, threading and behaviour.
+
+## 2026-12-26 | research | VISION 4X benchmark study started
+
+- The owner set VISION 4X as the benchmark, to be surpassed without copying its design. Astra 6.3 is studying the manual, screenshots, GIFs and reviews.

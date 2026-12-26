@@ -12,6 +12,10 @@ Owner requirement: **a highly customizable interface and impeccable UX.** Treat 
 
 Customization means **layout first**: arrangement, sizes and multiple windows, especially on Hyprland. Colours and other options come second.
 
+## Benchmark
+
+Excite Audio VISION 4X is the owner's benchmark for spectral analysis. Match its usefulness, then go further in UX, modularity, customization and practical value. Keep the intent; do not copy its look, palettes, names or text.
+
 ## Principles
 
 - **Good before configured.** Defaults must look finished and work without opening settings.

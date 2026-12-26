@@ -16,9 +16,11 @@ sources:
 - [ ] Flexible layouts, sizes and multiple windows, and impeccable UX, per [user experience](ux.md)
 - [ ] Engine crate `klangbild-engine`: built, in independent review ([pull request 1](https://github.com/Senci/klangbild/pull/1), branch `build/engine`)
 - [ ] Engine bug: when PipeWire cannot be initialized, the control thread ends and file audits stop working too. CI fails on it
+- [ ] Benchmark study of VISION 4X and the resulting product design
 
 ## Next
 
+- [ ] Extend the contract, engine and app from the product design
 - [ ] Merge both branches and connect the engine to the app
 - [ ] Verify measurements independently against the [signal research](../research/signal.md)
 - [ ] Final review of the combined code
