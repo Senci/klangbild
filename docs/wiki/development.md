@@ -17,6 +17,10 @@ sources:
 
 `scripts/check.sh` is the single gate, locally and in CI. It needs `python3` for the wiki lint and nothing beyond its standard library.
 
+## Keep the installed copy current
+
+After merging to `main` with green CI, run `scripts/install.sh` from an up-to-date `main` if `~/.local/share/klangbild/commit` exists. That file names the installed commit. A running app keeps its old version until it is restarted.
+
 ## Test safely
 
 - **Audio:** use synthetic signals. Test capture in an isolated PipeWire graph with `crates/klangbild-engine/tests/isolated-graph.sh`; never record the user's output or microphone, change default devices or restart audio services.

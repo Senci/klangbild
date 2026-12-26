@@ -42,6 +42,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Install and update script with launcher entry and icon
 - [x] App: panels, separate windows, layouts, themes and demo, connected to the engine
 - [x] Engine: capture, analysis, meters and file audit, independently measured and merged
 - [x] VISION 4X benchmark study and product design

@@ -12,6 +12,7 @@ Rust desktop app for Linux (Hyprland first) that visualizes and audits audio sig
 
 - `scripts/check.sh` runs everything CI runs: format, clippy, tests, wiki lint. It must pass before a commit.
 - `cargo test -p <crate> <name>` for a quick loop.
+- `scripts/install.sh` builds and installs the app for the current user.
 
 ## Rules
 
@@ -31,5 +32,7 @@ In the same commit as a change that alters behavior, status or a decision:
 - update the affected wiki page and its `updated` date;
 - update `docs/wiki/status.md`;
 - append one entry to `docs/wiki/log.md`.
+
+After a merge to `main`, update the installed copy; see [development](docs/wiki/development.md).
 
 Working in a parallel worktree? Leave `status.md` and `log.md` to whoever merges, and list the updates in your handoff. Conventions: [SCHEMA](docs/wiki/SCHEMA.md).

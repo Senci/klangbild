@@ -32,6 +32,8 @@ cargo run --release -p klangbild            # follows your system output
 cargo run --release -p klangbild -- --demo  # demo signal
 ```
 
+To install it for your user with a launcher entry, run `scripts/install.sh`. Run it again after `git pull` to update; `scripts/install.sh --uninstall` removes it.
+
 `Ctrl+K` finds every action. For window rules, see [Klangbild on Hyprland](docs/hyprland.md).
 
 ## Development
