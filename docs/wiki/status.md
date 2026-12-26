@@ -12,10 +12,12 @@ sources:
 
 ## Now
 
+- [ ] Linked cursor, freeze and time zoom: built on `feat/linked-time`, 12 review findings open
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
+- [ ] An unusable settings file is copied again at every start until something is saved; keep one copy
 - [ ] Narrow meters panel: the momentary reading overlaps the short-term label at about 125 px width
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
@@ -43,6 +45,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Exports never replace the settings, quitting drops only what it names, failures stay visible
 - [x] All findings of the final review and of the second look at the fixes
 - [x] Install and update script with launcher entry and icon
 - [x] App: panels, separate windows, layouts, themes and demo, connected to the engine

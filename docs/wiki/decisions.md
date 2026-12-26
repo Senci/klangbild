@@ -36,5 +36,7 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 21 | 2026-12-26 | Files are always audited by the real engine, also while the demo plays | A demo number must never appear under a real file's name | A second engine instance during the demo |
 | 22 | 2026-12-26 | Audits are matched by request ID, and Mel bands without data are marked | A path does not identify a request, and missing data looked like silence | App and engine must be updated together |
 | 23 | 2026-12-26 | One worker writes and reads layout files, in order, through new temporary files | Concurrent exports could overwrite each other, and an existing file could be damaged | Quitting waits for the file in progress |
+| 24 | 2026-12-26 | The settings file is reserved: exports to it are refused, also through links, and an exported layout found there is kept and reported | An export could replace all saved layouts without a word | Settings files need a recognisable entry |
+| 25 | 2026-12-26 | One rule for quitting: nothing is lost that the question on screen does not name | Special cases for each kind of work let new work slip through | A failure has to be dismissed or confirmed |
 
 Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).

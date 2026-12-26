@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read as _, Write as _},
-    os::unix::fs::OpenOptionsExt as _,
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -216,6 +216,7 @@ impl Document {
     /// Reads a saved document. Invalid parts fall back one by one and are named in `issues`.
     pub fn parse(text: &str, issues: &mut Vec<String>) -> Result<Self, String> {
         let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        recognise(&value)?;
         let value = migrate(value)?;
 
         let settings = value.get("settings").unwrap_or(&Value::Null);
@@ -228,7 +229,11 @@ impl Document {
             settings,
             ..Self::default()
         };
-        let entries = value.get("layouts").and_then(Value::as_array);
+        let entries = value.get("layouts");
+        if entries.is_some_and(|entries| !entries.is_array()) {
+            issues.push("the layouts".to_owned());
+        }
+        let entries = entries.and_then(Value::as_array);
         for entry in entries.into_iter().flatten() {
             let Some(name) = entry.get("name").and_then(Value::as_str) else {
                 issues.push("a layout without a name".to_owned());
@@ -284,6 +289,22 @@ impl Document {
     }
 }
 
+/// Refuses files that hold something else. They would look like settings without any entries, and
+/// the next change would replace them.
+fn recognise(value: &Value) -> Result<(), String> {
+    let Some(entries) = value.as_object() else {
+        return Err("it does not hold settings".to_owned());
+    };
+    if entries.contains_key(EXPORTED) {
+        return Err("it holds an exported layout, which you can import".to_owned());
+    }
+    let known = ["version", "settings", "current", "layouts"];
+    if !entries.is_empty() && !known.iter().any(|key| entries.contains_key(*key)) {
+        return Err("it does not hold settings".to_owned());
+    }
+    Ok(())
+}
+
 /// Upgrades older files step by step.
 fn migrate(mut value: Value) -> Result<Value, String> {
     let Some(version) = value.get("version") else {
@@ -312,15 +333,18 @@ fn migrate(mut value: Value) -> Result<Value, String> {
     }
 }
 
+/// Marks a file with one exported layout, and holds its version.
+const EXPORTED: &str = "klangbild_layout";
+
 /// One exported layout as a file of its own.
 pub fn export(name: &str, layout: &Layout) -> String {
-    let value = json!({ "klangbild_layout": VERSION, "name": name, "layout": layout });
+    let value = json!({ EXPORTED: VERSION, "name": name, "layout": layout });
     serde_json::to_string_pretty(&value).expect("layouts serialize to JSON")
 }
 
 pub fn import(text: &str, issues: &mut Vec<String>) -> Result<(String, Layout), String> {
     let value: Value = serde_json::from_str(text).map_err(|_| "it is not JSON".to_owned())?;
-    match value.get("klangbild_layout").and_then(Value::as_u64) {
+    match value.get(EXPORTED).and_then(Value::as_u64) {
         Some(VERSION) => {}
         Some(_) => return Err("it was exported by a different version".to_owned()),
         None => return Err("it is not a Klangbild layout".to_owned()),
@@ -337,6 +361,41 @@ pub fn import(text: &str, issues: &mut Vec<String>) -> Result<(String, Layout), 
         .filter(|layout| !layout.panels().is_empty())
         .ok_or("it contains no usable panels")?;
     Ok((name.unwrap_or("Imported layout").to_owned(), layout))
+}
+
+/// Writes a layout to a file of its own, but never in place of the settings.
+pub fn export_file(path: &Path, text: &str, settings: &Path) -> io::Result<()> {
+    if is_same_file(path, settings) {
+        return Err(io::Error::other(
+            "Klangbild keeps its settings in this file. Choose another name",
+        ));
+    }
+    write(path, text)
+}
+
+/// Whether two paths lead to the same file, whether it exists or not.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    let node = |path: &Path| fs::metadata(path).map(|data| (data.dev(), data.ino())).ok();
+    let place = |path: &Path| {
+        let mut path = path.to_owned();
+        // A link can lead to a file that does not exist yet. The system follows 40 of them.
+        for _ in 0..40 {
+            let Ok(target) = fs::read_link(&path) else {
+                break;
+            };
+            path.pop();
+            path.push(target);
+        }
+        let folder = path.parent()?;
+        let folder = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
+        Some(folder.canonicalize().ok()?.join(path.file_name()?))
+    };
+    let same_node = node(a).is_some_and(|a| node(b) == Some(a));
+    same_node || place(a).is_some_and(|a| place(b) == Some(a))
 }
 
 /// Reads an exported layout. Returns its name, the layout and what was left out as invalid.
@@ -666,11 +725,6 @@ impl Saver {
         queue.written == queue.newest
     }
 
-    /// Whether an attempt to write failed and was not reported yet.
-    pub fn has_failed(&self) -> bool {
-        self.queue().error.is_some()
-    }
-
     /// Lets a protected file be moved aside, and saves.
     pub fn replace(&self) {
         self.update(|queue| {
@@ -853,6 +907,59 @@ mod tests {
         let kept = fs::read_to_string(directory.join("workspace.backup-1.json")).unwrap();
         assert_eq!(kept, "{ broken");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_something_else_is_kept_and_not_read_as_settings() {
+        let folder = Folder::new("envelope");
+        let exported = export("Mine", &edited());
+        let newer = exported.replace("\"klangbild_layout\": 2", "\"klangbild_layout\": 3");
+        assert_ne!(newer, exported);
+        let others = [&exported, &newer, "[]", "5", "null", r#"{ "name": "x" }"#];
+        for (index, text) in others.into_iter().enumerate() {
+            fs::write(folder.file(), text).unwrap();
+            let loaded = load(&folder.file());
+            let notice = loaded.notice.unwrap_or_default();
+            let kept = format!("workspace.backup-{}.json", index + 1);
+            assert!(notice.contains(&kept), "{text}: {notice:?}");
+            assert_eq!(notice.contains("exported layout"), index < 2, "{notice}");
+            assert_eq!(fs::read_to_string(folder.0.join(kept)).unwrap(), text);
+            assert!(!loaded.protected && !loaded.first_run);
+        }
+        // The layout can be brought back from the copy.
+        let (name, layout, issues) =
+            import_file(&folder.0.join("workspace.backup-1.json")).unwrap();
+        assert!(name == "Mine" && layout == edited() && issues.is_empty());
+
+        // Parts of a settings file, as someone may write them by hand, are still enough.
+        for text in [
+            "{}",
+            r#"{ "version": 2 }"#,
+            r#"{ "settings": { "appearance": { "scale": 1.5 } } }"#,
+            r#"{ "layouts": [] }"#,
+        ] {
+            fs::write(folder.file(), text).unwrap();
+            assert_eq!(load(&folder.file()).notice, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn paths_to_the_same_file_are_recognised() {
+        let here = std::env::current_dir().unwrap();
+        let same = |a: &str, b: &Path| is_same_file(Path::new(a), b);
+        for name in ["Cargo.toml", "not-there.json"] {
+            assert!(same(name, &here.join(name)));
+            assert!(same(&format!("src/../{name}"), &here.join(name)));
+            assert!(!same(name, &here.join("src").join(name)));
+        }
+        assert!(!same("not-there/a.json", &here.join("not-there/b.json")));
+        let folder = Folder::new("paths");
+        // A link to a file that is still missing, and one that leads to itself.
+        std::os::unix::fs::symlink("later.json", folder.file()).unwrap();
+        assert!(is_same_file(&folder.0.join("later.json"), &folder.file()));
+        let circle = folder.0.join("circle");
+        std::os::unix::fs::symlink("circle", &circle).unwrap();
+        assert!(!is_same_file(&circle, &folder.file()));
     }
 
     #[test]
@@ -1244,6 +1351,7 @@ mod tests {
 
         for text in [
             r#"{ "settings": 5 }"#,
+            r#"{ "version": 2, "layouts": { "name": "Mine" } }"#,
             r#"{ "settings": { "appearance": { "theme": null } } }"#,
             r#"{ "current": "Gone" }"#,
             r#"{ "layouts": [{ "name": "Stereo", "builtin": true, "draft": 5 }] }"#,

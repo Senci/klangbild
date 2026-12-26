@@ -1,6 +1,7 @@
 //! Reading and writing layout files without holding up the interface.
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc,
@@ -19,7 +20,14 @@ const WAITING: usize = 8;
 pub enum Transfer {
     /// Name, layout and what was left out as invalid.
     Imported(Result<(String, Layout, Vec<String>), String>),
-    Exported(Result<PathBuf, String>),
+    Exported(Result<(), String>),
+}
+
+/// One file that was asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    pub id: u64,
+    pub path: PathBuf,
 }
 
 type Job = Box<dyn FnOnce() -> Transfer + Send>;
@@ -29,8 +37,10 @@ type Job = Box<dyn FnOnce() -> Transfer + Send>;
 pub struct Transfers {
     jobs: Option<SyncSender<Job>>,
     results: Receiver<Transfer>,
-    /// Requests without a result so far.
-    open: usize,
+    /// Requests without a result so far, oldest first.
+    pending: VecDeque<Request>,
+    /// Requests so far.
+    count: u64,
     cancelled: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -55,7 +65,8 @@ impl Transfers {
         Self {
             jobs: Some(jobs),
             results,
-            open: 0,
+            pending: VecDeque::new(),
+            count: 0,
             cancelled,
             worker: Some(worker),
         }
@@ -63,24 +74,35 @@ impl Transfers {
 
     pub fn start(
         &mut self,
+        path: PathBuf,
         job: impl FnOnce() -> Transfer + Send + 'static,
     ) -> Result<(), Refused> {
         let sent = self.jobs.as_ref().map(|jobs| jobs.try_send(Box::new(job)));
         if !matches!(sent, Some(Ok(()))) {
             return Err("Other files are still being read or written");
         }
-        self.open += 1;
+        self.count += 1;
+        self.pending.push_back(Request {
+            id: self.count,
+            path,
+        });
         Ok(())
     }
 
-    pub fn poll(&mut self) -> Option<Transfer> {
+    /// The next outcome, and the file it is about.
+    pub fn poll(&mut self) -> Option<(PathBuf, Transfer)> {
         let result = self.results.try_recv().ok()?;
-        self.open -= 1;
-        Some(result)
+        // They are done in the order of the requests.
+        let request = self.pending.pop_front()?;
+        Some((request.path, result))
+    }
+
+    pub fn pending(&self) -> impl Iterator<Item = &Request> {
+        self.pending.iter()
     }
 
     pub fn is_idle(&self) -> bool {
-        self.open == 0
+        self.pending.is_empty()
     }
 
     /// Drops what still waits, and ends once the current transfer is complete. Returns whether
@@ -109,7 +131,7 @@ mod tests {
             let _ = gate.recv_timeout(Duration::from_secs(5));
             let text = export(layout, &builtin(layout).unwrap());
             let written = write(&path, &text);
-            Transfer::Exported(written.map(|()| path).map_err(|error| error.to_string()))
+            Transfer::Exported(written.map_err(|error| error.to_string()))
         })
     }
 
@@ -136,10 +158,10 @@ mod tests {
         let mut transfers = Transfers::new(|| {});
         let ([release_first, release_second], [first, second]) = gates();
         transfers
-            .start(exporting(path.clone(), "Stereo", first))
+            .start(path.clone(), exporting(path.clone(), "Stereo", first))
             .unwrap();
         transfers
-            .start(exporting(path.clone(), "Metering", second))
+            .start(path.clone(), exporting(path.clone(), "Metering", second))
             .unwrap();
         // The second one could go ahead while the first one is held up.
         release_second.send(()).unwrap();
@@ -160,10 +182,16 @@ mod tests {
         let ([release, _keep], [first, second]) = gates();
         let paths = ["first.json", "second.json"].map(|name| folder.join(name));
         transfers
-            .start(exporting(paths[0].clone(), "Stereo", first))
+            .start(
+                paths[0].clone(),
+                exporting(paths[0].clone(), "Stereo", first),
+            )
             .unwrap();
         transfers
-            .start(exporting(paths[1].clone(), "Metering", second))
+            .start(
+                paths[1].clone(),
+                exporting(paths[1].clone(), "Metering", second),
+            )
             .unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert!(
@@ -173,7 +201,7 @@ mod tests {
         release.send(()).unwrap();
         assert!(transfers.finish(Duration::from_secs(5)));
         assert_eq!(paths.map(|path| path.exists()), [true, false]);
-        assert!(transfers.start(|| unreachable!()).is_err());
+        assert!(transfers.start("/late".into(), || unreachable!()).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -182,10 +210,13 @@ mod tests {
         let mut transfers = Transfers::new(|| {});
         let ([_release, _keep], [first, _second]) = gates();
         transfers
-            .start(exporting("/nowhere".into(), "Stereo", first))
+            .start(
+                "/nowhere".into(),
+                exporting("/nowhere".into(), "Stereo", first),
+            )
             .unwrap();
         let nothing = || Transfer::Exported(Err(String::new()));
-        let accepted = (0..100).filter(|_| transfers.start(nothing).is_ok());
+        let accepted = (0..100).filter(|_| transfers.start("/nothing".into(), nothing).is_ok());
         assert!(accepted.count() <= WAITING + 1);
     }
 }
