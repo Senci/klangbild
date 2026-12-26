@@ -57,7 +57,8 @@ fn is_held(age: i32) -> bool {
     return age >= 0 && u32(age) < view.valid;
 }
 
-// Level of one held row between two bins, or -1 if the row is missing.
+// Level of one held row between two bins, 0 if there is no data for these bins, or -1 if the row is
+// missing. `HistoryView::read` does the same, so that the pointer reads what is drawn.
 fn row_level(age: i32, low: f32, high: f32) -> f32 {
     let slots = textureDimensions(history).y;
     let bins = i32(textureDimensions(history).x);
@@ -71,6 +72,11 @@ fn row_level(age: i32, low: f32, high: f32) -> f32 {
         if a == 0u {
             return -1.0;
         }
+        if a == 1u || b == 1u {
+            // Nothing to blend with.
+            let nearest = select(b, a, fract(centre) < 0.5);
+            return select(f32(nearest), 0.0, nearest == 1u);
+        }
         return mix(f32(a), f32(b), fract(centre));
     }
 
@@ -82,8 +88,8 @@ fn row_level(age: i32, low: f32, high: f32) -> f32 {
     for (var bin = first; bin <= last; bin++) {
         loudest = max(loudest, textureLoad(history, vec2i(bin, slot), 0).r);
     }
-    if loudest == 0u {
-        return -1.0;
+    if loudest <= 1u {
+        return f32(loudest) - 1.0;
     }
     return f32(loudest);
 }
@@ -105,9 +111,9 @@ fn fragment(in: Vertex) -> @location(0) vec4f {
             level = row_level(near, low, high);
             missing = level < 0.0;
             let far = 2 * base + 1 - near;
-            if !missing && is_held(far) {
+            if level > 0.0 && is_held(far) {
                 let other = row_level(far, low, high);
-                if other >= 0.0 {
+                if other > 0.0 {
                     level = mix(level, other, abs(age - f32(near)));
                 }
             }
@@ -124,11 +130,13 @@ fn fragment(in: Vertex) -> @location(0) vec4f {
         }
     }
 
-    if level < 0.0 {
-        // Missing time: faint diagonal lines, clearly not silence.
-        let away = abs(fract((in.at.x + in.at.y) / 9.0) - 0.5) * 9.0;
+    if level <= 0.0 {
+        // Faint diagonal lines, clearly not silence: rising where time is missing, falling where
+        // there is no data for the frequency.
+        let slope = select(in.at.x - in.at.y, in.at.x + in.at.y, missing);
+        let away = abs(fract(slope / 9.0) - 0.5) * 9.0;
         let line = clamp(1.2 - away, 0.0, 1.0);
-        return select(vec4f(0.0), view.gap * line, missing);
+        return select(vec4f(0.0), view.gap * line, missing || level == 0.0);
     }
     let position = clamp(level * view.level_scale + view.level_offset, 0.0, 1.0) * 255.0;
     let base = i32(floor(position));

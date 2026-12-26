@@ -141,10 +141,11 @@ pub fn show(
         } else {
             &cx.live.view().stft
         };
-        // Exactly what the pixel under the pointer stands for.
+        // Exactly what the pixel under the pointer shows.
         let pixel = (at - plot.min) / plot.size() * vec2(size[0], size[1]);
-        let footprint = uniforms.footprint(pixel.x, pixel.y, bins);
-        let peak = ring.lock().expect("never poisoned").peak(&footprint);
+        let ring = ring.lock().expect("never poisoned");
+        let peak = uniforms.read(&ring, pixel.x, pixel.y);
+        drop(ring);
         let level = peak.text(if mel { "dB in band" } else { "dBFS" });
         let text = format!("{}   {level}   {} s", hertz(hz), number(-age, 2));
         let left = at.x > plot.center().x;
