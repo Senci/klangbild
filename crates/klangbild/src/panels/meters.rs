@@ -1,6 +1,6 @@
 //! Levels, loudness and signal faults.
 
-use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use klangbild_core::{ChannelMeter, Loudness, Meters as Values, Reading};
 
 use super::{PanelCx, notice};
@@ -126,7 +126,11 @@ fn loudness(ui: &mut Ui, look: &Look, values: &Loudness, target: f32) {
         rect.left_top() + vec2(-1.0, 2.0),
         Align2::LEFT_TOP,
         &main.text,
-        font::display(),
+        if rect.width() < 160.0 {
+            FontId::proportional(25.0)
+        } else {
+            font::display()
+        },
         tokens.text,
     );
     let unit = ui.painter().text(
@@ -305,8 +309,9 @@ fn name(channel: usize) -> &'static str {
 
 /// Width of a value column, and how many channels fit.
 pub fn columns(width: f32, channels: usize) -> (f32, usize) {
-    let column = (width * 0.27).clamp(43.0, 66.0);
-    let fit = ((width * 0.7) / column) as usize;
+    // The label keeps at least enough room for its short form.
+    let column = (width * 0.27).clamp(38.0, 66.0);
+    let fit = ((width - 34.0).min(width * 0.75) / column) as usize;
     (column, channels.max(1).min(fit.max(1)))
 }
 
@@ -431,8 +436,16 @@ pub fn table_row(
             tokens.text_faint,
         );
     }
+    let size = if column < 50.0 {
+        font::label()
+    } else {
+        font::body()
+    };
     for (index, channel) in channels.iter().take(fit).enumerate() {
-        let cell = cell(item, channel, peak_limit);
+        let mut cell = cell(item, channel, peak_limit);
+        if item == MeterItem::Clipping && column < 50.0 && channel.rail_hits >= 10_000 {
+            cell.text = format!("{}k", grouped(channel.rail_hits / 1000));
+        }
         let at = pos2(
             rect.right() - (fit - 1 - index) as f32 * column,
             rect.center().y,
@@ -444,7 +457,7 @@ pub fn table_row(
         };
         let text = ui
             .painter()
-            .text(at, Align2::RIGHT_CENTER, cell.text, font::body(), color);
+            .text(at, Align2::RIGHT_CENTER, cell.text, size.clone(), color);
         if cell.warn {
             ui.painter()
                 .circle_filled(text.left_center() - vec2(6.0, 0.0), 2.0, tokens.warning);
@@ -547,6 +560,15 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Meters) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_channels_fit_even_in_a_narrow_tile() {
+        for width in [112.0, 160.0, 250.0, 600.0] {
+            let (column, fit) = columns(width, 2);
+            assert_eq!(fit, 2, "{width}");
+            assert!(width - 2.0 * column >= 34.0, "{width}");
+        }
+    }
 
     #[test]
     fn uncertainty_is_visible() {

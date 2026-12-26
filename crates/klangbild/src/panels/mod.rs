@@ -96,11 +96,13 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
             (format!("{label} is silent"), vec![choose, other])
         }
         Status::Idle => ("No source".to_owned(), vec![choose, other]),
-        Status::Connecting => (
+        Status::Connecting if cx.in_use => (
             format!("Connecting to {}\u{2026}", cx.target),
             vec![choose, other],
         ),
-        Status::Lost { label } => (format!("{label} is gone"), vec![choose, output]),
+        Status::Connecting => ("Connecting\u{2026}".to_owned(), Vec::new()),
+        Status::Lost { label } if cx.in_use => (format!("{label} is gone"), vec![choose, output]),
+        Status::Lost { .. } => ("Source is gone".to_owned(), Vec::new()),
         Status::Auditing { .. } => ("Auditing a file\u{2026}".to_owned(), Vec::new()),
         Status::Error(message) => (message.clone(), vec![choose, other]),
     };
