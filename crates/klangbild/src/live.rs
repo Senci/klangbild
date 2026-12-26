@@ -311,21 +311,18 @@ pub struct Feed {
 pub fn pump(feed: Arc<Mutex<Feed>>, wake: Receiver<()>, ctx: Context) {
     std::thread::spawn(move || {
         while wake.recv().is_ok() {
-            let viewports = {
-                let mut feed = feed.lock().expect("never poisoned");
-                let Feed {
-                    engine,
-                    live,
-                    viewports,
-                } = &mut *feed;
-                if !live.drain(engine.as_mut()) {
-                    continue;
+            let mut feed = feed.lock().expect("never poisoned");
+            let Feed {
+                engine,
+                live,
+                viewports,
+            } = &mut *feed;
+            if live.drain(engine.as_mut()) {
+                // The lock is still held: asking for a window that just closed would revive it.
+                for viewport in viewports {
+                    // Moving pictures redraw by themselves; numbers need no more than this.
+                    ctx.request_repaint_after_for(Duration::from_millis(33), *viewport);
                 }
-                viewports.clone()
-            };
-            for viewport in viewports {
-                // Moving pictures redraw by themselves; numbers need no more than this.
-                ctx.request_repaint_after_for(Duration::from_millis(33), viewport);
             }
         }
     });

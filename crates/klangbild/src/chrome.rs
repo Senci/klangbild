@@ -64,8 +64,7 @@ impl Notice {
 }
 
 pub fn notice(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
-    let focused = ui.input(|input| input.viewport().focused);
-    if number != MAIN && focused != Some(true) {
+    if number != app.in_use {
         return;
     }
     let Some(notice) = &mut app.notice else {

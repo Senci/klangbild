@@ -167,7 +167,7 @@ fn phosphor(
         let start = points.len().saturating_sub(count + 1);
         let new = &points[start..];
         // Every sample carries the same energy: slow strokes glow, fast ones stay faint.
-        let energy = 420.0 / points.len().max(1) as f32 * scale;
+        let energy = 260.0 / points.len().max(1) as f32 * scale;
         segments.extend(new.windows(2).map(|pair| {
             let (from, to) = (place(pair[0]), place(pair[1]));
             let length = (to[0] - from[0]).hypot(to[1] - from[1]);

@@ -74,8 +74,10 @@ pub struct App {
     styled: Option<(Look, f32, bool)>,
     /// Passes until changes are recorded, so that the dock can finish a drag first.
     settle: u8,
-    /// Windows that must close, and which window has adopted them for that.
-    leaving: Vec<(u32, Option<u32>)>,
+    /// Windows that closed but are still known to egui.
+    leaving: Vec<u32>,
+    /// The window that had the keyboard focus last.
+    pub in_use: u32,
     /// Numbers of all windows on screen.
     shown: Vec<u32>,
 }
@@ -119,15 +121,56 @@ pub fn main_viewport(document: &Document) -> ViewportBuilder {
 }
 
 /// The main window. Detached windows run [`frame`] from viewports of their own.
-pub struct Main(pub Shared);
+pub struct Main {
+    app: Shared,
+    skipped: Skipped,
+}
+
+impl Main {
+    pub fn new(app: App) -> Self {
+        Self {
+            app: Arc::new(Mutex::new(app)),
+            skipped: Skipped::default(),
+        }
+    }
+}
+
+/// Input of the main window from passes that eframe skipped because the window is hidden.
+///
+/// eframe 0.38 keeps such input for the next pass of any window. This hands it back to the main
+/// window, so that others do not see its focus changes and keys.
+#[derive(Default)]
+struct Skipped {
+    /// Events at the front of the next input that belong to the main window.
+    pending: usize,
+    events: Vec<Event>,
+}
+
+impl Skipped {
+    fn sort(&mut self, input: &mut egui::RawInput) {
+        if input.viewport_id == ViewportId::ROOT {
+            input.events.splice(..0, self.events.drain(..));
+            self.pending = input.events.len();
+        } else {
+            let pending = self.pending.min(input.events.len());
+            self.events.extend(input.events.drain(..pending));
+            self.pending = 0;
+        }
+    }
+}
 
 impl eframe::App for Main {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        frame(ui, MAIN, &self.0);
+        self.skipped.pending = 0;
+        frame(ui, MAIN, &self.app);
+    }
+
+    fn raw_input_hook(&mut self, _: &Context, input: &mut egui::RawInput) {
+        self.skipped.sort(input);
     }
 
     fn on_exit(&mut self) {
-        let mut app = self.0.lock().expect("never poisoned");
+        let mut app = self.app.lock().expect("never poisoned");
         app.record();
         // Writes what is pending.
         app.saver.take();
@@ -208,6 +251,7 @@ impl App {
             styled: None,
             settle: 0,
             leaving: Vec::new(),
+            in_use: MAIN,
             shown: vec![MAIN],
         })
     }
@@ -233,6 +277,11 @@ impl App {
             self.changed();
             self.finish(&ctx, number);
             return;
+        }
+        if ctx.input(|input| input.viewport().focused) == Some(true) {
+            self.in_use = number;
+        } else if self.workspace.window(self.in_use).is_none() {
+            self.in_use = MAIN;
         }
         self.shortcuts(&ctx, number);
         self.poll_dialog();
@@ -920,50 +969,66 @@ impl App {
     ///
     /// egui keeps a viewport only while its parent declares it in every pass. The main window
     /// gets no passes while it is on a hidden workspace, so every detached window becomes its own
-    /// parent. To close one from elsewhere, another window adopts it first and then lets it go.
+    /// parent, and closes by no longer declaring itself.
     fn sync_windows(&mut self, ctx: &Context, number: u32, shared: &Shared) {
         let windows = self.workspace.windows.iter();
         let wanted: Vec<u32> = windows.map(|window| window.number).collect();
         if self.shown != wanted {
             let gone = self.shown.iter().filter(|shown| !wanted.contains(shown));
-            // A window that closes itself just stops declaring itself.
-            let gone = gone.filter(|gone| **gone != number);
-            self.leaving.extend(gone.map(|gone| (*gone, None)));
+            self.leaving.extend(gone);
             self.shown.clone_from(&wanted);
             let mut feed = self.feed.lock().expect("never poisoned");
             feed.viewports = wanted.iter().map(|number| viewport_id(*number)).collect();
         }
-
-        let show = |number: u32, size| {
-            let shared = Arc::clone(shared);
-            let builder = viewport(number, size);
+        for window in &mut self.workspace.windows {
+            let own = window.number == number;
+            if window.number == MAIN || (window.adopted && !own) {
+                continue;
+            }
+            window.adopted |= own;
+            let (number, shared) = (window.number, Arc::clone(shared));
+            let builder = viewport(number, window.requested);
             ctx.show_viewport_deferred(viewport_id(number), builder, move |ui, _| {
                 frame(ui, number, &shared);
             });
-        };
-        for window in &mut self.workspace.windows {
-            let own = window.number == number;
-            if window.number != MAIN && (own || !window.adopted) {
-                window.adopted |= own;
-                show(window.number, window.requested);
+        }
+        self.leaving.retain(|gone| {
+            // A window cannot forget itself; the next one that draws does it.
+            if *gone != number && !wanted.contains(gone) {
+                forget_viewport(ctx, viewport_id(*gone));
+            }
+            *gone == number
+        });
+    }
+}
+
+/// Removes a viewport from egui, whatever its parent is.
+///
+/// egui touches a viewport once more after its last pass. For one that closed itself, that
+/// leaves an entry that is its own parent but has nothing to draw, and eframe never stops trying.
+/// Two empty passes of its own remove it for good: the first makes it its own child, the second
+/// does not declare it. Passes may be nested like this, as egui does for immediate viewports.
+fn forget_viewport(ctx: &Context, id: ViewportId) {
+    let mut input = ctx.input(|input| input.raw.clone());
+    let mut info = input.viewport().clone();
+    info.events.clear();
+    input.events.clear();
+    input.viewports.insert(id, info);
+    input.viewport_id = id;
+    for declare in [true, false] {
+        ctx.begin_pass(input.clone());
+        if declare {
+            ctx.show_viewport_deferred(id, ViewportBuilder::default(), |_, _| {});
+        }
+        let mut output = ctx.end_pass();
+        // Glyphs that were added in the surrounding pass still have to reach the GPU.
+        let textures = std::mem::take(&mut output.textures_delta.set);
+        let manager = ctx.tex_manager();
+        for (texture, deltas) in textures {
+            for delta in deltas {
+                manager.write().set(texture, delta);
             }
         }
-        self.leaving.retain_mut(|(gone, by)| {
-            if wanted.contains(gone) || *gone == number {
-                return false;
-            }
-            match *by {
-                // Adopted in the previous pass; not declaring it again closes it.
-                Some(by) if by == number => false,
-                Some(by) if wanted.contains(&by) => true,
-                _ => {
-                    *by = Some(number);
-                    show(*gone, vec2(200.0, 200.0));
-                    ctx.request_repaint();
-                    true
-                }
-            }
-        });
     }
 }
 
@@ -971,5 +1036,90 @@ impl Overlay {
     /// Whether it takes the keyboard from everything else.
     fn is_modal(&self) -> bool {
         !matches!(self, Self::Preferences(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one pass of a viewport and returns the viewports that remain.
+    fn pass(ctx: &Context, id: ViewportId, ui: impl FnMut(&mut Ui)) -> Vec<ViewportId> {
+        let mut input = egui::RawInput {
+            viewport_id: id,
+            ..Default::default()
+        };
+        input.viewports.insert(id, Default::default());
+        let output = ctx.run_ui(input, ui);
+        let remaining = output.viewport_output.keys().copied().collect();
+        output.drop_without_applying_deltas();
+        remaining
+    }
+
+    #[test]
+    fn a_window_that_closed_itself_leaves_nothing_behind() {
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let window = viewport_id(2);
+        let show = |ui: &mut Ui| {
+            let builder = viewport(2, vec2(300.0, 200.0));
+            ui.ctx().show_viewport_deferred(window, builder, |_, _| {});
+        };
+
+        assert!(pass(&ctx, ViewportId::ROOT, show).contains(&window));
+        // It becomes its own parent and then no longer depends on the main window.
+        assert!(pass(&ctx, window, show).contains(&window));
+        assert!(pass(&ctx, ViewportId::ROOT, |_| {}).contains(&window));
+
+        assert!(!pass(&ctx, window, |_| {}).contains(&window));
+        let main = pass(&ctx, ViewportId::ROOT, |ui| {
+            forget_viewport(ui.ctx(), window);
+        });
+        assert_eq!(main, [ViewportId::ROOT]);
+        assert_eq!(pass(&ctx, ViewportId::ROOT, |_| {}), [ViewportId::ROOT]);
+    }
+
+    #[test]
+    fn input_of_a_hidden_main_window_waits_for_it() {
+        let input = |viewport_id, events: &[Event]| egui::RawInput {
+            viewport_id,
+            events: events.to_vec(),
+            ..Default::default()
+        };
+        let (blur, copy, cut) = (Event::WindowFocused(false), Event::Copy, Event::Cut);
+        let mut skipped = Skipped::default();
+        // A skipped pass of the main window, which eframe then puts before the next input.
+        skipped.sort(&mut input(ViewportId::ROOT, std::slice::from_ref(&blur)));
+        let mut other = input(viewport_id(2), &[blur.clone(), copy.clone()]);
+        skipped.sort(&mut other);
+        assert_eq!(other.events, std::slice::from_ref(&copy));
+        let mut other = input(viewport_id(2), std::slice::from_ref(&copy));
+        skipped.sort(&mut other);
+        assert_eq!(other.events, [copy]);
+        let mut main = input(ViewportId::ROOT, std::slice::from_ref(&cut));
+        skipped.sort(&mut main);
+        assert_eq!(main.events, [blur, cut]);
+    }
+
+    #[test]
+    fn any_window_can_close_another() {
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let (first, second) = (viewport_id(2), viewport_id(3));
+        let show = |id| {
+            move |ui: &mut Ui| {
+                let builder = viewport(2, vec2(300.0, 200.0));
+                ui.ctx().show_viewport_deferred(id, builder, |_, _| {});
+            }
+        };
+        for id in [first, second] {
+            pass(&ctx, ViewportId::ROOT, show(id));
+            pass(&ctx, id, show(id));
+        }
+        let remaining = pass(&ctx, first, |ui| {
+            show(first)(ui);
+            forget_viewport(ui.ctx(), second);
+        });
+        assert!(remaining.contains(&first) && !remaining.contains(&second));
     }
 }

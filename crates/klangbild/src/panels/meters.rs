@@ -168,7 +168,7 @@ fn loudness(ui: &mut Ui, look: &Look, values: &Loudness, target: f32) {
             let text = ui.painter().text(
                 label,
                 Align2::LEFT_CENTER,
-                &name[..name.len().min(5)],
+                &name[..1],
                 font::label(),
                 tokens.text_muted,
             );
@@ -356,9 +356,7 @@ pub fn cell(item: MeterItem, channel: &ChannelMeter, peak_limit: f32) -> Shown {
             warn: channel.longest_rail_run >= 2,
         },
         MeterItem::DcOffset => {
-            let mut cell = shown(channel.dc_offset, |value| {
-                format!("{} %", number(value * 100.0, 2))
-            });
+            let mut cell = shown(channel.dc_offset, |value| number(value * 100.0, 2));
             cell.warn = value(channel.dc_offset).is_some_and(|value| value.abs() >= DC_LIMIT);
             cell
         }
@@ -375,6 +373,7 @@ pub fn unit(item: MeterItem) -> &'static str {
     match item {
         MeterItem::TruePeak => "dBTP",
         MeterItem::SamplePeak | MeterItem::QuietRms => "dBFS",
+        MeterItem::DcOffset => "%",
         _ => "",
     }
 }

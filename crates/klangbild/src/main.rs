@@ -21,10 +21,7 @@ mod widgets;
 mod window;
 mod workspace;
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::path::PathBuf;
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
 use klangbild_core::{Engine, Waker};
@@ -90,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |creation| {
             let start = |waker| start_engine(demo, waker);
             let app = app::App::new(creation, loaded, config, vsync, start)?;
-            Ok(Box::new(app::Main(Arc::new(Mutex::new(app)))))
+            Ok(Box::new(app::Main::new(app)))
         }),
     )?;
     Ok(())
