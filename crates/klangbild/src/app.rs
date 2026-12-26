@@ -57,6 +57,8 @@ pub struct App {
     pub document: Document,
     pub history: History,
     saver: Saver,
+    /// The settings file, which nothing else may replace.
+    settings_file: PathBuf,
     /// Whether the last attempt to save failed.
     unsaved: bool,
     /// What to say once the file holds it.
@@ -315,6 +317,7 @@ impl App {
         Self {
             history: History::new(document.clone()),
             keymap: Keymap::new(&document.settings.shortcuts),
+            settings_file: path.clone(),
             saver: Saver::new(path, &document, protected, waker_of_windows(ctx, &feed)),
             unsaved: protected,
             announce: None,
@@ -885,8 +888,9 @@ impl App {
             Command::Export(path) => {
                 let name = &self.document.current().name;
                 let text = document::export(name, &self.workspace.capture());
+                let settings = self.settings_file.clone();
                 self.transfer(move || {
-                    let written = document::write(&path, &text);
+                    let written = document::export_file(&path, &text, &settings);
                     Transfer::Exported(written.map(|()| path).map_err(|error| error.to_string()))
                 });
             }
@@ -1571,6 +1575,61 @@ pub mod tests {
         assert_eq!(kinds(&bench), all);
         assert!(bench.app.workspace.panels().any(|panel| panel.id == closed));
         assert!(bench.app.obstacle(Action::ReopenPanel, MAIN).is_some());
+    }
+
+    #[test]
+    fn an_export_never_replaces_the_settings_file() {
+        use std::os::unix::fs::symlink;
+        let mut bench = Bench::new("export-settings");
+        let export = |bench: &mut Bench, path: PathBuf| {
+            bench.app.notice = None;
+            bench.run(Command::Export(path.clone()));
+            assert!(wait_until(Duration::from_secs(5), || {
+                bench.frame();
+                bench.app.transfers.is_idle()
+            }));
+            let said = bench.notice().to_owned();
+            assert!(said.contains("settings"), "{}: {said:?}", path.display());
+        };
+        let (file, folder) = (bench.file(), bench.folder.clone());
+        // Also before there is any settings file.
+        assert!(!file.exists());
+        export(&mut bench, file.clone());
+        assert!(!file.exists() || document::import_file(&file).is_err());
+
+        bench.run(Command::SaveAs("Private draft".to_owned()));
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.app.saver.is_clean()
+        }));
+        std::fs::create_dir(folder.join("inner")).unwrap();
+        symlink(&folder, folder.join("alias")).unwrap();
+        symlink("workspace.json", folder.join("link.json")).unwrap();
+        for path in [
+            file.clone(),
+            folder.join("inner/../workspace.json"),
+            folder.join("alias/workspace.json"),
+            folder.join("alias/link.json"),
+        ] {
+            export(&mut bench, path);
+            let loaded = document::load(&file);
+            assert_eq!(loaded.document, bench.app.document);
+            assert_eq!(loaded.document.current().name, "Private draft");
+        }
+
+        // The settings can be a link themselves, as some keep them with their other dotfiles.
+        let real = folder.join("inner/dotfile.json");
+        std::fs::rename(&file, &real).unwrap();
+        symlink(&real, &file).unwrap();
+        export(&mut bench, real);
+        assert_eq!(document::load(&file).document, bench.app.document);
+
+        // Everything else can be written as before, also next to it.
+        bench.run(Command::Export(folder.join("other.json")));
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.notice().contains("Exported to")
+        }));
+        assert!(document::import_file(&folder.join("other.json")).is_ok());
     }
 
     #[test]
