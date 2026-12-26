@@ -1,0 +1,391 @@
+//! Everything a user can adjust: global settings and the display settings of each panel.
+
+use std::collections::BTreeMap;
+
+use klangbild_core::{AnalysisConfig, Edge, FLOOR_DB, TriggerMode};
+use serde::{Deserialize, Serialize};
+
+use crate::{action::Chord, lenient::Checked};
+
+/// One of a few named options.
+pub trait Choice: Copy + PartialEq + 'static {
+    const ALL: &'static [Self];
+    fn label(self) -> &'static str;
+}
+
+/// A fieldless enum with a display label for every variant.
+macro_rules! choices {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident = $label:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum $name { $($variant),+ }
+
+        impl $crate::settings::Choice for $name {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
+        }
+    };
+}
+pub(crate) use choices;
+
+choices!(ThemeChoice { System = "System", Light = "Light", Dark = "Dark" });
+choices!(Accent {
+    Teal = "Teal",
+    Blue = "Blue",
+    Violet = "Violet",
+    Rose = "Rose",
+    Graphite = "Graphite",
+});
+choices!(Palette { Lagoon = "Lagoon", Ember = "Ember", Aurora = "Aurora", Mono = "Mono" });
+choices!(Density { Comfortable = "Comfortable", Compact = "Compact" });
+choices!(Headers { Shown = "Shown", Hover = "On hover", Hidden = "Hidden" });
+choices!(OnClose { ReturnPanels = "Return panels", ClosePanels = "Close panels" });
+choices!(Scale { Linear = "Linear", Log = "Log" });
+choices!(Lanes { Split = "Split", Overlay = "Overlay" });
+choices!(Channel { Left = "Left", Right = "Right" });
+choices!(Slope { Rising = "Rising", Falling = "Falling" });
+choices!(Trigger { Auto = "Auto", Normal = "Normal" });
+choices!(MeterItem {
+    Loudness = "Loudness",
+    Levels = "Level bars",
+    TruePeak = "True peak",
+    SamplePeak = "Sample peak",
+    Clipping = "Full-scale hits",
+    DcOffset = "DC offset",
+    QuietRms = "Quiet-block RMS",
+});
+
+pub const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.7..=2.0;
+pub const FFT_SIZES: [usize; 4] = [1024, 2048, 4096, 8192];
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    pub appearance: Appearance,
+    pub windows: Windows,
+    pub analysis: Analysis,
+    /// Action ID to shortcut; `null` removes the default. Only changed shortcuts are listed.
+    pub shortcuts: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Appearance {
+    pub theme: ThemeChoice,
+    pub accent: Accent,
+    pub palette: Palette,
+    pub scale: f32,
+    pub density: Density,
+    pub headers: Headers,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Windows {
+    pub on_close: OnClose,
+}
+
+/// Shared by all panels, because one analysis feeds them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Analysis {
+    pub fft_size: usize,
+    pub scope_ms: f32,
+    pub trigger: Trigger,
+    pub trigger_channel: Channel,
+    pub trigger_slope: Slope,
+    pub trigger_level: f32,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::System,
+            accent: Accent::Teal,
+            palette: Palette::Lagoon,
+            scale: 1.0,
+            density: Density::Comfortable,
+            headers: Headers::Shown,
+        }
+    }
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            on_close: OnClose::ReturnPanels,
+        }
+    }
+}
+
+impl Default for Analysis {
+    fn default() -> Self {
+        let core = AnalysisConfig::default();
+        Self {
+            fft_size: core.fft_size,
+            scope_ms: core.scope_ms,
+            trigger: Trigger::Auto,
+            trigger_channel: Channel::Left,
+            trigger_slope: Slope::Rising,
+            trigger_level: core.trigger_level,
+        }
+    }
+}
+
+impl Analysis {
+    pub fn config(&self) -> AnalysisConfig {
+        AnalysisConfig {
+            fft_size: self.fft_size,
+            scope_ms: self.scope_ms,
+            trigger_channel: self.trigger_channel as usize,
+            trigger_edge: match self.trigger_slope {
+                Slope::Rising => Edge::Rising,
+                Slope::Falling => Edge::Falling,
+            },
+            trigger_level: self.trigger_level,
+            trigger_mode: match self.trigger {
+                Trigger::Auto => TriggerMode::Auto,
+                Trigger::Normal => TriggerMode::Normal,
+            },
+            ..AnalysisConfig::default()
+        }
+    }
+}
+
+impl Checked for Settings {
+    fn check(&self) -> bool {
+        SCALE_RANGE.contains(&self.appearance.scale)
+            && FFT_SIZES.contains(&self.analysis.fft_size)
+            && (1.0..=200.0).contains(&self.analysis.scope_ms)
+            && (-1.0..=1.0).contains(&self.analysis.trigger_level)
+            && self
+                .shortcuts
+                .values()
+                .flatten()
+                .all(|text| Chord::parse(text).is_some())
+    }
+}
+
+/// Display settings of a spectrogram or Mel panel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spectrum {
+    /// Not used by the Mel view, whose bands define the scale.
+    pub scale: Scale,
+    pub min_hz: f32,
+    pub max_hz: f32,
+    pub min_db: f32,
+    pub max_db: f32,
+    pub seconds: f32,
+    /// `None` follows the global palette.
+    pub palette: Option<Palette>,
+    pub grid: bool,
+    pub labels: bool,
+    pub readout: bool,
+}
+
+impl Default for Spectrum {
+    fn default() -> Self {
+        Self {
+            scale: Scale::Log,
+            min_hz: 30.0,
+            max_hz: 20_000.0,
+            min_db: -90.0,
+            max_db: 0.0,
+            seconds: 12.0,
+            palette: None,
+            grid: false,
+            labels: true,
+            readout: true,
+        }
+    }
+}
+
+impl Checked for Spectrum {
+    fn check(&self) -> bool {
+        self.min_hz >= 10.0
+            && self.max_hz <= 96_000.0
+            && self.max_hz >= self.min_hz * 1.5
+            && self.min_db >= FLOOR_DB
+            && self.max_db <= 20.0
+            && self.max_db >= self.min_db + 10.0
+            && (1.0..=40.0).contains(&self.seconds)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Scope {
+    pub lanes: Lanes,
+    /// Vertical magnification; 1 shows full scale.
+    pub gain: f32,
+    pub width: f32,
+    pub grid: bool,
+    pub labels: bool,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self {
+            lanes: Lanes::Split,
+            gain: 1.0,
+            width: 1.5,
+            grid: true,
+            labels: true,
+        }
+    }
+}
+
+impl Checked for Scope {
+    fn check(&self) -> bool {
+        (1.0..=64.0).contains(&self.gain) && (0.5..=5.0).contains(&self.width)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stereo {
+    pub gain: f32,
+    pub width: f32,
+    /// Time constant of the phosphor decay in seconds.
+    pub afterglow: f32,
+    pub grid: bool,
+    pub correlation: bool,
+    pub bands: bool,
+}
+
+impl Default for Stereo {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            width: 1.2,
+            afterglow: 0.35,
+            grid: true,
+            correlation: true,
+            bands: true,
+        }
+    }
+}
+
+impl Checked for Stereo {
+    fn check(&self) -> bool {
+        (1.0..=64.0).contains(&self.gain)
+            && (0.5..=5.0).contains(&self.width)
+            && (0.02..=3.0).contains(&self.afterglow)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Meters {
+    /// Visible readings, top to bottom.
+    pub items: Vec<MeterItem>,
+    /// Marker on the loudness reading in LUFS. A personal target, not a compliance check.
+    pub target_lufs: f32,
+    /// True peaks above this are marked, in dBTP.
+    pub peak_limit: f32,
+    /// Lower end of the level bars in dBFS.
+    pub floor_db: f32,
+}
+
+impl Default for Meters {
+    fn default() -> Self {
+        Self {
+            items: MeterItem::ALL.to_vec(),
+            target_lufs: -23.0,
+            peak_limit: -1.0,
+            floor_db: -60.0,
+        }
+    }
+}
+
+impl Checked for Meters {
+    fn check(&self) -> bool {
+        let unique = |(index, item)| !self.items[..index].contains(item);
+        self.items.iter().enumerate().all(unique)
+            && (-40.0..=-5.0).contains(&self.target_lufs)
+            && (-20.0..=3.0).contains(&self.peak_limit)
+            && (-90.0..=-20.0).contains(&self.floor_db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lenient::read;
+    use serde_json::json;
+
+    #[test]
+    fn a_bad_value_falls_back_alone() {
+        let mut issues = Vec::new();
+        let settings: Settings = read(
+            &json!({
+                "appearance": {
+                    "theme": "light",
+                    "accent": "ultraviolet",
+                    "scale": 99,
+                    "density": "compact",
+                },
+                "analysis": { "fft_size": 3000, "scope_ms": 50.0 },
+                "shortcuts": { "freeze": "Ctrl+Nonsense", "undo": "Ctrl+U", "bare": null },
+                "from_the_future": { "x": 1 },
+            }),
+            &mut issues,
+        );
+
+        assert_eq!(settings.appearance.theme, ThemeChoice::Light);
+        assert_eq!(settings.appearance.accent, Accent::Teal);
+        assert_eq!(settings.appearance.scale, 1.0);
+        assert_eq!(settings.appearance.density, Density::Compact);
+        assert_eq!(settings.analysis.fft_size, 2048);
+        assert_eq!(settings.analysis.scope_ms, 50.0);
+        assert_eq!(settings.shortcuts.len(), 2);
+        assert_eq!(settings.shortcuts["undo"].as_deref(), Some("Ctrl+U"));
+        assert_eq!(settings.shortcuts["bare"], None);
+
+        issues.sort();
+        assert_eq!(
+            issues,
+            [
+                "analysis.fft_size",
+                "appearance.accent",
+                "appearance.scale",
+                "shortcuts.freeze",
+            ]
+        );
+    }
+
+    #[test]
+    fn list_entries_fall_back_one_by_one() {
+        let mut issues = Vec::new();
+        let meters: Meters = read(
+            &json!({ "items": ["levels", "teapot", "loudness", "levels"], "target_lufs": -14 }),
+            &mut issues,
+        );
+        assert_eq!(meters.items, [MeterItem::Levels, MeterItem::Loudness]);
+        assert_eq!(meters.target_lufs, -14.0);
+        assert_eq!(issues, ["items[1]", "items[3]"]);
+    }
+
+    #[test]
+    fn ranges_that_are_valid_together_are_kept_together() {
+        let mut issues = Vec::new();
+        let input = json!({ "min_hz": 30000.0, "max_hz": 90000.0 });
+        let spectrum: Spectrum = read(&input, &mut issues);
+        assert_eq!((spectrum.min_hz, spectrum.max_hz), (30_000.0, 90_000.0));
+        assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn defaults_are_valid_and_garbage_yields_defaults() {
+        assert!(Settings::default().check());
+        assert!(Spectrum::default().check());
+        assert!(Scope::default().check());
+        assert!(Stereo::default().check());
+        assert!(Meters::default().check());
+        let settings: Settings = read(&json!([1, 2, 3]), &mut Vec::new());
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn analysis_defaults_match_the_contract() {
+        assert_eq!(Analysis::default().config(), AnalysisConfig::default());
+    }
+}

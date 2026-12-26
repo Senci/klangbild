@@ -1,0 +1,364 @@
+//! Goniometer, correlation and stereo width.
+
+use eframe::egui::{Align2, Id, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2};
+use klangbild_core::{Reading, StereoFrame};
+
+use super::{PanelCx, notice, pixels};
+use crate::{
+    layout::PanelId,
+    render::{PhosphorPaint, Segment},
+    settings::Stereo,
+    theme::font,
+    widgets::{Look, number, setting, slider, toggle},
+};
+
+/// Length of the point history in one frame, in seconds.
+const RECORD: f64 = 0.05;
+const BANDS: [&str; 6] = ["20", "125", "500", "1k", "4k", "8k"];
+
+/// How far a panel has drawn.
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    frame: u64,
+    end: Option<(u64, u64)>,
+    size: [f32; 2],
+    pass: u64,
+    clock: f64,
+    /// Until when old light is still visible.
+    glows_until: f64,
+}
+
+pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut PanelCx<'_>) {
+    let look = cx.look;
+    let tokens = look.tokens;
+    let area = rect.shrink2(vec2(12.0, 8.0));
+
+    // Readings go below or beside the picture, and disappear before the picture gets too small.
+    let beside = area.width() > area.height() * 1.45;
+    let correlation = 30.0f32;
+    let bands = 74.0;
+    let (mut picture, info) = if beside {
+        let width = (area.width() - area.height()).clamp(0.0, 220.0);
+        let (left, right) = area.split_left_right_at_x(area.right() - width);
+        let height = (correlation + 14.0 + bands).min(area.height());
+        let info = Rect::from_center_size(right.center(), vec2(right.width() - 16.0, height));
+        (left, info)
+    } else {
+        let spare = area.height() - 110.0;
+        let mut height = 0.0;
+        if view.correlation && spare > correlation {
+            height += correlation;
+        }
+        if view.bands && spare > height + bands + 40.0 {
+            height += bands + 10.0;
+        }
+        let (top, bottom) = area.split_top_bottom_at_y(area.bottom() - height);
+        (top, bottom)
+    };
+    let side = picture.width().min(picture.height());
+    picture = Rect::from_center_size(picture.center(), vec2(side, side));
+
+    let centre = picture.center();
+    let reach = side / 2.0 - if side > 130.0 { 12.0 } else { 2.0 };
+    if view.grid && reach > 10.0 {
+        let line = Stroke::new(1.0, tokens.grid);
+        let corners = [
+            vec2(0.0, -reach),
+            vec2(reach, 0.0),
+            vec2(0.0, reach),
+            vec2(-reach, 0.0),
+        ];
+        let points = corners.map(|corner| centre + corner);
+        ui.painter().add(Shape::closed_line(
+            points.to_vec(),
+            Stroke::new(1.0, tokens.hairline),
+        ));
+        ui.painter().line_segment([points[0], points[2]], line);
+        ui.painter().line_segment([points[1], points[3]], line);
+        let half = vec2(reach, reach) / 2.0;
+        ui.painter()
+            .line_segment([centre - half, centre + half], line);
+        let half = vec2(half.x, -half.y);
+        ui.painter()
+            .line_segment([centre - half, centre + half], line);
+        if side > 130.0 {
+            let offset = reach / 2.0 + 9.0;
+            for (x, text) in [(-offset, "L"), (offset, "R")] {
+                let at = centre + vec2(x, -offset);
+                let color = tokens.text_faint;
+                ui.painter()
+                    .text(at, Align2::CENTER_CENTER, text, font::small(), color);
+            }
+            let at = centre + vec2(0.0, -reach - 7.0);
+            let color = tokens.text_faint;
+            ui.painter()
+                .text(at, Align2::CENTER_CENTER, "Mono", font::small(), color);
+        }
+    }
+
+    let mono = cx.live.view().is_mono();
+    if side > 20.0 && !mono {
+        phosphor(ui, picture, reach, panel, view, cx);
+    }
+    if mono && cx.live.view().is_running() {
+        let color = tokens.text_faint;
+        ui.painter().text(
+            centre,
+            Align2::CENTER_CENTER,
+            "Mono source",
+            font::body(),
+            color,
+        );
+    }
+
+    let latest = cx.live.view().stereo.back().map(|(_, frame)| frame.clone());
+    let latest = latest.filter(|_| cx.live.view().is_running() || cx.live.is_frozen());
+    let mut top = info.top();
+    if info.width() > 90.0 {
+        if view.correlation && info.bottom() - top >= correlation - 1.0 {
+            let at = Rect::from_min_size(pos2(info.left(), top), vec2(info.width(), correlation));
+            draw_correlation(ui, &look, at, latest.as_ref());
+            top += correlation + 10.0;
+        }
+        if view.bands && info.bottom() - top >= bands - 1.0 {
+            let at = Rect::from_min_size(pos2(info.left(), top), vec2(info.width(), bands));
+            draw_bands(ui, &look, at, latest.as_ref());
+        }
+    }
+    notice(ui, rect, cx);
+}
+
+fn phosphor(
+    ui: &mut Ui,
+    picture: Rect,
+    reach: f32,
+    panel: PanelId,
+    view: &Stereo,
+    cx: &mut PanelCx<'_>,
+) {
+    let id = Id::unique(("goniometer", panel));
+    let mut progress: Progress = ui.data(|data| data.get_temp(id)).unwrap_or_default();
+    let elapsed = (cx.clock - progress.clock).max(0.0);
+    let size = pixels(ui, picture);
+    let pass = ui.ctx().cumulative_pass_nr();
+    // After a resize or a time out of sight the light is drawn again from the recent frames. That
+    // also brings back a held picture.
+    let restart = progress.size != size || pass > progress.pass + 1;
+    if restart {
+        progress = Progress::default();
+    }
+    (progress.clock, progress.size, progress.pass) = (cx.clock, size, pass);
+
+    let scale = size[0] / picture.width();
+    let centre = [size[0] / 2.0, size[1] / 2.0];
+    // Full scale in one channel reaches the middle of an edge of the diamond.
+    let gain = reach * scale / std::f32::consts::SQRT_2 * view.gain;
+    // Left is drawn on the left, so the side axis (left minus right) points that way.
+    let place = |[side, mid]: [f32; 2]| [centre[0] - side * gain, centre[1] - mid * gain];
+
+    let rate = f64::from(cx.live.view().sample_rate);
+    let mut segments = Vec::new();
+    let newest = cx.live.view().stereo.back().map(|(_, frame)| frame.end);
+    for (number, frame) in &cx.live.view().stereo {
+        if *number <= progress.frame {
+            continue;
+        }
+        progress.frame = *number;
+        let points = &frame.points;
+        // Frames overlap; only the part since the last one adds light.
+        let new = match progress.end {
+            Some((epoch, end)) if epoch == frame.end.epoch && end <= frame.end.frame => {
+                (frame.end.frame - end) as f64 / (RECORD * rate)
+            }
+            _ => 1.0,
+        };
+        progress.end = Some((frame.end.epoch, frame.end.frame));
+        let count = (points.len() as f64 * new.min(1.0)) as usize;
+        let start = points.len().saturating_sub(count + 1);
+        let new = &points[start..];
+        // Every sample carries the same energy: slow strokes glow, fast ones stay faint.
+        // What happened before the newest frame has already faded a little.
+        let age = newest
+            .filter(|newest| newest.epoch == frame.end.epoch)
+            .map_or(0.0, |newest| {
+                newest.frame.saturating_sub(frame.end.frame) as f64 / rate
+            });
+        let faded = (-age / f64::from(view.afterglow)).exp() as f32;
+        let energy = 260.0 * faded / points.len().max(1) as f32 * scale;
+        segments.extend(new.windows(2).map(|pair| {
+            let (from, to) = (place(pair[0]), place(pair[1]));
+            let length = (to[0] - from[0]).hypot(to[1] - from[1]);
+            Segment {
+                from,
+                to,
+                color: [energy / (length + 4.0 * scale); 4],
+            }
+        }));
+    }
+    if !segments.is_empty() {
+        progress.glows_until = cx.clock + f64::from(view.afterglow) * 7.0;
+    }
+    let tokens = cx.look.tokens;
+    let paint = PhosphorPaint {
+        panel,
+        size: size.map(|side| side as u32),
+        width: view.width * scale,
+        segments,
+        fade: if restart {
+            0.0
+        } else {
+            (-elapsed / f64::from(view.afterglow)).exp() as f32
+        },
+        color: tokens.accent,
+        hot: if tokens.dark {
+            tokens.text
+        } else {
+            tokens.accent.lerp_to_gamma(tokens.text, 0.6)
+        },
+    };
+    ui.painter().add(paint.callback(picture));
+    if !cx.live.is_frozen() && cx.clock < progress.glows_until {
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|data| data.insert_temp(id, progress));
+}
+
+fn draw_correlation(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame>) {
+    let tokens = look.tokens;
+    let painter = ui.painter();
+    let reading = frame.map(|frame| frame.correlation).unwrap_or_default();
+    let value = match reading {
+        Reading::Valid(value) | Reading::Provisional(value) | Reading::Partial(value) => {
+            Some(value)
+        }
+        _ => None,
+    };
+    let y = rect.top() + 7.0;
+    let text = |at: Pos2, anchor, text: String, color| {
+        painter.text(at, anchor, text, font::label(), color);
+    };
+    let name = "Correlation".to_owned();
+    text(
+        pos2(rect.left(), y),
+        Align2::LEFT_CENTER,
+        name,
+        tokens.text_muted,
+    );
+    let (shown, color) = match value {
+        Some(value) if value >= 0.005 => (format!("+{value:.2}"), tokens.text),
+        Some(value) => (number(value, 2), tokens.text),
+        None => ("undefined".to_owned(), tokens.text_faint),
+    };
+    text(pos2(rect.right(), y), Align2::RIGHT_CENTER, shown, color);
+
+    let bar = Rect::from_min_max(
+        pos2(rect.left(), rect.top() + 19.0),
+        pos2(rect.right(), rect.top() + 22.0),
+    );
+    painter.rect_filled(bar, 1.5, tokens.control);
+    let middle = bar.center().x;
+    painter.vline(
+        middle,
+        bar.y_range().expand(3.0),
+        Stroke::new(1.0, tokens.hairline),
+    );
+    if let Some(value) = value {
+        let x = middle + value * bar.width() / 2.0;
+        let fill = Rect::from_x_y_ranges(middle.min(x)..=middle.max(x), bar.y_range());
+        painter.rect_filled(fill, 1.5, tokens.accent.gamma_multiply(0.55));
+        let knob = Rect::from_center_size(pos2(x, bar.center().y), vec2(3.0, 11.0));
+        painter.rect_filled(knob, 1.5, tokens.accent);
+    }
+}
+
+fn draw_bands(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame>) {
+    let tokens = look.tokens;
+    let painter = ui.painter();
+    let color = tokens.text_muted;
+    painter.text(
+        rect.left_top() + vec2(0.0, 6.0),
+        Align2::LEFT_CENTER,
+        "Side energy by band",
+        font::label(),
+        color,
+    );
+    let column = rect.width() / 6.0;
+    let bars = Rect::from_min_max(rect.min + vec2(0.0, 18.0), rect.max - vec2(0.0, 14.0));
+    for (index, name) in BANDS.iter().enumerate() {
+        let left = rect.left() + index as f32 * column;
+        let slot = Rect::from_x_y_ranges(left..=left + column - 4.0, bars.y_range());
+        painter.rect_filled(slot, 2.0, tokens.control);
+        let reading = frame.map(|frame| frame.width[index]).unwrap_or_default();
+        if let Reading::Valid(value) | Reading::Provisional(value) | Reading::Partial(value) =
+            reading
+        {
+            let height = (value * slot.height()).max(1.0);
+            let fill = slot.with_min_y(slot.bottom() - height);
+            painter.rect_filled(fill, 2.0, tokens.accent.gamma_multiply(0.75));
+        }
+        if column < 27.0 && index % 2 == 1 {
+            // No room for every name.
+            continue;
+        }
+        let at = pos2(left, rect.bottom() - 5.0);
+        let text = if index == 5 {
+            format!("{name}+")
+        } else {
+            (*name).to_owned()
+        };
+        painter.text(
+            at,
+            Align2::LEFT_CENTER,
+            text,
+            font::small(),
+            tokens.text_faint,
+        );
+    }
+}
+
+pub fn options(ui: &mut Ui, look: &Look, view: &mut Stereo) {
+    let default = Stereo::default();
+    setting(
+        ui,
+        look,
+        "Zoom",
+        &mut view.gain,
+        &default.gain,
+        |ui, value| {
+            slider(ui, value, 1.0..=64.0, true, |value| {
+                format!("{} \u{d7}", number(value, 1))
+            });
+        },
+    );
+    setting(
+        ui,
+        look,
+        "Afterglow",
+        &mut view.afterglow,
+        &default.afterglow,
+        |ui, value| {
+            slider(ui, value, 0.02..=3.0, true, |value| {
+                format!("{} s", number(value, 2))
+            });
+        },
+    );
+    setting(
+        ui,
+        look,
+        "Line width",
+        &mut view.width,
+        &default.width,
+        |ui, value| {
+            slider(ui, value, 0.5..=5.0, false, |value| number(value, 1));
+        },
+    );
+    for (label, value, default) in [
+        ("Grid", &mut view.grid, default.grid),
+        ("Correlation", &mut view.correlation, default.correlation),
+        ("Side energy by band", &mut view.bands, default.bands),
+    ] {
+        setting(ui, look, label, value, &default, |ui, value| {
+            toggle(ui, look, value, label);
+        });
+    }
+}

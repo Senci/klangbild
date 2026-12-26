@@ -2,16 +2,37 @@
 
 A Linux desktop app, written in Rust, for seeing and auditing audio signals. Designed for Hyprland first.
 
-> **Status:** early development. Nothing below is released yet.
+![Klangbild with spectrogram, oscilloscope, stereo field and meters](docs/images/dark.png)
 
-## Planned
+> **Status:** early development, no release yet. It runs from source on Linux; expect rough edges.
 
-- Spectrogram and pseudo-spectrogram views
-- Oscilloscope
-- Stereo-field display (goniometer and phase correlation)
-- Signal auditing tools such as level, loudness and clipping checks
-- Draggable, dockable panels with saved layouts
-- Light and dark themes that follow the OS by default, with a manual override
+## What it does
+
+- **Views:** spectrogram, Mel spectrogram, oscilloscope, stereo field with correlation and width by band
+- **Meters:** loudness (LUFS), true peak, sample peak, clipping, DC offset and quiet-block level
+- **Sources:** system output, single applications, microphones, or a built-in demo signal
+- **File audit:** measures a whole audio file and shows evidence such as a high-frequency cutoff
+- **Layouts:** drag, split and tab panels, or detach them into real windows that Hyprland can tile; save, export and switch layouts
+- **Themes:** light and dark, following the system by default
+
+Measurements that are not fully validated are marked as such. Klangbild does not claim EBU compliance, and a cutoff is a hint, not proof, of a lossy source. Audio is analyzed in memory and never recorded.
+
+| Light theme | Separate windows |
+|---|---|
+| ![Light theme](docs/images/light.png) | ![Panels in two windows](docs/images/windows.png) |
+
+## Run it
+
+You need [Rust](https://rustup.rs), PipeWire with its development files, `clang`, `pkg-config` and a Vulkan driver.
+
+```sh
+git clone https://github.com/Senci/klangbild
+cd klangbild
+cargo run --release -p klangbild            # follows your system output
+cargo run --release -p klangbild -- --demo  # demo signal
+```
+
+`Ctrl+K` finds every action. For window rules, see [Klangbild on Hyprland](docs/hyprland.md).
 
 ## Development
 

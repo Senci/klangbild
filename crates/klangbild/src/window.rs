@@ -1,0 +1,437 @@
+//! Panels inside one window: headers, tools, menus, and dragging them around.
+
+use eframe::egui::{
+    self, Align, CornerRadius, Id, Layout as UiLayout, Popup, PopupCloseBehavior, Rect, Response,
+    RichText, Sense, Stroke, Ui, UiBuilder, WidgetText, pos2, vec2,
+};
+use egui_dock::{TabViewer, tab_viewer::OnCloseResponse};
+
+use crate::{
+    action::{Action, Keymap},
+    command::Command,
+    layout::{Axis, MAIN, Panel, PanelId, View},
+    panels::{self, PanelCx},
+    settings::{Choice as _, Headers, Scale},
+    theme::font,
+    widgets::{Icon, hairline, icon_button, menu_item, number, setting, slider},
+};
+
+/// Shares of a panel along the width and height, if a divider bounds it.
+pub type Shares = Vec<(PanelId, [Option<f32>; 2])>;
+
+pub struct Viewer<'a> {
+    pub cx: PanelCx<'a>,
+    pub keymap: &'a Keymap,
+    pub window: u32,
+    pub headers: Headers,
+    pub locked: bool,
+    pub focused: Option<PanelId>,
+    pub shares: Shares,
+    /// Panel whose options are open.
+    pub options: &'a mut Option<PanelId>,
+    /// Panel that was clicked, wherever the click landed.
+    pub pressed: Option<PanelId>,
+    /// Panel whose tab is being dragged.
+    pub dragged: Option<PanelId>,
+    /// Panels the dock removed during this frame.
+    pub closed: Vec<Panel>,
+    /// Whether anything on screen needs a frame on every refresh.
+    pub animated: bool,
+}
+
+fn title(view: &View) -> String {
+    match view {
+        View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => {
+            "Spectrogram (linear)".to_owned()
+        }
+        view => view.kind().label().to_owned(),
+    }
+}
+
+impl TabViewer for Viewer<'_> {
+    type Tab = Panel;
+
+    fn id(&mut self, panel: &mut Panel) -> Id {
+        Id::unique(("panel", panel.id))
+    }
+
+    fn title(&mut self, panel: &mut Panel) -> WidgetText {
+        RichText::new(title(&panel.view))
+            .font(font::strong())
+            .into()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, panel: &mut Panel) {
+        let body = ui.max_rect();
+        let header = if self.headers == Headers::Hidden {
+            0.0
+        } else {
+            self.cx.look.metrics.header
+        };
+        let whole = body.with_min_y(body.top() - header);
+        self.panel(ui, whole, body, panel);
+    }
+
+    fn on_tab_button(&mut self, panel: &mut Panel, response: &Response) {
+        let tokens = self.cx.look.tokens;
+        let painter = response
+            .ctx
+            .layer_painter(response.layer_id)
+            .with_clip_rect(response.interact_rect);
+        let rect = response.rect;
+        let covered = self.headers == Headers::Hover && !header_revealed(response, rect);
+        if response.hovered() && !self.locked && !covered {
+            let at = Rect::from_center_size(
+                pos2(rect.right() - 12.0, rect.center().y),
+                vec2(16.0, 16.0),
+            );
+            Icon::Close.paint(&painter, at.shrink(1.0), tokens.text_faint);
+        }
+        if self.focused == Some(panel.id) && self.shares.len() > 1 && !covered {
+            let line = rect.left() + 8.0..=rect.right() - 33.0;
+            let y = rect.bottom() - 3.0;
+            painter.hline(line, y, Stroke::new(1.5, tokens.accent));
+        }
+        if response.double_clicked() {
+            self.run(panel.id, Action::Maximize);
+        }
+        // While a tab is dragged, the dock shows a stand-in for it with an ID derived from it.
+        let dragged = response.ctx.dragged_id();
+        if dragged.is_some_and(|id| id.with("dragged") == response.id) {
+            self.dragged = Some(panel.id);
+        }
+        response.context_menu(|ui| self.menu(ui, panel));
+    }
+
+    fn on_close(&mut self, panel: &mut Panel) -> OnCloseResponse {
+        if self.locked {
+            return OnCloseResponse::Ignore;
+        }
+        self.closed.push(panel.clone());
+        OnCloseResponse::Close
+    }
+
+    fn is_closeable(&self, _: &Panel) -> bool {
+        !self.locked
+    }
+
+    fn allowed_in_windows(&self, _: &mut Panel) -> bool {
+        !self.locked
+    }
+
+    fn scroll_bars(&self, _: &Panel) -> [bool; 2] {
+        [false, false]
+    }
+}
+
+/// With headers on hover, whether the pointer is close enough to the header to show it.
+fn header_revealed(response: &Response, header: Rect) -> bool {
+    let near = header.y_range().expand(14.0);
+    let pointer = response.ctx.input(|input| input.pointer.latest_pos());
+    pointer.is_some_and(|at| near.contains(at.y))
+}
+
+impl Viewer<'_> {
+    fn run(&mut self, id: PanelId, action: Action) {
+        self.cx.commands.push(Command::On(id, action));
+    }
+
+    /// Draws a panel that fills `whole`, of which `body` is what the header leaves free.
+    pub fn panel(&mut self, ui: &mut Ui, whole: Rect, body: Rect, panel: &mut Panel) {
+        let id = panel.id;
+        self.animated |= panels::is_animated(&panel.view, self.cx.live);
+        let pointer = ui.input(|input| input.pointer.latest_pos());
+        let on_top = |at: egui::Pos2| ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+        let inside = pointer.is_some_and(|at| whole.contains(at) && on_top(at));
+        if inside && ui.input(|input| input.pointer.any_pressed()) {
+            self.pressed = Some(id);
+        }
+        let options_open = *self.options == Some(id);
+        let dragging = ui.ctx().dragged_id().is_some();
+        let near_header = pointer.is_some_and(|at| at.y < body.top() + 14.0);
+        let revealed = match self.headers {
+            Headers::Shown => true,
+            Headers::Hover => (inside && near_header) || options_open || (inside && dragging),
+            Headers::Hidden => false,
+        };
+
+        // With headers on hover the picture keeps its place and the header only covers it, so
+        // nothing jumps when it appears.
+        let rect = if self.headers == Headers::Hover {
+            whole
+        } else {
+            body
+        };
+        let clip = if revealed { body } else { rect };
+        let mut content = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("content"));
+        content.set_clip_rect(clip);
+        content
+            .painter()
+            .rect_filled(clip, 0.0, self.cx.look.tokens.panel);
+        let background = content.interact(clip, content.scope_id().with("menu"), Sense::click());
+        self.cx.in_use = self.focused == Some(id);
+        panels::show(&mut content, rect, panel, &mut self.cx);
+        background.context_menu(|ui| self.menu(ui, panel));
+
+        if self.headers == Headers::Hidden {
+            // Without a header the options open at the top right corner of the panel.
+            if options_open {
+                let corner = Rect::from_min_size(whole.right_top(), vec2(0.0, 0.0));
+                let anchor = ui.interact(corner, ui.scope_id().with("options"), Sense::hover());
+                self.options_menu(&anchor, panel);
+            }
+            return;
+        }
+        let strip = whole.with_max_y(body.top());
+        let mut tools = ui.new_child(
+            UiBuilder::new()
+                .max_rect(strip.shrink2(vec2(4.0, 0.0)))
+                .layout(UiLayout::right_to_left(Align::Center))
+                .id_salt("tools"),
+        );
+        tools.set_clip_rect(strip);
+        self.tools(&mut tools, panel, strip, inside && revealed);
+    }
+
+    fn tools(&mut self, ui: &mut Ui, panel: &mut Panel, strip: Rect, hovered: bool) {
+        let look = self.cx.look;
+        let id = panel.id;
+        let open = *self.options == Some(id);
+        let focus = ui.scope_id().with("focused");
+        let had_focus = ui.data(|data| data.get_temp(focus).unwrap_or(false));
+        let shown = hovered || open || had_focus;
+        let opacity = ui.ctx().animate_bool(ui.scope_id().with("shown"), shown);
+        ui.set_opacity(opacity);
+        ui.spacing_mut().item_spacing.x = 0.0;
+
+        let count = if strip.width() > 210.0 { 3 } else { 1 };
+        let width = count as f32 * look.metrics.control + 8.0;
+        let back = strip.with_min_x(strip.right() - width);
+        if shown {
+            ui.painter().rect_filled(back, 0.0, look.tokens.panel);
+        }
+        let more = icon_button(ui, &look, Icon::More, "Panel menu", false);
+        Popup::menu(&more).show(|ui| self.menu(ui, panel));
+        let mut any = more.has_focus();
+        if count > 1 {
+            let expand = icon_button(ui, &look, Icon::Expand, "Maximize", false);
+            if expand.clicked() {
+                self.run(id, Action::Maximize);
+            }
+            any |= expand.has_focus();
+            if panels::has_options(&panel.view) {
+                let options = icon_button(ui, &look, Icon::Sliders, "Panel options", open);
+                if options.clicked() {
+                    *self.options = if open { None } else { Some(id) };
+                }
+                any |= options.has_focus();
+                self.options_menu(&options, panel);
+            }
+        } else {
+            self.options_menu(&more, panel);
+        }
+        ui.data_mut(|data| data.insert_temp(focus, any));
+        if any != had_focus {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub fn options_menu(&mut self, anchor: &Response, panel: &mut Panel) {
+        let mut open = *self.options == Some(panel.id);
+        if !open {
+            return;
+        }
+        let look = self.cx.look;
+        let available = anchor.ctx.content_rect();
+        Popup::from_response(anchor)
+            .id(Id::unique(("panel options", panel.id)))
+            .open_bool(&mut open)
+            .align(egui::RectAlign::BOTTOM_END)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let width = 372.0f32.min(available.width() - 40.0);
+                ui.set_width(width);
+                egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(title(&panel.view))
+                                .font(font::title())
+                                .color(look.tokens.text),
+                        );
+                        ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                            let kind = panel.view.kind();
+                            let changed = panel.view != View::new(kind);
+                            ui.add_enabled_ui(changed, |ui| {
+                                let text = "Reset panel";
+                                if crate::widgets::text_button(ui, &look, text, false).clicked() {
+                                    panel.view = View::new(kind);
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(2.0);
+                    let height = (available.height() - 120.0).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(height)
+                        .min_scrolled_height(height.min(560.0))
+                        .show(ui, |ui| {
+                            // Keeps controls clear of the scroll bar.
+                            ui.set_max_width(ui.available_width() - 10.0);
+                            panels::options(ui, panel, &mut self.cx);
+                        });
+                });
+            });
+        if !open {
+            *self.options = None;
+        }
+    }
+
+    /// Everything that can be done with one panel.
+    fn menu(&mut self, ui: &mut Ui, panel: &mut Panel) {
+        let look = self.cx.look;
+        let id = panel.id;
+        ui.set_width(280.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut item = |ui: &mut Ui, icon, label: &str, action: Action, enabled: bool| {
+            let keys = self.keymap.text(action);
+            ui.add_enabled_ui(enabled, |ui| {
+                if menu_item(ui, &look, icon, label, &keys).clicked() {
+                    self.cx.commands.push(Command::On(id, action));
+                    ui.close();
+                }
+            });
+        };
+        let free = !self.locked;
+        let grouped = self.shares.len() > 1;
+        if panels::has_options(&panel.view) {
+            let icon = Some(Icon::Sliders);
+            item(ui, icon, "Options", Action::PanelOptions, true);
+        }
+        let icon = Some(Icon::Expand);
+        item(ui, icon, "Maximize or restore", Action::Maximize, true);
+        let icon = Some(Icon::Window);
+        let movable = free && (self.window == MAIN || grouped);
+        item(
+            ui,
+            icon,
+            "Open in its own window",
+            Action::DetachPanel,
+            movable,
+        );
+        item(
+            ui,
+            None,
+            "Open tab group in its own window",
+            Action::DetachGroup,
+            movable,
+        );
+        if self.window != MAIN {
+            let icon = Some(Icon::Return);
+            item(
+                ui,
+                icon,
+                "Return window to main window",
+                Action::ReturnWindow,
+                free,
+            );
+        }
+        item(ui, None, "Duplicate", Action::DuplicatePanel, free);
+        item(
+            ui,
+            Some(Icon::Reset),
+            "Reset settings",
+            Action::ResetPanel,
+            true,
+        );
+
+        let shares = self.shares.iter().find(|(other, _)| *other == id);
+        let shares = shares.map_or([None; 2], |(_, shares)| *shares);
+        if shares.iter().any(Option::is_some) && free {
+            hairline(ui, &look);
+            for (axis, name, share) in [
+                (Axis::Row, "Width", shares[0]),
+                (Axis::Column, "Height", shares[1]),
+            ] {
+                let Some(share) = share else { continue };
+                let mut percent = share * 100.0;
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(9, 0))
+                    .show(ui, |ui| {
+                        let default = percent;
+                        setting(ui, &look, name, &mut percent, &default, |ui, value| {
+                            let format = |value| format!("{} %", number(value, 0));
+                            slider(ui, value, 5.0..=95.0, false, format);
+                        });
+                    });
+                if (percent - share * 100.0).abs() > 0.01 {
+                    let command = Command::Share(id, axis, percent / 100.0);
+                    self.cx.commands.push(command);
+                }
+            }
+            let mut item = |ui: &mut Ui, label: &str, action: Action| {
+                let keys = self.keymap.text(action);
+                if menu_item(ui, &look, None, label, &keys).clicked() {
+                    self.cx.commands.push(Command::On(id, action));
+                    ui.close();
+                }
+            };
+            item(ui, "Equal sizes in this window", Action::Equalize);
+        }
+        hairline(ui, &look);
+        let keys = self.keymap.text(Action::BareMode);
+        if menu_item(ui, &look, None, "Bare mode", &keys).clicked() {
+            self.run(id, Action::BareMode);
+            ui.close();
+        }
+        let keys = self.keymap.text(Action::ClosePanel);
+        ui.add_enabled_ui(free, |ui| {
+            if menu_item(ui, &look, Some(Icon::Close), "Close", &keys).clicked() {
+                self.run(id, Action::ClosePanel);
+                ui.close();
+            }
+        });
+    }
+
+    /// One panel instead of the whole arrangement.
+    pub fn maximized(&mut self, ui: &mut Ui, panel: &mut Panel) {
+        let whole = ui.max_rect();
+        let look = self.cx.look;
+        let header = if self.headers == Headers::Hidden {
+            0.0
+        } else {
+            look.metrics.header
+        };
+        let (strip, body) = whole.split_top_bottom_at_y(whole.top() + header);
+        let headers = std::mem::replace(&mut self.headers, Headers::Hidden);
+        self.panel(ui, body, body, panel);
+        self.headers = headers;
+        if header == 0.0 {
+            return;
+        }
+        ui.painter()
+            .rect_filled(strip, CornerRadius::ZERO, look.tokens.panel);
+        let mut bar = ui.new_child(
+            UiBuilder::new()
+                .max_rect(strip.shrink2(vec2(8.0, 0.0)))
+                .layout(UiLayout::left_to_right(Align::Center)),
+        );
+        bar.label(
+            RichText::new(title(&panel.view))
+                .font(font::strong())
+                .color(look.tokens.text),
+        );
+        bar.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if icon_button(ui, &look, Icon::Restore, "Restore", true).clicked() {
+                self.run(panel.id, Action::Maximize);
+            }
+            if panels::has_options(&panel.view) {
+                let open = *self.options == Some(panel.id);
+                let options = icon_button(ui, &look, Icon::Sliders, "Panel options", open);
+                if options.clicked() {
+                    *self.options = if open { None } else { Some(panel.id) };
+                }
+            }
+        });
+    }
+}
