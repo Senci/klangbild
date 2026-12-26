@@ -1,0 +1,221 @@
+//! Worker-side analysis. Everything here is deterministic in the sample stream:
+//! how the input is split into blocks never changes the results.
+
+pub(crate) mod bandwidth;
+pub(crate) mod levels;
+pub(crate) mod loudness;
+pub(crate) mod scope;
+pub(crate) mod spectrum;
+pub(crate) mod stereo;
+
+use klangbild_core::{AnalysisConfig, Event, Meters, Reading, Stamp, StereoFrame};
+
+use levels::{Meter, Span};
+use scope::Scope;
+use spectrum::Spectrum;
+
+/// Amplitude to dB; silence is −∞.
+pub(crate) fn db_amplitude(a: f64) -> f64 {
+    20.0 * a.log10()
+}
+
+/// Downgrades a reading that was computed over a stretch with missing samples.
+pub(crate) fn partial_if(partial: bool, reading: Reading<f32>) -> Reading<f32> {
+    match reading {
+        Reading::Valid(v) | Reading::Provisional(v) if partial => Reading::Partial(v),
+        other => other,
+    }
+}
+
+/// Makes a user configuration safe to run.
+pub(crate) fn sanitize(mut config: AnalysisConfig) -> AnalysisConfig {
+    config.fft_size = config.fft_size.clamp(256, 16384).next_power_of_two();
+    config.hop = config.hop.clamp(1, config.fft_size);
+    config.scope_ms = if config.scope_ms.is_finite() {
+        config.scope_ms.clamp(1.0, 1000.0)
+    } else {
+        20.0
+    };
+    if !config.trigger_level.is_finite() {
+        config.trigger_level = 0.0;
+    }
+    config
+}
+
+/// Fixed-capacity history of the newest samples.
+pub(crate) struct Ring {
+    buf: Vec<f32>,
+    head: usize,
+    len: usize,
+}
+
+impl Ring {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            buf: vec![0.0; capacity.max(1)],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub fn push(&mut self, x: f32) {
+        self.buf[self.head] = x;
+        self.head = (self.head + 1) % self.buf.len();
+        self.len = (self.len + 1).min(self.buf.len());
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    /// The newest `n` (or all available) samples, oldest first.
+    pub fn last(&self, n: usize) -> impl Iterator<Item = f32> + '_ {
+        let n = n.min(self.len);
+        let cap = self.buf.len();
+        let start = (self.head + cap - n) % cap;
+        let first = n.min(cap - start);
+        self.buf[start..start + first]
+            .iter()
+            .chain(&self.buf[..n - first])
+            .copied()
+    }
+}
+
+/// Live analysis of one mono or FL/FR stream.
+pub(crate) struct Analyzer {
+    rate: u32,
+    channels: usize,
+    epoch: u64,
+    /// Index of the next frame.
+    frame: u64,
+    config: AnalysisConfig,
+    meter: Meter,
+    spectrum: Spectrum,
+    scope: Scope,
+    /// Display publications happen every `tick` frames, about 30 Hz.
+    tick: usize,
+    until_tick: usize,
+    pub dropped_frames: u64,
+}
+
+impl Analyzer {
+    pub fn new(rate: u32, channels: usize, epoch: u64, config: AnalysisConfig) -> Self {
+        assert!(channels == 1 || channels == 2);
+        let config = sanitize(config);
+        let tick = (rate as usize / 30).max(1);
+        Self {
+            rate,
+            channels,
+            epoch,
+            frame: 0,
+            config,
+            meter: Meter::new(rate, channels, Span::Live),
+            spectrum: Spectrum::new(rate, channels, &config),
+            scope: Scope::new(rate, &config, tick),
+            tick,
+            until_tick: tick,
+            dropped_frames: 0,
+        }
+    }
+
+    /// Index of the frame the next sample will get.
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// Continues at a new position after samples were lost. Nothing is analysed
+    /// across the gap; cumulative readings become partial.
+    pub fn gap(&mut self, lost: u64) {
+        self.frame += lost;
+        self.meter.gap();
+        self.spectrum.gap();
+        self.scope.gap();
+    }
+
+    pub fn configure(&mut self, config: AnalysisConfig) {
+        let config = sanitize(config);
+        if (config.fft_size, config.hop) != (self.config.fft_size, self.config.hop) {
+            self.spectrum = Spectrum::new(self.rate, self.channels, &config);
+        }
+        if config != self.config {
+            self.scope = Scope::new(self.rate, &config, self.tick);
+        }
+        self.config = config;
+    }
+
+    pub fn reset_meters(&mut self) {
+        self.meter = Meter::new(self.rate, self.channels, Span::Live);
+        self.dropped_frames = 0;
+    }
+
+    /// Takes interleaved frames.
+    pub fn ingest(&mut self, mut samples: &[f32], out: &mut dyn FnMut(Event)) {
+        let ch = self.channels;
+        while samples.len() >= ch {
+            let limit = (samples.len() / ch).min(self.until_tick);
+            let n = samples[..limit * ch]
+                .chunks_exact(ch)
+                .position(|f| f.iter().any(|x| !x.is_finite()))
+                .unwrap_or(limit);
+            if n == 0 {
+                // A non-finite frame is missing data, not signal.
+                self.gap(1);
+                samples = &samples[ch..];
+                continue;
+            }
+            let (run, rest) = samples.split_at(n * ch);
+            samples = rest;
+            self.meter.push(run, None);
+            for frame in run.chunks_exact(ch) {
+                let lr = [frame[0], frame[ch - 1]];
+                if let Some(row) = self.spectrum.push(frame, self.epoch, self.frame) {
+                    out(Event::Spectrum(row));
+                }
+                self.scope.push(self.frame, lr);
+                self.frame += 1;
+            }
+            self.until_tick -= n;
+            if self.until_tick == 0 {
+                self.until_tick = self.tick;
+                self.publish(out);
+            }
+        }
+    }
+
+    fn publish(&mut self, out: &mut dyn FnMut(Event)) {
+        let end = Stamp {
+            epoch: self.epoch,
+            frame: self.frame,
+        };
+        if let Some(scope) = self.scope.publish(self.epoch) {
+            out(Event::Scope(scope));
+        }
+        if self.channels == 2 {
+            let (left, right) = self.meter.stereo_history();
+            out(Event::Stereo(StereoFrame {
+                end,
+                points: stereo::goniometer(left, right, self.rate as usize / 20),
+                correlation: stereo::correlation(
+                    left,
+                    right,
+                    (self.rate as f64 * 0.1).round() as usize,
+                ),
+                width: self.spectrum.width(),
+            }));
+        }
+        out(Event::Meters(Meters {
+            end,
+            channels: self.meter.channels(),
+            loudness: self.meter.loudness(),
+            dropped_frames: self.dropped_frames,
+        }));
+    }
+}
+
+#[cfg(test)]
+mod acceptance;

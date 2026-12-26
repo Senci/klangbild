@@ -1,0 +1,250 @@
+use std::{f64::consts::TAU, sync::Arc};
+
+use klangbild_core::{Command, Engine, Reading};
+
+use super::*;
+
+/// A WAV file in the scratch directory, removed on drop.
+pub(crate) struct Wav(pub PathBuf);
+
+impl Drop for Wav {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// `format` is 1 for integer PCM and 3 for float; `data` is little-endian.
+pub(crate) fn wav(name: &str, format: u16, bits: u16, channels: u16, data: &[u8]) -> Wav {
+    let rate = 48_000u32;
+    let block = channels * bits / 8;
+    let mut file = Vec::new();
+    file.extend(b"RIFF");
+    file.extend((36 + data.len() as u32).to_le_bytes());
+    file.extend(b"WAVEfmt ");
+    file.extend(16u32.to_le_bytes());
+    file.extend(format.to_le_bytes());
+    file.extend(channels.to_le_bytes());
+    file.extend(rate.to_le_bytes());
+    file.extend((rate * block as u32).to_le_bytes());
+    file.extend(block.to_le_bytes());
+    file.extend(bits.to_le_bytes());
+    file.extend(b"data");
+    file.extend((data.len() as u32).to_le_bytes());
+    file.extend(data);
+    let path = std::env::temp_dir().join(format!("klangbild-{}-{name}.wav", std::process::id()));
+    std::fs::write(&path, file).unwrap();
+    Wav(path)
+}
+
+fn float_wav(name: &str, channels: u16, samples: &[f32]) -> Wav {
+    let data: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    wav(name, 3, 32, channels, &data)
+}
+
+fn report(file: &Wav) -> AuditReport {
+    audit(&file.0, 1, |_| true)
+        .expect("decodable")
+        .expect("not cancelled")
+}
+
+#[test]
+fn integer_rails_use_source_codes() {
+    // 32767 and −32768 are rails at 16 bits, 32766 is not.
+    let codes: [i16; 8] = [32767, 0, -32768, -32768, 0, 32766, 32766, -32767];
+    let data: Vec<u8> = codes.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let report = report(&wav("s16", 1, 16, 1, &data));
+    let channel = report.meters.channels[0];
+    assert_eq!(channel.rail_hits, 3);
+    assert_eq!(channel.longest_rail_run, 2);
+    assert_eq!(channel.overs, 0);
+    assert!(!report.incomplete);
+    assert_eq!(report.frames, 8);
+    assert_eq!(report.format.channels, Channels::Mono);
+
+    // 24 bit: 0x7FFFFF and −0x800000, not 0x7FFFFE.
+    let codes: [i32; 4] = [0x7F_FFFF, 0x7F_FFFE, -0x80_0000, -0x7F_FFFF];
+    let data: Vec<u8> = codes
+        .iter()
+        .flat_map(|v| v.to_le_bytes().into_iter().take(3))
+        .collect();
+    let channel = report_channel(&wav("s24", 1, 24, 1, &data));
+    assert_eq!(channel.rail_hits, 2);
+}
+
+fn report_channel(file: &Wav) -> klangbild_core::ChannelMeter {
+    report(file).meters.channels[0]
+}
+
+#[test]
+fn float_file_counts_and_levels() {
+    let x = [0.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 0.99, 1.02, 0.0];
+    let channel = report_channel(&float_wav("rails", 1, &x));
+    assert_eq!(
+        (channel.rail_hits, channel.longest_rail_run, channel.overs),
+        (6, 3, 1)
+    );
+    near(channel.max_peak_dbfs, 20.0 * 1.02f32.log10(), 1e-4);
+}
+
+fn near(actual: f32, expected: f32, tolerance: f32) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{actual} is not within {tolerance} of {expected}"
+    );
+}
+
+/// Stereo 997 Hz at −20 dBFS with +0.01 DC on the right.
+fn programme(seconds: usize) -> Vec<f32> {
+    (0..seconds * 48_000)
+        .flat_map(|i| {
+            let v = (0.1 * (TAU * 997.0 * i as f64 / 48_000.0).sin()) as f32;
+            [v, v + 0.01]
+        })
+        .collect()
+}
+
+#[test]
+fn whole_file_report() {
+    let file = float_wav("programme", 2, &programme(10));
+    let mut progress = Vec::new();
+    let report = audit(&file.0, 7, |p| {
+        progress.extend(p);
+        true
+    })
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(report.frames, 480_000);
+    assert_eq!(report.format.sample_rate, 48_000);
+    assert_eq!(report.format.channels, Channels::Stereo);
+    assert_eq!(report.meters.end.epoch, 7);
+    assert!(!report.incomplete);
+    assert!(progress.windows(2).all(|w| w[0] <= w[1]));
+    assert!(progress.len() > 2 && *progress.last().unwrap() == 1.0);
+
+    let [left, right] = [report.meters.channels[0], report.meters.channels[1]];
+    match (left.dc_offset, right.dc_offset) {
+        (Reading::Valid(l), Reading::Valid(r)) => {
+            near(l, 0.0, 1e-5);
+            near(r, 0.01, 1e-5);
+        }
+        other => panic!("{other:?}"),
+    }
+    match report.meters.loudness.integrated {
+        Reading::Valid(v) => near(v, -23.01 + 3.01, 0.1),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(left.true_peak_dbtp, Reading::Valid(_)));
+    let Reading::Valid(bandwidth) = report.bandwidth else {
+        panic!("{:?}", report.bandwidth);
+    };
+    near(bandwidth.energy_99_hz, 997.0, 30.0);
+    assert_eq!(bandwidth.possible_edge_hz, None);
+}
+
+#[test]
+fn damaged_files_are_partial_or_rejected() {
+    let file = float_wav("truncated", 2, &programme(4));
+    let bytes = std::fs::read(&file.0).unwrap();
+    std::fs::write(&file.0, &bytes[..bytes.len() / 2]).unwrap();
+    let truncated = report(&file);
+    assert!(truncated.incomplete);
+    assert!(truncated.frames < 4 * 48_000);
+    assert!(matches!(
+        truncated.meters.loudness.integrated,
+        Reading::Partial(_)
+    ));
+    assert!(matches!(
+        truncated.meters.channels[0].dc_offset,
+        Reading::Partial(_)
+    ));
+    assert!(matches!(truncated.bandwidth, Reading::Unavailable));
+
+    let mut x = programme(1);
+    x[1000] = f32::INFINITY;
+    let damaged = report(&float_wav("nonfinite", 2, &x));
+    assert!(damaged.incomplete);
+    assert_eq!(damaged.frames, 47_999);
+    assert!(damaged.meters.channels[0].max_peak_dbfs < 0.0);
+
+    std::fs::write(&file.0, b"not audio at all").unwrap();
+    assert!(audit(&file.0, 1, |_| true).is_err());
+    assert!(audit(Path::new("/nonexistent"), 1, |_| true).is_err());
+    assert!(audit(&std::env::temp_dir(), 1, |_| true).is_err());
+}
+
+#[test]
+fn cancellation_stops_without_a_report() {
+    let file = float_wav("cancel", 2, &programme(2));
+    let mut calls = 0;
+    let result = audit(&file.0, 1, |_| {
+        calls += 1;
+        calls < 3
+    });
+    assert!(matches!(result, Ok(None)));
+    assert_eq!(calls, 3);
+}
+
+/// Polls until `done` returns something or ten seconds pass.
+fn wait_for<T>(engine: &mut impl Engine, mut done: impl FnMut(Event) -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match engine.poll() {
+            Some(event) => {
+                if let Some(found) = done(event) {
+                    return found;
+                }
+            }
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    panic!("the engine did not deliver in time");
+}
+
+/// Needs no PipeWire daemon; with one, only the registry is read.
+#[test]
+fn engine_audits_cancels_and_shuts_down() {
+    let file = float_wav("engine", 2, &programme(8));
+    let mut engine = crate::start(Arc::new(|| {}));
+
+    engine.send(Command::AuditFile(file.0.clone()));
+    let report = wait_for(&mut engine, |e| match e {
+        Event::Audit(report) => Some(report),
+        _ => None,
+    });
+    assert_eq!(report.frames, 8 * 48_000);
+    wait_for(&mut engine, |e| match e {
+        Event::Status(Status::Idle) => Some(()),
+        _ => None,
+    });
+
+    // Stop cancels: no report for the second run.
+    engine.send(Command::AuditFile(file.0.clone()));
+    wait_for(&mut engine, |e| match e {
+        Event::Status(Status::Auditing { .. }) => Some(()),
+        _ => None,
+    });
+    engine.send(Command::Stop);
+    wait_for(&mut engine, |e| match e {
+        Event::Status(Status::Idle) => Some(()),
+        Event::Audit(_) => panic!("cancelled audit reported"),
+        _ => None,
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    while let Some(event) = engine.poll() {
+        assert!(!matches!(event, Event::Audit(_) | Event::Status(_)));
+    }
+
+    // A new command also cancels, and the engine drops cleanly mid-audit.
+    engine.send(Command::AuditFile(file.0.clone()));
+    engine.send(Command::AuditFile("/nonexistent".into()));
+    wait_for(&mut engine, |e| match e {
+        Event::Status(Status::Error(message)) => Some(message),
+        Event::Audit(_) => panic!("replaced audit reported"),
+        _ => None,
+    });
+    engine.send(Command::AuditFile(file.0.clone()));
+    let started = Instant::now();
+    drop(engine);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
