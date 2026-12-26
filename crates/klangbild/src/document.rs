@@ -550,6 +550,15 @@ struct Queue {
     closing: bool,
 }
 
+impl Queue {
+    /// Every change that is not saved says so, or the warning would be forgotten.
+    fn refuse(&mut self) {
+        if self.protected {
+            self.error = Some("the settings file could not be read".to_owned());
+        }
+    }
+}
+
 impl Saver {
     /// `document` is what the file holds. `wake` is called after every attempt to write.
     pub fn new(
@@ -584,6 +593,7 @@ impl Saver {
                 queue.pending = Some(document.to_json());
                 queue.newest += 1;
                 queue.stuck = false;
+                queue.refuse();
             });
         }
     }
@@ -592,9 +602,7 @@ impl Saver {
     pub fn flush(&self) -> u64 {
         self.update(|queue| {
             queue.hurry = true;
-            if queue.protected {
-                queue.error = Some("the file there could not be read".to_owned());
-            }
+            queue.refuse();
             queue.newest
         })
     }
@@ -609,6 +617,11 @@ impl Saver {
             queue.protected = false;
             queue.hurry = true;
         });
+    }
+
+    /// Whether a file that could not be read is in the way.
+    pub fn is_protected(&self) -> bool {
+        self.shared.0.lock().expect("never poisoned").protected
     }
 
     /// Whether the newest state is on disk.
@@ -953,8 +966,12 @@ mod tests {
         let mut saver = folder.saver(&document, true);
         document.settings.appearance.scale = 1.5;
         saver.record(&mut history, &document);
+        assert!(
+            saver.progress().1.is_some(),
+            "a change that is not saved is an error"
+        );
         saver.flush();
-        assert!(saver.progress().1.is_some(), "a refused save is an error");
+        assert!(saver.progress().1.is_some(), "and so is a refused save");
         saver.finish();
         assert_eq!(fs::metadata(folder.file()).unwrap().len(), MAX_FILE + 1);
 

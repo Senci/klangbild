@@ -577,7 +577,12 @@ impl App {
             self.announce = None;
             self.unsaved = true;
             let text = format!("Not saved: {error}");
-            self.notice = Some(Notice::pressing(text, "Try again", Action::SaveSettings));
+            let label = if self.saver.is_protected() {
+                "Set aside"
+            } else {
+                "Try again"
+            };
+            self.notice = Some(Notice::pressing(text, label, Action::SaveSettings));
         } else if let Some((_, text)) = self.announce.take_if(|(number, _)| written >= *number) {
             self.unsaved = false;
             self.notice = Some(Notice::brief(text));
