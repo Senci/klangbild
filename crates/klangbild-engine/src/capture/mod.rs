@@ -430,12 +430,14 @@ fn process(stream: &pw::stream::Stream, writer: &mut RtWriter) {
             .find_meta::<MetaHeader>()
             .map(MetaHeader::flags)
             .unwrap_or(MetaHeaderFlags::empty());
-        let Some(data) = buffer.datas_mut().first_mut() else {
+        let Some(data) = buffer
+            .datas_mut()
+            .first_mut()
+            .filter(|data| !data.as_raw().chunk.is_null())
+        else {
+            writer.unreadable();
             continue;
         };
-        if data.as_raw().chunk.is_null() {
-            continue;
-        }
         let chunk = data.chunk();
         let (offset, size, stride) = (chunk.offset(), chunk.size(), chunk.stride());
         let broken = Broken {
@@ -443,8 +445,9 @@ fn process(stream: &pw::stream::Stream, writer: &mut RtWriter) {
                 || header.contains(MetaHeaderFlags::CORRUPTED),
             discontinuity: header.contains(MetaHeaderFlags::DISCONT),
         };
-        if let Some(bytes) = data.data() {
-            writer.chunk(bytes, offset, size, stride, broken);
+        match data.data() {
+            Some(bytes) => writer.chunk(bytes, offset, size, stride, broken),
+            None => writer.unreadable(),
         }
     }
 }

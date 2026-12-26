@@ -40,6 +40,8 @@ pub(crate) struct Live {
     analyzer: Option<Analyzer>,
     /// Dropped frames at the last meter reset.
     dropped_base: u64,
+    /// Losses already published.
+    losses: u64,
     pcm: Vec<f32>,
 }
 
@@ -51,6 +53,7 @@ impl Live {
             shared,
             analyzer: None,
             dropped_base: 0,
+            losses: 0,
             pcm: Vec::new(),
         }
     }
@@ -62,31 +65,48 @@ impl Live {
         }
     }
 
+    /// The analyzer, created for the format published before the first block or
+    /// loss, with the loss count brought up to date.
+    fn analyzer(&mut self, config: AnalysisConfig) -> &mut Analyzer {
+        let analyzer = self.analyzer.get_or_insert_with(|| {
+            let rate = self.shared.rate.load(Ordering::Acquire);
+            let channels = self.shared.channels.load(Ordering::Acquire) as usize;
+            Analyzer::new(rate, channels, self.epoch, config)
+        });
+        analyzer.dropped_frames = self
+            .shared
+            .dropped
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.dropped_base);
+        analyzer
+    }
+
     /// Analyses what is in the ring now; false if it was empty.
     pub fn drain(&mut self, config: AnalysisConfig, events: &Events) -> bool {
+        let epoch = self.epoch;
+        let mut publish = |event| events.push_current(epoch, event);
         let available = self.blocks.slots();
         for _ in 0..available {
             let Ok(block) = self.blocks.pop() else { break };
-            // Published before the first block was pushed.
-            let rate = self.shared.rate.load(Ordering::Acquire);
             let channels = self.shared.channels.load(Ordering::Acquire) as usize;
-            let epoch = self.epoch;
-            let analyzer = self
-                .analyzer
-                .get_or_insert_with(|| Analyzer::new(rate, channels, epoch, config));
+            let mut pcm = std::mem::take(&mut self.pcm);
+            pcm.clear();
+            for frame in &block.pcm[..block.frames as usize] {
+                pcm.extend_from_slice(&frame[..channels]);
+            }
+            let analyzer = self.analyzer(config);
             if block.frame != analyzer.frame() || block.gap_before {
                 analyzer.gap(block.frame.saturating_sub(analyzer.frame()));
             }
-            analyzer.dropped_frames = self
-                .shared
-                .dropped
-                .load(Ordering::Relaxed)
-                .saturating_sub(self.dropped_base);
-            self.pcm.clear();
-            for frame in &block.pcm[..block.frames as usize] {
-                self.pcm.extend_from_slice(&frame[..channels]);
-            }
-            analyzer.ingest(&self.pcm, &mut |event| events.push_current(epoch, event));
+            analyzer.ingest(&pcm, &mut publish);
+            self.pcm = pcm;
+        }
+        // Checked after the ring: the block that would carry the loss may never
+        // come.
+        let losses = self.shared.losses.load(Ordering::Acquire);
+        if losses != self.losses {
+            self.losses = losses;
+            self.analyzer(config).lost(&mut publish);
         }
         available > 0
     }
@@ -138,7 +158,7 @@ pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
 
 #[cfg(test)]
 mod tests {
-    use klangbild_core::{Event, Reading};
+    use klangbild_core::{Event, Meters, Reading};
 
     use super::*;
     use crate::capture::rt::{BLOCK, Broken, RING_BLOCKS, RtWriter};
@@ -209,6 +229,107 @@ mod tests {
             })
             .unwrap();
         assert_eq!(meters.dropped_frames, 0);
+    }
+
+    fn meters(events: &[Event]) -> Option<&Meters> {
+        events.iter().find_map(|e| match e {
+            Event::Meters(m) => Some(m),
+            _ => None,
+        })
+    }
+
+    /// A chunk the graph flags as corrupted, after which nothing more arrives.
+    fn corrupt(writer: &mut RtWriter, frames: usize) {
+        let data = vec![0; frames * 4];
+        let broken = Broken {
+            corrupted: true,
+            discontinuity: false,
+        };
+        writer.chunk(&data, 0, data.len() as u32, 4, broken);
+    }
+
+    #[test]
+    fn a_loss_shows_without_any_further_audio() {
+        let (mut writer, mut live, events) = setup();
+        for _ in 0..300 {
+            feed(&mut writer, 0.5, BLOCK);
+            live.drain(AnalysisConfig::default(), &events);
+        }
+        let before = drain(&mut live, &events);
+        assert!(matches!(
+            meters(&before).unwrap().loudness.integrated,
+            Reading::Valid(_)
+        ));
+        let end = meters(&before).unwrap().end;
+
+        corrupt(&mut writer, BLOCK);
+        let after = drain(&mut live, &events);
+        let shown = meters(&after).expect("the loss is published");
+        assert_eq!(shown.dropped_frames, BLOCK as u64);
+        assert!(matches!(shown.loudness.integrated, Reading::Partial(_)));
+        assert!(matches!(
+            shown.channels[0].true_peak_dbtp,
+            Reading::Partial(_)
+        ));
+        // Nothing was analysed or spliced on the way.
+        assert!(shown.end.frame >= end.frame && shown.end.frame <= 300 * BLOCK as u64);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert!(drain(&mut live, &events).is_empty(), "published once");
+
+        // Audio resumes: the gap is applied where it happened.
+        for _ in 0..16 {
+            feed(&mut writer, 0.5, BLOCK);
+        }
+        let resumed = drain(&mut live, &events);
+        assert_eq!(meters(&resumed).unwrap().dropped_frames, BLOCK as u64);
+        assert!(
+            resumed
+                .iter()
+                .any(|e| matches!(e, Event::Spectrum(row) if row.gap_before))
+        );
+        let analyzed = live.analyzer.as_ref().unwrap().frame();
+        assert_eq!(analyzed, 317 * BLOCK as u64);
+    }
+
+    #[test]
+    fn a_loss_before_the_first_block_or_of_unknown_length_shows_too() {
+        let (mut writer, mut live, events) = setup();
+        corrupt(&mut writer, BLOCK);
+        let out = drain(&mut live, &events);
+        assert_eq!(meters(&out).unwrap().dropped_frames, BLOCK as u64);
+
+        for _ in 0..8 {
+            feed(&mut writer, 0.5, BLOCK);
+            live.drain(AnalysisConfig::default(), &events);
+        }
+        live.reset_meters();
+        drain(&mut live, &events);
+        for loss in [|w: &mut RtWriter| corrupt(w, 0), RtWriter::unreadable] {
+            loss(&mut writer);
+            let out = drain(&mut live, &events);
+            let shown = meters(&out).expect("the loss is published");
+            assert!(matches!(
+                shown.channels[0].true_peak_dbtp,
+                Reading::Partial(_)
+            ));
+            live.reset_meters();
+        }
+    }
+
+    #[test]
+    fn a_loss_at_the_end_of_a_full_ring_shows() {
+        let (mut writer, mut live, events) = setup();
+        // The source delivers two blocks more than fit, then stops.
+        for _ in 0..RING_BLOCKS + 2 {
+            feed(&mut writer, 0.5, BLOCK);
+        }
+        let out = drain(&mut live, &events);
+        let shown = meters(&out).unwrap();
+        assert_eq!(shown.dropped_frames, 2 * BLOCK as u64);
+        assert!(matches!(
+            shown.channels[0].true_peak_dbtp,
+            Reading::Partial(_)
+        ));
     }
 
     #[test]

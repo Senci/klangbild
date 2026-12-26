@@ -156,6 +156,30 @@ impl Analyzer {
         self.scope.gap();
     }
 
+    /// Audio is known to be missing, but where is only known once more arrives.
+    /// Cumulative readings become partial at once; histories stay untouched
+    /// until [`Self::gap`] places the loss.
+    pub fn lost(&mut self, out: &mut dyn FnMut(Event)) {
+        self.meter.mark_incomplete();
+        out(Event::Meters(self.meters()));
+    }
+
+    fn end(&self) -> Stamp {
+        Stamp {
+            epoch: self.epoch,
+            frame: self.frame,
+        }
+    }
+
+    fn meters(&mut self) -> Meters {
+        Meters {
+            end: self.end(),
+            channels: self.meter.channels(),
+            loudness: self.meter.loudness(),
+            dropped_frames: self.dropped_frames,
+        }
+    }
+
     pub fn configure(&mut self, config: AnalysisConfig) {
         let config = sanitize(config);
         if (config.fft_size, config.hop) != (self.config.fft_size, self.config.hop) {
@@ -207,10 +231,7 @@ impl Analyzer {
     }
 
     fn publish(&mut self, out: &mut dyn FnMut(Event)) {
-        let end = Stamp {
-            epoch: self.epoch,
-            frame: self.frame,
-        };
+        let end = self.end();
         if let Some(scope) = self.scope.publish(self.epoch) {
             out(Event::Scope(scope));
         }
@@ -227,12 +248,7 @@ impl Analyzer {
                 width: self.spectrum.width(),
             }));
         }
-        out(Event::Meters(Meters {
-            end,
-            channels: self.meter.channels(),
-            loudness: self.meter.loudness(),
-            dropped_frames: self.dropped_frames,
-        }));
+        out(Event::Meters(self.meters()));
     }
 }
 

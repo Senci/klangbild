@@ -32,6 +32,9 @@ pub(crate) struct StreamShared {
     pub channels: AtomicU32,
     /// Frames known to be lost since the stream started.
     pub dropped: AtomicU64,
+    /// Times audio went missing, of known length or not. The worker watches it,
+    /// so that a loss shows even when no further block arrives.
+    pub losses: AtomicU64,
 }
 
 pub(crate) struct RtWriter {
@@ -69,8 +72,10 @@ impl RtWriter {
         if !self.shared.ready.load(Ordering::Acquire) {
             return;
         }
-        if broken.discontinuity {
+        // Before the first frame there is nothing to be discontinuous with.
+        if broken.discontinuity && self.next > 0 {
             self.discontinuity();
+            self.note_loss();
         }
         let channels = self.shared.channels.load(Ordering::Relaxed) as usize;
         let width = channels * 4;
@@ -105,9 +110,15 @@ impl RtWriter {
         }
     }
 
+    /// A buffer arrived whose audio cannot be read.
+    pub fn unreadable(&mut self) {
+        if self.shared.ready.load(Ordering::Acquire) {
+            self.lose(0);
+        }
+    }
+
     /// Ends the current block and marks what follows as not contiguous.
     fn discontinuity(&mut self) {
-        // Before the first frame there is nothing to be discontinuous with.
         if self.next == 0 {
             return;
         }
@@ -122,6 +133,12 @@ impl RtWriter {
         self.discontinuity();
         self.next += frames;
         self.shared.dropped.fetch_add(frames, Ordering::Relaxed);
+        self.note_loss();
+    }
+
+    fn note_loss(&self) {
+        // Release pairs with the worker: the count it reads next includes this.
+        self.shared.losses.fetch_add(1, Ordering::Release);
     }
 
     /// Hands the block over; if the ring is full, the newest data is dropped.
@@ -132,6 +149,7 @@ impl RtWriter {
                 self.shared
                     .dropped
                     .fetch_add(self.block.frames as u64, Ordering::Relaxed);
+                self.note_loss();
                 self.block.gap_before = true;
             }
         }
@@ -282,6 +300,7 @@ mod tests {
             feed(&mut writer, &odd);
             writer.chunk(&odd, 0, 3, 8, Broken::default());
             writer.chunk(&odd, 0, 64, 8, broken);
+            writer.unreadable();
             while blocks.pop().is_ok() {}
         }
         assert_eq!(guard.finish(), 0);
