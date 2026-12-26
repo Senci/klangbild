@@ -35,7 +35,7 @@ use crate::{
     render::Gpu,
     settings::{Choice as _, Headers, SCALE_RANGE, ThemeChoice},
     theme::{self, Metrics, Tokens},
-    transfer::{Request, Transfer, Transfers},
+    transfer::{Transfer, Transfers},
     widgets::Look,
     window::Viewer,
     workspace::{Refused, Workspace},
@@ -63,6 +63,11 @@ pub struct App {
     unsaved: bool,
     /// What to say once the file holds it.
     announce: Option<Promise>,
+    /// What went wrong, oldest first. Unlike a notice, nothing takes its place: it stays until it
+    /// is resolved or dismissed.
+    pub problems: Vec<Problem>,
+    /// Failed files so far.
+    failures: u64,
     /// What the user was asked before the app may end.
     pub question: Option<Question>,
     pub workspace: Workspace,
@@ -114,6 +119,23 @@ enum Stake {
     Changes(u64),
     /// A layout file that is not read or written yet.
     File(u64),
+    /// One that failed, which nobody has dismissed so far.
+    Failure(u64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum About {
+    /// What was found in the settings file at the start.
+    Start,
+    /// Settings and layouts that cannot be saved.
+    Changes,
+    File(u64, PathBuf),
+}
+
+pub struct Problem {
+    about: About,
+    pub text: String,
+    pub action: Option<(&'static str, Action)>,
 }
 
 /// Asks whether the app may end although something would be lost. It holds only for what it names,
@@ -320,15 +342,17 @@ impl App {
         let mut workspace = Workspace::default();
         workspace.apply(&document.current().working());
         let welcome = "Right-click any panel for its options. Ctrl+K finds everything else.";
-        let notice = notice
-            .map(|text| {
-                if protected {
-                    Notice::pressing(text, "Set aside", Action::SaveSettings)
-                } else {
-                    Notice::lasting(text)
-                }
-            })
-            .or_else(|| first_run.then(|| Notice::welcome(welcome)));
+        let problem = notice.map(|text| Problem {
+            about: if protected {
+                About::Changes
+            } else {
+                About::Start
+            },
+            text,
+            action: protected.then_some(("Set aside", Action::SaveSettings)),
+        });
+        let problems = Vec::from_iter(problem);
+        let notice = first_run.then(|| Notice::welcome(welcome));
         let transfers = Transfers::new(waker_of_windows(ctx, &feed));
         Self {
             history: History::new(document.clone()),
@@ -337,6 +361,8 @@ impl App {
             saver: Saver::new(path, &document, protected, waker_of_windows(ctx, &feed)),
             unsaved: protected,
             announce: None,
+            problems,
+            failures: 0,
             question: None,
             document,
             workspace,
@@ -632,6 +658,23 @@ impl App {
             .ok()
     }
 
+    /// Tells about something that went wrong. Only one problem at a time is about the same thing.
+    fn report(&mut self, about: About, text: String, action: Option<(&'static str, Action)>) {
+        let other = |problem: &Problem| problem.about != about && problem.text != text;
+        self.problems.retain(other);
+        self.problems.push(Problem {
+            about,
+            text,
+            action,
+        });
+    }
+
+    fn report_file(&mut self, path: PathBuf, what: &str) {
+        self.failures += 1;
+        let text = format!("{} {what}", path.display());
+        self.report(About::File(self.failures, path), text, None);
+    }
+
     /// Reports success only for what the file holds, and failure until it is resolved.
     fn poll_saver(&mut self) {
         if let Some(error) = self.saver.take_error() {
@@ -643,9 +686,12 @@ impl App {
             } else {
                 "Try again"
             };
-            self.notice = Some(Notice::pressing(text, label, Action::SaveSettings));
+            let action = Some((label, Action::SaveSettings));
+            self.report(About::Changes, text, action);
         } else if self.saver.is_clean() {
             let unsaved = std::mem::take(&mut self.unsaved);
+            let open = |problem: &Problem| problem.about != About::Changes;
+            self.problems.retain(open);
             let promise = self.announce.take().filter(|promise| {
                 let layout = promise.layout.as_ref();
                 // It may be undone already, although that is not in the file yet.
@@ -677,7 +723,14 @@ impl App {
         let changes = !self.saver.is_settled();
         let changes = changes.then(|| Stake::Changes(self.saver.revision()));
         let files = self.transfers.pending().map(|file| Stake::File(file.id));
-        changes.into_iter().chain(files).collect()
+        let failures = self
+            .problems
+            .iter()
+            .filter_map(|problem| match problem.about {
+                About::File(number, _) => Some(Stake::Failure(number)),
+                _ => None,
+            });
+        changes.into_iter().chain(files).chain(failures).collect()
     }
 
     /// Whether waiting could still bring some of that to its end.
@@ -724,20 +777,30 @@ impl App {
         } else if !self.saver.is_settled() {
             text += "The last changes are still being saved. ";
         }
-        let name = |file: &Request| {
-            let name = file.path.file_name().unwrap_or(file.path.as_os_str());
+        let name = |path: &PathBuf| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
             format!("\u{201c}{}\u{201d}", name.display())
         };
-        let files: Vec<_> = self.transfers.pending().map(name).collect();
-        match &files[..] {
-            [] => {}
-            [file] => text += &format!("{file} is not finished yet. "),
-            files => text += &format!("{} are not finished yet. ", files.join(", ")),
+        let failed = self
+            .problems
+            .iter()
+            .filter_map(|problem| match &problem.about {
+                About::File(_, path) => Some(name(path)),
+                _ => None,
+            });
+        let failed: Vec<_> = failed.collect();
+        if !failed.is_empty() {
+            text += &format!("Failed: {}. ", failed.join(", "));
+        }
+        let open = self.transfers.pending().map(|file| name(&file.path));
+        let open: Vec<_> = open.collect();
+        if !open.is_empty() {
+            text += &format!("Not finished yet: {}. ", open.join(", "));
         }
         text += "Quit again to leave anyway.";
         self.question = Some(Question {
             stakes: self.at_stake(),
-            waiting: self.is_writing() && !self.unsaved,
+            waiting: self.is_writing() && !self.unsaved && failed.is_empty(),
             text,
         });
     }
@@ -751,9 +814,10 @@ impl App {
         self.poll_transfers();
         self.poll_saver();
         let stakes = self.at_stake();
+        let is_failure = |stake: &Stake| matches!(stake, Stake::Failure(_));
         if waiting && stakes.is_empty() {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
-        } else if waiting && self.unsaved {
+        } else if waiting && (self.unsaved || stakes.iter().any(is_failure)) {
             // Waiting does not help any longer.
             self.ask();
         } else {
@@ -767,12 +831,13 @@ impl App {
 
     /// Reads or writes a file on another thread.
     fn transfer(&mut self, path: PathBuf, job: impl FnOnce() -> Transfer + Send + 'static) {
-        let started = self.transfers.start(path, job);
-        self.explain(started);
+        if let Err(reason) = self.transfers.start(path.clone(), job) {
+            self.report_file(path, &format!("was not read or written: {reason}"));
+        }
     }
 
     fn poll_transfers(&mut self) {
-        while let Some(result) = self.transfers.poll() {
+        while let Some((path, result)) = self.transfers.poll() {
             let notice = match result {
                 Transfer::Imported(Ok((name, layout, issues))) => {
                     self.record();
@@ -786,17 +851,22 @@ impl App {
                             }
                             Notice::undoable(text)
                         }
-                        Err(refused) => Notice::lasting(refused),
+                        Err(refused) => {
+                            self.report_file(path, &format!("was not imported: {refused}"));
+                            continue;
+                        }
                     }
                 }
-                Transfer::Exported(Ok(path)) => {
+                Transfer::Exported(Ok(())) => {
                     Notice::brief(format!("Exported to {}", path.display()))
                 }
                 Transfer::Imported(Err(error)) => {
-                    Notice::lasting(format!("The layout was not imported: {error}"))
+                    self.report_file(path, &format!("was not imported: {error}"));
+                    continue;
                 }
                 Transfer::Exported(Err(error)) => {
-                    Notice::lasting(format!("The layout was not exported: {error}"))
+                    self.report_file(path, &format!("was not exported: {error}"));
+                    continue;
                 }
             };
             self.notice = Some(notice);
@@ -954,7 +1024,7 @@ impl App {
                 let settings = self.settings_file.clone();
                 self.transfer(path.clone(), move || {
                     let written = document::export_file(&path, &text, &settings);
-                    Transfer::Exported(written.map(|()| path).map_err(|error| error.to_string()))
+                    Transfer::Exported(written.map_err(|error| error.to_string()))
                 });
             }
             Command::SaveAs(name) => {
@@ -1547,9 +1617,10 @@ pub mod tests {
 
         /// Everything that the app tells at the moment.
         pub fn notice(&self) -> String {
+            let problems = self.app.problems.iter().map(|it| &it.text[..]);
             let notice = self.app.notice.as_ref().map(Notice::text);
             let question = self.app.question.as_ref().map(|it| &it.text[..]);
-            let texts: Vec<_> = notice.into_iter().chain(question).collect();
+            let texts: Vec<_> = problems.chain(notice).chain(question).collect();
             texts.join("\n")
         }
 
@@ -1654,7 +1725,7 @@ pub mod tests {
         use std::os::unix::fs::symlink;
         let mut bench = Bench::new("export-settings");
         let export = |bench: &mut Bench, path: PathBuf| {
-            bench.app.notice = None;
+            bench.app.problems.clear();
             bench.run(Command::Export(path.clone()));
             assert!(wait_until(Duration::from_secs(5), || {
                 bench.frame();
@@ -1745,10 +1816,8 @@ pub mod tests {
         let folder = bench.folder.join("folder.json");
         std::fs::create_dir(&folder).unwrap();
         bench.run(Command::Export(folder));
-        // Usually the failure is reported long before; here it may still be on its way.
-        if bench.quits() {
-            assert!(bench.app.transfers.is_idle());
-        }
+        // Whether the failure was reported before or is still on its way.
+        assert!(!bench.quits());
         assert!(
             bench.notice().contains("not exported"),
             "{}",
@@ -1762,7 +1831,7 @@ pub mod tests {
         let (release, gate) = std::sync::mpsc::channel::<()>();
         bench.app.transfer("/slow.json".into(), move || {
             let _ = gate.recv_timeout(Duration::from_secs(5));
-            Transfer::Exported(Ok("/slow.json".into()))
+            Transfer::Exported(Ok(()))
         });
         assert!(!bench.quits());
         assert!(bench.notice().contains("Quit again"), "{}", bench.notice());
@@ -1787,7 +1856,7 @@ pub mod tests {
         bench.app.transfer(path.clone(), move || {
             let _ = gate.recv_timeout(Duration::from_secs(5));
             document::write(&path, "written").unwrap();
-            Transfer::Exported(Ok(path))
+            Transfer::Exported(Ok(()))
         });
         release
     }
@@ -1823,6 +1892,152 @@ pub mod tests {
         assert!(bench.quits());
         release.send(()).unwrap();
         release_second.send(()).unwrap();
+    }
+
+    #[test]
+    fn a_failure_is_told_before_the_app_ends() {
+        let mut bench = Bench::new("failure");
+        let folder = bench.folder.join("folder.json");
+        std::fs::create_dir(&folder).unwrap();
+        let missing = bench.folder.join("missing.json");
+        for (command, path) in [
+            (Command::Export(folder.clone()), folder),
+            (Command::Import(missing.clone()), missing),
+        ] {
+            // The outcome is still on its way when the app is asked to end.
+            let ctx = bench.ctx.clone();
+            bench.app.run(&ctx, MAIN, command);
+            assert!(!bench.quits(), "it ended over {}", path.display());
+            let said = bench.notice();
+            assert!(said.contains(&*path.to_string_lossy()), "{said}");
+            assert!(said.contains("Quit again"), "{said}");
+            assert!(bench.quits(), "that was the answer");
+            // Another failure is another question.
+            bench.app.question = None;
+            assert!(!bench.quits());
+        }
+    }
+
+    #[test]
+    fn a_failure_while_the_app_waits_to_end_keeps_it_open() {
+        let mut bench = Bench::new("late-failure");
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        bench.app.transfer("/late.json".into(), move || {
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+            Transfer::Exported(Err("disk full".to_owned()))
+        });
+        assert!(!bench.quits());
+        assert!(!bench.notice().contains("Failed"), "{}", bench.notice());
+        release.send(()).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.app.transfers.is_idle()
+        }));
+        bench.frame();
+        let said = bench.notice();
+        assert!(
+            said.contains("/late.json was not exported: disk full"),
+            "{said}"
+        );
+        assert!(said.contains("Failed: \u{201c}late.json\u{201d}"), "{said}");
+        // A failure that was dismissed is known, and no longer in the way.
+        bench.app.problems.clear();
+        bench.frame();
+        assert!(bench.app.question.is_none());
+        assert!(bench.quits());
+    }
+
+    #[test]
+    fn no_later_message_hides_a_failure() {
+        let mut bench = Bench::new("hidden");
+        let mut wanted = Vec::new();
+        for name in ["a.json", "b.json"] {
+            let folder = bench.folder.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            wanted.push(folder.display().to_string());
+            bench.app.commands.push(Command::Export(folder));
+        }
+        let good = bench.folder.join("good.json");
+        bench.app.commands.push(Command::Export(good.clone()));
+        bench.app.commands.push(Command::Import(good));
+        let text = bench.folder.join("text.json");
+        std::fs::write(&text, "no layout").unwrap();
+        wanted.push(text.display().to_string());
+        bench.app.commands.push(Command::Import(text));
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.app.commands.is_empty() && bench.app.transfers.is_idle()
+        }));
+        bench.act(Action::CycleTheme);
+        let said = bench.notice();
+        assert!(
+            said.contains("Theme: "),
+            "other messages are still shown: {said}"
+        );
+        for path in &wanted {
+            assert!(said.contains(path), "{path} is not in {said}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_finds_no_room_names_its_file() {
+        let mut bench = Bench::new("full");
+        let release = held_export(&mut bench, "first.json");
+        for index in 0..20 {
+            let path = bench.folder.join(format!("{index}.json"));
+            bench.app.commands.push(Command::Export(path));
+        }
+        bench.settle();
+        bench.act(Action::CycleTheme);
+        assert!(bench.notice().contains("19.json"), "{}", bench.notice());
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn unsaved_changes_are_told_until_they_are_saved() {
+        let mut bench = Bench::new("unsaved");
+        std::fs::create_dir(bench.file()).unwrap();
+        bench.act(Action::ZoomIn);
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.notice().contains("Not saved: ")
+        }));
+        let good = bench.folder.join("good.json");
+        bench.run(Command::Export(good));
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.notice().contains("Exported to")
+        }));
+        assert!(bench.notice().contains("Not saved: "), "{}", bench.notice());
+        std::fs::remove_dir(bench.file()).unwrap();
+        bench.act(Action::SaveSettings);
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            !bench.notice().contains("Not saved: ")
+        }));
+        assert!(bench.quits());
+    }
+
+    #[test]
+    fn what_happened_to_the_settings_is_told_until_it_is_read() {
+        let folder =
+            std::env::temp_dir().join(format!("klangbild-app-start-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("workspace.json"), "{ broken").unwrap();
+        let mut bench = Bench::new("start");
+        assert!(
+            bench.notice().contains("backup-1.json"),
+            "{}",
+            bench.notice()
+        );
+        bench.act(Action::CycleTheme);
+        assert!(
+            bench.notice().contains("backup-1.json"),
+            "{}",
+            bench.notice()
+        );
+        // Nothing is lost, so it holds nobody up.
+        assert!(bench.quits());
     }
 
     #[test]

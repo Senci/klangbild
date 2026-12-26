@@ -26,13 +26,13 @@ use crate::{
 pub struct Notice {
     text: String,
     action: Option<(&'static str, Action)>,
-    /// Seconds until it disappears; `None` stays until dismissed.
-    life: Option<f64>,
+    /// Seconds until it disappears.
+    life: f64,
     until: Option<f64>,
 }
 
 impl Notice {
-    fn new(text: impl Into<String>, life: Option<f64>) -> Self {
+    fn new(text: impl Into<String>, life: f64) -> Self {
         Self {
             text: text.into(),
             action: None,
@@ -42,30 +42,18 @@ impl Notice {
     }
 
     pub fn brief(text: impl Into<String>) -> Self {
-        Self::new(text, Some(3.0))
+        Self::new(text, 3.0)
     }
 
     /// Long enough to read twice.
     pub fn welcome(text: impl Into<String>) -> Self {
-        Self::new(text, Some(15.0))
-    }
-
-    pub fn lasting(text: impl Into<String>) -> Self {
-        Self::new(text, None)
+        Self::new(text, 15.0)
     }
 
     pub fn with_action(text: impl Into<String>, label: &'static str, action: Action) -> Self {
         Self {
             action: Some((label, action)),
-            ..Self::new(text, Some(7.0))
-        }
-    }
-
-    /// Stays until it is resolved or dismissed.
-    pub fn pressing(text: impl Into<String>, label: &'static str, action: Action) -> Self {
-        Self {
-            action: Some((label, action)),
-            ..Self::lasting(text)
+            ..Self::new(text, 7.0)
         }
     }
 
@@ -84,11 +72,9 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
     if number != app.in_use {
         return;
     }
-    if let Some(notice) = &mut app.notice
-        && let Some(life) = notice.life
-    {
+    if let Some(notice) = &mut app.notice {
         let now = ui.input(|input| input.time);
-        let until = *notice.until.get_or_insert(now + life);
+        let until = *notice.until.get_or_insert(now + notice.life);
         if now >= until {
             app.notice = None;
         } else {
@@ -96,7 +82,7 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
                 .request_repaint_after(Duration::from_secs_f64(until - now));
         }
     }
-    if app.notice.is_none() && app.question.is_none() {
+    if app.notice.is_none() && app.question.is_none() && app.problems.is_empty() {
         return;
     }
     egui::Area::new(Id::unique(("notice", number)))
@@ -104,6 +90,20 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
+            let height = ui.ctx().content_rect().height() * 0.5;
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    let commands = &mut app.commands;
+                    app.problems.retain(|problem| {
+                        let answer = message(ui, look, &problem.text, problem.action);
+                        if let Some(Answer::Act(action)) = answer {
+                            commands.push(Command::Action(action));
+                        }
+                        answer.is_none()
+                    });
+                });
             if let Some(notice) = &app.notice {
                 match message(ui, look, &notice.text, notice.action) {
                     Some(Answer::Act(action)) => {
@@ -126,6 +126,7 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
         });
 }
 
+#[derive(Clone, Copy)]
 enum Answer {
     Act(Action),
     Dismiss,

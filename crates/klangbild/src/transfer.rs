@@ -20,7 +20,7 @@ const WAITING: usize = 8;
 pub enum Transfer {
     /// Name, layout and what was left out as invalid.
     Imported(Result<(String, Layout, Vec<String>), String>),
-    Exported(Result<PathBuf, String>),
+    Exported(Result<(), String>),
 }
 
 /// One file that was asked for.
@@ -89,10 +89,12 @@ impl Transfers {
         Ok(())
     }
 
-    pub fn poll(&mut self) -> Option<Transfer> {
+    /// The next outcome, and the file it is about.
+    pub fn poll(&mut self) -> Option<(PathBuf, Transfer)> {
         let result = self.results.try_recv().ok()?;
-        self.pending.pop_front();
-        Some(result)
+        // They are done in the order of the requests.
+        let request = self.pending.pop_front()?;
+        Some((request.path, result))
     }
 
     pub fn pending(&self) -> impl Iterator<Item = &Request> {
@@ -129,7 +131,7 @@ mod tests {
             let _ = gate.recv_timeout(Duration::from_secs(5));
             let text = export(layout, &builtin(layout).unwrap());
             let written = write(&path, &text);
-            Transfer::Exported(written.map(|()| path).map_err(|error| error.to_string()))
+            Transfer::Exported(written.map_err(|error| error.to_string()))
         })
     }
 
