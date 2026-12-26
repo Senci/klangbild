@@ -366,17 +366,19 @@ impl Signal {
         mel.push_supported(&row.mel_db, &row.mel_supported);
     }
 
-    fn push_stereo(&mut self, frame: StereoFrame) {
+    /// Returns whether the frame belongs to a source with two channels.
+    fn push_stereo(&mut self, frame: StereoFrame) -> bool {
         let stream = self.stream.as_ref();
         let two = stream.is_some_and(|stream| stream.format.channels == Channels::Stereo);
         if !two || !self.belongs(frame.end) {
-            return;
+            return false;
         }
         self.stereo_frames += 1;
         self.stereo.push_back((self.stereo_frames, frame));
         if self.stereo.len() > 32 {
             self.stereo.pop_front();
         }
+        true
     }
 
     fn set_meters(&mut self, meters: Meters) {
@@ -532,17 +534,7 @@ impl Live {
         let silent = self.signal.is_silent(Instant::now());
         let mut changed = Parts::NONE;
         while let Some(event) = engine.poll() {
-            changed |= match event {
-                Event::Sources(_) | Event::Status(_) => Parts::STATUS,
-                // The signal goes on behind a frozen picture.
-                _ if self.is_frozen() => Parts::NONE,
-                Event::Spectrum(_) => Parts::SPECTRA,
-                Event::Scope(_) => Parts::SCOPE,
-                Event::Stereo(_) => Parts::STEREO,
-                Event::Meters(_) => Parts::METERS,
-                Event::Audit(_) => Parts::NONE,
-            };
-            self.apply(event);
+            changed |= self.apply(event);
         }
         if silent != self.signal.is_silent(Instant::now()) {
             changed |= Parts::STATUS;
@@ -572,26 +564,47 @@ impl Live {
             && self.signal.received.elapsed() < Duration::from_secs(1)
     }
 
-    fn apply(&mut self, event: Event) {
-        match event {
-            Event::Sources(sources) => self.sources = sources,
-            Event::Status(status) => self.signal.set_status(status),
+    /// Returns what changed on screen.
+    fn apply(&mut self, event: Event) -> Parts {
+        let signal = &mut self.signal;
+        let changed = match event {
+            Event::Sources(sources) => {
+                self.sources = sources;
+                return Parts::STATUS;
+            }
+            Event::Status(status) => {
+                signal.set_status(status);
+                return Parts::STATUS;
+            }
             // Only the file engine is asked for audits.
-            Event::Audit(_) => {}
-            event => {
-                self.signal.received = Instant::now();
-                match event {
-                    Event::Spectrum(row) => self.signal.push_row(&row),
-                    Event::Scope(frame) => {
-                        if self.signal.belongs(frame.start) {
-                            self.signal.scope = Some(frame);
-                        }
-                    }
-                    Event::Stereo(frame) => self.signal.push_stereo(frame),
-                    Event::Meters(meters) => self.signal.set_meters(meters),
-                    Event::Sources(_) | Event::Status(_) | Event::Audit(_) => {}
+            Event::Audit(_) => return Parts::NONE,
+            Event::Spectrum(row) => {
+                signal.push_row(&row);
+                Parts::SPECTRA
+            }
+            Event::Scope(frame) if signal.belongs(frame.start) => {
+                signal.scope = Some(frame);
+                Parts::SCOPE
+            }
+            Event::Scope(_) => Parts::NONE,
+            Event::Stereo(frame) => {
+                if signal.push_stereo(frame) {
+                    Parts::STEREO
+                } else {
+                    Parts::NONE
                 }
             }
+            Event::Meters(meters) => {
+                signal.set_meters(meters);
+                Parts::METERS
+            }
+        };
+        signal.received = Instant::now();
+        // The signal goes on behind a frozen picture.
+        if self.is_frozen() {
+            Parts::NONE
+        } else {
+            changed
         }
     }
 }
@@ -781,7 +794,7 @@ pub fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use klangbild_core::{Reading, SourceKind};
 
     use super::*;
@@ -949,6 +962,17 @@ mod tests {
         assert_eq!(redrawn(Event::Scope(frame)), [scope]);
         assert_eq!(redrawn(Event::Meters(Meters::default())), [main]);
         assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
+        // A mono source has no stereo picture, and late data changes nothing.
+        feed.set_shown(scope, Parts::STEREO);
+        let mut redrawn = |event: Event| {
+            source.emit(event);
+            let changed = feed.drain();
+            feed.affected(changed).collect::<Vec<_>>()
+        };
+        assert_eq!(redrawn(stereo(1)), [scope]);
+        redrawn(running("input:1.6", 2, Channels::Mono));
+        assert_eq!(redrawn(stereo(2)), []);
+        assert_eq!(redrawn(stereo(1)), []);
 
         feed.live.freeze();
         source.emit(Event::Spectrum(row(1, 512, -10.0)));
@@ -1184,7 +1208,7 @@ mod tests {
         assert!(live.now().was_heard());
     }
 
-    fn running(id: &str, epoch: u64, channels: Channels) -> Event {
+    pub fn running(id: &str, epoch: u64, channels: Channels) -> Event {
         Event::Status(Status::Running {
             label: "Review".to_owned(),
             source: SourceId(id.to_owned()),
@@ -1196,7 +1220,7 @@ mod tests {
         })
     }
 
-    fn stereo(epoch: u64) -> Event {
+    pub fn stereo(epoch: u64) -> Event {
         Event::Stereo(StereoFrame {
             end: Stamp { epoch, frame: 1 },
             points: vec![[0.1, 0.2]; 4].into(),
