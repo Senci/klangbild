@@ -201,7 +201,14 @@ impl Document {
                 issues.push("a layout without a name".to_owned());
                 continue;
             };
-            let mut read = |key| Layout::parse(entry.get(key)?, issues);
+            let mut read = |key| {
+                let value = entry.get(key).filter(|value| !value.is_null())?;
+                let layout = Layout::parse(value, issues);
+                if layout.is_none() {
+                    issues.push(format!("the {key} layout \"{name}\""));
+                }
+                layout
+            };
             let (saved, draft) = (read("saved"), read("draft"));
             let is_builtin = entry.get("builtin").and_then(Value::as_bool) == Some(true);
             if is_builtin && let Some(index) = BUILTIN.iter().position(|other| *other == name) {
@@ -209,18 +216,17 @@ impl Document {
             } else if let Some(saved) = saved.or_else(|| draft.clone()) {
                 document.add(name, saved);
                 document.current_mut().draft = draft;
-            } else {
-                issues.push(format!("the layout \"{name}\""));
             }
         }
-        let current = value.get("current").and_then(Value::as_str).unwrap_or("");
-        let known = document.layouts.iter().any(|layout| layout.name == current);
-        document.current = if known {
-            current.to_owned()
-        } else {
-            issues.push("the current layout".to_owned());
-            BUILTIN[0].to_owned()
-        };
+        // Adding layouts changed it.
+        document.current = BUILTIN[0].to_owned();
+        if let Some(current) = value.get("current") {
+            let mut layouts = document.layouts.iter();
+            match layouts.find(|layout| current.as_str() == Some(&layout.name)) {
+                Some(layout) => document.current = layout.name.clone(),
+                None => issues.push("the current layout".to_owned()),
+            }
+        }
         Ok(document)
     }
 
@@ -246,17 +252,20 @@ impl Document {
 
 /// Upgrades older files step by step.
 fn migrate(mut value: Value) -> Result<Value, String> {
-    let version = value.get("version").and_then(Value::as_u64);
-    match version {
+    let Some(version) = value.get("version") else {
+        // Written by hand, so most likely for this version.
+        return Ok(value);
+    };
+    match version.as_u64() {
         // The first draft of the format had one unnamed layout in one window.
         Some(1) => {
-            let mut window = value.get("layout").cloned().unwrap_or(json!({}));
-            if let Some(window) = window.as_object_mut() {
-                window.insert("number".to_owned(), json!(1));
-            }
+            let settings = value["settings"].take();
+            let Some(window) = value.get("layout") else {
+                return Ok(json!({ "version": VERSION, "settings": settings }));
+            };
             Ok(json!({
                 "version": VERSION,
-                "settings": value["settings"].take(),
+                "settings": settings,
                 "current": "My layout",
                 "layouts": [{ "name": "My layout", "saved": { "windows": [window] } }],
             }))
@@ -265,7 +274,7 @@ fn migrate(mut value: Value) -> Result<Value, String> {
         Some(newer) => Err(format!(
             "it uses format {newer}, which this version cannot read"
         )),
-        None => Err("it has no format version".to_owned()),
+        None => Err("its format version is not a number".to_owned()),
     }
 }
 
@@ -391,7 +400,11 @@ pub fn load(path: &Path) -> Loaded {
         }
     };
     let keep = |reason: String| match backup(path) {
-        Ok(kept) => format!("{reason} The original is kept as {}.", kept.display()),
+        Ok(kept) => {
+            eprintln!("klangbild: {reason} Original: {}", kept.display());
+            let name = kept.file_name().unwrap_or(kept.as_os_str());
+            format!("{reason} The original is kept as {}.", name.display())
+        }
         Err(error) => format!("{reason} The original could not be kept: {error}."),
     };
     let mut issues = Vec::new();
@@ -536,7 +549,11 @@ mod tests {
         write(&path, "{ broken").unwrap();
         let loaded = load(&path);
         assert_eq!(loaded.document, Document::default());
-        assert!(loaded.notice.unwrap().contains("workspace.backup-1.json"));
+        let notice = loaded.notice.unwrap();
+        assert!(
+            notice.ends_with("kept as workspace.backup-1.json."),
+            "{notice}"
+        );
         let kept = fs::read_to_string(directory.join("workspace.backup-1.json")).unwrap();
         assert_eq!(kept, "{ broken");
         fs::remove_dir_all(directory).unwrap();
@@ -554,7 +571,40 @@ mod tests {
         let mut issues = Vec::new();
         let restored = Document::parse(&value.to_string(), &mut issues).unwrap();
         assert_eq!(restored, document);
-        assert_eq!(issues, ["the layout \"Bad\""]);
+        let expected = ["the draft layout \"Overview\"", "the saved layout \"Bad\""];
+        assert_eq!(issues, expected);
+    }
+
+    #[test]
+    fn missing_entries_are_not_worth_a_notice() {
+        for text in [
+            "{}",
+            r#"{ "version": 1 }"#,
+            r#"{ "version": 2, "settings": {}, "layouts": [] }"#,
+            r#"{ "version": 2, "settings": { "appearance": { "theme": "light" } } }"#,
+            r#"{ "version": 2, "current": "Stereo",
+                 "layouts": [{ "name": "Stereo", "builtin": true }] }"#,
+            r#"{ "version": 2, "layouts": [{ "name": "Mine", "saved": { "windows": [
+                 { "root": { "split": "row", "first": { "tabs": [{ "kind": "mel" }] },
+                             "second": { "tabs": [{ "kind": "scope", "settings": {} }] } },
+                   "floating": [{ "root": { "tabs": [{ "kind": "meters" }] } }] },
+                 { "root": { "tabs": [{ "kind": "stereo" }] } } ] } }] }"#,
+        ] {
+            let mut issues = Vec::new();
+            Document::parse(text, &mut issues).unwrap();
+            assert!(issues.is_empty(), "{text}: {issues:?}");
+        }
+
+        for text in [
+            r#"{ "settings": 5 }"#,
+            r#"{ "settings": { "appearance": { "theme": null } } }"#,
+            r#"{ "current": "Gone" }"#,
+            r#"{ "layouts": [{ "name": "Stereo", "builtin": true, "draft": 5 }] }"#,
+        ] {
+            let mut issues = Vec::new();
+            Document::parse(text, &mut issues).unwrap();
+            assert_eq!(issues.len(), 1, "{text}: {issues:?}");
+        }
     }
 
     #[test]

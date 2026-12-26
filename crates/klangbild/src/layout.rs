@@ -368,7 +368,8 @@ impl Node {
                     _ => issues.push("a panel".to_owned()),
                 }
             }
-            let active = value.get("active").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let active = field(value, "active", "a selected tab", issues, Value::as_u64);
+            let active = active.unwrap_or(0) as usize;
             let active = active.min(panels.len().saturating_sub(1));
             return (!panels.is_empty()).then_some(Self::Tabs {
                 tabs: panels,
@@ -388,13 +389,11 @@ impl Node {
             issues.push("a group nested too deeply".to_owned());
             return None;
         }
-        let ratio = value.get("ratio").and_then(Value::as_f64).unwrap_or(-1.0) as f32;
-        let ratio = if (0.02..=0.98).contains(&ratio) {
-            ratio
-        } else {
-            issues.push("a divider position".to_owned());
-            0.5
-        };
+        let ratio = field(value, "ratio", "a divider position", issues, |value| {
+            let ratio = value.as_f64()? as f32;
+            (0.02..=0.98).contains(&ratio).then_some(ratio)
+        });
+        let ratio = ratio.unwrap_or(0.5);
         let mut child = |key| {
             let child = value.get(key).unwrap_or(&Value::Null);
             Self::parse(child, depth - 1, budget, issues)
@@ -605,10 +604,8 @@ impl Space {
         let floating = value.get("floating").and_then(Value::as_array);
         let floating = floating.into_iter().flatten().filter_map(|value| {
             let root = Node::parse(value.get("root")?, MAX_DEPTH, budget, issues)?;
-            let mut rect = [80.0, 80.0, DEFAULT_SIZE[0], DEFAULT_SIZE[1]];
-            for (slot, number) in rect.iter_mut().zip(value.get("rect")?.as_array()?) {
-                *slot = number.as_f64()? as f32;
-            }
+            let rect = field(value, "rect", "a floating position", issues, numbers);
+            let mut rect = rect.unwrap_or([80.0, 80.0, DEFAULT_SIZE[0], DEFAULT_SIZE[1]]);
             // The dock keeps floating groups inside the window.
             rect[2] = rect[2].clamp(120.0, 4000.0);
             rect[3] = rect[3].clamp(80.0, 4000.0);
@@ -710,22 +707,32 @@ impl Layout {
                 continue;
             }
             let space = Space::parse(value, &mut budget, issues);
-            let number = value.get("number").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let taken = windows.iter().any(|window| window.number == number);
-            let number = if number == 0 || number > 999 || taken {
-                issues.push("a window number".to_owned());
-                free_number(&windows)
-            } else {
-                number
-            };
+            let number = field(value, "number", "a window number", issues, |value| {
+                let number = u32::try_from(value.as_u64()?).ok()?;
+                let taken = windows.iter().any(|window| window.number == number);
+                ((MAIN..=999).contains(&number) && !taken).then_some(number)
+            });
+            let number = number.unwrap_or_else(|| {
+                let main = |value: &Value| value.get("number") == Some(&MAIN.into());
+                if windows.is_empty() && !list.iter().any(main) {
+                    MAIN
+                } else {
+                    free_number(&windows)
+                }
+            });
             if number != MAIN && space.panels().is_empty() {
-                issues.push(format!("window {number}, which had no panels"));
+                // Panels that were there but invalid are already in the list.
                 continue;
             }
+            let size = field(value, "size", "a window size", issues, |value| {
+                let size = numbers(value)?;
+                let valid = |side: &f32| (100.0..=10_000.0).contains(side);
+                size.iter().all(valid).then_some(size)
+            });
             windows.push(WindowLayout {
                 number,
-                size: parse_size(value.get("size")),
-                bare: value.get("bare").and_then(Value::as_bool).unwrap_or(false),
+                size: size.unwrap_or(DEFAULT_SIZE),
+                bare: field(value, "bare", "a bare mode", issues, Value::as_bool).unwrap_or(false),
                 space,
             });
         }
@@ -734,29 +741,36 @@ impl Layout {
         }
         windows.sort_by_key(|window| window.number);
         if windows[0].number != MAIN {
-            issues.push("the main window".to_owned());
             // Never start with an empty main window while other windows hold the panels.
             windows[0].number = MAIN;
         }
         Some(Self {
-            locked: value
-                .get("locked")
-                .and_then(Value::as_bool)
+            locked: field(value, "locked", "a layout lock", issues, Value::as_bool)
                 .unwrap_or(false),
             windows,
         })
     }
 }
 
-fn parse_size(value: Option<&Value>) -> [f32; 2] {
-    let read = |index: usize| {
-        let size = value?.get(index)?.as_f64()? as f32;
-        (100.0..=10_000.0).contains(&size).then_some(size)
-    };
-    match (read(0), read(1)) {
-        (Some(width), Some(height)) => [width, height],
-        _ => DEFAULT_SIZE,
+/// Reads an optional entry. Only one that is present but invalid is an issue.
+fn field<T>(
+    value: &Value,
+    key: &str,
+    name: &str,
+    issues: &mut Vec<String>,
+    read: impl FnOnce(&Value) -> Option<T>,
+) -> Option<T> {
+    let result = read(value.get(key)?);
+    if result.is_none() {
+        issues.push(name.to_owned());
     }
+    result
+}
+
+fn numbers<const N: usize>(value: &Value) -> Option<[f32; N]> {
+    let list = value.as_array()?.iter();
+    let list: Option<Vec<f32>> = list.map(|number| Some(number.as_f64()? as f32)).collect();
+    list?.try_into().ok()
 }
 
 /// The lowest unused number for a detached window, so that window rules keep matching.
