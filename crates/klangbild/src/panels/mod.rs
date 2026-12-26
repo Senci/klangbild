@@ -15,7 +15,7 @@ use crate::{
     action::Action,
     command::Command,
     layout::{Panel, View},
-    live::Live,
+    live::{Live, Parts},
     settings::Settings,
     theme::font,
     widgets::{Look, elided},
@@ -79,6 +79,17 @@ pub fn is_animated(view: &View, live: &Live) -> bool {
     match view {
         View::Spectrogram(_) | View::Mel(_) | View::Stereo(_) => live.is_scrolling(),
         _ => false,
+    }
+}
+
+/// The data that a panel draws.
+pub fn parts(view: &View) -> Parts {
+    match view {
+        View::Spectrogram(_) | View::Mel(_) => Parts::SPECTRA,
+        View::Scope(_) => Parts::SCOPE,
+        View::Stereo(_) => Parts::STEREO,
+        View::Meters(_) => Parts::METERS,
+        View::Audit => Parts::AUDIT,
     }
 }
 

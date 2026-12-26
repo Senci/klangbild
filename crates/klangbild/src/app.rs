@@ -29,7 +29,7 @@ use crate::{
     document::{self, Document, History, Loaded, Saver},
     launcher::{Launcher, Prompt, Then},
     layout::{Axis, Layout, MAIN, Panel, PanelId, Side, View},
-    live::{Feed, Live, pump},
+    live::{Feed, Live, Parts, Pump, Retired},
     panels::PanelCx,
     preferences::Preferences,
     render::Gpu,
@@ -62,6 +62,9 @@ pub struct App {
     pub workspace: Workspace,
     pub keymap: Keymap,
     feed: Arc<Mutex<Feed>>,
+    pump: Pump,
+    /// Engines that were replaced and still stop.
+    retired: Retired,
     desktop: Arc<Mutex<Desktop>>,
     gpu: RenderState,
     pub demo: bool,
@@ -194,10 +197,7 @@ impl eframe::App for Main {
     }
 
     fn on_exit(&mut self) {
-        let mut app = self.app.lock().expect("never poisoned");
-        app.record();
-        // Writes what is pending.
-        app.saver.finish();
+        self.app.lock().expect("never poisoned").shut_down();
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -209,9 +209,12 @@ impl eframe::App for Main {
 fn waker_of_windows(ctx: &Context, feed: &Arc<Mutex<Feed>>) -> impl Fn() + Send + 'static {
     let (ctx, feed) = (ctx.clone(), Arc::clone(feed));
     move || {
-        let viewports = feed.lock().expect("never poisoned").viewports.clone();
-        for viewport in viewports {
-            ctx.request_repaint_of(viewport);
+        let windows: Vec<_> = {
+            let feed = feed.lock().expect("never poisoned");
+            feed.windows().collect()
+        };
+        for window in windows {
+            ctx.request_repaint_of(window);
         }
     }
 }
@@ -249,13 +252,8 @@ impl App {
         let (mut engine, demo) = start(demo, Arc::clone(&waker));
         // The first source is always an output. Microphones are only used when chosen.
         engine.send(EngineCommand::FollowDefaultOutput);
-        let feed = Arc::new(Mutex::new(Feed {
-            engine,
-            files: None,
-            live: Live::new(),
-            viewports: vec![ViewportId::ROOT],
-        }));
-        pump(Arc::clone(&feed), wake, ctx.clone());
+        let feed = Arc::new(Mutex::new(Feed::new(engine)));
+        let pump = Pump::start(Arc::clone(&feed), Arc::clone(&waker), wake, ctx.clone());
 
         let Loaded {
             document,
@@ -284,6 +282,8 @@ impl App {
             document,
             workspace,
             feed,
+            pump,
+            retired: Retired::default(),
             desktop: appearance::watch(ctx.clone()),
             gpu,
             demo,
@@ -369,7 +369,8 @@ impl App {
         {
             ctx.request_repaint_after(wait);
         }
-        let animated = self.panels(ui, area, number, &look, theme, &mut feed.live);
+        let (animated, shown) = self.panels(ui, area, number, &look, theme, &mut feed.live);
+        feed.set_shown(viewport_id(number), shown);
         self.overlays(&ctx, area, number, &look, theme, &mut feed.live);
         chrome::notice(self, ui, number, &look);
         drop(feed);
@@ -409,7 +410,7 @@ impl App {
         }
     }
 
-    /// Draws the panels of one window. Returns whether something in it moves.
+    /// Draws the panels of one window. Returns whether something in it moves, and what it shows.
     fn panels(
         &mut self,
         ui: &mut Ui,
@@ -418,10 +419,10 @@ impl App {
         look: &Look,
         theme: egui::Theme,
         live: &mut Live,
-    ) -> bool {
+    ) -> (bool, Parts) {
         let locked = self.workspace.locked;
         let Some(window) = self.workspace.window_mut(number) else {
-            return false;
+            return (false, Parts::NONE);
         };
         let size = ui.ctx().content_rect().size();
         if size != window.size && size.x > 0.0 && size.y > 0.0 {
@@ -433,7 +434,7 @@ impl App {
         let ids: Vec<PanelId> = space.panels().iter().map(|panel| panel.id).collect();
         if ids.is_empty() {
             chrome::empty_window(ui, area, look, &mut self.commands);
-            return false;
+            return (false, Parts::NONE);
         }
         let axes = [Axis::Row, Axis::Column];
         let shares = ids
@@ -470,6 +471,7 @@ impl App {
             dragged: None,
             closed: Vec::new(),
             animated: false,
+            shown: Parts::NONE,
         };
 
         let mut content = ui.new_child(UiBuilder::new().max_rect(area));
@@ -501,6 +503,7 @@ impl App {
             pressed,
             dragged,
             animated,
+            shown,
             ..
         } = viewer;
         let dropped = window.check(&before);
@@ -514,7 +517,7 @@ impl App {
             self.offer_undo("Panel closed");
             self.changed();
         }
-        animated
+        (animated, shown)
     }
 
     /// Opens a panel in its own window when its tab is dropped outside of this one.
@@ -758,7 +761,7 @@ impl App {
                 self.requested = Some(id.clone());
                 // A chosen source is what the user wants to see now.
                 feed.live.resume();
-                feed.engine.send(EngineCommand::Select(id));
+                feed.send(EngineCommand::Select(id));
             }
             Command::Layout(name) => {
                 self.record();
@@ -811,11 +814,9 @@ impl App {
     fn connect(&mut self, demo: bool) {
         let (engine, demo) = (self.start)(demo, Arc::clone(&self.waker));
         let mut feed = self.feed.lock().expect("never poisoned");
-        let old = std::mem::replace(&mut feed.engine, engine);
-        feed.live.reconnect();
+        let old = feed.replace(engine);
         drop(feed);
-        // Stopping may take a moment, so it happens without the lock.
-        drop(old);
+        old.into_iter().for_each(|old| self.retired.add(old));
         self.demo = demo;
         self.configured = None;
     }
@@ -825,12 +826,12 @@ impl App {
         self.requested = None;
         let mut feed = self.feed.lock().expect("never poisoned");
         feed.live.resume();
-        feed.engine.send(EngineCommand::FollowDefaultOutput);
+        feed.send(EngineCommand::FollowDefaultOutput);
     }
 
     fn send(&self, command: EngineCommand) {
         let mut feed = self.feed.lock().expect("never poisoned");
-        feed.engine.send(command);
+        feed.send(command);
     }
 
     fn act(&mut self, ctx: &Context, number: u32, action: Action) {
@@ -1135,6 +1136,17 @@ impl App {
         self.dialog = Some((then, answer));
     }
 
+    /// Saves what is pending and stops all threads before the process ends.
+    fn shut_down(&mut self) {
+        self.record();
+        self.saver.finish();
+        let retired = std::mem::take(&mut self.retired);
+        let limit = Duration::from_secs(3);
+        if !self.pump.shut_down(&self.feed, retired, limit) {
+            eprintln!("klangbild: the audio engine did not stop in time");
+        }
+    }
+
     /// Copies the arrangement on screen into the document and saves what changed.
     fn record(&mut self) {
         self.document.record(self.workspace.capture());
@@ -1187,7 +1199,7 @@ impl App {
             self.leaving.extend(gone);
             self.shown.clone_from(&wanted);
             let mut feed = self.feed.lock().expect("never poisoned");
-            feed.viewports = wanted.iter().map(|number| viewport_id(*number)).collect();
+            feed.set_windows(wanted.iter().map(|number| viewport_id(*number)));
         }
         for window in &mut self.workspace.windows {
             let own = window.number == number;

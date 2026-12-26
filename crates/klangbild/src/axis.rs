@@ -1,6 +1,6 @@
 //! Mapping between panel positions, frequencies and texture bins, and axis ticks.
 
-use klangbild_core::{MEL_BANDS, WIDTH_BAND_EDGES};
+use klangbild_core::WIDTH_BAND_EDGES;
 
 use crate::settings::Scale;
 

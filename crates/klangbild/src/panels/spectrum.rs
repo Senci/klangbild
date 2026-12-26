@@ -60,15 +60,7 @@ pub fn show(
     let size = pixels(ui, plot);
     let rows = f64::from(view.seconds) * cx.live.view().rows_per_second();
     let rows_per_px = (rows / f64::from(size[0])) as f32;
-    let (axis_range, bin_scale, bin_offset) = match axis {
-        FrequencyAxis::Linear { min, max } => ([min, max], stft_bin(1.0, bins, rate), 0.0),
-        FrequencyAxis::Log { min, max } => ([min.ln(), max.ln()], stft_bin(1.0, bins, rate), 0.0),
-        FrequencyAxis::Mel { min, max } => {
-            let (low, high) = mel_range(rate);
-            let bands = (MEL_BANDS + 1) as f32 / (high - low);
-            ([hz_to_mel(min), hz_to_mel(max)], bands, -low * bands - 1.0)
-        }
-    };
+    let (axis_range, bin_scale, bin_offset) = mapping(axis, bins, rate);
     let (stored_low, stored_high) = STORED_DB;
     let decibels = (stored_high - stored_low) / 65_535.0;
     let range = view.max_db - view.min_db;
@@ -163,6 +155,19 @@ pub fn show(
         };
         let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
         tag(ui, &cx.look, at + offset, anchor, &text, plot);
+    }
+}
+
+/// Range of an axis for the shader, and the factor and offset from its values to bins.
+fn mapping(axis: FrequencyAxis, bins: usize, rate: u32) -> ([f32; 2], f32, f32) {
+    match axis {
+        FrequencyAxis::Linear { min, max } => ([min, max], stft_bin(1.0, bins, rate), 0.0),
+        FrequencyAxis::Log { min, max } => ([min.ln(), max.ln()], stft_bin(1.0, bins, rate), 0.0),
+        FrequencyAxis::Mel { min, max } => {
+            let (low, high) = mel_range(rate);
+            let bands = (MEL_BANDS + 1) as f32 / (high - low);
+            ([hz_to_mel(min), hz_to_mel(max)], bands, -low * bands - 1.0)
+        }
     }
 }
 
@@ -352,4 +357,22 @@ pub fn swatch(
     ui.painter()
         .rect_stroke(rect, 4.0, stroke, StrokeKind::Inside);
     response.on_hover_text(palette.label()).clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mel_bands_match_the_signal_definition() {
+        // Band 26 is centred at 1505.69 Hz at 48 kHz.
+        let axis = FrequencyAxis::Mel {
+            min: 30.0,
+            max: 20_000.0,
+        };
+        let (_, scale, offset) = mapping(axis, MEL_BANDS, 48_000);
+        let band = |hz: f32| hz_to_mel(hz) * scale + offset;
+        assert!((band(1505.69) - 26.0).abs() < 0.01);
+        assert_eq!(band(1500.0).round(), 26.0);
+    }
 }

@@ -4,14 +4,19 @@ use std::{
     collections::VecDeque,
     ops::Range,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc::Receiver},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
     AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS, Meters,
-    ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame,
+    ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame, Waker,
 };
 
 use crate::{render::Footprint, widgets::number};
@@ -515,13 +520,25 @@ impl Live {
         self.signal.last_row = self.signal.last_row.map(|_| (u64::MAX, 0));
     }
 
-    /// Takes all pending events. Returns whether anything visible changed.
-    pub fn drain(&mut self, engine: &mut dyn Engine) -> bool {
-        let mut changed = false;
+    /// Takes all pending events. Returns what changed on screen.
+    pub fn drain(&mut self, engine: &mut dyn Engine) -> Parts {
+        let silent = self.signal.is_silent(Instant::now());
+        let mut changed = Parts::NONE;
         while let Some(event) = engine.poll() {
-            let about_signal = !matches!(event, Event::Sources(_) | Event::Status(_));
-            changed |= !(self.is_frozen() && about_signal);
+            changed |= match event {
+                Event::Sources(_) | Event::Status(_) => Parts::STATUS,
+                // The signal goes on behind a frozen picture.
+                _ if self.is_frozen() => Parts::NONE,
+                Event::Spectrum(_) => Parts::SPECTRA,
+                Event::Scope(_) => Parts::SCOPE,
+                Event::Stereo(_) => Parts::STEREO,
+                Event::Meters(_) => Parts::METERS,
+                Event::Audit(_) => Parts::NONE,
+            };
             self.apply(event);
+        }
+        if silent != self.signal.is_silent(Instant::now()) {
+            changed |= Parts::STATUS;
         }
         changed
     }
@@ -572,17 +589,94 @@ impl Live {
     }
 }
 
+/// Kinds of data, so that only windows that show something new are drawn again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Parts(u8);
+
+impl Parts {
+    pub const NONE: Self = Self(0);
+    pub const SPECTRA: Self = Self(1);
+    pub const SCOPE: Self = Self(2);
+    pub const STEREO: Self = Self(4);
+    pub const METERS: Self = Self(8);
+    pub const AUDIT: Self = Self(16);
+    /// The source, its state and the list of sources. Every window reacts to these.
+    pub const STATUS: Self = Self(32);
+    /// For a window that was not drawn yet.
+    pub const ALL: Self = Self(63);
+
+    fn overlaps(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+impl std::ops::BitOrAssign for Parts {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
 /// The engine and what it delivered, shared by all windows.
 pub struct Feed {
-    pub engine: Box<dyn Engine>,
+    /// Missing only after the end.
+    engine: Option<Box<dyn Engine>>,
     /// Decodes files. Started by the first audit and never replaced by the demo.
-    pub files: Option<Box<dyn Engine>>,
+    files: Option<Box<dyn Engine>>,
     pub live: Live,
-    /// Open windows, to be redrawn when data arrives.
-    pub viewports: Vec<ViewportId>,
+    /// Open windows and what each of them shows.
+    windows: Vec<(ViewportId, Parts)>,
 }
 
 impl Feed {
+    pub fn new(engine: Box<dyn Engine>) -> Self {
+        Self {
+            engine: Some(engine),
+            files: None,
+            live: Live::new(),
+            windows: vec![(ViewportId::ROOT, Parts::ALL)],
+        }
+    }
+
+    pub fn send(&mut self, command: Command) {
+        if let Some(engine) = &mut self.engine {
+            engine.send(command);
+        }
+    }
+
+    /// Continues with another engine and returns the old one, which may need a while to stop.
+    pub fn replace(&mut self, engine: Box<dyn Engine>) -> Option<Box<dyn Engine>> {
+        self.live.reconnect();
+        self.engine.replace(engine)
+    }
+
+    pub fn set_windows(&mut self, windows: impl Iterator<Item = ViewportId>) {
+        let old = std::mem::take(&mut self.windows);
+        let known = |id| old.iter().find(|(other, _)| *other == id);
+        self.windows = windows
+            .map(|id| known(id).copied().unwrap_or((id, Parts::ALL)))
+            .collect();
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = ViewportId> {
+        self.windows.iter().map(|(id, _)| *id)
+    }
+
+    /// Notes what a window has just drawn.
+    pub fn set_shown(&mut self, window: ViewportId, parts: Parts) {
+        if let Some((_, shown)) = self.windows.iter_mut().find(|(id, _)| *id == window) {
+            *shown = parts;
+            *shown |= Parts::STATUS;
+        }
+    }
+
+    /// Windows that show something of what changed.
+    fn affected(&self, changed: Parts) -> impl Iterator<Item = ViewportId> {
+        let windows = self.windows.iter();
+        windows
+            .filter(move |(_, shown)| shown.overlaps(changed))
+            .map(|(id, _)| *id)
+    }
+
     /// Has a file decoded and measured. The source keeps playing.
     pub fn audit(&mut self, path: PathBuf, start: impl FnOnce() -> Box<dyn Engine>) {
         self.live.audit.request(path.clone());
@@ -590,30 +684,88 @@ impl Feed {
         files.send(Command::AuditFile(path));
     }
 
-    /// Takes all pending events. Returns whether anything visible changed.
-    fn drain(&mut self) -> bool {
-        let signal = self.live.drain(self.engine.as_mut());
-        let files = self.files.as_mut();
-        let audit = files.is_some_and(|files| self.live.audit.drain(files.as_mut()));
-        signal || audit
+    /// Takes all pending events. Returns what changed on screen.
+    fn drain(&mut self) -> Parts {
+        let mut changed = Parts::NONE;
+        if let Some(engine) = &mut self.engine {
+            changed |= self.live.drain(engine.as_mut());
+        }
+        if let Some(files) = &mut self.files
+            && self.live.audit.drain(files.as_mut())
+        {
+            changed |= Parts::AUDIT;
+        }
+        changed
     }
 }
 
 /// Collects events on a thread of its own, so that the queue is emptied even while every window
 /// is hidden, and a frozen picture causes no redraws.
-pub fn pump(feed: Arc<Mutex<Feed>>, wake: Receiver<()>, ctx: Context) {
-    std::thread::spawn(move || {
-        while wake.recv().is_ok() {
-            let mut feed = feed.lock().expect("never poisoned");
-            if feed.drain() {
+pub struct Pump {
+    waker: Waker,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Pump {
+    /// `waker` makes `wake` receive.
+    pub fn start(feed: Arc<Mutex<Feed>>, waker: Waker, wake: Receiver<()>, ctx: Context) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while wake.recv().is_ok() && !stopped.load(Ordering::Acquire) {
+                let mut feed = feed.lock().expect("never poisoned");
+                let changed = feed.drain();
                 // The lock is still held: asking for a window that just closed would revive it.
-                for viewport in &feed.viewports {
+                for window in feed.affected(changed) {
                     // Moving pictures redraw by themselves; numbers need no more than this.
-                    ctx.request_repaint_after_for(Duration::from_millis(33), *viewport);
+                    ctx.request_repaint_after_for(Duration::from_millis(33), window);
                 }
             }
+        });
+        Self {
+            waker,
+            stop,
+            thread: Some(thread),
         }
-    });
+    }
+
+    /// Ends the thread, then the engines. Returns whether they ended within `limit`.
+    pub fn shut_down(&mut self, feed: &Mutex<Feed>, mut retired: Retired, limit: Duration) -> bool {
+        self.stop.store(true, Ordering::Release);
+        (self.waker)();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let mut feed = feed.lock().expect("never poisoned");
+        let engines = [feed.engine.take(), feed.files.take()];
+        drop(feed);
+        engines.into_iter().flatten().for_each(|it| retired.add(it));
+        retired.wait(limit)
+    }
+}
+
+/// Engines on their way out. Stopping one can take a moment, which must not hold up the interface.
+#[derive(Default)]
+pub struct Retired(Vec<JoinHandle<()>>);
+
+impl Retired {
+    pub fn add(&mut self, engine: Box<dyn Engine>) {
+        self.0.retain(|thread| !thread.is_finished());
+        self.0.push(std::thread::spawn(move || drop(engine)));
+    }
+
+    /// Whether all of them ended within `limit`.
+    fn wait(self, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while !self.0.iter().all(JoinHandle::is_finished) {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -719,12 +871,7 @@ mod tests {
     #[test]
     fn reports_come_from_the_file_engine_whatever_the_source_is() {
         let (source, files) = (Fake::default(), Fake::default());
-        let mut feed = Feed {
-            engine: Box::new(source.clone()),
-            files: None,
-            live: Live::new(),
-            viewports: Vec::new(),
-        };
+        let mut feed = Feed::new(Box::new(source.clone()));
         let start = || Box::new(files.clone()) as Box<dyn Engine>;
         let frames = |feed: &Feed| feed.live.audit.report.as_ref().map(|report| report.frames);
 
@@ -738,14 +885,13 @@ mod tests {
         feed.drain();
         assert_eq!(frames(&feed), None, "a source must not answer for a file");
         files.emit(report("/tone.wav", 2 * 44_100));
-        assert!(feed.drain());
+        assert_eq!(feed.drain(), Parts::AUDIT);
         assert_eq!(frames(&feed), Some(2 * 44_100));
 
         // Switching to the demo and back changes neither the report nor who makes the next one.
         for _ in 0..2 {
             let demo = Fake::default();
-            feed.engine = Box::new(demo.clone());
-            feed.live.reconnect();
+            feed.replace(Box::new(demo.clone()));
             assert_eq!(frames(&feed), Some(2 * 44_100));
             feed.audit("/tone.wav".into(), || panic!("already started"));
             demo.emit(report("/tone.wav", 1));
@@ -754,6 +900,118 @@ mod tests {
             assert_eq!(frames(&feed), Some(2 * 44_100));
             assert!(demo.sent.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn only_windows_that_show_a_change_are_drawn_again() {
+        let source = Fake::default();
+        let mut feed = Feed::new(Box::new(source.clone()));
+        let [main, audit, scope] = [0, 1, 2].map(|n: u32| ViewportId::from_hash_of(n));
+        feed.set_windows([main, audit, scope].into_iter());
+        let mut everything = Parts::SPECTRA;
+        everything |= Parts::METERS;
+        feed.set_shown(main, everything);
+        feed.set_shown(audit, Parts::AUDIT);
+        feed.set_shown(scope, Parts::SCOPE);
+        // Opening another window does not forget what the others show.
+        let new = ViewportId::from_hash_of(3);
+        feed.set_windows([main, audit, scope, new].into_iter());
+        feed.set_shown(new, Parts::NONE);
+
+        let mut redrawn = |event: Event| {
+            source.emit(event);
+            let changed = feed.drain();
+            feed.affected(changed).collect::<Vec<_>>()
+        };
+        assert_eq!(redrawn(running("output:1.5", 1, Channels::Stereo)).len(), 4);
+        assert_eq!(redrawn(Event::Spectrum(row(1, 0, -10.0))), [main]);
+        assert_eq!(redrawn(stereo(1)), []);
+        let frame = ScopeFrame {
+            start: Stamp { epoch: 1, frame: 0 },
+            sample_rate: 48_000,
+            trigger: None,
+            samples: vec![[0.0; 2]; 4].into(),
+        };
+        assert_eq!(redrawn(Event::Scope(frame)), [scope]);
+        assert_eq!(redrawn(Event::Meters(Meters::default())), [main]);
+        assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
+
+        feed.live.freeze();
+        source.emit(Event::Spectrum(row(1, 512, -10.0)));
+        assert_eq!(feed.drain(), Parts::NONE);
+    }
+
+    /// An engine that takes its time to stop and leaves word when it did.
+    struct Slow {
+        ended: Arc<AtomicBool>,
+        waker: Waker,
+        delay: Duration,
+    }
+
+    impl Engine for Slow {
+        fn send(&mut self, _: Command) {
+            (self.waker)();
+        }
+
+        fn poll(&mut self) -> Option<Event> {
+            None
+        }
+    }
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            std::thread::sleep(self.delay);
+            self.ended.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn everything_ends_in_order_without_holding_up_a_switch() {
+        let (sender, wake) = std::sync::mpsc::sync_channel(1);
+        let waker: Waker = Arc::new(move || {
+            let _ = sender.try_send(());
+        });
+        let slow = |delay| {
+            let ended = Arc::new(AtomicBool::new(false));
+            let engine: Box<dyn Engine> = Box::new(Slow {
+                ended: Arc::clone(&ended),
+                waker: Arc::clone(&waker),
+                delay: Duration::from_millis(delay),
+            });
+            (engine, ended)
+        };
+        let ((first, first_ended), (second, second_ended)) = (slow(150), slow(50));
+        let (files, files_ended) = slow(50);
+        let feed = Arc::new(Mutex::new(Feed::new(first)));
+        let context = Context::default();
+        let mut pump = Pump::start(Arc::clone(&feed), Arc::clone(&waker), wake, context);
+
+        // An audit is still running at the end.
+        feed.lock().unwrap().audit("/a.wav".into(), || files);
+        let started = Instant::now();
+        let mut retired = Retired::default();
+        let old = feed.lock().unwrap().replace(second);
+        retired.add(old.unwrap());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the switch waited"
+        );
+        assert!(!first_ended.load(Ordering::Acquire));
+
+        assert!(pump.shut_down(&feed, retired, Duration::from_secs(5)));
+        for ended in [first_ended, second_ended, files_ended] {
+            assert!(ended.load(Ordering::Acquire));
+        }
+        // Only this test still holds the feed: the thread of the pump is gone.
+        assert_eq!(Arc::strong_count(&feed), 1);
+        feed.lock().unwrap().send(Command::Stop);
+
+        let mut stuck = Retired::default();
+        stuck.add(slow(400).0);
+        assert!(
+            !stuck.wait(Duration::from_millis(10)),
+            "an engine cannot hold up the end"
+        );
     }
 
     #[test]

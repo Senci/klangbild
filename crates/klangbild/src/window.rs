@@ -10,6 +10,7 @@ use crate::{
     action::{Action, Keymap},
     command::Command,
     layout::{Axis, MAIN, Panel, PanelId, View},
+    live::Parts,
     panels::{self, PanelCx},
     settings::{Choice as _, Headers, Scale},
     theme::font,
@@ -37,6 +38,8 @@ pub struct Viewer<'a> {
     pub closed: Vec<Panel>,
     /// Whether anything on screen needs a frame on every refresh.
     pub animated: bool,
+    /// The data behind the panels on screen.
+    pub shown: Parts,
 }
 
 fn title(view: &View) -> String {
@@ -140,6 +143,7 @@ impl Viewer<'_> {
     pub fn panel(&mut self, ui: &mut Ui, whole: Rect, body: Rect, panel: &mut Panel) {
         let id = panel.id;
         self.animated |= panels::is_animated(&panel.view, self.cx.live);
+        self.shown |= panels::parts(&panel.view);
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let on_top = |at: egui::Pos2| ui.ctx().layer_id_at(at) == Some(ui.layer_id());
         let inside = pointer.is_some_and(|at| whole.contains(at) && on_top(at));
