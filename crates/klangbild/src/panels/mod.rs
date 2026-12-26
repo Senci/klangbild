@@ -281,6 +281,8 @@ mod tests {
         live.drain(&mut Script(VecDeque::from([
             Event::Status(Status::Running {
                 label: "Test".to_owned(),
+                source: SourceId("test".to_owned()),
+                epoch: 0,
                 format,
                 source: SourceId("test".to_owned()),
                 epoch: 0,
