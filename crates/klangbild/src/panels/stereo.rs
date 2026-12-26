@@ -41,7 +41,7 @@ fn band_range(index: usize) -> [f32; 2] {
 pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
     let shown = signal.stereo_reading().is_some_and(|frame| {
         let end = signal.moment(frame.end);
-        let length = (RECORD * f64::from(signal.sample_rate)) as u64;
+        let length = (RECORD * f64::from(signal.sample_rate())) as u64;
         cursor.moment.is_some_and(|moment| {
             let range = end.frame.saturating_sub(length)..=end.frame;
             moment.era == end.era && range.contains(&moment.frame)
@@ -205,7 +205,7 @@ fn phosphor(
     // Left is drawn on the left, so the side axis (left minus right) points that way.
     let place = |[side, mid]: [f32; 2]| [centre[0] - side * gain, centre[1] - mid * gain];
 
-    let rate = f64::from(cx.live.seen(cx.link.linked).sample_rate);
+    let rate = f64::from(cx.live.seen(cx.link.linked).sample_rate());
     let mut segments = Vec::new();
     let newest = cx
         .live

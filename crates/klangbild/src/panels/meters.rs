@@ -97,7 +97,7 @@ pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
     let shown = signal.meters.as_ref().zip(cursor.moment);
     let shown = shown.is_some_and(|(meters, moment)| {
         let end = signal.moment(meters.end);
-        let length = (MOMENTARY * f64::from(signal.sample_rate)) as u64;
+        let length = (MOMENTARY * f64::from(signal.sample_rate())) as u64;
         let range = end.frame.saturating_sub(length)..=end.frame;
         moment.era == end.era && range.contains(&moment.frame)
     });

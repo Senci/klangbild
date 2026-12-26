@@ -1078,9 +1078,9 @@ impl App {
                 self.explain(shared);
             }
             Command::Span(id, seconds, anchor) => self.set_span(ctx, id, seconds, anchor),
-            Command::Pan(rows) => {
+            Command::Pan(samples) => {
                 let edge = self.feed.lock().expect("never poisoned").live.view().edge;
-                self.look_at(ctx, edge + rows);
+                self.look_at(ctx, edge + samples);
             }
             Command::Audit(path) => {
                 self.add(number, View::Audit);
@@ -1151,7 +1151,10 @@ impl App {
         let live = &mut feed.lock().expect("never poisoned").live;
         let before = live.view().edge;
         let seconds = self.workspace.span().unwrap_or_default();
-        live.look_at(edge, f64::from(seconds) * live.view().rows_per_second());
+        live.look_at(
+            edge,
+            f64::from(seconds) * f64::from(live.view().sample_rate()),
+        );
         if live.view().edge == before {
             return;
         }
@@ -1288,9 +1291,9 @@ impl App {
             Action::Pan(side) => {
                 let span = self.workspace.span().unwrap_or_default();
                 let feed = self.feed.lock().expect("never poisoned");
-                let rows = f64::from(span) * feed.live.view().rows_per_second() / 10.0;
+                let samples = f64::from(span) * f64::from(feed.live.view().sample_rate()) / 10.0;
                 let towards = if side == Side::Left { -1.0 } else { 1.0 };
-                self.commands.push(Command::Pan(towards * rows));
+                self.commands.push(Command::Pan(towards * samples));
             }
             Action::LinkPanel => {
                 let Some(panel) = focused.and_then(|id| self.workspace.panel_mut(id)) else {
@@ -1657,7 +1660,7 @@ impl App {
             self.keymap = Keymap::new(&self.document.settings.shortcuts);
             let panels: HashSet<_> = self.workspace.panels().map(|panel| panel.id).collect();
             if let Some(gpu) = &self.gpu {
-                Gpu::retain(gpu, &panels, self.frozen);
+                Gpu::retain(gpu, &panels);
             }
             // A message can be meant for the window in use although it came up in this one.
             let told = self.notice.is_some().then_some(self.in_use);

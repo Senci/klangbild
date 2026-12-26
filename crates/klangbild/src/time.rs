@@ -1,11 +1,23 @@
-//! Where every row of the history lies in time.
+//! Where the history lies in time, and what a picture of it shows in every column.
 //!
-//! Views exchange moments, never rows or pixels. Rows of missing time and the border between two
-//! sources have no moment, so nothing can be compared across them by accident.
+//! There is one axis for everything: samples, counted along the picture. Every source keeps the
+//! distances between its own samples on it, so rows, rulers, cursors and navigation agree by
+//! construction. Rows are only storage: how many there are says nothing about how much time passed.
+//!
+//! Views exchange moments, never positions. Between two sources there is a border instead of time,
+//! because nobody knows how long that took.
 
 use std::collections::VecDeque;
 
+use bytemuck::{Pod, Zeroable};
+
 use crate::live::HISTORY;
+
+/// Rows that can be shown. The newest ones overwrite the oldest in the ring, and as many as the
+/// engine can deliver at once may arrive before a picture is drawn.
+pub const KEPT: u64 = HISTORY as u64 - 256;
+/// Sources remembered. Rows are forgotten long before.
+const MAX_PIECES: usize = 256;
 
 /// One uninterrupted capture. Every engine counts its epochs from the start again, so the engine
 /// belongs to it. Later ones are greater.
@@ -22,167 +34,464 @@ pub struct Moment {
     pub frame: u64,
 }
 
+/// The part of the axis that one source has.
+#[derive(Clone, Debug, PartialEq)]
+struct Piece {
+    era: Era,
+    name: String,
+    from: i64,
+    /// End of the known input.
+    to: i64,
+    /// Position of its sample 0, known once anything arrived.
+    offset: Option<i64>,
+}
+
 /// Rows that follow each other exactly one hop apart.
 #[derive(Clone, Debug, PartialEq)]
 struct Run {
     /// Number of the first row, counted from the first one ever.
     row: u64,
     rows: u64,
-    /// Centre of the first row.
-    start: Moment,
+    /// Position of the centre of the first row.
+    start: i64,
+    /// Whether samples were lost right before it.
+    lost: bool,
 }
 
-/// Where a moment lies in the history.
+/// Why there is no row for a part of the axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gap {
+    /// Samples never arrived.
+    Lost,
+    /// The samples are known to have arrived, but there is no row for them.
+    Unanalysed,
+    /// The analysis needs samples that are still to come.
+    Pending,
+    /// Between two sources.
+    Border,
+    /// Older than what is kept.
+    Forgotten,
+}
+
+impl Gap {
+    const ALL: [Self; 5] = [
+        Self::Lost,
+        Self::Unanalysed,
+        Self::Pending,
+        Self::Border,
+        Self::Forgotten,
+    ];
+
+    /// As in the shader.
+    fn bit(self) -> u32 {
+        1 << self as u32
+    }
+
+    /// For people.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Lost => "input lost",
+            Self::Unanalysed => "not analysed",
+            Self::Pending => "not analysed yet",
+            Self::Border => "source changed",
+            Self::Forgotten => "no longer kept",
+        }
+    }
+}
+
+/// What one column of pixels shows. The shader and the pointer read the same ones.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct Column {
+    /// Slot of the first row in the ring, and how many follow each other from there.
+    pub first: u32,
+    pub count: u32,
+    /// Share of the row after it, or with a minus sign of the one before it.
+    pub toward: f32,
+    /// One bit for each kind of [`Gap`] inside.
+    pub gaps: u32,
+}
+
+impl Column {
+    /// The most important gap inside.
+    pub fn gap(self) -> Option<Gap> {
+        Gap::ALL.into_iter().find(|gap| self.gaps & gap.bit() != 0)
+    }
+}
+
+/// Where a moment lies.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
-    /// Position in rows.
-    Row(f64),
-    /// There is no data for it, although there is for the time around it.
-    Missing,
-    /// It belongs to time that was forgotten.
+    At(f64),
+    /// It belongs to time that is not kept.
     Earlier,
-    /// It was not analysed yet.
+    /// It has not arrived yet.
     Later,
 }
 
-/// Rows left empty between two sources. How much time passed there is unknown.
-const BORDER: u64 = 2;
-
-/// Time of the rows in a ring. A row covers the space from its number to the next one, and its
-/// centre is the moment it was measured at.
 #[derive(Clone, Debug)]
 pub struct Timeline {
-    hop: u64,
+    hop: i64,
+    /// Samples behind one row.
+    window: i64,
     sample_rate: u32,
-    /// Rows ever written, empty ones included. The same as in the rings.
+    /// Rows ever written, as in the rings.
     total: u64,
-    /// Oldest first. There are never more of them than rows in the history.
+    /// Oldest first. There are never more of them than rows.
     runs: VecDeque<Run>,
+    pieces: VecDeque<Piece>,
 }
 
 impl Timeline {
-    pub fn new(hop: usize, sample_rate: u32) -> Self {
+    pub fn new(hop: usize, window: usize, sample_rate: u32) -> Self {
         Self {
-            hop: hop.max(1) as u64,
+            hop: hop.max(1) as i64,
+            window: window.max(hop).max(1) as i64,
             sample_rate: sample_rate.max(1),
             total: 0,
             runs: VecDeque::new(),
+            pieces: VecDeque::new(),
         }
     }
 
-    /// Adds a row and returns how many empty ones belong before it.
-    pub fn push(&mut self, centre: Moment, gap_before: bool) -> u64 {
-        let next = self.runs.back().map(|run| Moment {
-            frame: run.start.frame + run.rows * self.hop,
-            ..run.start
-        });
-        let empty = match next {
-            None => 0,
-            Some(next) if next == centre && !gap_before => 0,
-            Some(next) if next.era == centre.era && centre.frame >= next.frame => {
-                ((centre.frame - next.frame) / self.hop).max(1)
+    /// Another source starts. Nothing of it has arrived yet.
+    pub fn begin(&mut self, era: Era, name: &str) {
+        if let Some(piece) = self.pieces.back_mut()
+            && piece.era == era
+        {
+            if !name.is_empty() {
+                name.clone_into(&mut piece.name);
             }
-            // Another source, or time that runs backwards.
-            Some(_) => BORDER,
+            return;
+        }
+        // One that never sent anything leaves no trace.
+        if self.pieces.back().is_some_and(|it| it.offset.is_none()) {
+            self.pieces.pop_back();
+        }
+        self.separate(era, name.to_owned());
+    }
+
+    fn separate(&mut self, era: Era, name: String) {
+        let border = i64::from(self.sample_rate / 10).max(1);
+        let from = self.pieces.back().map_or(0, |piece| piece.to + border);
+        self.pieces.push_back(Piece {
+            era,
+            name,
+            from,
+            to: from,
+            offset: None,
+        });
+        if self.pieces.len() > MAX_PIECES {
+            self.pieces.pop_front();
+        }
+    }
+
+    /// Notes that the input is known up to this moment, whether it is analysed or not.
+    pub fn heard(&mut self, end: Moment) {
+        self.begin(end.era, "");
+        let window = self.window;
+        let piece = self.pieces.back_mut().expect("just begun");
+        let frame = end.frame as i64;
+        let from = piece.from;
+        // The first row can still be about samples before the first news.
+        let offset = *piece
+            .offset
+            .get_or_insert_with(|| from - (frame - window).max(0));
+        piece.to = piece.to.max(frame + offset);
+    }
+
+    /// Adds a row. `lost` says that samples are missing since the one before it.
+    pub fn push(&mut self, centre: Moment, lost: bool) {
+        let half = (self.window / 2) as u64;
+        let end = Moment {
+            frame: centre.frame + half,
+            ..centre
         };
-        let empty = empty.min(HISTORY as u64);
-        self.total += empty;
+        self.heard(end);
+        let piece = self.pieces.back().expect("just heard");
+        let mut start = centre.frame as i64 + piece.offset.expect("just heard");
+        let last = self.runs.back().filter(|run| run.start >= piece.from);
+        let next = last.map(|run| run.start + run.rows as i64 * self.hop);
+        if next.is_some_and(|next| start < next) {
+            // Time that runs backwards cannot continue on the same stretch.
+            let name = piece.name.clone();
+            self.separate(centre.era, name);
+            self.heard(end);
+            let piece = self.pieces.back().expect("just begun");
+            start = centre.frame as i64 + piece.offset.expect("just heard");
+        }
         match self.runs.back_mut() {
-            Some(run) if empty == 0 => run.rows += 1,
+            Some(run) if next == Some(start) && !lost => run.rows += 1,
             _ => self.runs.push_back(Run {
                 row: self.total,
                 rows: 1,
-                start: centre,
+                start,
+                lost,
             }),
         }
         self.total += 1;
+        self.forget();
+    }
+
+    fn forget(&mut self) {
+        let oldest = self.total.saturating_sub(KEPT);
+        while let Some(run) = self.runs.front_mut()
+            && run.row < oldest
+        {
+            let gone = (oldest - run.row).min(run.rows);
+            run.row += gone;
+            run.start += gone as i64 * self.hop;
+            run.rows -= gone;
+            run.lost = false;
+            if run.rows == 0 {
+                self.runs.pop_front();
+            }
+        }
         let oldest = self.oldest();
-        self.runs.retain(|run| run.row + run.rows > oldest);
-        empty
+        while self.pieces.len() > 1 && self.pieces[0].to < oldest {
+            self.pieces.pop_front();
+        }
     }
 
-    /// Number of the oldest row that is still held.
-    pub fn oldest(&self) -> u64 {
-        self.total.saturating_sub(HISTORY as u64)
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 
-    /// The moment at a position in rows, or `None` where there is no time: in a gap, between two
-    /// sources, or outside of what is held.
-    pub fn moment(&self, position: f64) -> Option<Moment> {
-        if position < self.oldest() as f64 {
+    pub fn hop(&self) -> f64 {
+        self.hop as f64
+    }
+
+    /// The source that is on the axis last, if anything of it has arrived.
+    pub fn era(&self) -> Option<Era> {
+        let piece = self.pieces.back()?;
+        piece.offset.map(|_| piece.era)
+    }
+
+    /// Position up to which the input is known.
+    pub fn end(&self) -> f64 {
+        self.pieces.back().map_or(0, |piece| piece.to) as f64
+    }
+
+    /// First position that is still kept.
+    pub fn oldest(&self) -> i64 {
+        match self.runs.front() {
+            Some(run) if self.total > KEPT => run.start - self.hop / 2,
+            _ => self.pieces.front().map_or(0, |piece| piece.from),
+        }
+    }
+
+    /// Where the newest source starts. Time is not known to reach further back.
+    pub fn era_start(&self) -> f64 {
+        let from = self.pieces.back().map_or(0, |piece| piece.from);
+        from.max(self.oldest()) as f64
+    }
+
+    fn piece_at(&self, position: f64) -> Option<&Piece> {
+        let at = position.round() as i64;
+        if at < self.oldest() {
             return None;
         }
-        let row = position.floor() as u64;
-        let run = self
-            .runs
-            .iter()
-            .find(|run| (run.row..run.row + run.rows).contains(&row))?;
+        let holds = |piece: &&Piece| (piece.from..=piece.to).contains(&at);
+        self.pieces.iter().rev().find(holds)
+    }
+
+    /// The moment at a position, or `None` where there is none: between two sources, before what
+    /// is kept, or after the known input. A gap within a source has moments, because the stamps
+    /// around it count what is missing.
+    pub fn moment(&self, position: f64) -> Option<Moment> {
+        let piece = self.piece_at(position)?;
+        let frame = position.round() as i64 - piece.offset?;
         Some(Moment {
-            frame: self.frame(run, position).round().max(0.0) as u64,
-            ..run.start
+            era: piece.era,
+            frame: frame.max(0) as u64,
         })
     }
 
     /// The opposite of [`Self::moment`].
     pub fn find(&self, moment: Moment) -> Place {
-        let half = self.hop as f64 / 2.0;
-        let mut same = false;
-        for run in self.runs.iter().rev() {
-            if run.start.era != moment.era {
-                continue;
-            }
-            let after = moment.frame as f64 - run.start.frame as f64;
-            let last = ((run.rows - 1) * self.hop) as f64;
-            if after > last + half {
-                // Behind this run and before the next one, if there is any.
-                let newest = !same && self.runs.back() == Some(run);
-                return if newest { Place::Later } else { Place::Missing };
-            }
-            same = true;
-            if after >= -half {
-                let position = run.row as f64 + 0.5 + after / self.hop as f64;
-                let held = position >= self.oldest() as f64;
-                return if held {
-                    Place::Row(position)
-                } else {
-                    Place::Earlier
-                };
-            }
-        }
-        let later = |run: &Run| moment.era > run.start.era;
-        if self.runs.back().is_none_or(later) {
-            Place::Later
-        } else {
-            Place::Earlier
-        }
-    }
-
-    /// Seconds from the moment at `position` to the one at `edge`, or `None` if that is unknown
-    /// because one of them has no time or belongs to another source.
-    pub fn age(&self, position: f64, edge: f64) -> Option<f64> {
-        let newest = self.runs.back()?;
-        let moment = self.moment(position)?;
-        let known = moment.era == newest.start.era;
-        let frames = self.frame(newest, edge) - moment.frame as f64;
-        known.then(|| frames / f64::from(self.sample_rate))
-    }
-
-    /// The first row that is known to belong to the current source. Time does not reach further
-    /// back than this.
-    pub fn era_start(&self) -> u64 {
-        let Some(newest) = self.runs.back() else {
-            return self.total;
+        let Some(newest) = self.pieces.back() else {
+            return Place::Later;
         };
-        let same = |run: &&Run| run.start.era == newest.start.era;
-        let first = self.runs.iter().rev().take_while(same).last();
-        first.map_or(self.total, |run| run.row.max(self.oldest()))
+        if moment.era > newest.era {
+            return Place::Later;
+        }
+        let same = |piece: &&Piece| piece.era == moment.era;
+        for piece in self.pieces.iter().rev().filter(same) {
+            let at = piece.offset.map(|offset| moment.frame as i64 + offset);
+            if at.is_none_or(|at| at > piece.to) {
+                if piece == newest {
+                    return Place::Later;
+                }
+            } else if let Some(at) = at
+                && at >= piece.from.max(self.oldest())
+            {
+                return Place::At(at as f64);
+            }
+        }
+        Place::Earlier
     }
 
-    /// Sample at a position, also slightly outside of the run.
-    fn frame(&self, run: &Run, position: f64) -> f64 {
-        let rows = position - run.row as f64 - 0.5;
-        run.start.frame as f64 + rows * self.hop as f64
+    /// Seconds from a position to `reference`, or `None` if that is unknown, because the position
+    /// has no time or belongs to an earlier source.
+    pub fn age(&self, position: f64, reference: f64) -> Option<f64> {
+        let known = self.piece_at(position)? == self.pieces.back()?;
+        known.then(|| (reference - position) / f64::from(self.sample_rate))
     }
+
+    /// The name of the source at a position, unless it is the newest one.
+    pub fn earlier_source(&self, position: f64) -> Option<&str> {
+        let piece = self.piece_at(position)?;
+        (Some(piece) != self.pieces.back()).then_some(&piece.name[..])
+    }
+
+    /// Where each earlier source ends and the next one starts, with the name of the earlier one,
+    /// from the newest one back.
+    pub fn borders(&self) -> impl Iterator<Item = (f64, f64, &str)> {
+        let pairs = self.pieces.iter().zip(self.pieces.iter().skip(1));
+        pairs
+            .rev()
+            .map(|(old, new)| (old.to as f64, new.from as f64, &old.name[..]))
+    }
+
+    /// Centre of the row at a position, or else of the next one in a direction.
+    pub fn row_from(&self, position: f64, forward: bool) -> Option<f64> {
+        let split = self.runs_before(position);
+        if let Some(run) = split.checked_sub(1).map(|at| &self.runs[at]) {
+            let row = ((position - run.start as f64) / self.hop()).round();
+            if row < run.rows as f64 {
+                return Some(run.start as f64 + row.max(0.0) * self.hop());
+            }
+            if !forward {
+                return Some(self.last_centre(run) as f64);
+            }
+        }
+        let next = self.runs.get(split).filter(|_| forward);
+        next.map(|run| run.start as f64)
+    }
+
+    /// How many runs start at or before a position.
+    fn runs_before(&self, position: f64) -> usize {
+        let half = self.hop() / 2.0;
+        self.runs
+            .partition_point(|run| run.start as f64 - half <= position)
+    }
+
+    fn last_centre(&self, run: &Run) -> i64 {
+        run.start + (run.rows as i64 - 1) * self.hop
+    }
+
+    /// Every stretch without rows, in order. A loss that is too short to leave one is still listed.
+    fn gaps(&self) -> Vec<(i64, i64, Gap)> {
+        let mut gaps = Vec::new();
+        let oldest = self.oldest();
+        if self.total > KEPT {
+            gaps.push((i64::MIN, oldest, Gap::Forgotten));
+        }
+        let first = self.pieces.front().map_or(0, |piece| piece.from);
+        let known = |run: &&Run| run.start < first - self.hop;
+        let mut runs = self.runs.iter().skip_while(known).peekable();
+        let mut before: Option<&Piece> = None;
+        for piece in &self.pieces {
+            if let Some(before) = before {
+                gaps.push((before.to, piece.from, Gap::Border));
+            }
+            before = Some(piece);
+            let mut at = piece.from.max(oldest);
+            while let Some(run) = runs.next_if(|run| run.start <= piece.to) {
+                let from = (run.start - self.hop / 2).max(at);
+                if from > at || run.lost {
+                    let kind = if run.lost { Gap::Lost } else { Gap::Unanalysed };
+                    gaps.push((at, from, kind));
+                }
+                at = self.last_centre(run) + self.hop - self.hop / 2;
+            }
+            if at < piece.to {
+                let newest = self.pieces.back() == Some(piece);
+                let kind = if newest {
+                    Gap::Pending
+                } else {
+                    Gap::Unanalysed
+                };
+                gaps.push((at, piece.to, kind));
+            }
+        }
+        gaps
+    }
+
+    /// What `width` columns show between `edge - span` and `edge`. Where many rows share a column,
+    /// it has all whose centre is inside, so every row is in exactly one of them.
+    pub fn columns(&self, edge: f64, span: f64, width: usize) -> Vec<Column> {
+        let gaps = self.gaps();
+        let mut open = 0;
+        let step = span / width as f64;
+        let left = |x: usize| edge - (width - x) as f64 * step;
+        let mut columns = Vec::with_capacity(width);
+        for x in 0..width {
+            let (from, to) = (left(x), left(x + 1));
+            let mut column = Column::default();
+            while gaps.get(open).is_some_and(|gap| (gap.1 as f64) < from) {
+                open += 1;
+            }
+            for (start, end, kind) in &gaps[open..] {
+                let (start, end) = (*start as f64, *end as f64);
+                if start >= to {
+                    break;
+                }
+                // One without a length belongs to the column it lies in.
+                if end > from || (start == end && start >= from) {
+                    column.gaps |= kind.bit();
+                }
+            }
+            if step >= self.hop() {
+                self.gather(&mut column, from, to);
+            }
+            if column == Column::default() {
+                self.magnify(&mut column, (from + to) / 2.0);
+            }
+            columns.push(column);
+        }
+        columns
+    }
+
+    /// All rows whose centre is in a column.
+    fn gather(&self, column: &mut Column, from: f64, to: f64) {
+        let gone = |run: &Run| (self.last_centre(run) as f64) < from;
+        for run in self.runs.range(self.runs.partition_point(gone)..) {
+            let row = |at: f64| ((at - run.start as f64) / self.hop()).ceil().max(0.0) as u64;
+            let (begin, end) = (row(from), row(to).min(run.rows));
+            if begin >= end {
+                break;
+            }
+            if column.count == 0 {
+                column.first = slot(run.row + begin);
+            }
+            column.count += (end - begin) as u32;
+        }
+    }
+
+    /// The row at a position, blended with its neighbour. Never across a gap.
+    fn magnify(&self, column: &mut Column, position: f64) {
+        let split = self.runs_before(position);
+        let Some(run) = split.checked_sub(1).map(|at| &self.runs[at]) else {
+            return;
+        };
+        let place = (position - run.start as f64) / self.hop();
+        let row = place.round().max(0.0);
+        if row >= run.rows as f64 {
+            return;
+        }
+        let toward = place - row;
+        let other = row + toward.signum();
+        column.first = slot(run.row + row as u64);
+        column.count = 1;
+        if other >= 0.0 && other < run.rows as f64 {
+            column.toward = toward as f32;
+        }
+    }
+}
+
+fn slot(row: u64) -> u32 {
+    (row % HISTORY as u64) as u32
 }
 
 #[cfg(test)]
@@ -190,6 +499,7 @@ mod tests {
     use super::*;
 
     const HOP: u64 = 512;
+    const WINDOW: u64 = 2048;
 
     fn at(epoch: u64, frame: u64) -> Moment {
         Moment {
@@ -198,148 +508,222 @@ mod tests {
         }
     }
 
-    fn timeline(rows: &[(u64, u64)]) -> Timeline {
-        let mut timeline = Timeline::new(HOP as usize, 48_000);
-        for (epoch, frame) in rows {
+    fn timeline(centres: &[(u64, u64)]) -> Timeline {
+        let mut timeline = Timeline::new(HOP as usize, WINDOW as usize, 48_000);
+        for (epoch, frame) in centres {
             timeline.push(at(*epoch, *frame), false);
         }
         timeline
     }
 
-    #[test]
-    fn a_row_covers_one_hop_around_its_centre() {
-        let timeline = timeline(&[(1, 1024), (1, 1536), (1, 2048)]);
-        assert_eq!(timeline.moment(0.5), Some(at(1, 1024)));
-        assert_eq!(timeline.moment(2.5), Some(at(1, 2048)));
-        assert_eq!(timeline.moment(1.0), Some(at(1, 1280)));
-        assert_eq!(timeline.moment(1.25), Some(at(1, 1408)));
-        for outside in [-0.1, 3.0, 99.0] {
-            assert_eq!(timeline.moment(outside), None, "{outside}");
+    fn place(timeline: &Timeline, moment: Moment) -> f64 {
+        match timeline.find(moment) {
+            Place::At(position) => position,
+            other => panic!("{moment:?}: {other:?}"),
         }
-        let one_second = 48_000.0 / HOP as f64;
-        let long: Vec<_> = (0..200).map(|row| (1, row * HOP)).collect();
-        let long = self::timeline(&long);
-        let age = long.age(199.0 - one_second, 199.0).unwrap();
-        assert!((age - 1.0).abs() < 1e-4, "{age}");
+    }
+
+    /// The gap at a moment, as a picture of this one sample shows it.
+    fn gap(timeline: &Timeline, moment: Moment) -> Option<Gap> {
+        let position = place(timeline, moment);
+        timeline.columns(position + 1.0, 1.0, 1)[0].gap()
     }
 
     #[test]
-    fn moments_are_found_where_they_came_from() {
-        let mut timeline = timeline(&[(1, 0), (1, 512), (1, 1024)]);
-        timeline.push(at(1, 512 * 7), true);
-        timeline.push(at(3, 0), false);
-        timeline.push(at(3, 512), false);
-        let mut found = 0;
-        for step in 0..timeline.total * 16 {
-            let position = step as f64 / 16.0;
-            if let Some(moment) = timeline.moment(position) {
-                // Before the first sample there is nothing to find.
-                let start = moment.frame == 0;
-                let near = |other: f64| (other - position).abs() <= 0.002;
-                let place = timeline.find(moment);
-                let back = matches!(place, Place::Row(other) if start || near(other));
-                assert!(back, "{position}: {moment:?} at {place:?}");
-                found += 1;
+    fn losses_that_are_no_whole_rows_do_not_shift_time() {
+        let mut timeline = timeline(&[(1, 1024)]);
+        let mut frame = 1024;
+        for _ in 0..10 {
+            // A complete window, then 511 lost samples, then another complete window.
+            frame += WINDOW + 511;
+            timeline.push(at(1, frame), true);
+        }
+        let first = place(&timeline, at(1, 1024));
+        let last = place(&timeline, at(1, frame));
+        assert_eq!(last - first, (frame - 1024) as f64);
+        let age = timeline.age(first, last).unwrap();
+        assert!((age - 25_590.0 / 48_000.0).abs() < 1e-9, "{age}");
+        // The picture has every row where its time is, at any magnification.
+        for width in [40, 333, 5000] {
+            let (edge, span) = (last + 2048.0, 30_000.0);
+            let columns = timeline.columns(edge, span, width);
+            for row in 0..11 {
+                let centre = place(&timeline, at(1, 1024 + row * (WINDOW + 511)));
+                let x = (centre - (edge - span)) / span * width as f64;
+                let column = columns[x as usize];
+                let rows = column.first..column.first + column.count;
+                assert!(
+                    rows.contains(&(row as u32)),
+                    "{width} px, {row}: {column:?}"
+                );
             }
         }
-        assert_eq!(found, 6 * 16);
-        assert_eq!(timeline.find(at(1, 512 * 5)), Place::Missing, "in the gap");
-        let end = timeline.find(at(1, 512 * 9));
-        assert_eq!(end, Place::Missing, "the source ended before that");
-        assert_eq!(timeline.find(at(2, 0)), Place::Earlier, "never analysed");
-        assert_eq!(timeline.find(at(3, 512 * 3)), Place::Later);
-        assert_eq!(timeline.find(at(4, 0)), Place::Later);
-        assert_eq!(Timeline::new(512, 48_000).find(at(1, 0)), Place::Later);
-
-        for row in 0..HISTORY as u64 {
-            timeline.push(at(3, 1024 + row * HOP), false);
-        }
-        assert_eq!(timeline.find(at(3, 512)), Place::Earlier, "forgotten");
-        assert_eq!(timeline.find(at(1, 512)), Place::Earlier);
     }
 
     #[test]
-    fn a_gap_has_no_time_and_keeps_its_length() {
-        let mut timeline = timeline(&[(1, 0), (1, 512)]);
-        // Three rows are missing.
-        assert_eq!(timeline.push(at(1, 512 * 5), true), 3);
-        assert_eq!(timeline.moment(1.99).unwrap().frame, 763);
-        for inside in [2.0, 3.5, 4.99] {
-            assert_eq!(timeline.moment(inside), None);
-            assert_eq!(timeline.age(inside, 6.0), None);
-        }
-        assert_eq!(timeline.moment(5.5), Some(at(1, 512 * 5)));
-        // Across the gap the samples still count exactly.
-        let age = timeline.age(0.5, 5.5).unwrap();
-        assert!((age - 5.0 * 512.0 / 48_000.0).abs() < 1e-9);
-        assert_eq!(timeline.era_start(), 0);
+    fn lost_input_and_missing_rows_are_told_apart() {
+        let mut timeline = timeline(&[(1, 1024), (1, 1536)]);
+        // Three rows were never delivered.
+        timeline.push(at(1, 1536 + 4 * HOP), false);
+        // One sample was lost, so the analysis had to start over.
+        let after = 1536 + 4 * HOP + WINDOW + 1;
+        timeline.push(at(1, after), true);
+        assert_eq!(gap(&timeline, at(1, 1536)), None);
+        assert_eq!(gap(&timeline, at(1, 1536 + 2 * HOP)), Some(Gap::Unanalysed));
+        assert_eq!(gap(&timeline, at(1, 1536 + 5 * HOP)), Some(Gap::Lost));
+        assert_eq!(
+            gap(&timeline, at(1, 100)),
+            Some(Gap::Unanalysed),
+            "too early"
+        );
+        assert_eq!(gap(&timeline, at(1, after + 1000)), Some(Gap::Pending));
+        // The stamps count what is missing, so there are moments in a gap.
+        let inside = at(1, 1536 + 5 * HOP);
+        assert_eq!(timeline.moment(place(&timeline, inside)), Some(inside));
 
-        // Less than a row is lost: the time after it is right, and the loss is visible.
-        assert_eq!(timeline.push(at(1, 512 * 6 + 100), false), 1);
-        assert_eq!(timeline.moment(7.5), Some(at(1, 512 * 6 + 100)));
-        // A reported loss is visible even if the rows seem to follow each other.
-        assert_eq!(timeline.push(at(1, 512 * 7 + 100), true), 1);
+        // A loss that leaves no space at all is still marked, in one column.
+        timeline.push(at(1, after + HOP), true);
+        for width in [16, 700] {
+            let columns = timeline.columns(timeline.end(), 1700.0, width);
+            let lost = columns.iter().filter(|it| it.gap() == Some(Gap::Lost));
+            assert_eq!(lost.count(), 1, "{width}");
+        }
     }
 
     #[test]
     fn time_never_crosses_from_one_source_to_another() {
-        let mut timeline = timeline(&[(1, 0), (1, 512)]);
+        let mut timeline = timeline(&[(1, 1024), (1, 1536)]);
+        let end = timeline.end();
+        timeline.begin(at(2, 0).era, "Speakers");
+        assert_eq!(timeline.era(), None, "nothing of it has arrived");
+        // What is already there belongs to the earlier source from now on.
+        let old = place(&timeline, at(1, 1536));
+        assert_eq!(timeline.age(old, timeline.end()), None);
+        assert_eq!(timeline.earlier_source(old), Some(""));
+        assert!(timeline.end() > end);
+        assert_eq!(timeline.moment((end + timeline.end()) / 2.0), None);
+
         // The numbers continue, but it is another source.
-        assert_eq!(timeline.push(at(2, 1024), false), BORDER);
-        timeline.push(at(2, 1536), false);
-        assert_eq!(timeline.moment(1.5), Some(at(1, 512)));
-        assert_eq!(timeline.moment(2.5), None);
-        assert_eq!(timeline.moment(4.5), Some(at(2, 1024)));
-        assert_eq!(timeline.age(1.5, 6.0), None, "nobody knows how long ago");
-        assert!(timeline.age(4.5, 6.0).is_some());
-        assert_eq!(timeline.era_start(), 4);
+        timeline.push(at(2, 2048), false);
+        assert_eq!(timeline.era(), Some(at(2, 0).era));
+        assert_eq!(timeline.moment(old), Some(at(1, 1536)));
+        let new = place(&timeline, at(2, 2048));
+        assert_eq!(timeline.moment(new), Some(at(2, 2048)));
+        assert!(timeline.age(new, timeline.end()).is_some());
+        assert_eq!(timeline.earlier_source(new), None);
+        let columns = timeline.columns(timeline.end(), timeline.end(), 500);
+        assert!(columns.iter().any(|it| it.gap() == Some(Gap::Border)));
+        // No row is blended with one of the other source.
+        for column in columns.iter().filter(|column| column.toward != 0.0) {
+            let other = column.first as f32 + column.toward.signum();
+            assert_eq!(column.first < 2, other < 2.0, "{column:?}");
+        }
 
         // Another engine starts with the same epoch and the same samples.
-        let restarted = Moment {
+        let restarted = |frame| Moment {
             era: Era {
                 engine: 1,
                 epoch: 1,
             },
-            frame: 0,
+            frame,
         };
-        assert_eq!(timeline.push(restarted, false), BORDER);
-        assert_eq!(timeline.moment(8.5), Some(restarted));
-        assert_ne!(timeline.moment(0.5), timeline.moment(8.5));
-        assert_eq!(timeline.age(0.5, 9.0), None);
+        timeline.push(restarted(1024), false);
+        let again = place(&timeline, restarted(1024));
+        assert_ne!(again, place(&timeline, at(1, 1024)));
+        assert_eq!(timeline.moment(again), Some(restarted(1024)));
         // Time that runs backwards is not joined either.
-        timeline.push(
-            Moment {
-                frame: 4096,
-                ..restarted
-            },
-            false,
-        );
-        assert_eq!(timeline.push(restarted, false), BORDER);
+        timeline.push(restarted(9000), false);
+        timeline.push(restarted(1024), false);
+        assert!(place(&timeline, restarted(1024)) > again);
+    }
+
+    #[test]
+    fn moments_are_found_where_they_came_from() {
+        let mut timeline = timeline(&[(1, 1024), (1, 1536), (1, 5000)]);
+        timeline.push(at(3, 1024), false);
+        timeline.heard(at(3, 4000));
+        let mut found = 0;
+        for position in 0..timeline.end() as i64 {
+            if let Some(moment) = timeline.moment(position as f64) {
+                assert_eq!(timeline.find(moment), Place::At(position as f64));
+                found += 1;
+            }
+        }
+        assert_eq!(found, 5000 + 1024 + 1 + 4000);
+        assert_eq!(timeline.find(at(2, 0)), Place::Earlier, "never heard");
+        assert_eq!(timeline.find(at(3, 4001)), Place::Later);
+        assert_eq!(timeline.find(at(4, 0)), Place::Later);
+        let empty = Timeline::new(512, 2048, 48_000);
+        assert_eq!(empty.find(at(1, 0)), Place::Later);
+        assert_eq!((empty.moment(0.0), empty.end()), (None, 0.0));
+        assert!(empty.columns(0.0, 100.0, 4).iter().all(|it| it.count == 0));
+    }
+
+    #[test]
+    fn a_source_that_is_joined_late_starts_where_it_was_joined() {
+        let mut timeline = timeline(&[]);
+        timeline.heard(at(1, 1_000_000));
+        // The first row is about samples before the first news.
+        timeline.push(at(1, 999_500), false);
+        assert!(timeline.end() < 10_000.0);
+        assert!(place(&timeline, at(1, 999_500)) >= 0.0);
+        assert_eq!(timeline.find(at(1, 500_000)), Place::Earlier);
     }
 
     #[test]
     fn forgotten_rows_have_no_time_and_take_no_memory() {
+        // Every second row is missing, so that every row is a run of its own.
         let mut timeline = timeline(&[]);
-        assert_eq!((timeline.moment(0.0), timeline.era_start()), (None, 0));
-        // Every second row is lost, so that every row is a run of its own.
-        for row in 0..3 * HISTORY as u64 {
-            timeline.push(at(1, 2 * row * HOP), false);
+        for row in 0..3 * KEPT {
+            timeline.push(at(1, 1024 + 2 * row * HOP), false);
         }
-        assert!(timeline.runs.len() <= HISTORY);
+        assert!(timeline.runs.len() as u64 <= KEPT);
+        assert_eq!(timeline.find(at(1, 1024)), Place::Earlier);
         let oldest = timeline.oldest() as f64;
-        assert_eq!(timeline.moment(oldest - 1.5), None);
-        assert_eq!(timeline.moment(0.5), None);
-        assert!(timeline.moment(timeline.total as f64 - 0.5).is_some());
-        // A single long run is cut off in the middle.
-        let mut timeline = self::timeline(&[]);
-        for row in 0..HISTORY as u64 + 100 {
-            timeline.push(at(1, row * HOP), false);
+        assert_eq!(timeline.moment(oldest - 1.0), None);
+        assert!(timeline.moment(oldest).is_some());
+        let columns = timeline.columns(oldest + 100.0, 200.0, 2);
+        assert_eq!(columns[0].gap(), Some(Gap::Forgotten));
+        assert_eq!((columns[0].count, columns[1].count), (0, 1));
+
+        // Sources that come and go leave nothing behind either.
+        for epoch in 2..2000 {
+            timeline.begin(at(epoch, 0).era, "Short");
+            timeline.heard(at(epoch, 100));
         }
-        assert_eq!((timeline.runs.len(), timeline.era_start()), (1, 100));
-        assert_eq!(timeline.moment(99.5), None);
-        assert_eq!(timeline.moment(100.5), Some(at(1, 100 * HOP)));
-        // A gap longer than the history leaves nothing to compare with.
-        timeline.push(at(1, 1 << 40), true);
-        assert_eq!(timeline.runs.len(), 1);
+        assert!(timeline.pieces.len() <= MAX_PIECES);
+        assert!(!timeline.gaps().is_empty());
+    }
+
+    #[test]
+    fn every_row_is_in_exactly_one_column_of_a_compressed_picture() {
+        let mut timeline = timeline(&[]);
+        let mut frame = 1024;
+        for row in 0..500 {
+            timeline.push(at(1, frame), false);
+            frame += if row % 37 == 0 { 2300 } else { HOP };
+        }
+        let end = timeline.end();
+        for width in [7, 60, 211] {
+            let mut rows = Vec::new();
+            for column in timeline.columns(end, end, width) {
+                rows.extend(column.first..column.first + column.count);
+            }
+            assert!(rows.is_sorted_by(|a, b| a < b), "{width}");
+            assert_eq!(rows.len(), 500, "{width}");
+        }
+    }
+
+    #[test]
+    fn steps_go_from_row_to_row_and_over_gaps() {
+        let timeline = timeline(&[(1, 1024), (1, 1536), (1, 9000)]);
+        let [a, b, c] = [1024, 1536, 9000].map(|frame| place(&timeline, at(1, frame)));
+        assert_eq!(timeline.row_from(a + 100.0, true), Some(a));
+        assert_eq!(timeline.row_from(b - 100.0, false), Some(b));
+        assert_eq!(timeline.row_from(b + 2000.0, true), Some(c));
+        assert_eq!(timeline.row_from(b + 2000.0, false), Some(b));
+        assert_eq!(timeline.row_from(c + 2000.0, true), None);
+        assert_eq!(timeline.row_from(a - 2000.0, false), None);
+        assert_eq!(timeline.row_from(a - 2000.0, true), Some(a));
     }
 }

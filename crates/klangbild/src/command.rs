@@ -19,9 +19,9 @@ pub enum Command {
     /// Exact share of the nearest divider.
     Share(PanelId, Axis, f32),
     /// Seconds of history that a panel shows, and with it all linked ones. In a frozen picture the
-    /// position keeps its place, in rows.
+    /// position on the axis of the timeline keeps its place.
     Span(PanelId, f32, Option<f64>),
-    /// Looks at another part of the frozen picture, so many rows later.
+    /// Looks at another part of the frozen picture, so many samples later.
     Pan(f64),
     Audit(PathBuf),
     Import(PathBuf),

@@ -14,7 +14,7 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cursor {
-    /// `None` where the view it points at has no time, such as in a gap.
+    /// `None` where the view it points at has no time, such as between two sources.
     pub moment: Option<Moment>,
     /// Lowest and highest frequency; equal for a single one.
     pub hz: Option<[f32; 2]>,
@@ -45,7 +45,7 @@ pub enum When {
     /// There is nothing to say.
     #[default]
     Unmarked,
-    /// In rows of the history or samples of a record, depending on the view.
+    /// On the axis of the timeline or in samples of a record, depending on the view.
     At(f64),
     /// Why the moment is not on screen.
     Absent(&'static str),
@@ -137,6 +137,9 @@ mod tests {
         time::Era,
     };
 
+    /// End of the signal in samples: the last row is centred at 599 * 512.
+    const END: f64 = 601.0 * 512.0;
+
     /// 600 rows, of which ten are missing, and the readings that go with the end of them.
     fn signal() -> Vec<EngineEvent> {
         let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
@@ -189,7 +192,7 @@ mod tests {
             { "number": 4, "root": tabs("stereo") },
         ] }));
         bench.feed(signal());
-        // The right edge has to catch up with the end of the signal, which is row 600.
+        // The right edge has to catch up with the end of the signal, which is at `END`.
         for _ in 0..80 {
             bench.pass(MAIN, Vec::new());
         }
@@ -306,24 +309,25 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_has_a_frequency_but_no_moment() {
+    fn a_gap_keeps_its_time_and_a_border_has_none() {
         let mut bench = bench("cursor-gap");
         let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
         let mel = plot(&bench.pass(2, Vec::new()).0, 0);
-        // Rows 400 to 410 of 600, at 93.75 rows per second.
-        let x = 1.0 - (600.0 - 405.0) / 93.75 / 12.0;
+        let x = |frame: f64| 1.0 - (END - frame) as f32 / 48_000.0 / 12.0;
         let over = |x| vec![Event::PointerMoved(at(picture, x, 0.5))];
-        let (main, _) = bench.pass(MAIN, over(x));
-        let cursor = bench.app.cursor.unwrap();
-        assert_eq!(cursor.moment, None);
-        assert!(texts(&main).iter().any(|text| text.ends_with("missing")));
+        // Rows 400 to 410 were never delivered.
+        let (main, _) = bench.pass(MAIN, over(x(405.0 * 512.0)));
+        let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
+        assert!(frame.abs_diff(405 * 512) < 600, "{frame}");
+        assert!(
+            texts(&main)
+                .iter()
+                .any(|text| text.contains("not analysed"))
+        );
         let (second, _) = bench.pass(2, Vec::new());
-        let (vertical, horizontal) = lines(&second, mel);
-        assert_eq!((vertical.len(), horizontal.len()), (0, 1));
-        assert!(!texts(&second).contains(&"Not at the cursor"));
+        assert_eq!(lines(&second, mel).0.len(), 1);
 
         // Another source that counts the same samples is not the same moment.
-        bench.pass(MAIN, over(0.9));
         let mut other = bench.app.cursor.unwrap();
         other.moment.as_mut().unwrap().era = Era {
             engine: 0,
@@ -333,6 +337,87 @@ mod tests {
         bench.app.cursor = Some(other);
         let (second, _) = bench.pass(2, Vec::new());
         assert_eq!(lines(&second, mel).0.len(), 0);
+
+        // Between two sources there is a frequency, but no time.
+        bench.act(Action::Freeze);
+        bench.feed(vec![
+            running("output:2.1", 2, Channels::Stereo),
+            EngineEvent::Spectrum(row(2, 1024, -30.0)),
+        ]);
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        let border = bench.feed_lock().live.view().edge - 2048.0 - 2400.0;
+        let edge = bench.feed_lock().live.view().edge;
+        let x = 1.0 - (edge - border) as f32 / 48_000.0 / 12.0;
+        let (main, _) = bench.pass(MAIN, over(x));
+        assert_eq!(bench.app.cursor.unwrap().moment, None);
+        assert!(
+            texts(&main)
+                .iter()
+                .any(|text| text.contains("source changed"))
+        );
+        let (second, _) = bench.pass(2, Vec::new());
+        let (vertical, horizontal) = lines(&second, mel);
+        assert_eq!((vertical.len(), horizontal.len()), (0, 1));
+        assert!(!texts(&second).contains(&"Not at the cursor"));
+        // And what lies before it has the name of its source instead of an age.
+        let (main, _) = bench.pass(MAIN, over(0.8));
+        assert!(texts(&main).iter().any(|text| text.contains("from Review")));
+    }
+
+    #[test]
+    fn the_ruler_the_cursor_and_the_stamps_agree_across_uneven_losses() {
+        let mut bench = Bench::new("cursor-losses");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
+        let mut frame = 1024;
+        for _ in 0..200 {
+            // A complete window, then 511 lost samples, then another complete window.
+            let mut row = row(1, frame, -30.0);
+            row.gap_before = frame > 1024;
+            events.push(EngineEvent::Spectrum(row));
+            frame += 2048 + 511;
+        }
+        bench.feed(events);
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        let mut read = |x| {
+            let (shapes, _) = bench.pass(MAIN, vec![Event::PointerMoved(at(picture, x, 0.5))]);
+            let moment = bench.app.cursor.unwrap().moment;
+            let labels = shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => {
+                    let label = text
+                        .galley
+                        .text()
+                        .strip_suffix(" s")?
+                        .replace('\u{2212}', "-");
+                    let centre = text.pos.x + text.galley.rect.center().x;
+                    Some((label.parse::<f32>().ok()?, centre))
+                }
+                _ => None,
+            });
+            (moment, labels.collect::<Vec<_>>())
+        };
+        // All moments, where they are known, lie as far apart as on screen.
+        let known: Vec<_> = (10..=99)
+            .filter_map(|x| Some((x as f32 / 100.0, read(x as f32 / 100.0).0?)))
+            .collect();
+        let (first, last) = (known[0], known[known.len() - 1]);
+        let seconds = (last.1.frame - first.1.frame) as f32 / 48_000.0;
+        let shown = (last.0 - first.0) * 12.0;
+        assert!(
+            (seconds - shown).abs() < 0.02,
+            "{seconds} s are drawn as {shown} s"
+        );
+        // And so do the numbers below the picture.
+        let labels = read(0.5).1;
+        let (left, right) = (labels[labels.len() - 1], labels[0]);
+        let shown = (right.1 - left.1) / picture.width() * 12.0;
+        assert!((right.0 - left.0 - shown).abs() < 0.02, "{labels:?}");
     }
 
     #[test]
@@ -348,9 +433,8 @@ mod tests {
         assert_eq!(cursor.hz, None);
         let (main, _) = bench.pass(MAIN, Vec::new());
         let (vertical, horizontal) = lines(&main, picture);
-        // Row 590.5 + 480 / 512 of 600 at the edge.
-        let rows = 600.0 - (590.5 + 480.0 / 512.0);
-        let expected = picture.right() - picture.width() * rows / 93.75 / 12.0;
+        let seconds = (END - (590 * 512 + 480) as f64) / 48_000.0;
+        let expected = picture.right() - picture.width() * seconds as f32 / 12.0;
         assert!(
             (vertical[0] - expected).abs() < 1.0,
             "{vertical:?} {expected}"
@@ -475,7 +559,7 @@ mod tests {
         }
         assert_eq!(edge(&bench, true), held);
         assert_eq!(edge(&bench, false).1, held.1 + 100);
-        assert!(edge(&bench, false).0 > held.0 + 90.0);
+        assert!(edge(&bench, false).0 > held.0 + 90.0 * 512.0);
         let (_, running) = bench.pass(2, Vec::new());
         // It has to catch up with the change of the layout first.
         for _ in 0..5 {
@@ -556,7 +640,7 @@ mod tests {
         for _ in 0..30 {
             bench.pass(MAIN, Vec::new());
         }
-        assert!(edge(&bench) < newest - 10.0);
+        assert!(edge(&bench) < newest - 10.0 * 512.0);
         assert!(bench.is_asked(2) && !bench.is_asked(3));
         bench.pass(MAIN, vec![wheel(vec2(-900.0, 0.0))]);
         for _ in 0..30 {
@@ -677,14 +761,14 @@ mod tests {
         };
         bench.run(Command::Action(Action::Pan(Side::Left)));
         // The signal is shorter than the span, so half of the picture is the limit.
-        assert_eq!(edge(&bench), 12.0 * 93.75 / 2.0);
+        assert_eq!(edge(&bench), 12.0 * 48_000.0 / 2.0);
         bench.run(Command::Action(Action::Pan(Side::Right)));
         assert_eq!(edge(&bench), newest);
         bench.pass(MAIN, press(Key::Plus));
         bench.app.workspace.set_span(picture, 2.0);
         bench.pass(MAIN, shift(Key::ArrowLeft));
         assert!(
-            (edge(&bench) - (newest - 18.75)).abs() < 0.01,
+            (edge(&bench) - (newest - 9600.0)).abs() < 0.01,
             "{}",
             edge(&bench)
         );

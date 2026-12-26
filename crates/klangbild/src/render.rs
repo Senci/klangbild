@@ -4,10 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, Weak},
 };
 
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
@@ -19,9 +16,10 @@ use wgpu::util::DeviceExt as _;
 
 use crate::{
     layout::PanelId,
-    live::{HISTORY, MISSING, Peak, Ring, UNSUPPORTED, dequantize},
+    live::{HISTORY, Peak, Ring, UNSUPPORTED, dequantize},
     settings::{Choice as _, Palette},
     theme::{LUT, lut},
+    time::Column,
 };
 
 const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
@@ -30,15 +28,11 @@ const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct HistoryView {
     pub size: [f32; 2],
-    pub rows_per_px: f32,
-    pub lag: f32,
     pub axis: [f32; 2],
     pub bin_scale: f32,
     pub bin_offset: f32,
     pub level_scale: f32,
     pub level_offset: f32,
-    pub newest: u32,
-    pub valid: u32,
     pub logarithmic: u32,
     pub palette: u32,
     pub _padding: [f32; 2],
@@ -48,36 +42,24 @@ pub struct HistoryView {
 impl HistoryView {
     /// What the pixel at `x`, `y` shows, counted from the top left. The same steps as in the
     /// shader.
-    pub fn read(&self, ring: &Ring, x: f32, y: f32) -> Peak {
-        let (x, y) = (x.floor(), y.floor());
+    pub fn read(&self, ring: &Ring, columns: &[Column], x: f32, y: f32) -> Peak {
+        let y = y.floor();
         let (low, high) = (self.bin_at(y + 1.0), self.bin_at(y));
-        let row = |age: i64| row_level(ring, age, low, high);
-        let mut level = None;
-        let mut missing = false;
-        if self.rows_per_px < 1.0 {
-            let age = self.age_at(x + 0.5);
-            let base = age.floor();
-            let near = if age - base < 0.5 { base } else { base + 1.0 };
-            level = row(near as i64);
-            missing = level.is_some_and(|level| level < 0.0);
-            let far = row((2.0 * base + 1.0 - near) as i64);
-            if let (Some(near_level), Some(far_level)) = (level, far)
-                && near_level > 0.0
-                && far_level > 0.0
-            {
-                level = Some(near_level + (far_level - near_level) * (age - near).abs());
-            }
-        } else {
-            let first = self.age_at(x + 1.0).ceil() as i64;
-            let end = self.age_at(x).ceil() as i64;
-            for held in (first..end).filter_map(row) {
-                level = Some(level.unwrap_or(held).max(held));
-                missing |= held < 0.0;
+        let column = columns.get(x.max(0.0) as usize).copied();
+        let column = column.unwrap_or_default();
+        let row = |after: u32| row_level(ring, (column.first + after) % SLOTS, low, high);
+        let mut level = (0..column.count).map(row).reduce(f32::max);
+        if column.toward != 0.0
+            && let Some(near) = level.filter(|level| *level > 0.0)
+        {
+            let far = row(if column.toward > 0.0 { 1 } else { SLOTS - 1 });
+            if far > 0.0 {
+                level = Some(near + (far - near) * column.toward.abs());
             }
         }
         Peak {
             level: level.filter(|level| *level > 0.0).map(dequantize),
-            missing,
+            gap: column.gap(),
             unsupported: level == Some(0.0),
         }
     }
@@ -92,42 +74,36 @@ impl HistoryView {
         };
         value * self.bin_scale + self.bin_offset
     }
-
-    fn age_at(&self, x: f32) -> f32 {
-        (self.size[0] - x) * self.rows_per_px + self.lag - 0.5
-    }
 }
 
-/// As in the shader, but `None` for a row that is not held.
-fn row_level(ring: &Ring, age: i64, low: f32, high: f32) -> Option<f32> {
+const SLOTS: u32 = HISTORY as u32;
+
+/// As in the shader: 0 if there is no data for these bins.
+fn row_level(ring: &Ring, slot: u32, low: f32, high: f32) -> f32 {
     let last = ring.bins() as i64 - 1;
-    let stored = |bin: i64| ring.stored(age, bin.clamp(0, last) as usize);
+    let stored = |bin: i64| ring.stored(slot, bin.clamp(0, last) as usize);
+    let level = |stored: u16| {
+        if stored <= UNSUPPORTED {
+            0.0
+        } else {
+            f32::from(stored)
+        }
+    };
     if high - low < 1.0 {
         let centre = (low + high) * 0.5;
-        let base = centre.floor();
-        let part = centre - base;
-        let (a, b) = (stored(base as i64)?, stored(base as i64 + 1)?);
-        return Some(match (a, b) {
-            (MISSING, _) => -1.0,
-            (UNSUPPORTED, _) | (_, UNSUPPORTED) => {
-                let nearest = if part < 0.5 { a } else { b };
-                if nearest == UNSUPPORTED {
-                    0.0
-                } else {
-                    f32::from(nearest)
-                }
-            }
-            (a, b) => f32::from(a) + (f32::from(b) - f32::from(a)) * part,
-        });
+        let part = centre - centre.floor();
+        let base = centre.floor() as i64;
+        let (a, b) = (level(stored(base)), level(stored(base + 1)));
+        return if a == 0.0 || b == 0.0 {
+            if part < 0.5 { a } else { b }
+        } else {
+            a + (b - a) * part
+        };
     }
     let first = (low.ceil() as i64).clamp(0, last);
     let end = (high.ceil() as i64 - 1).clamp(first, last);
-    let loudest = (first..=end).filter_map(stored).max()?;
-    Some(match loudest {
-        MISSING => -1.0,
-        UNSUPPORTED => 0.0,
-        loudest => f32::from(loudest),
-    })
+    let loudest = (first..=end).map(stored).max();
+    loudest.map_or(0.0, level)
 }
 
 #[repr(C)]
@@ -164,13 +140,14 @@ pub fn premultiplied(color: Color32) -> [f32; 4] {
     color.to_normalized_gamma_f32()
 }
 
+/// The rows of one ring on the GPU. A frozen picture has a ring of its own, so there are at most two
+/// of them for each kind of history.
 struct HistoryTexture {
+    ring: Weak<Mutex<Ring>>,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    generation: u32,
+    /// Rows uploaded so far.
     seen: u64,
-    /// Different for every texture, so that panels notice when theirs was replaced.
-    id: u64,
 }
 
 struct Lines {
@@ -192,8 +169,10 @@ struct Phosphor {
 enum PanelResources {
     History {
         uniform: wgpu::Buffer,
+        columns: wgpu::Texture,
         bind_group: wgpu::BindGroup,
-        texture: u64,
+        /// Which of the textures it is bound to.
+        ring: Weak<Mutex<Ring>>,
     },
     Lines(Lines),
     Phosphor(Box<Phosphor>),
@@ -209,9 +188,7 @@ pub struct Gpu {
     trace_layout: wgpu::BindGroupLayout,
     phosphor_layout: wgpu::BindGroupLayout,
     palettes: wgpu::TextureView,
-    /// For the signal on screen, and for panels that go on while that is frozen.
-    stft: [Option<HistoryTexture>; 2],
-    mel: [Option<HistoryTexture>; 2],
+    histories: Vec<HistoryTexture>,
     panels: HashMap<PanelId, PanelResources>,
 }
 
@@ -222,16 +199,24 @@ impl Gpu {
         state.renderer.write().callback_resources.insert(gpu);
     }
 
-    /// Frees what closed panels used, and what is only needed while the picture is frozen.
-    pub fn retain(state: &RenderState, panels: &HashSet<PanelId>, frozen: bool) {
+    /// Frees what closed panels used, and histories that are gone.
+    pub fn retain(state: &RenderState, panels: &HashSet<PanelId>) {
         let mut renderer = state.renderer.write();
         if let Some(gpu) = renderer.callback_resources.get_mut::<Self>() {
             gpu.panels.retain(|id, _| panels.contains(id));
-            if !frozen {
-                gpu.stft[1] = None;
-                gpu.mel[1] = None;
-            }
+            gpu.forget();
         }
+    }
+
+    /// Frees the histories that no signal has any longer. The panels bound to them can be hidden
+    /// and would keep them alive.
+    fn forget(&mut self) {
+        let is_held = |ring: &Weak<_>| ring.strong_count() > 0;
+        self.histories.retain(|history| is_held(&history.ring));
+        self.panels.retain(|_, panel| match panel {
+            PanelResources::History { ring, .. } => is_held(ring),
+            _ => true,
+        });
     }
 
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, target: wgpu::TextureFormat) -> Self {
@@ -242,7 +227,7 @@ impl Gpu {
 
         let uint = Some(wgpu::TextureSampleType::Uint);
         let float = Some(wgpu::TextureSampleType::Float { filterable: false });
-        let history_layout = bindings(device, &[None, uint, float]);
+        let history_layout = bindings(device, &[None, uint, float, uint]);
         let trace_layout = bindings(device, &[None]);
         let phosphor_layout = bindings(device, &[None, float]);
 
@@ -376,8 +361,7 @@ impl Gpu {
             trace_layout,
             phosphor_layout,
             palettes: palettes.create_view(&Default::default()),
-            stft: [None, None],
-            mel: [None, None],
+            histories: Vec::new(),
             panels: HashMap::new(),
         }
     }
@@ -463,33 +447,28 @@ fn bind(
 }
 
 impl HistoryTexture {
-    /// Uploads the rows this texture has not seen yet.
-    fn sync(slot: &mut Option<Self>, ring: &Ring, device: &wgpu::Device, queue: &wgpu::Queue) {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let current = slot
-            .as_ref()
-            .is_some_and(|history| history.generation == ring.generation);
-        if !current {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("history"),
-                size: extent(ring.bins() as u32, HISTORY as u32),
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                ..texture_defaults()
-            });
-            *slot = Some(Self {
-                view: texture.create_view(&Default::default()),
-                texture,
-                generation: ring.generation,
-                seen: 0,
-                id: NEXT.fetch_add(1, Ordering::Relaxed),
-            });
+    fn new(ring: &Arc<Mutex<Ring>>, bins: usize, device: &wgpu::Device) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("history"),
+            size: extent(bins as u32, SLOTS),
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            ..texture_defaults()
+        });
+        Self {
+            ring: Arc::downgrade(ring),
+            view: texture.create_view(&Default::default()),
+            texture,
+            seen: 0,
         }
-        let history = slot.as_mut().expect("just created");
-        for range in ring.unseen(history.seen) {
+    }
+
+    /// Uploads the rows up to `until` that this texture has not seen yet.
+    fn sync(&mut self, ring: &Ring, until: u64, queue: &wgpu::Queue) {
+        for range in ring.unseen(self.seen, until) {
             if range.is_empty() {
                 continue;
             }
-            let mut origin = history.texture.as_image_copy();
+            let mut origin = self.texture.as_image_copy();
             origin.origin.y = range.start as u32;
             queue.write_texture(
                 origin,
@@ -502,8 +481,19 @@ impl HistoryTexture {
                 extent(ring.bins() as u32, range.len() as u32),
             );
         }
-        history.seen = ring.total();
+        self.seen = self.seen.max(until);
     }
+}
+
+/// What a picture shows in each of its columns, for the shader.
+fn columns_texture(device: &wgpu::Device, width: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("columns"),
+        size: extent(width, 1),
+        format: wgpu::TextureFormat::Rgba32Uint,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        ..texture_defaults()
+    })
 }
 
 impl Lines {
@@ -588,39 +578,21 @@ impl Phosphor {
     }
 }
 
-pub enum Source {
-    Stft,
-    Mel,
+/// A picture of the history as it was when the panel was drawn. Rows that arrive before the GPU gets
+/// it do not change it.
+pub struct HistoryPaint {
+    pub panel: PanelId,
+    pub ring: Arc<Mutex<Ring>>,
+    /// Rows in the ring at that time.
+    pub total: u64,
+    pub columns: Vec<Column>,
+    pub view: HistoryView,
 }
 
-struct HistoryPaint {
-    panel: PanelId,
-    source: Source,
-    /// Whether it shows the running signal while others are frozen.
-    beside: bool,
-    ring: Arc<Mutex<Ring>>,
-    view: HistoryView,
-}
-
-pub fn history(
-    rect: Rect,
-    panel: PanelId,
-    source: Source,
-    beside: bool,
-    ring: &Arc<Mutex<Ring>>,
-    view: HistoryView,
-) -> PaintCallback {
-    let ring = Arc::clone(ring);
-    egui_wgpu::Callback::new_paint_callback(
-        rect,
-        HistoryPaint {
-            panel,
-            source,
-            beside,
-            ring,
-            view,
-        },
-    )
+impl HistoryPaint {
+    pub fn callback(self, rect: Rect) -> PaintCallback {
+        egui_wgpu::Callback::new_paint_callback(rect, self)
+    }
 }
 
 impl CallbackTrait for HistoryPaint {
@@ -633,40 +605,60 @@ impl CallbackTrait for HistoryPaint {
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let gpu: &mut Gpu = resources.get_mut().expect("installed at start");
-        let slot = match self.source {
-            Source::Stft => &mut gpu.stft,
-            Source::Mel => &mut gpu.mel,
-        };
-        let slot = &mut slot[usize::from(self.beside)];
-        {
-            let ring = self.ring.lock().expect("never poisoned");
-            HistoryTexture::sync(slot, &ring, device, queue);
-        }
-        let texture = slot.as_ref().expect("just synced");
-        let current = match gpu.panels.get(&self.panel) {
-            Some(PanelResources::History { texture: id, .. }) => *id == texture.id,
-            _ => false,
-        };
+        gpu.forget();
+        let own = Arc::downgrade(&self.ring);
+        let known = |history: &HistoryTexture| history.ring.ptr_eq(&own);
+        let at = gpu.histories.iter().position(known);
+        let ring = self.ring.lock().expect("never poisoned");
+        let at = at.unwrap_or_else(|| {
+            let history = HistoryTexture::new(&self.ring, ring.bins(), device);
+            gpu.histories.push(history);
+            gpu.histories.len() - 1
+        });
+        let history = &mut gpu.histories[at];
+        history.sync(&ring, self.total, queue);
+        drop(ring);
+
+        let width = self.columns.len().max(1) as u32;
+        let current = matches!(
+            gpu.panels.get(&self.panel),
+            Some(PanelResources::History { ring, columns, .. })
+                if ring.ptr_eq(&own) && columns.width() == width
+        );
         if !current {
             let uniform = uniform(device, &self.view);
+            let columns = columns_texture(device, width);
             let bind_group = bind(
                 device,
                 &gpu.history_layout,
                 &[
                     uniform.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(&texture.view),
+                    wgpu::BindingResource::TextureView(&history.view),
                     wgpu::BindingResource::TextureView(&gpu.palettes),
+                    wgpu::BindingResource::TextureView(&columns.create_view(&Default::default())),
                 ],
             );
             let resources = PanelResources::History {
                 uniform,
+                columns,
                 bind_group,
-                texture: texture.id,
+                ring: own,
             };
             gpu.panels.insert(self.panel, resources);
         }
-        if let Some(PanelResources::History { uniform, .. }) = gpu.panels.get(&self.panel) {
+        if let Some(PanelResources::History {
+            uniform, columns, ..
+        }) = gpu.panels.get(&self.panel)
+        {
             queue.write_buffer(uniform, 0, bytes_of(&self.view));
+            let size = extent(self.columns.len() as u32, 1);
+            let layout = wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.width * size_of::<Column>() as u32),
+                rows_per_image: None,
+            };
+            let bytes = cast_slice(&self.columns);
+            queue.write_texture(columns.as_image_copy(), bytes, layout, size);
         }
         Vec::new()
     }
@@ -845,13 +837,13 @@ mod tests {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 
     use super::*;
+    use crate::time::{Gap, Moment, Timeline};
 
     const WIDTH: usize = 16;
     const HEIGHT: usize = 8;
     const BINS: usize = 60;
 
-    /// Draws a ring with the real shader and returns the brightness of every pixel, row by row.
-    /// `None` without a Vulkan device.
+    /// A real device, or `None` without Vulkan.
     struct Screen {
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -878,20 +870,8 @@ mod tests {
             })
         }
 
-        fn draw(&mut self, ring: &Arc<Mutex<Ring>>, view: HistoryView) -> Vec<u32> {
-            // Each ring is a new one.
-            self.resources.get_mut::<Gpu>().unwrap().stft = [None, None];
-            self.resources.get_mut::<Gpu>().unwrap().panels.clear();
-            self.draw_again(ring, view, false)
-        }
-
-        /// With what earlier pictures left on the GPU.
-        fn draw_again(
-            &mut self,
-            ring: &Arc<Mutex<Ring>>,
-            view: HistoryView,
-            beside: bool,
-        ) -> Vec<u32> {
+        /// Draws with the real shader and returns the brightness of every pixel, row by row.
+        fn draw(&mut self, paint: &HistoryPaint) -> Vec<u32> {
             let size = [WIDTH as u32, HEIGHT as u32];
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 size: extent(size[0], size[1]),
@@ -900,13 +880,6 @@ mod tests {
                 ..texture_defaults()
             });
             let target = texture.create_view(&Default::default());
-            let paint = HistoryPaint {
-                panel: 1,
-                source: Source::Stft,
-                beside,
-                ring: Arc::clone(ring),
-                view,
-            };
             let screen = ScreenDescriptor {
                 size_in_pixels: size,
                 pixels_per_point: 1.0,
@@ -967,20 +940,16 @@ mod tests {
         }
     }
 
-    fn view(rows: usize, rows_per_px: f32) -> HistoryView {
+    fn view() -> HistoryView {
         let (low, high) = crate::live::STORED_DB;
         let range = 100.0;
         HistoryView {
             size: [WIDTH as f32, HEIGHT as f32],
-            rows_per_px,
-            lag: 0.0,
             axis: [0.0, BINS as f32],
             bin_scale: 1.0,
             bin_offset: 0.0,
             level_scale: (high - low) / 65_535.0 / range,
             level_offset: (low + 100.0) / range,
-            newest: rows as u32 - 1,
-            valid: rows as u32,
             logarithmic: 0,
             palette: palette_row(Palette::ALL[0], Theme::Dark),
             _padding: [0.0; 2],
@@ -988,22 +957,90 @@ mod tests {
         }
     }
 
-    /// A quiet ring with one loud value, or with one missing row.
-    fn ring(rows: usize, special: usize, loud_bin: Option<usize>) -> Arc<Mutex<Ring>> {
-        let mut ring = Ring::new(BINS, 1);
+    const HOP: u64 = 512;
+
+    /// Rows with their times. Each one covers exactly one hop.
+    struct History {
+        ring: Arc<Mutex<Ring>>,
+        timeline: Timeline,
+        /// Sample at which the next row starts.
+        next: u64,
+        lost: bool,
+    }
+
+    impl History {
+        fn new(bins: usize) -> Self {
+            Self {
+                ring: Arc::new(Mutex::new(Ring::new(bins))),
+                timeline: Timeline::new(HOP as usize, HOP as usize, 48_000),
+                next: 0,
+                lost: false,
+            }
+        }
+
+        fn push(&mut self, levels: &[f32]) {
+            self.push_supported(levels, &[]);
+        }
+
+        fn push_supported(&mut self, levels: &[f32], supported: &[bool]) {
+            let centre = Moment {
+                era: Default::default(),
+                frame: self.next + HOP / 2,
+            };
+            self.timeline.push(centre, std::mem::take(&mut self.lost));
+            self.ring.lock().unwrap().push_supported(levels, supported);
+            self.next += HOP;
+        }
+
+        fn lose(&mut self, samples: u64) {
+            self.next += samples;
+            self.lost = true;
+        }
+
+        /// A copy that later rows do not change, as when the picture is frozen.
+        fn hold(&self) -> Self {
+            Self {
+                ring: Arc::new(Mutex::new(self.ring.lock().unwrap().clone())),
+                timeline: self.timeline.clone(),
+                ..*self
+            }
+        }
+
+        /// The end of the history, so many rows behind the newest one.
+        fn picture(&self, rows_per_px: f64, lag: f64, view: HistoryView) -> HistoryPaint {
+            let step = rows_per_px * HOP as f64;
+            let edge = self.timeline.end() - lag * HOP as f64;
+            HistoryPaint {
+                panel: 1,
+                ring: Arc::clone(&self.ring),
+                total: self.ring.lock().unwrap().total(),
+                columns: self.timeline.columns(edge, step * WIDTH as f64, WIDTH),
+                view,
+            }
+        }
+    }
+
+    fn read(paint: &HistoryPaint, x: f32, y: f32) -> Peak {
+        let ring = paint.ring.lock().unwrap();
+        paint.view.read(&ring, &paint.columns, x, y)
+    }
+
+    /// A quiet history with one loud value, or with one lost row.
+    fn history(rows: usize, special: usize, loud_bin: Option<usize>) -> History {
+        let mut history = History::new(BINS);
         for row in 0..rows {
             let mut levels = [-80.0; BINS];
             match loud_bin {
                 Some(bin) if row == special => levels[bin] = -5.0,
                 None if row == special => {
-                    ring.push_gap(1);
+                    history.lose(HOP);
                     continue;
                 }
                 _ => {}
             }
-            ring.push(&levels);
+            history.push(&levels);
         }
-        Arc::new(Mutex::new(ring))
+        history
     }
 
     #[test]
@@ -1014,35 +1051,32 @@ mod tests {
         };
         let per_px = 12;
         let rows = WIDTH * per_px;
-        let view = view(rows, per_px as f32);
-        let quiet = screen.draw(&ring(rows, usize::MAX, None), view)[0];
+        let picture = |history: &History| history.picture(per_px as f64, 0.0, view());
+        let quiet = screen.draw(&picture(&history(rows, usize::MAX, None)))[0];
         for phase in 0..2 * per_px {
             let row = rows / 2 + phase;
             // A peak at every place within a pixel, in time and in frequency.
             let bin = 21 + phase % 16;
-            let peak = ring(rows, row, Some(bin));
-            let pixels = screen.draw(&peak, view);
+            let peak = picture(&history(rows, row, Some(bin)));
+            let pixels = screen.draw(&peak);
             let changed: Vec<_> = (0..pixels.len())
                 .filter(|at| pixels[*at] != quiet)
                 .collect();
             assert_eq!(changed.len(), 1, "row {row}, bin {bin}: {changed:?}");
             let (x, y) = (changed[0] % WIDTH, changed[0] / WIDTH);
             // The pointer reads the same pixel.
-            let read = |ring: &Arc<Mutex<Ring>>| {
-                let ring = ring.lock().unwrap();
-                view.read(&ring, x as f32 + 0.5, y as f32 + 0.5)
-            };
+            let read = |paint| read(paint, x as f32 + 0.5, y as f32 + 0.5);
             let reading = read(&peak);
             assert_eq!(reading.level.map(f32::round), Some(-5.0));
-            assert!(!reading.missing);
+            assert_eq!(reading.gap, None);
 
-            // One missing row marks its whole column, and only that.
-            let gap = ring(rows, row, None);
-            let pixels = screen.draw(&gap, view);
+            // One lost row marks its whole column, and only that.
+            let gap = picture(&history(rows, row, None));
+            let pixels = screen.draw(&gap);
             for (at, pixel) in pixels.iter().enumerate() {
                 assert_eq!(*pixel != quiet, at % WIDTH == x, "row {row}, pixel {at}");
             }
-            assert!(read(&gap).missing);
+            assert_eq!(read(&gap).gap, Some(Gap::Lost));
         }
     }
 
@@ -1050,11 +1084,11 @@ mod tests {
     fn brightness(screen: &mut Screen, levels: &[f32]) -> Vec<u32> {
         let mut found = Vec::new();
         for levels in levels.chunks(WIDTH) {
-            let mut ring = Ring::new(BINS, 1);
+            let mut history = History::new(BINS);
             for column in 0..WIDTH {
-                ring.push(&[levels.get(column).copied().unwrap_or(-80.0); BINS]);
+                history.push(&[levels.get(column).copied().unwrap_or(-80.0); BINS]);
             }
-            let pixels = screen.draw(&Arc::new(Mutex::new(ring)), view(WIDTH, 1.0));
+            let pixels = screen.draw(&history.picture(1.0, 0.0, view()));
             found.extend(&pixels[..levels.len()]);
         }
         found
@@ -1066,34 +1100,29 @@ mod tests {
             eprintln!("skipped: no Vulkan device");
             return;
         };
-        // Loud and quiet neighbours, a missing row and some bins without data.
-        let mut ring = Ring::new(BINS, 1);
+        // Loud and quiet neighbours, losses that are no whole rows and some bins without data.
+        let mut history = History::new(BINS);
         let supported: Vec<bool> = (0..BINS).map(|bin| !(20..23).contains(&bin)).collect();
         for row in 0..200usize {
             let level = |bin: usize| -90.0 + ((row * 37 + bin * 53) % 83) as f32;
             let levels: Vec<f32> = (0..BINS).map(level).collect();
             if row % 23 == 7 {
-                ring.push_gap(1);
-            } else {
-                ring.push_supported(&levels, &supported);
+                history.lose(311 + 7 * row as u64);
             }
+            history.push_supported(&levels, &supported);
         }
-        let ring = Arc::new(Mutex::new(ring));
         let (mut levels, mut drawn) = (Vec::new(), Vec::new());
         for rows_per_px in [0.23, 0.9, 1.0, 1.7, 12.0] {
             for (low, high) in [(0.0, 60.0), (2.0, 6.1), (10.3, 19.2), (18.0, 25.0)] {
                 let view = HistoryView {
                     axis: [low, high],
-                    lag: 0.37,
-                    ..view(200, rows_per_px)
+                    ..view()
                 };
-                let pixels = screen.draw(&ring, view);
-                let ring = ring.lock().unwrap();
-                for (at, pixel) in pixels.into_iter().enumerate() {
+                let paint = history.picture(rows_per_px, 0.37, view);
+                for (at, pixel) in screen.draw(&paint).into_iter().enumerate() {
                     let (x, y) = (at % WIDTH, at / WIDTH);
-                    let reading = view.read(&ring, x as f32 + 0.5, y as f32 + 0.5);
-                    let clean = reading.level.filter(|_| !reading.missing);
-                    if let Some(level) = clean {
+                    let reading = read(&paint, x as f32 + 0.5, y as f32 + 0.5);
+                    if let (Some(level), None) = (reading.level, reading.gap) {
                         levels.push(level);
                         drawn.push((pixel, rows_per_px, low, x, y));
                     }
@@ -1115,40 +1144,94 @@ mod tests {
             return;
         };
         let level = |row: usize| [-(((row * 7) % 80) as f32); BINS];
-        let mut ring = Ring::new(BINS, 1);
-        (0..HISTORY + 50).for_each(|row| ring.push(&level(row)));
-        let picture = |ring: &Ring| HistoryView {
-            newest: ((ring.total() - 1) % HISTORY as u64) as u32,
-            valid: HISTORY as u32,
-            ..view(1, 1.0)
-        };
-        let held = (Arc::new(Mutex::new(ring.clone())), picture(&ring));
-        let before = screen.draw(&held.0, held.1);
+        let mut running = History::new(BINS);
+        (0..HISTORY + 50).for_each(|row| running.push(&level(row)));
+        let picture = |history: &History| history.picture(1.0, 0.0, view());
+        let held = running.hold();
+        let before = screen.draw(&picture(&held));
         // The running signal overwrites every row, also those of the held picture.
-        (0..HISTORY + 3).for_each(|row| ring.push(&level(row * 3 + 1)));
-        let running = (Arc::new(Mutex::new(ring.clone())), picture(&ring));
-        let beside = screen.draw_again(&running.0, running.1, true);
-        assert_ne!(beside, before);
+        (0..HISTORY + 3).for_each(|row| running.push(&level(row * 3 + 1)));
+        let after = screen.draw(&picture(&running));
+        assert_ne!(after, before);
         // The same panel is linked again, then the picture resumes.
-        assert_eq!(screen.draw_again(&held.0, held.1, false), before);
-        assert_eq!(screen.draw_again(&running.0, running.1, false), beside);
-        assert_eq!(screen.draw(&running.0, running.1), beside);
+        assert_eq!(screen.draw(&picture(&held)), before);
+        assert_eq!(screen.draw(&picture(&running)), after);
+        let mut fresh = Screen::new().expect("there was one");
+        assert_eq!(fresh.draw(&picture(&running)), after);
+    }
+
+    #[test]
+    fn a_picture_shows_the_moment_it_was_made_for() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let level = |row: usize| [-(((row * 7) % 80) as f32); BINS];
+        let mut running = History::new(BINS);
+        (0..80).for_each(|row| running.push(&level(row)));
+        let picture = |history: &History| history.picture(1.0, 0.0, view());
+        // The window was drawn, then the picture was frozen, and more rows arrive before the GPU
+        // gets to the pass.
+        let waiting = picture(&running);
+        let held = running.hold();
+        (80..90).for_each(|row| running.push(&level(row)));
+        let shown = screen.draw(&waiting);
+        assert_eq!(screen.draw(&picture(&held)), shown);
+        assert_ne!(screen.draw(&picture(&running)), shown);
+        // Two windows can also be prepared the other way round.
+        assert_eq!(screen.draw(&waiting), shown);
+        let newest = screen.draw(&picture(&running));
+        assert_eq!(Screen::new().unwrap().draw(&picture(&running)), newest);
+    }
+
+    #[test]
+    fn hidden_panels_keep_no_history_alive() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        // Five tabs, of which only one is drawn between two changes of the format.
+        let mut kept = Vec::new();
+        for panel in 1..=5 {
+            let history = history(20 + panel as usize, 3, Some(4));
+            let paint = HistoryPaint {
+                panel,
+                ..history.picture(1.0, 0.0, view())
+            };
+            screen.draw(&paint);
+            kept = vec![history];
+        }
+        let count = |screen: &mut Screen| {
+            let gpu = screen.resources.get_mut::<Gpu>().unwrap();
+            gpu.forget();
+            let bound = |panel: &&PanelResources| matches!(panel, PanelResources::History { .. });
+            let bound = gpu.panels.values().filter(bound).count();
+            (gpu.histories.len(), bound)
+        };
+        assert_eq!(count(&mut screen), (1, 1));
+        // A frozen picture needs a second one, until it resumes.
+        let held = kept[0].hold();
+        screen.draw(&held.picture(1.0, 0.0, view()));
+        assert_eq!(count(&mut screen).0, 2);
+        drop(held);
+        assert_eq!(count(&mut screen).0, 1);
     }
 
     #[test]
     fn a_band_without_data_is_neither_silent_nor_missing() {
-        let mut ring = Ring::new(BINS, 1);
+        let mut history = History::new(BINS);
         let supported: Vec<bool> = (0..BINS).map(|bin| bin >= 30).collect();
         for _ in 0..WIDTH {
-            ring.push_supported(&[f32::NEG_INFINITY; BINS], &supported);
+            history.push_supported(&[f32::NEG_INFINITY; BINS], &supported);
         }
         for (low, high) in [(0.0, 60.0), (28.0, 32.0)] {
             let view = HistoryView {
                 axis: [low, high],
-                ..view(WIDTH, 1.0)
+                ..view()
             };
-            let above = view.read(&ring, 3.5, 0.5).text("dB in band");
-            let below = view.read(&ring, 3.5, 7.5).text("dB in band");
+            let paint = history.picture(1.0, 0.0, view);
+            let above = read(&paint, 3.5, 0.5).text("dB in band");
+            let below = read(&paint, 3.5, 7.5).text("dB in band");
             assert_eq!(above, "\u{2264} \u{2212}110 dB in band");
             assert_eq!(below, "no data at this FFT size");
         }
@@ -1156,7 +1239,7 @@ mod tests {
             eprintln!("skipped: no Vulkan device");
             return;
         };
-        let pixels = screen.draw(&Arc::new(Mutex::new(ring)), view(WIDTH, 1.0));
+        let pixels = screen.draw(&history.picture(1.0, 0.0, view()));
         let (above, below) = pixels.split_at(WIDTH * 4);
         assert!(
             above.iter().all(|pixel| *pixel == above[0]),
@@ -1167,26 +1250,65 @@ mod tests {
     }
 
     #[test]
+    fn kinds_of_missing_time_look_different_and_none_looks_silent() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let flat = |lost: bool| {
+            let mut history = History::new(BINS);
+            history.push(&[-120.0; BINS]);
+            history.next += 100 * HOP;
+            history.lost = lost;
+            history.push(&[-120.0; BINS]);
+            history
+        };
+        let inside = |history: &History| history.picture(1.0, 40.0, view());
+        let lost = screen.draw(&inside(&flat(true)));
+        let unanalysed = screen.draw(&inside(&flat(false)));
+        let mut pending = flat(false);
+        pending.timeline.heard(Moment {
+            era: Default::default(),
+            frame: pending.next + 100 * HOP,
+        });
+        let pending = screen.draw(&inside(&pending));
+        let silent = screen.draw(&history(WIDTH, 0, Some(0)).picture(1.0, 0.0, view()));
+        let kinds = [lost, unanalysed, pending, silent];
+        for (index, kind) in kinds.iter().enumerate() {
+            assert!(kinds[..index].iter().all(|other| other != kind), "{index}");
+        }
+        assert!(kinds[2].iter().all(|pixel| *pixel == kinds[2][0]), "calm");
+        // Outside of all known time there is only the background.
+        let nothing = History::new(BINS).picture(1.0, 0.0, view());
+        assert!(screen.draw(&nothing).iter().all(|pixel| *pixel == 0));
+    }
+
+    #[test]
     fn silence_is_read_as_a_bound_instead_of_a_number() {
-        let mut ring = Ring::new(3, 1);
-        ring.push(&[f32::NEG_INFINITY, -140.0, -42.04]);
+        let mut history = History::new(3);
+        history.push(&[f32::NEG_INFINITY, -140.0, -42.04]);
         // Every pixel shows only this bin, and one or two rows.
-        let read = |ring: &Ring, bin: f32, rows_per_px: f32, x: f32| {
+        let read = |history: &History, bin: f32, rows_per_px: f64, x: f32| {
             let view = HistoryView {
                 axis: [bin, bin],
-                ..view(1, rows_per_px)
+                ..view()
             };
-            view.read(ring, x, 4.5).text("dBFS")
+            read(&history.picture(rows_per_px, 0.0, view), x, 4.5).text("dBFS")
         };
-        assert_eq!(read(&ring, 0.0, 1.0, 15.5), "\u{2264} \u{2212}110 dBFS");
-        assert_eq!(read(&ring, 1.0, 1.0, 15.5), read(&ring, 0.0, 1.0, 15.5));
-        assert_eq!(read(&ring, 2.0, 1.0, 15.5), "\u{2212}42.0 dBFS");
-        assert_eq!(read(&ring, 0.0, 1.0, 9.5), "no data");
-        ring.push_gap(1);
-        assert_eq!(read(&ring, 2.0, 1.0, 15.5), "missing");
+        assert_eq!(read(&history, 0.0, 1.0, 15.5), "\u{2264} \u{2212}110 dBFS");
         assert_eq!(
-            read(&ring, 2.0, 2.0, 15.5),
-            "\u{2212}42.0 dBFS, partly missing"
+            read(&history, 1.0, 1.0, 15.5),
+            read(&history, 0.0, 1.0, 15.5)
+        );
+        assert_eq!(read(&history, 2.0, 1.0, 15.5), "\u{2212}42.0 dBFS");
+        assert_eq!(read(&history, 0.0, 1.0, 9.5), "no data");
+        history.lose(HOP);
+        history.push(&[-50.0; 3]);
+        history.push(&[-50.0; 3]);
+        assert_eq!(read(&history, 2.0, 1.0, 13.5), "input lost");
+        assert_eq!(
+            read(&history, 2.0, 2.0, 14.5),
+            "\u{2212}42.0 dBFS, some input lost"
         );
     }
 
