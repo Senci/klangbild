@@ -105,13 +105,23 @@ impl Default for AnalysisConfig {
     }
 }
 
+/// Names one audit request. The caller chooses a fresh one for every
+/// [`Command::AuditFile`] and gets it back unchanged with every event of that
+/// audit, so that a retry of a path is never answered by the request before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AuditId(pub u64);
+
 #[derive(Clone, Debug)]
 pub enum Command {
     /// Follow the default output, including later default changes.
     FollowDefaultOutput,
     Select(SourceId),
-    /// Audit a whole file. Progress and the result arrive as events.
-    AuditFile(PathBuf),
+    /// Audit a whole file. Progress and the result arrive as events. An audit
+    /// that a newer command ends has no result.
+    AuditFile {
+        id: AuditId,
+        path: PathBuf,
+    },
     Stop,
     ResetMeters,
     Configure(AnalysisConfig),
@@ -135,11 +145,13 @@ pub enum Status {
         label: String,
     },
     Auditing {
+        id: AuditId,
         path: PathBuf,
         progress: Option<f32>,
     },
     /// The audit of `path` ended without a report. Capture is not affected.
     AuditFailed {
+        id: AuditId,
         path: PathBuf,
         reason: String,
     },
@@ -225,6 +237,7 @@ pub struct Bandwidth {
 
 #[derive(Clone, Debug)]
 pub struct AuditReport {
+    pub id: AuditId,
     pub path: PathBuf,
     pub format: Format,
     pub frames: u64,

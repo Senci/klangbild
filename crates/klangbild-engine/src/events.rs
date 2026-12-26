@@ -141,6 +141,7 @@ mod tests {
 
     fn audit(frames: u64) -> Event {
         Event::Audit(AuditReport {
+            id: Default::default(),
             path: "audit".into(),
             format: Format {
                 sample_rate: 48_000,

@@ -15,8 +15,8 @@ use std::{
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
-    AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS, Meters,
-    ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame, Waker,
+    AuditId, AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS,
+    Meters, ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame, Waker,
 };
 
 use crate::{render::Footprint, widgets::number};
@@ -432,6 +432,7 @@ impl Audit {
             Event::Status(Status::Auditing {
                 path,
                 progress: now,
+                ..
             }) if path == *wanted => {
                 *progress = now;
             }
@@ -439,7 +440,7 @@ impl Audit {
                 self.running = None;
                 self.report = Some(report);
             }
-            Event::Status(Status::AuditFailed { path, reason }) if path == *wanted => {
+            Event::Status(Status::AuditFailed { path, reason, .. }) if path == *wanted => {
                 self.running = None;
                 self.failed = Some((path, reason));
             }
@@ -681,7 +682,10 @@ impl Feed {
     pub fn audit(&mut self, path: PathBuf, start: impl FnOnce() -> Box<dyn Engine>) {
         self.live.audit.request(path.clone());
         let files = self.files.get_or_insert_with(start);
-        files.send(Command::AuditFile(path));
+        files.send(Command::AuditFile {
+            id: AuditId::default(),
+            path,
+        });
     }
 
     /// Takes all pending events. Returns what changed on screen.
@@ -856,6 +860,7 @@ mod tests {
 
     fn report(path: &str, frames: u64) -> Event {
         Event::Audit(AuditReport {
+            id: AuditId::default(),
             path: path.into(),
             format: Format {
                 sample_rate: 44_100,
@@ -879,7 +884,7 @@ mod tests {
         assert!(source.sent.lock().unwrap().is_empty());
         assert!(matches!(
             &files.sent.lock().unwrap()[..],
-            [Command::AuditFile(_)]
+            [Command::AuditFile { .. }]
         ));
         source.emit(report("/tone.wav", 43 * 48_000));
         feed.drain();
@@ -1024,6 +1029,7 @@ mod tests {
         assert!(!audit.apply(Event::Status(problem)));
         let failed = |path: &str| {
             Event::Status(Status::AuditFailed {
+                id: AuditId::default(),
                 path: path.into(),
                 reason: "not found".to_owned(),
             })
