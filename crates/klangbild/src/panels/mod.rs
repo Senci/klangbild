@@ -429,6 +429,69 @@ pub mod tests {
     }
 
     #[test]
+    fn readings_never_overlap_at_any_width() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let view = View::new(Kind::Meters);
+        let readings: [fn(f32) -> Reading<f32>; 4] = [
+            |_| Reading::Pending,
+            Reading::Valid,
+            Reading::Provisional,
+            Reading::Partial,
+        ];
+        let mut faults = Vec::new();
+        for reading in readings {
+            let mut live = live(2);
+            let mut meters = Meters {
+                unvalidated: true,
+                ..live.now().meters.clone().unwrap()
+            };
+            meters.loudness.integrated = reading(-23.4);
+            meters.loudness.momentary = reading(-10.6);
+            meters.loudness.short_term = reading(-38.8);
+            for channel in &mut meters.channels {
+                channel.true_peak_dbtp = reading(-10.8);
+                channel.quiet_rms_dbfs = reading(-68.8);
+            }
+            live.drain(&mut Script(VecDeque::from([Event::Meters(meters)])));
+            for width in 112..460 {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width as f32, 900.0));
+                let mut texts: Vec<(String, Rect)> = Vec::new();
+                for shape in draw(&ctx, rect, &view, &mut live, look()) {
+                    let Shape::Text(text) = &shape.shape else {
+                        continue;
+                    };
+                    let name = text.galley.text().to_owned();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    // Where there is ink; lines of text may be closer than their boxes.
+                    let at = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    if at.right() > rect.right() {
+                        faults.push(format!("{width}: {name:?} is cut off"));
+                    }
+                    for (other, place) in &texts {
+                        if at.intersects(*place) {
+                            faults.push(format!("{width}: {name:?} covers {other:?}"));
+                        }
+                    }
+                    texts.push((name, at));
+                }
+                assert!(
+                    texts.iter().any(|(name, _)| name.starts_with('S')),
+                    "{width}"
+                );
+            }
+        }
+        assert!(
+            faults.is_empty(),
+            "{}: {:?}",
+            faults.len(),
+            &faults[..faults.len().min(40)]
+        );
+    }
+
+    #[test]
     fn a_mono_source_has_one_bar() {
         let ctx = Context::default();
         theme::install_fonts(&ctx);
