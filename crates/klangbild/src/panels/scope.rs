@@ -6,7 +6,7 @@ use klangbild_core::ScopeFrame;
 use super::{PanelCx, notice, pixels, tag};
 use crate::{
     axis::round_values,
-    cursor::{Cursor, ELSEWHERE, Mark, When},
+    cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
     live::Signal,
     render::{self, Segment, premultiplied},
@@ -40,9 +40,9 @@ pub fn mark(milliseconds: f32, signal: &Signal, cursor: &Cursor) -> Mark {
             let start = signal.moment(frame.start);
             let sample = moment.frame as f64 - start.frame as f64;
             let here = moment.era == start.era && visible(frame, milliseconds).contains(&sample);
-            if here { When::At(sample) } else { ELSEWHERE }
+            if here { When::At(sample) } else { When::Newest }
         }
-        (Some(_), None) => ELSEWHERE,
+        (Some(_), None) => When::Newest,
         (None, _) => When::Unmarked,
     };
     Mark { time, hz: None }

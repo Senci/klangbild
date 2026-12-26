@@ -304,9 +304,16 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     let mut facts = Vec::new();
     if frozen {
         // The held picture may show another source than the one that is running now.
+        let mut panels = app.workspace.panels();
+        let some_go_on = panels.any(|panel| !panel.linked && panel.view != View::Audit);
+        let frozen = if some_go_on {
+            "Linked frozen"
+        } else {
+            "Frozen"
+        };
         let text = match live.view().label() {
-            Some(held) if live.view().stream != signal.stream => format!("Frozen: {held}"),
-            _ => "Frozen".to_owned(),
+            Some(held) if live.view().stream != signal.stream => format!("{frozen}: {held}"),
+            _ => frozen.to_owned(),
         };
         facts.push((text, tokens.accent));
     } else if silent {

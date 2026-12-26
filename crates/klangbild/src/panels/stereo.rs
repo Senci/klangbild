@@ -5,7 +5,7 @@ use klangbild_core::{Reading, StereoFrame, WIDTH_BAND_EDGES};
 
 use super::{PanelCx, notice, pixels};
 use crate::{
-    cursor::{Cursor, ELSEWHERE, Link, Mark, When},
+    cursor::{Cursor, Link, Mark, When},
     layout::PanelId,
     live::Signal,
     render::{PhosphorPaint, Segment},
@@ -54,7 +54,7 @@ pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
     });
     Mark {
         time: match cursor.moment {
-            Some(_) if !shown => ELSEWHERE,
+            Some(_) if !shown => When::Newest,
             _ => When::Unmarked,
         },
         hz: hz.filter(|_| !signal.is_mono()),

@@ -8,7 +8,7 @@ use klangbild_core::{ChannelMeter, Meters as Values, Reading};
 use super::{PanelCx, notice};
 use crate::{
     axis::round_values,
-    cursor::{Cursor, ELSEWHERE, Mark, When},
+    cursor::{Cursor, Mark, ONLY_NEWEST, When},
     live::Signal,
     settings::{Choice as _, MeterItem, Meters},
     theme::font,
@@ -103,7 +103,7 @@ pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
     });
     Mark {
         time: match cursor.moment {
-            Some(_) if !shown => ELSEWHERE,
+            Some(_) if !shown => When::Newest,
             _ => When::Unmarked,
         },
         hz: None,
@@ -120,10 +120,8 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
         .meters
         .as_ref()
         .unwrap_or(&empty);
-    let absent = match cx.link.mark.time {
-        When::Absent(text) => Some(text),
-        _ => None,
-    };
+    let note = cx.link.note.as_deref();
+    let is_other = cx.link.mark.time == When::Newest;
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
     egui::ScrollArea::vertical()
         .auto_shrink(false)
@@ -141,7 +139,13 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
             while let [item, others @ ..] = rest {
                 match item {
                     MeterItem::Loudness => {
-                        loudness(ui, &look, values, view.target_lufs, absent);
+                        loudness(
+                            ui,
+                            &look,
+                            values,
+                            view.target_lufs,
+                            note.zip(Some(is_other)),
+                        );
                         rest = others;
                     }
                     MeterItem::Levels => {
@@ -246,7 +250,8 @@ pub fn grouped(count: u64) -> String {
     text
 }
 
-fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, absent: Option<&'static str>) {
+/// `note` replaces the caption. Its flag says whether it is about the moment of the readings.
+fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, note: Option<(&str, bool)>) {
     let values = &meters.loudness;
     let tokens = look.tokens;
     let lufs = |reading| rated(reading, meters.unvalidated);
@@ -317,20 +322,25 @@ fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, absent: Opti
         let at = pos2(big.right() + 6.0, big.bottom() - 7.0 - unit.size().y);
         ui.painter().galley(at, unit, tokens.text_muted);
     }
-    elided(
+    let caption = pos2(rect.left(), big.bottom() + 6.0);
+    let used = elided(
         ui.painter(),
-        pos2(rect.left(), big.bottom() + 6.0),
+        caption,
         Align2::LEFT_CENTER,
         width,
-        absent.unwrap_or(&below),
+        note.map_or(&below, |(text, _)| text),
         font::label(),
-        if absent.is_some() {
+        if note.is_some() {
             tokens.text_muted
         } else {
             tokens.text_faint
         },
     );
     hint(ui, big, "integrated", main.note);
+    if let Some((_, true)) = note {
+        let place = Rect::from_center_size(caption + vec2(used / 2.0, 0.0), vec2(used, 12.0));
+        hint(ui, place, "moment", ONLY_NEWEST);
+    }
 
     for (index, (name, reading)) in others.into_iter().enumerate() {
         let index = index as f32;

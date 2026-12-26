@@ -15,7 +15,10 @@ use crate::{
     panels::{self, PanelCx},
     settings::{Choice as _, Headers, Scale},
     theme::font,
-    widgets::{Icon, hairline, icon_button, menu_body, menu_item, number, setting, slider},
+    widgets::{
+        Icon, hairline, icon_button, keycap, link_button, menu_body, menu_item, number, section,
+        setting, slider,
+    },
 };
 
 /// Shares of a panel along the width and height, if a divider bounds it.
@@ -46,16 +49,7 @@ pub struct Viewer<'a> {
 }
 
 fn title(panel: &Panel) -> String {
-    let title = kind_title(&panel.view);
-    if panel.linked {
-        title
-    } else {
-        format!("{title} \u{b7} own time")
-    }
-}
-
-fn kind_title(view: &View) -> String {
-    match view {
+    match &panel.view {
         View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => {
             "Spectrogram (linear)".to_owned()
         }
@@ -188,6 +182,7 @@ impl Viewer<'_> {
         let link = &mut self.cx.link;
         link.linked = panel.linked;
         link.mark = panels::mark(panel, self.cx.live, link.cursor.as_ref());
+        link.note = panels::note(panel, self.cx.live, link.mark);
         panels::show(&mut content, rect, panel, &mut self.cx);
         // The panel under the pointer has just moved the cursor.
         let link = &self.cx.link;
@@ -215,7 +210,57 @@ impl Viewer<'_> {
                 .id_salt("tools"),
         );
         tools.set_clip_rect(strip);
-        self.tools(&mut tools, panel, strip, inside && revealed);
+        let left = if revealed && strip.width() > 70.0 {
+            tools.spacing_mut().item_spacing.x = 0.0;
+            self.link(&mut tools, panel, strip)
+        } else {
+            strip.right()
+        };
+        self.tools(
+            &mut tools,
+            panel,
+            strip.with_max_x(left),
+            inside && revealed,
+        );
+    }
+
+    /// The part of the header that always tells about time. Returns its left edge.
+    fn link(&mut self, ui: &mut Ui, panel: &Panel, strip: Rect) -> f32 {
+        // A file has a time of its own, which has nothing to do with this.
+        if panel.view == View::Audit {
+            return strip.right();
+        }
+        let look = self.cx.look;
+        // Drawn over the end of a title that is too long.
+        let back = ui.painter().add(egui::Shape::Noop);
+        let button = link_button(
+            ui,
+            &look,
+            panel.linked,
+            self.cx.live.is_frozen(),
+            strip.width() > 170.0,
+            &self.keymap.text(Action::LinkPanel),
+        );
+        let covered = strip.with_min_x(button.rect.left() - 2.0);
+        let fill = egui::Shape::rect_filled(covered, 0.0, look.tokens.panel);
+        ui.painter().set(back, fill);
+        if button.clicked() {
+            self.run(panel.id, Action::LinkPanel);
+        }
+        covered.left()
+    }
+
+    /// What can be done with the picture by hand and with keys.
+    fn gestures(&self, ui: &mut Ui, view: &View) {
+        let look = self.cx.look;
+        for (keys, text) in panels::gestures(view, self.keymap) {
+            ui.horizontal_wrapped(|ui| {
+                keycap(ui, &look, &keys);
+                let text = RichText::new(text).font(font::label());
+                ui.label(text.color(look.tokens.text_muted));
+            });
+            ui.add_space(4.0);
+        }
     }
 
     fn tools(&mut self, ui: &mut Ui, panel: &mut Panel, strip: Rect, hovered: bool) {
@@ -229,7 +274,12 @@ impl Viewer<'_> {
         ui.set_opacity(opacity);
         ui.spacing_mut().item_spacing.x = 0.0;
 
-        let count = if strip.width() > 210.0 { 3 } else { 1 };
+        let has_help = panels::has_cursor(&panel.view) && strip.width() > 240.0;
+        let count = match strip.width() {
+            width if width <= 190.0 => 1,
+            _ if has_help => 4,
+            _ => 3,
+        };
         let width = count as f32 * look.metrics.control + 8.0;
         let back = strip.with_min_x(strip.right() - width);
         if shown {
@@ -251,6 +301,17 @@ impl Viewer<'_> {
                 }
                 any |= options.has_focus();
                 self.options_menu(&options, panel);
+            }
+            if has_help {
+                let help = icon_button(ui, &look, Icon::Help, "Gestures and keys", false);
+                Popup::menu(&help).show(|ui| {
+                    menu_body(ui, 300.0, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(8.0)
+                            .show(ui, |ui| self.gestures(ui, &panel.view));
+                    });
+                });
+                any |= help.has_focus();
             }
         } else {
             self.options_menu(&more, panel);
@@ -306,6 +367,8 @@ impl Viewer<'_> {
                             // Keeps controls clear of the scroll bar.
                             ui.set_max_width(ui.available_width() - 10.0);
                             panels::options(ui, panel, &mut self.cx);
+                            section(ui, &look, "Gestures and keys", "");
+                            self.gestures(ui, &panel.view);
                         });
                 });
             });
@@ -460,6 +523,9 @@ impl Viewer<'_> {
         );
         bar.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            if strip.width() > 70.0 {
+                self.link(ui, panel, strip.with_max_x(ui.max_rect().right()));
+            }
             if icon_button(ui, &look, Icon::Restore, "Restore", true).clicked() {
                 self.run(panel.id, Action::Maximize);
             }

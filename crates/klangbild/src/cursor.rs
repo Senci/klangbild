@@ -3,7 +3,7 @@
 //! It is a moment and a range of frequencies, never a place on screen. Every view works out for
 //! itself what that means for it, and says so if it cannot show the moment.
 
-use eframe::egui::{Align2, Rect, Response, Ui, Vec2, vec2};
+use eframe::egui::{Align2, Rect, Response, Sense, Ui, Vec2, vec2};
 
 use crate::{
     layout::{Panel, PanelId},
@@ -49,9 +49,13 @@ pub enum When {
     At(f64),
     /// Why the moment is not on screen.
     Absent(&'static str),
+    /// The view has only its newest reading, and that is about another moment.
+    Newest,
 }
 
-pub const ELSEWHERE: When = When::Absent("Not at the cursor");
+/// Explains the note of such a view.
+pub const ONLY_NEWEST: &str = "This view has no history. It shows its newest reading, and the \
+                               cursor is at another moment.";
 
 /// The cursor while one window is drawn.
 #[derive(Default)]
@@ -59,19 +63,25 @@ pub struct Link {
     pub cursor: Option<Cursor>,
     /// Where the pointer is in this window, if a view under it can tell.
     pub hovered: Option<Cursor>,
+    /// Whether it was hidden, and the pointer has not moved since.
+    pub hidden: bool,
     /// For the panel being drawn.
     pub mark: Mark,
+    /// What that panel says about the moment, if it does not show it.
+    pub note: Option<String>,
     /// Whether that panel shares its time with others.
     pub linked: bool,
     pub window: u32,
 }
 
 impl Link {
-    /// Position of the pointer over a view, unless the keyboard has moved the cursor since.
+    /// Position of the pointer over a view, unless the keyboard has moved or hidden the cursor since.
     pub fn pointer(&self, ui: &Ui, response: &Response) -> Option<eframe::egui::Pos2> {
         let moved = ui.input(|input| input.pointer.delta() != Vec2::ZERO);
         let by_key = self.cursor.is_some_and(|cursor| cursor.by_key);
-        response.hover_pos().filter(|_| moved || !by_key)
+        response
+            .hover_pos()
+            .filter(|_| moved || !(by_key || self.hidden))
     }
 
     /// Sets the cursor from the view under the pointer.
@@ -93,14 +103,14 @@ impl Link {
         self.cursor.is_some_and(steered)
     }
 
-    /// Says quietly in a corner why the moment is not here.
+    /// Says quietly in a corner what this view shows instead of the moment.
     pub fn caption(&self, ui: &Ui, look: &Look, area: Rect, corner: Align2) {
-        let When::Absent(text) = self.mark.time else {
+        let Some(text) = &self.note else {
             return;
         };
         let tokens = look.tokens;
         let mut job = eframe::egui::text::LayoutJob::simple_singleline(
-            text.to_owned(),
+            text.clone(),
             font::small(),
             tokens.text_muted,
         );
@@ -116,6 +126,10 @@ impl Link {
             .rect_filled(place, 4.0, tokens.panel.gamma_multiply(0.9));
         ui.painter()
             .galley(place.min + vec2(4.0, 2.0), galley, tokens.text_muted);
+        if self.mark.time == When::Newest {
+            ui.interact(place, ui.scope_id().with("note"), Sense::hover())
+                .on_hover_text(ONLY_NEWEST);
+        }
     }
 }
 
@@ -285,8 +299,8 @@ mod tests {
         );
         let [low, high] = cursor.hz.unwrap();
         assert_eq!((low, vertical.len(), horizontal.len()), (high, 1, 1));
-        // The meters only know the end.
-        assert!(texts(&second).contains(&"Not at the cursor"));
+        // The meters only know the end, and say so.
+        assert!(texts(&second).contains(&"held at \u{2212}0.01 s"));
 
         // Afterwards everything stands still, although the pointer rests on the picture.
         assert!(bench.rest());
@@ -305,7 +319,11 @@ mod tests {
         assert!(bench.is_asked(2) && !bench.is_asked(3));
         let (second, _) = bench.pass(2, Vec::new());
         assert_eq!(lines(&second, mel), (vec![], vec![]));
-        assert!(!texts(&second).contains(&"Not at the cursor"));
+        assert!(
+            !texts(&second)
+                .iter()
+                .any(|text| text.starts_with("held at"))
+        );
     }
 
     #[test]
@@ -359,7 +377,11 @@ mod tests {
         let (second, _) = bench.pass(2, Vec::new());
         let (vertical, horizontal) = lines(&second, mel);
         assert_eq!((vertical.len(), horizontal.len()), (0, 1));
-        assert!(!texts(&second).contains(&"Not at the cursor"));
+        assert!(
+            !texts(&second)
+                .iter()
+                .any(|text| text.starts_with("held at"))
+        );
         // And what lies before it has the name of its source instead of an age.
         let (main, _) = bench.pass(MAIN, over(0.8));
         assert!(texts(&main).iter().any(|text| text.contains("from Review")));
@@ -457,7 +479,7 @@ mod tests {
         assert_eq!((cursor.moment, cursor.hz), (None, Some([500.0, 1000.0])));
         let (main, _) = bench.pass(MAIN, Vec::new());
         assert_eq!(lines(&main, picture).1.len(), 2, "both ends of the band");
-        assert!(!texts(&main).contains(&"Not at the cursor"));
+        assert!(!texts(&main).iter().any(|text| text.starts_with("held at")));
     }
 
     #[test]
@@ -608,7 +630,7 @@ mod tests {
         assert!(running < Duration::from_millis(50), "{running:?}");
         assert!(still > Duration::from_millis(500), "{still:?}");
         let (second, _) = bench.pass(2, Vec::new());
-        assert!(texts(&second).iter().any(|text| text.ends_with("own time")));
+        assert!(texts(&second).contains(&"live"), "in its header");
         assert!(texts(&second).contains(&"now"));
         assert!(texts(&bench.pass(MAIN, Vec::new()).0).contains(&"frozen"));
 
@@ -727,7 +749,7 @@ mod tests {
                 _ => None,
             };
             let places: Vec<_> = second.iter().filter_map(place).collect();
-            let caption = places.iter().find(|(text, _)| text == "Not at the cursor");
+            let caption = places.iter().find(|(text, _)| text.starts_with("held at"));
             let caption = caption.expect("it says so").1;
             for (text, at) in places
                 .iter()
@@ -1031,6 +1053,184 @@ mod tests {
         bench.act(Action::LinkPanel);
         bench.act(Action::Freeze);
         assert!(why(&bench, Action::Pan(Side::Left)).contains("unlinked"));
+    }
+
+    /// Where a text is, without the space around its letters.
+    fn place(shapes: &[ClippedShape], wanted: &str) -> Option<Rect> {
+        shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == wanted => {
+                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                Some(ink.intersect(shape.clip_rect))
+            }
+            _ => None,
+        })
+    }
+
+    fn click(at: Pos2) -> Vec<Event> {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: eframe::egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        vec![Event::PointerMoved(at), button(true), button(false)]
+    }
+
+    #[test]
+    fn a_reading_tells_which_moment_it_is_from() {
+        let mut bench = bench("note");
+        bench.act(Action::Freeze);
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": tabs("meters") },
+            { "number": 3, "root": tabs("scope") },
+            { "number": 4, "root": tabs("stereo") },
+        ] }));
+        let notes = |bench: &mut Bench| {
+            [2, 3, 4].map(|number| {
+                let (shapes, _) = bench.pass(number, Vec::new());
+                let mut texts = texts(&shapes).into_iter();
+                let note = texts.find(|text| *text == "live" || text.starts_with("held at"));
+                note.unwrap_or("").to_owned()
+            })
+        };
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        assert_eq!(notes(&mut bench), ["", "", ""], "there is nothing to say");
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.5, 0.5))]);
+        assert_eq!(notes(&mut bench), ["live"; 3]);
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        // The meters end at 600 * 512, the record at 590 * 512 + 960. The input goes on until
+        // 601 * 512, which is what the ages in the picture count from as well.
+        let expected = ["\u{2212}0.01", "\u{2212}0.10", "\u{2212}0.01"];
+        assert_eq!(
+            notes(&mut bench),
+            expected.map(|age| format!("held at {age} s"))
+        );
+        // Without a moment there is nothing to compare with.
+        bench.pass(MAIN, vec![Event::PointerGone]);
+        assert_eq!(notes(&mut bench), ["", "", ""]);
+    }
+
+    #[test]
+    fn escape_hides_the_cursor_until_the_pointer_moves() {
+        let mut bench = bench("cursor-hide");
+        bench.app.workspace.focus(MAIN, panel(&bench, MAIN, 0));
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        let pointer = at(picture, 0.8, 0.3);
+        for by_key in [false, true] {
+            bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+            if by_key {
+                bench.pass(MAIN, press(Key::ArrowLeft));
+            }
+            assert_eq!(bench.app.cursor.unwrap().by_key, by_key);
+            bench.pass(MAIN, press(Key::Escape));
+            assert!(bench.rest());
+            assert_eq!(bench.app.cursor, None, "the pointer has not moved");
+            let (second, _) = bench.pass(2, Vec::new());
+            assert_eq!(lines(&second, plot(&second, 0)), (vec![], vec![]));
+            let moved = pointer + vec2(3.0, 0.0);
+            bench.pass(MAIN, vec![Event::PointerMoved(moved)]);
+            assert!(bench.app.cursor.is_some());
+            assert!(bench.rest());
+            assert!(bench.app.cursor.is_some(), "and it stays");
+        }
+        // The keyboard brings it back as well.
+        bench.pass(MAIN, press(Key::Escape));
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        assert!(bench.rest() && bench.app.cursor.unwrap().by_key);
+    }
+
+    #[test]
+    fn a_header_shows_link_and_state_and_changes_the_link() {
+        let mut bench = bench("header");
+        let own = panel(&bench, 2, 0);
+        let linked = |bench: &mut Bench| bench.app.workspace.panel_mut(own).unwrap().linked;
+        let (second, _) = bench.pass(2, Vec::new());
+        let held = place(&second, "held").expect("a state");
+        bench.pass(2, click(held.center()));
+        bench.pass(2, Vec::new());
+        assert!(!linked(&mut bench));
+        let (second, _) = bench.pass(2, vec![Event::PointerGone]);
+        let live = place(&second, "live").expect("another state");
+        // Both are visible at once: what goes on, and that the rest is held.
+        assert!(place(&second, "held").is_some());
+        let main = bench.pass(MAIN, Vec::new()).0;
+        assert!(texts(&main).contains(&"Linked frozen"));
+        bench.act(Action::Freeze);
+        let second = bench.pass(2, Vec::new()).0;
+        assert!(place(&second, "own time").is_some());
+        let live = pos2(live.right(), live.center().y);
+        bench.pass(2, click(live));
+        bench.pass(2, Vec::new());
+        assert!(linked(&mut bench));
+        // Linked and running is the normal state, which needs no words.
+        bench.settle();
+        let second = bench.pass(2, vec![Event::PointerGone]).0;
+        assert!(
+            !texts(&second)
+                .iter()
+                .any(|text| ["held", "live", "own time"].contains(text))
+        );
+    }
+
+    #[test]
+    fn a_header_has_room_for_its_state() {
+        let mut bench = bench("header-room");
+        for kind in ["spectrogram", "mel", "scope", "stereo", "meters"] {
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("audit") },
+                { "number": 2, "root": tabs(kind) },
+            ] }));
+            for width in (90..420).step_by(15) {
+                bench.size = Some(vec2(width as f32, 300.0));
+                assert!(bench.rest());
+                let (second, _) = bench.pass(2, Vec::new());
+                let Some(held) = place(&second, "held") else {
+                    assert!(width <= 170, "{kind}, {width}");
+                    continue;
+                };
+                for shape in &second {
+                    let Shape::Text(text) = &shape.shape else {
+                        continue;
+                    };
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    let ink = ink.intersect(shape.clip_rect);
+                    let name = text.galley.text();
+                    let apart = name == "held" || !ink.is_positive() || !ink.intersects(held);
+                    assert!(apart, "{kind}, {width}: {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn help_names_the_keys_that_work() {
+        use crate::{
+            action::Keymap,
+            layout::{Kind, View},
+            panels::gestures,
+        };
+        let mut own = std::collections::BTreeMap::new();
+        own.insert("freeze".to_owned(), Some("F".to_owned()));
+        own.insert("link".to_owned(), None);
+        let keymap = Keymap::new(&own);
+        let keys = |kind| -> Vec<String> {
+            let all = gestures(&View::new(kind), &keymap);
+            all.into_iter().map(|(keys, _)| keys).collect()
+        };
+        let picture = keys(Kind::Spectrogram);
+        assert_eq!(picture[0], "Wheel");
+        for expected in [
+            "F",
+            "Esc",
+            "Shift+\u{2190}  Shift+\u{2192}",
+            "\u{2191}  \u{2193}",
+        ] {
+            assert!(picture.iter().any(|keys| keys == expected), "{picture:?}");
+        }
+        assert!(!picture.iter().any(|keys| keys == "Space" || keys == "L"));
+        assert_eq!(keys(Kind::Meters), ["F"]);
     }
 
     fn panel(bench: &Bench, window: u32, index: usize) -> PanelId {

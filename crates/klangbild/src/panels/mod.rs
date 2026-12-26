@@ -9,18 +9,18 @@ mod stereo;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Theme, Ui, pos2, vec2};
-use klangbild_core::Status;
+use klangbild_core::{Stamp, Status};
 
 use crate::{
-    action::Action,
+    action::{Action, Keymap},
     command::Command,
-    cursor::{Cursor, Link, Mark},
+    cursor::{Cursor, Link, Mark, When},
     layout::{Panel, Side, View},
     live::{Live, Parts},
     settings::Settings,
     theme::font,
-    time::Moment,
-    widgets::{Look, elided, section, setting, toggle},
+    time::{Moment, Place},
+    widgets::{Look, elided, number, section, setting, toggle},
 };
 
 /// What a panel may read and change while it draws.
@@ -75,6 +75,67 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
         // A file has nothing to do with the signal.
         View::Audit => Mark::default(),
     }
+}
+
+/// What a panel says about the moment of the cursor if it does not show it. A view without a history
+/// tells which moment its reading is from.
+pub fn note(panel: &Panel, live: &Live, mark: Mark) -> Option<String> {
+    let signal = live.seen(panel.linked);
+    match mark.time {
+        When::Unmarked | When::At(_) => None,
+        When::Absent(text) => Some(text.to_owned()),
+        When::Newest if !live.holds(panel.linked) => Some("live".to_owned()),
+        When::Newest => {
+            let end = match &panel.view {
+                View::Scope(_) => signal.scope.as_ref().map(|frame| Stamp {
+                    frame: frame.start.frame + frame.samples.len() as u64,
+                    ..frame.start
+                }),
+                View::Stereo(_) => signal.stereo_reading().map(|frame| frame.end),
+                View::Meters(_) => signal.meters.as_ref().map(|meters| meters.end),
+                _ => None,
+            };
+            let Place::At(position) = signal.timeline.find(signal.moment(end?)) else {
+                return None;
+            };
+            let age = signal.timeline.age(position, signal.timeline.end())?;
+            Some(format!("held at {} s", number(-age as f32, 2)))
+        }
+    }
+}
+
+/// What can be done with a view, by hand or with these keys.
+pub fn gestures(view: &View, keymap: &Keymap) -> Vec<(String, &'static str)> {
+    let keys = |actions: &[Action]| {
+        let texts = actions.iter().map(|action| keymap.text(*action));
+        let texts: Vec<_> = texts.filter(|text| !text.is_empty()).collect();
+        texts.join("  ")
+    };
+    let sides = |of: fn(Side) -> Action| keys(&[of(Side::Left), of(Side::Right)]);
+    let mut all = Vec::new();
+    if view.span().is_some() {
+        let wheel = "Less or more time, up to now. In a frozen picture, around the pointer.";
+        all.push(("Wheel".to_owned(), wheel));
+        let pan = "Look back and forth in a frozen picture, as with a wheel to the side.";
+        all.push((sides(Action::Pan), pan));
+        all.push((sides(Action::Cursor), "Move the cursor in time."));
+        let frequency = [Side::Above, Side::Below].map(Action::Cursor);
+        all.push((keys(&frequency), "Move the cursor in frequency."));
+    } else if has_cursor(view) {
+        all.push((sides(Action::Cursor), "Move the cursor in time."));
+    }
+    let freeze = "Freeze or resume all linked panels. Measuring goes on.";
+    all.push((keys(&[Action::Freeze]), freeze));
+    all.push((
+        keys(&[Action::LinkPanel]),
+        "Link this panel to the others, or not.",
+    ));
+    if has_cursor(view) {
+        all.push(("Esc".to_owned(), "Hide the cursor until the pointer moves."));
+    }
+    // Without a key there is still the menu, but nothing to show here.
+    all.retain(|(keys, _)| !keys.is_empty());
+    all
 }
 
 /// Moves the cursor by one step inside a panel, or sets it if it is not there yet. Returns what it

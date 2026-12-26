@@ -112,6 +112,8 @@ pub struct App {
     /// Numbers of all windows on screen.
     shown: Vec<u32>,
     pub cursor: Option<Cursor>,
+    /// Hidden until the pointer moves.
+    cursor_hidden: bool,
     /// Whether the linked panels stand still.
     frozen: bool,
     /// The change of a time span that is under way.
@@ -423,6 +425,7 @@ impl App {
             in_use: MAIN,
             shown: vec![MAIN],
             cursor: None,
+            cursor_hidden: false,
             frozen: false,
             turn: None,
             spread,
@@ -585,6 +588,7 @@ impl App {
                 audit_path: &mut self.audit_path,
                 link: Link {
                     cursor: self.cursor,
+                    hidden: self.cursor_hidden,
                     window: number,
                     ..Link::default()
                 },
@@ -666,6 +670,7 @@ impl App {
         // The pointer has left the view if this window set the cursor and no longer does.
         let stays = |cursor: &Cursor| cursor.by_key || cursor.window != drawn.window;
         self.cursor = hovered.or(self.cursor.filter(stays));
+        self.cursor_hidden &= hovered.is_none();
         self.drawn
             .retain(|other| other.window != drawn.window && self.shown.contains(&other.window));
         self.drawn.push(drawn);
@@ -1051,7 +1056,7 @@ impl App {
         if !handled && ctx.input(|input| input.key_pressed(Key::Escape)) {
             if modal.is_some() {
                 self.overlay = None;
-            } else if self.cursor.is_some_and(|cursor| cursor.by_key) {
+            } else if self.cursor.is_some() {
                 self.commands.push(Command::Action(Action::HideCursor));
             } else if let Some(window) = self.workspace.window_mut(number)
                 && window.maximized.take().is_none()
@@ -1322,6 +1327,7 @@ impl App {
             }
             Action::HideCursor => {
                 self.cursor = None;
+                self.cursor_hidden = true;
                 let feed = Arc::clone(&self.feed);
                 let live = &feed.lock().expect("never poisoned").live;
                 self.redraw_marks(ctx, live);
