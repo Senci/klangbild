@@ -91,20 +91,10 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            let height = ui.ctx().content_rect().height() * 0.5;
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    let commands = &mut app.commands;
-                    app.problems.retain(|problem| {
-                        let answer = message(ui, look, &problem.text, problem.action);
-                        if let Some(Answer::Act(action)) = answer {
-                            commands.push(Command::Action(action));
-                        }
-                        answer.is_none()
-                    });
-                });
+            // Even an empty scroll area takes room and covers what is below it.
+            if !app.problems.is_empty() {
+                problems(app, ui, look);
+            }
             if let Some(notice) = &app.notice {
                 match message(ui, look, &notice.text, notice.action) {
                     Some(Answer::Act(action)) => {
@@ -124,6 +114,23 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
                     None => {}
                 }
             }
+        });
+}
+
+fn problems(app: &mut App, ui: &mut Ui, look: &Look) {
+    let height = ui.ctx().content_rect().height() * 0.5;
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            let commands = &mut app.commands;
+            app.problems.retain(|problem| {
+                let answer = message(ui, look, &problem.text, problem.action);
+                if let Some(Answer::Act(action)) = answer {
+                    commands.push(Command::Action(action));
+                }
+                answer.is_none()
+            });
         });
 }
 
