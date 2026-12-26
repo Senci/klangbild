@@ -1,0 +1,34 @@
+---
+title: Measurements
+type: concept
+updated: 2026-12-26
+sources:
+  - docs/research/signal.md
+  - crates/klangbild-core/src/lib.rs
+---
+
+# Measurements
+
+Formulas, defaults and tolerances live in the [signal research](../research/signal.md). This page covers meaning and wording.
+
+| View | Shows | Do not claim |
+|---|---|---|
+| Spectrogram | Tone level per frequency, in dBFS | Noise density |
+| Mel view | Power per Mel band, more rows for low frequencies | Better frequency resolution, or tone dBFS |
+| Oscilloscope | Waveform aligned to a trigger | |
+| Goniometer | Side horizontally, mid vertically | |
+| Correlation | -1 to +1 over the last 100 ms | That a negative value means bad audio |
+| Width per band | Share of side energy, 0 to 1 | Perceived image size |
+| True peak | Estimated level between samples | Certified measurement |
+| LUFS | Momentary, short-term, integrated | EBU compliance |
+| Clipping | Runs at full scale | That earlier clipping is always found |
+| Quiet-block RMS | Level of the quietest blocks | Equipment noise floor |
+| Bandwidth and edge | A sharp high-frequency cutoff | That a file was once lossy, or which codec |
+
+## Rules
+
+- Undefined is not zero. Silence has no correlation; use `Reading::Unavailable`.
+- Average channel power, not samples: averaging left and right first hides out-of-phase sound.
+- LUFS is a candidate for validation at 48 kHz only. Below that it is provisional; above it is withheld for now.
+
+Input: [capture](capture.md). Display: [rendering](rendering.md).

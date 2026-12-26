@@ -1,0 +1,31 @@
+---
+title: Development
+type: guide
+updated: 2026-12-26
+sources:
+  - docs/research/rendering.md
+  - docs/research/signal.md
+---
+
+# Development
+
+## Setup
+
+`rust-toolchain.toml` pins Rust. The engine also needs the PipeWire development files, `pkg-config` and `clang`. The app needs a working Vulkan driver.
+
+## Check
+
+`scripts/check.sh` is the single gate, locally and in CI. It needs `python3` for the wiki lint and nothing beyond its standard library.
+
+## Test safely
+
+- **Audio:** use synthetic signals. Test capture in an isolated PipeWire graph; never record the user's output or microphone, change default devices or restart audio services.
+- **Interface:** run on a separate or virtual display, not the user's desktop. Check `DISPLAY` and `WAYLAND_DISPLAY` first.
+- **Numbers:** every measurement has acceptance values in the [signal research](../research/signal.md). Report a mismatch; do not widen the tolerance.
+
+## Work in parallel
+
+- One git worktree and branch per worker, one crate per worker.
+- `klangbild-core` stays frozen while both sides are being built.
+- Whoever merges updates [status](status.md) and [log](log.md), so that parallel branches do not conflict there.
+- A handoff states what works, exact check results, what was not verified and which wiki pages need changes.
