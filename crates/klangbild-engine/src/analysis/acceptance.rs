@@ -533,8 +533,8 @@ fn true_peak_rate_and_phase_sweep() {
             }
             let (_, peak) = true_peak(rate, &x);
             let db = match peak {
-                Reading::Valid(v) if rate != 44_100 => v,
-                Reading::Provisional(v) if rate == 44_100 => v,
+                Reading::Valid(v) if rate == 48_000 => v,
+                Reading::Provisional(v) if rate != 48_000 => v,
                 other => panic!("{rate}: {other:?}"),
             };
             errors.push(db as f64 - db_amplitude(0.5));
@@ -561,6 +561,16 @@ fn true_peak_rate_and_phase_sweep() {
         .into_iter()
         .fold(f64::INFINITY, f64::min);
     assert!((-0.70..-0.66).contains(&worst), "{worst}");
+}
+
+#[test]
+fn true_peak_is_valid_only_at_48_khz() {
+    let tone = sine(1000.0, 0.5, 4800);
+    for rate in [8_000, 44_100, 48_001, 88_200, 96_000, 176_400] {
+        let (_, peak) = true_peak(rate, &tone);
+        assert!(matches!(peak, Reading::Provisional(_)), "{rate}: {peak:?}");
+    }
+    assert!(matches!(true_peak(48_000, &tone).1, Reading::Valid(_)));
 }
 
 #[test]

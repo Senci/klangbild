@@ -248,11 +248,12 @@ impl TruePeak {
             return Reading::Unavailable;
         }
         let db = db_amplitude(self.peak(channel).max(sample_peak as f64)) as f32;
-        let factor = if self.rate < 96_000 { 4 } else { 2 };
-        if self.rate * factor < 192_000 {
-            Reading::Provisional(db)
-        } else {
+        // Validated at 48 kHz only. Above it the 2× and 4× interpolators can
+        // under-read by more than 1 dB, below it they miss the 192 kHz target.
+        if self.rate == 48_000 {
             Reading::Valid(db)
+        } else {
+            Reading::Provisional(db)
         }
     }
 }
