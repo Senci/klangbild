@@ -41,7 +41,11 @@ Excite Audio VISION 4X is the owner's benchmark for spectral analysis. The [stud
 | Controls | Rebindable shortcuts with conflict warnings |
 | Meters | Which readings appear, their order, targets and warning levels |
 
-Limits: 48 panels, 16 windows and 8 nested levels per layout. A change beyond them is undone, never saved in part.
+Limits: 48 panels, 16 windows and 8 nested levels per layout. A change beyond them is undone, never saved in part. All layouts together may take 4 MB; the app refuses to write more than it can read back. An imported layout whose proportions cannot be kept is refused with a reason.
+
+If the last change cannot be saved, the app stays open and says so; quitting a second time leaves without it.
+
+Mel bands without data are hatched, and the pointer says so. Commands that need a panel give that reason when none is focused.
 
 Settings are readable, versioned files. Unknown or invalid values fall back one by one, never by discarding the whole file.
 

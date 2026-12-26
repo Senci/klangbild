@@ -14,6 +14,7 @@ Implemented in `crates/klangbild`. Open points are in [status](status.md).
 - **Spectrogram:** a ring texture on the GPU. Upload only new rows; scrolling changes an offset. Never re-upload the full texture.
 - **Traces:** anti-aliased segments. Afterglow uses two targets that decay by elapsed time, not by frame count.
 - **Freeze:** holds a snapshot of the picture while the history keeps running. Resuming returns to the live edge without an invented gap.
+- **Hover:** the pointer repeats the shader's steps, so it reads what is drawn. Change both together; a test compares them on Vulkan.
 - **Palettes:** quiet levels recede into the background in both themes; the default range is -90 to 0 dBFS.
 - **Repaint:** only windows that show something that changed. A frozen or idle window requests no frames.
 - **Bounded frames:** ticks and bars per frame are capped, whatever the panel size. Every new panel joins the test that paints all panels at many sizes.

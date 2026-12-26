@@ -108,3 +108,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 
 - Astra 6.3 read the fixes and tested them in scratch copies. Both blockers and seven other findings are fixed; eight are only partly fixed, and some fixes brought new problems, listed in [status](status.md).
 - Some regression tests stayed green with the old fault restored. Check a new test against the fault it is meant to catch.
+
+## 2026-12-26 | verify | Second round of fixes confirmed
+
+- Opus 5.6 and Sonnet 5.6 fixed the open findings and saw the new tests fail on the old behaviour. 129 app and 85 engine tests pass.
+- Sonnet also found that a malformed WAV or AIFF file could end the analysis thread. Now only that audit fails.
+- The lead ran Astra's 14 scratch tests against the result: all pass, ten had failed before. Four were adapted, two to replaced functions and two to accept a clean refusal.
+- The race between two exports is covered only by Opus's own tests.
