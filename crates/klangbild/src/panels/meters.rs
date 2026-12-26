@@ -5,7 +5,7 @@ use klangbild_core::{ChannelMeter, Loudness, Meters as Values, Reading};
 
 use super::{PanelCx, notice};
 use crate::{
-    axis::nice_step,
+    axis::round_values,
     settings::{Choice as _, MeterItem, Meters},
     theme::font,
     widgets::{
@@ -228,6 +228,8 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
         rect.min + vec2(16.0, 4.0),
         pos2(rect.right() - 42.0, rect.bottom()),
     );
+    // Without room for a bar, the numbers alone still say what matters.
+    let has_bar = bar.width() >= 24.0;
     let top = 3.0;
     let x = |level: f32| {
         let unit = (level - view.floor_db) / (top - view.floor_db);
@@ -248,7 +250,9 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
             font::label(),
             tokens.text_muted,
         );
-        ui.painter().rect_filled(slot, 2.0, tokens.control);
+        if has_bar {
+            ui.painter().rect_filled(slot, 2.0, tokens.control);
+        }
         let Some(channel) = channels.get(index) else {
             if channels.len() == 1 {
                 break;
@@ -257,7 +261,7 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
         };
         let level = channel.peak_dbfs;
         let fill = |from: f32, to: f32, color: Color32| {
-            if to > from {
+            if has_bar && to > from {
                 let part = Rect::from_x_y_ranges(x(from)..=x(to), slot.y_range());
                 ui.painter().rect_filled(part, 2.0, color);
             }
@@ -265,7 +269,7 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
         fill(view.floor_db, level.min(view.peak_limit), tokens.accent);
         fill(view.peak_limit, level, tokens.warning);
         let hold = channel.max_peak_dbfs;
-        if hold > view.floor_db {
+        if has_bar && hold > view.floor_db {
             let mark = Rect::from_center_size(pos2(x(hold), y), vec2(2.0, 11.0));
             let color = if hold > view.peak_limit {
                 tokens.warning
@@ -282,9 +286,12 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
             tokens.text,
         );
     }
-    let step = nice_step((top - view.floor_db) * 34.0 / bar.width());
-    let first = (view.floor_db / step).ceil() as i32;
-    for level in (first..=0).map(|index| index as f32 * step) {
+    let scale = if has_bar {
+        round_values(view.floor_db, top, bar.width(), 34.0).values
+    } else {
+        Vec::new()
+    };
+    for level in scale {
         let at = pos2(x(level), bar.top() + count as f32 * row + 4.0);
         ui.painter().vline(
             at.x,

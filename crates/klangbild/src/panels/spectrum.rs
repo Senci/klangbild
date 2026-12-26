@@ -5,7 +5,7 @@ use klangbild_core::MEL_BANDS;
 
 use super::{PanelCx, notice, pixels, tag};
 use crate::{
-    axis::{FrequencyAxis, hz_to_mel, mel_band, mel_range, nice_step, stft_bin},
+    axis::{FrequencyAxis, hz_to_mel, mel_band, mel_range, round_values, stft_bin},
     layout::PanelId,
     live::{HISTORY, STORED_DB},
     render::{self, HistoryView, Source, palette_row, premultiplied},
@@ -119,12 +119,7 @@ pub fn show(
             pos2(plot.right() + 13.0, plot.bottom()),
         );
         ui.painter().add(gradient(bar, palette, cx.theme, true));
-        let step = nice_step(range * 34.0 / plot.height());
-        let first = (view.min_db / step).ceil() as i32;
-        for level in (first..).map(|index| index as f32 * step) {
-            if level > view.max_db {
-                break;
-            }
+        for level in round_values(view.min_db, view.max_db, plot.height(), 34.0).values {
             let y = plot.bottom() - (level - view.min_db) / range * plot.height();
             let y = y.clamp(plot.top() + 5.0, plot.bottom() - 5.0);
             let at = pos2(bar.right() + 6.0, y);
@@ -182,10 +177,9 @@ pub fn show(
 }
 
 fn time_labels(ui: &Ui, plot: Rect, seconds: f32, color: Color32) {
-    let step = nice_step(seconds * 70.0 / plot.width());
+    let ticks = round_values(0.0, seconds, plot.width(), 70.0);
     let y = plot.bottom() + 11.0;
-    for index in 0.. {
-        let age = index as f32 * step;
+    for (index, age) in ticks.values.into_iter().enumerate() {
         let x = plot.right() - age / seconds * plot.width();
         if x < plot.left() + 12.0 {
             break;
@@ -193,7 +187,7 @@ fn time_labels(ui: &Ui, plot: Rect, seconds: f32, color: Color32) {
         let (anchor, text) = if index == 0 {
             (Align2::RIGHT_CENTER, "now".to_owned())
         } else {
-            let decimals = usize::from(step < 1.0);
+            let decimals = usize::from(ticks.step < 1.0);
             (
                 Align2::CENTER_CENTER,
                 format!("{} s", number(-age, decimals)),
