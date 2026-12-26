@@ -757,15 +757,20 @@ impl Retired {
 
     /// Whether all of them ended within `limit`.
     fn wait(self, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
-        while !self.0.iter().all(JoinHandle::is_finished) {
-            if Instant::now() >= end {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        true
+        wait_until(limit, || self.0.iter().all(JoinHandle::is_finished))
     }
+}
+
+/// Waits for something that happens on another thread. Returns whether it did within `limit`.
+pub fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while !done() {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
 }
 
 #[cfg(test)]

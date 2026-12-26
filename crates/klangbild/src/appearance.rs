@@ -4,12 +4,15 @@
 
 use std::{
     ffi::OsString,
+    future::poll_fn,
     os::unix::ffi::OsStringExt as _,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         mpsc::{Receiver, channel},
     },
+    task::{Poll, Waker},
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -19,6 +22,8 @@ use ashpd::desktop::{
 };
 use eframe::egui::{Context, Theme};
 use futures_lite::{StreamExt as _, future::block_on};
+
+use crate::live::wait_until;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Desktop {
@@ -46,13 +51,19 @@ fn apply(desktop: &mut Desktop, change: Change) {
     }
 }
 
-/// Follows the desktop's preferences for as long as the app runs.
-pub fn watch(ctx: Context) -> Arc<Mutex<Desktop>> {
-    let shared = Arc::new(Mutex::new(Desktop::default()));
-    let target = Arc::clone(&shared);
-    std::thread::spawn(move || {
-        let mut wait = Duration::from_secs(2);
-        loop {
+/// Follows the desktop's preferences and shows its dialogs, on threads of its own.
+#[derive(Default)]
+pub struct Portal {
+    desktop: Arc<Mutex<Desktop>>,
+    stop: Arc<Stop>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Portal {
+    pub fn watch(ctx: Context) -> Self {
+        let mut portal = Self::default();
+        let target = Arc::clone(&portal.desktop);
+        portal.spawn(move |stop| {
             let update = |change| {
                 let mut desktop = target.lock().expect("never poisoned");
                 let before = *desktop;
@@ -61,18 +72,107 @@ pub fn watch(ctx: Context) -> Arc<Mutex<Desktop>> {
                     ctx.request_repaint();
                 }
             };
-            // An error or the end of the stream keeps the last known preference.
-            if block_on(follow(update)).is_ok() {
-                wait = Duration::from_secs(2);
+            keep_following(stop, || follow(&update));
+        });
+        portal
+    }
+
+    pub fn desktop(&self) -> Desktop {
+        *self.desktop.lock().expect("never poisoned")
+    }
+
+    /// Shows the desktop's dialog for opening a file, or for saving one if `save_as` names it.
+    pub fn choose_file(
+        &mut self,
+        ctx: Context,
+        title: &'static str,
+        save_as: Option<String>,
+    ) -> Receiver<Chosen> {
+        let (sender, receiver) = channel();
+        self.spawn(move |stop| {
+            if let Some(chosen) = stop.run(dialog(title, save_as)) {
+                // The dialog may outlive the request for it.
+                let _ = sender.send(chosen);
+                ctx.request_repaint();
             }
-            std::thread::sleep(wait);
-            wait = (wait * 2).min(Duration::from_secs(300));
-        }
-    });
-    shared
+        });
+        receiver
+    }
+
+    fn spawn(&mut self, work: impl FnOnce(&Stop) + Send + 'static) {
+        self.threads.retain(|thread| !thread.is_finished());
+        let stop = Arc::clone(&self.stop);
+        self.threads.push(std::thread::spawn(move || work(&stop)));
+    }
+
+    /// Ends all threads. Returns whether they ended within `limit`.
+    pub fn close(&mut self, limit: Duration) -> bool {
+        self.stop.set();
+        wait_until(limit, || self.threads.iter().all(JoinHandle::is_finished))
+    }
 }
 
-async fn follow(update: impl Fn(Change)) -> ashpd::Result<()> {
+/// Interrupts futures and pauses on other threads.
+#[derive(Default)]
+struct Stop {
+    /// Whether it is over, and who has to know.
+    state: Mutex<(bool, Vec<Waker>)>,
+    changed: Condvar,
+}
+
+impl Stop {
+    fn set(&self) {
+        let mut state = self.state.lock().expect("never poisoned");
+        state.0 = true;
+        state.1.drain(..).for_each(Waker::wake);
+        self.changed.notify_all();
+    }
+
+    /// Runs a future to its end, or returns `None` if it was interrupted.
+    fn run<T>(&self, future: impl Future<Output = T>) -> Option<T> {
+        let stopped = poll_fn(|context| {
+            let mut state = self.state.lock().expect("never poisoned");
+            if state.0 {
+                return Poll::Ready(None);
+            }
+            let known = state.1.iter().any(|it| it.will_wake(context.waker()));
+            if !known {
+                state.1.push(context.waker().clone());
+            }
+            Poll::Pending
+        });
+        block_on(futures_lite::future::or(stopped, async {
+            Some(future.await)
+        }))
+    }
+
+    /// Returns `false` if the pause was interrupted.
+    fn pause(&self, time: Duration) -> bool {
+        let state = self.state.lock().expect("never poisoned");
+        let waited = self
+            .changed
+            .wait_timeout_while(state, time, |state| !state.0);
+        !waited.expect("never poisoned").0.0
+    }
+}
+
+/// Starts over whenever the portal goes away, with growing pauses. An error or the end of the
+/// stream keeps the last known preference.
+fn keep_following<T, E, F: Future<Output = Result<T, E>>>(stop: &Stop, follow: impl Fn() -> F) {
+    let shortest = Duration::from_secs(2);
+    let mut wait = shortest;
+    while let Some(result) = stop.run(follow()) {
+        if result.is_ok() {
+            wait = shortest;
+        }
+        if !stop.pause(wait) {
+            return;
+        }
+        wait = (wait * 2).min(Duration::from_secs(300));
+    }
+}
+
+async fn follow(update: &impl Fn(Change)) -> ashpd::Result<()> {
     let settings = Settings::new().await?;
     // Subscribe before reading, so that no change falls in between.
     let schemes = settings.receive_color_scheme_changed().await?;
@@ -93,18 +193,6 @@ async fn follow(update: impl Fn(Change)) -> ashpd::Result<()> {
 
 /// `Ok(None)` means the user cancelled.
 pub type Chosen = Result<Option<PathBuf>, String>;
-
-/// Shows the desktop's dialog for opening a file, or for saving one if `save_as` names it.
-pub fn choose_file(ctx: Context, title: &'static str, save_as: Option<String>) -> Receiver<Chosen> {
-    let (sender, receiver) = channel();
-    std::thread::spawn(move || {
-        let chosen = block_on(dialog(title, save_as));
-        // The dialog may outlive the request for it.
-        let _ = sender.send(chosen);
-        ctx.request_repaint();
-    });
-    receiver
-}
 
 async fn dialog(title: &'static str, save_as: Option<String>) -> Chosen {
     let request = match &save_as {
@@ -169,6 +257,25 @@ mod tests {
         apply(&mut desktop, Change::Scheme(ColorScheme::NoPreference));
         assert_eq!(desktop.theme, None);
         assert!(desktop.reduced_motion);
+    }
+
+    #[test]
+    fn the_watcher_ends_while_it_listens_and_while_it_pauses() {
+        use std::future::{pending, ready};
+        // Listening to a portal that never says anything.
+        let mut portal = Portal::default();
+        portal.spawn(|stop| keep_following(stop, pending::<Result<(), ()>>));
+        // Waiting before the next attempt, because there is no portal.
+        portal.spawn(|stop| keep_following(stop, || ready(Err::<(), ()>(()))));
+        // A dialog that is still open.
+        portal.spawn(|stop| assert_eq!(stop.run(pending::<()>()), None));
+        std::thread::sleep(Duration::from_millis(100));
+        let running = portal.threads.iter().all(|thread| !thread.is_finished());
+        assert!(running, "they run until told to stop");
+        assert!(portal.close(Duration::from_secs(1)));
+        // What starts after the end does nothing.
+        portal.spawn(|stop| assert!(!stop.pause(Duration::from_secs(60))));
+        assert!(portal.close(Duration::from_secs(1)));
     }
 
     #[test]

@@ -68,6 +68,11 @@ impl Notice {
         }
     }
 
+    #[cfg(test)]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     pub fn undoable(text: impl Into<String>) -> Self {
         Self::with_action(text, "Undo", Action::Undo)
     }
