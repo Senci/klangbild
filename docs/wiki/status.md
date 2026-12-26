@@ -12,6 +12,11 @@ sources:
 
 ## Now
 
+- [ ] Saving faults found by review, before anything else
+    - [ ] Exporting a layout onto the active settings file replaces all saved layouts
+    - [ ] Quitting a second time after a save warning can drop an export started since
+    - [ ] A failed export can go unnoticed on quit or behind a later success
+- [ ] Linked cursor, freeze and time zoom: built on `feat/linked-time`, 12 review findings open
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next

@@ -115,3 +115,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Sonnet also found that a malformed WAV or AIFF file could end the analysis thread. Now only that audit fails.
 - The lead ran Astra's 14 scratch tests against the result: all pass, ten had failed before. Four were adapted, two to replaced functions and two to accept a clean refusal.
 - The race between two exports is covered only by Opus's own tests.
+
+## 2026-12-26 | verify | Linked time and the second round of fixes reviewed: changes required
+
+- Opus 5.6 built the linked cursor, freeze and zoom. Astra 6.3 reviewed it and the previous fixes: 15 findings, 12 in linked time and 3 in saving and exporting, all listed in [status](status.md) or the pull request.
+- The order of exports and the audit request IDs held up. The saving faults are on `main`, so they are fixed and released first.
+- Main lesson for linked time: rows are storage, not time. Gaps that are not a whole number of rows made the axis drift.
