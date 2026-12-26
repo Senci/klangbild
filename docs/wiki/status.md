@@ -12,7 +12,13 @@ sources:
 
 ## Now
 
-- [ ] Independent check of the final-review fixes in code
+- [ ] Second round of review fixes, before new features
+    - [ ] Importing an extremely nested layout can crash the app, and rebalancing can change proportions
+    - [ ] Very many saved layouts can grow the settings file beyond what the app reads back
+    - [ ] A save can be confirmed although a later change replaced it; two exports to one file can overwrite each other
+    - [ ] Auditing the same path again quickly can show the earlier outcome
+    - [ ] Mel bands without data read as silence, and hover can differ from the drawn pixel
+    - [ ] Smaller shutdown, repaint and command findings
 
 ## Next
 
@@ -42,7 +48,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
-- [x] Fixes for all findings of the final review
+- [x] First round of fixes for the final review, including both blockers
 - [x] Install and update script with launcher entry and icon
 - [x] App: panels, separate windows, layouts, themes and demo, connected to the engine
 - [x] Engine: capture, analysis, meters and file audit, independently measured and merged

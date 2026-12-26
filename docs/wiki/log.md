@@ -103,3 +103,8 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - The lead reran the reviewer's reproductions for sources, file audits, small windows and saved layouts on the combined build, with synthetic audio on a virtual screen.
 - For most fixes the new test was not run against the old code. No second model has read the fixes yet.
 - One early test of the freeze ran without a memory limit while the computer ran out of memory. Reproduce unbounded memory use only under a hard limit.
+
+## 2026-12-26 | verify | Second look at the fixes: changes required
+
+- Astra 6.3 read the fixes and tested them in scratch copies. Both blockers and seven other findings are fixed; seven are only partly fixed, and some fixes brought new problems, listed in [status](status.md).
+- Some regression tests stayed green with the old fault restored. Check a new test against the fault it is meant to catch.
