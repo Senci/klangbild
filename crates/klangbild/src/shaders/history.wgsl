@@ -48,11 +48,17 @@ fn bin_at(y: f32) -> f32 {
     return value * view.bin_scale + view.bin_offset;
 }
 
-// Level of one row between two bins, or -1 if the row is missing.
+// How long ago the vertical line at `x` pixels is, in rows. Row `n` is centred at `n`.
+fn age_at(x: f32) -> f32 {
+    return (view.size.x - x) * view.rows_per_px + view.lag - 0.5;
+}
+
+fn is_held(age: i32) -> bool {
+    return age >= 0 && u32(age) < view.valid;
+}
+
+// Level of one held row between two bins, or -1 if the row is missing.
 fn row_level(age: i32, low: f32, high: f32) -> f32 {
-    if age < 0 || u32(age) >= view.valid {
-        return -1.0;
-    }
     let slots = textureDimensions(history).y;
     let bins = i32(textureDimensions(history).x);
     let slot = i32((view.newest + slots - u32(age)) % slots);
@@ -68,12 +74,12 @@ fn row_level(age: i32, low: f32, high: f32) -> f32 {
         return mix(f32(a), f32(b), fract(centre));
     }
 
-    // Several bins share this pixel: keep the loudest, so that narrow tones never vanish.
-    let first = max(i32(ceil(low)), 0);
-    let last = min(i32(floor(high)), bins - 1);
-    let step = max((last - first) / 24, 1);
+    // Several bins share this pixel: keep the loudest of all of them, so that narrow tones never
+    // vanish. Every bin belongs to one pixel, so a frame reads each one about once.
+    let first = clamp(i32(ceil(low)), 0, bins - 1);
+    let last = clamp(i32(ceil(high)) - 1, first, bins - 1);
     var loudest = 0u;
-    for (var bin = first; bin <= last; bin += step) {
+    for (var bin = first; bin <= last; bin++) {
         loudest = max(loudest, textureLoad(history, vec2i(bin, slot), 0).r);
     }
     if loudest == 0u {
@@ -84,26 +90,37 @@ fn row_level(age: i32, low: f32, high: f32) -> f32 {
 
 @fragment
 fn fragment(in: Vertex) -> @location(0) vec4f {
-    let low = bin_at(in.at.y + 0.5);
-    let high = bin_at(in.at.y - 0.5);
-    let age = (view.size.x - in.at.x) * view.rows_per_px + view.lag - 0.5;
+    // Edges of this pixel, equal to those of its neighbours.
+    let pixel = floor(in.at);
+    let low = bin_at(pixel.y + 1.0);
+    let high = bin_at(pixel.y);
 
     var level = -1.0;
+    var missing = false;
     if view.rows_per_px < 1.0 {
-        let base = floor(age);
-        let newer = row_level(i32(base), low, high);
-        let older = row_level(i32(base) + 1, low, high);
-        if newer < 0.0 || older < 0.0 {
-            level = select(older, newer, fract(age) < 0.5);
-        } else {
-            level = mix(newer, older, fract(age));
+        let age = age_at(pixel.x + 0.5);
+        let base = i32(floor(age));
+        let near = select(base + 1, base, fract(age) < 0.5);
+        if is_held(near) {
+            level = row_level(near, low, high);
+            missing = level < 0.0;
+            let far = 2 * base + 1 - near;
+            if !missing && is_held(far) {
+                let other = row_level(far, low, high);
+                if other >= 0.0 {
+                    level = mix(level, other, abs(age - f32(near)));
+                }
+            }
         }
     } else {
-        let first = i32(round(age - view.rows_per_px * 0.5));
-        let count = i32(ceil(view.rows_per_px));
-        let step = max(count / 6, 1);
-        for (var row = 0; row < count; row += step) {
-            level = max(level, row_level(first + row, low, high));
+        let first = i32(ceil(age_at(pixel.x + 1.0)));
+        let end = i32(ceil(age_at(pixel.x)));
+        for (var row = first; row < end; row++) {
+            if is_held(row) {
+                let held = row_level(row, low, high);
+                level = max(level, held);
+                missing = missing || held < 0.0;
+            }
         }
     }
 
@@ -111,13 +128,18 @@ fn fragment(in: Vertex) -> @location(0) vec4f {
         // Missing time: faint diagonal lines, clearly not silence.
         let away = abs(fract((in.at.x + in.at.y) / 9.0) - 0.5) * 9.0;
         let line = clamp(1.2 - away, 0.0, 1.0);
-        let inside = age >= 0.0 && age < f32(view.valid);
-        return select(vec4f(0.0), view.gap * line, inside);
+        return select(vec4f(0.0), view.gap * line, missing);
     }
     let position = clamp(level * view.level_scale + view.level_offset, 0.0, 1.0) * 255.0;
     let base = i32(floor(position));
     let palette = i32(view.palette);
     let a = textureLoad(palettes, vec2i(base, palette), 0).rgb;
     let b = textureLoad(palettes, vec2i(min(base + 1, 255), palette), 0).rgb;
-    return vec4f(mix(a, b, fract(position)), 1.0);
+    var colour = mix(a, b, fract(position));
+    if missing {
+        // Only a part of this pixel's time is missing: a veil marks it, and the peak shows through.
+        let veil = min(view.gap * 2.0, vec4f(0.8));
+        colour = veil.rgb + colour * (1.0 - veil.a);
+    }
+    return vec4f(colour, 1.0);
 }

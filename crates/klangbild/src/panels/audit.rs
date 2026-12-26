@@ -3,11 +3,11 @@
 use eframe::egui::{
     self, Align2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
-use klangbild_core::{AuditReport, Channels, Reading};
+use klangbild_core::{AuditReport, Bandwidth, Channels, Reading};
 
 use super::{
     PanelCx,
-    meters::{remark, shown, table, worst},
+    meters::{rated, remark, shown, table, worst},
 };
 use crate::{
     action::Action,
@@ -15,7 +15,7 @@ use crate::{
     command::Command,
     settings::{MeterItem, Meters},
     theme::font,
-    widgets::{Icon, elided, hertz, level, number, text_button},
+    widgets::{Icon, elided, hertz, number, text_button},
 };
 
 pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
@@ -240,7 +240,7 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
         remark(ui, &text, tokens.warning);
     }
     ui.add_space(8.0);
-    let integrated = shown(report.meters.loudness.integrated, level);
+    let integrated = rated(report.meters.loudness.integrated, report.meters.unvalidated);
     line(
         ui,
         cx,
@@ -255,33 +255,52 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
         MeterItem::DcOffset,
         MeterItem::QuietRms,
     ];
-    table(ui, &look, &items, channels, limit);
+    table(ui, &look, &items, &report.meters, limit);
 
     ui.add_space(8.0);
-    match report.bandwidth {
-        Reading::Valid(bandwidth)
-        | Reading::Provisional(bandwidth)
-        | Reading::Partial(bandwidth) => {
-            let text = format!("up to {}", hertz(bandwidth.energy_99_hz));
-            line(ui, cx, "99 % of the energy", &text);
-            if let Some(edge) = bandwidth.possible_edge_hz {
-                let drop = bandwidth.edge_drop_db.map_or(String::new(), |drop| {
-                    format!(", dropping by about {} dB", number(drop, 0))
-                });
-                let text = format!(
-                    "The level falls sharply near {}{drop}. Lossy encoding can cause this, and so \
-                     can mastering, filtering or resampling. It proves none of them.",
-                    hertz(edge)
-                );
-                note(ui, &text, tokens.text_faint);
-            } else {
-                note(ui, "No sharp high-frequency edge found.", tokens.text_faint);
-            }
-        }
-        _ => line(ui, cx, "Bandwidth", "not enough signal"),
+    let (value, conclusion) = bandwidth(&report.bandwidth);
+    line(ui, cx, "99 % of the energy", &value);
+    if !conclusion.is_empty() {
+        note(ui, &conclusion, tokens.text_faint);
     }
     ui.add_space(12.0);
     path_field(ui, cx);
+}
+
+/// The bandwidth and what follows from it. Both are only as certain as the reading.
+fn bandwidth(reading: &Reading<Bandwidth>) -> (String, String) {
+    let (bandwidth, same, limits): (_, fn(f32) -> Reading<f32>, _) = match reading {
+        Reading::Valid(bandwidth) => (bandwidth, Reading::Valid, ""),
+        Reading::Provisional(bandwidth) => (
+            bandwidth,
+            Reading::Provisional,
+            " This is not validated for the sample rate or layout of this file.",
+        ),
+        Reading::Partial(bandwidth) => (
+            bandwidth,
+            Reading::Partial,
+            " This covers only the part that could be decoded; the rest may differ.",
+        ),
+        Reading::Pending | Reading::Unavailable => {
+            return ("not enough signal".to_owned(), String::new());
+        }
+    };
+    let hz = |hz: f32| shown(same(hz), hertz).text;
+    let value = format!("up to {}", hz(bandwidth.energy_99_hz));
+    let conclusion = match bandwidth.possible_edge_hz {
+        Some(edge) => {
+            let drop = bandwidth.edge_drop_db.map_or(String::new(), |drop| {
+                format!(", dropping by about {} dB", number(drop, 0))
+            });
+            format!(
+                "The level falls sharply near {}{drop}. Lossy encoding can cause this, and so can \
+                 mastering, filtering or resampling. It proves none of them.{limits}",
+                hz(edge)
+            )
+        }
+        None => format!("No sharp high-frequency edge found.{limits}"),
+    };
+    (value, conclusion)
 }
 
 fn line(ui: &mut Ui, cx: &PanelCx<'_>, name: &str, value: &str) {
@@ -302,4 +321,30 @@ fn line(ui: &mut Ui, cx: &PanelCx<'_>, name: &str, value: &str) {
         font::strong(),
         tokens.text,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bandwidth_keeps_its_uncertainty_in_value_and_conclusion() {
+        for edge in [None, Some(16_000.0)] {
+            let found = Bandwidth {
+                energy_99_hz: 1010.0,
+                possible_edge_hz: edge,
+                edge_drop_db: None,
+            };
+            let (value, conclusion) = bandwidth(&Reading::Valid(found));
+            assert_eq!(value, "up to 1.01 kHz");
+            let (partial, limited) = bandwidth(&Reading::Partial(found));
+            assert_eq!(partial, "up to 1.01 kHz *");
+            assert!(limited.contains("only the part that could be decoded"));
+            let (provisional, unsure) = bandwidth(&Reading::Provisional(found));
+            assert_eq!(provisional, "up to \u{2248} 1.01 kHz");
+            assert!(unsure.contains("not validated"));
+            assert!(limited != conclusion && unsure != conclusion);
+        }
+        assert_eq!(bandwidth(&Reading::Pending).0, "not enough signal");
+    }
 }

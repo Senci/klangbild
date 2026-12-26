@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use klangbild_core::{ChannelMeter, Loudness, Meters as Values, Reading};
+use klangbild_core::{ChannelMeter, Meters as Values, Reading};
 
 use super::{PanelCx, notice};
 use crate::{
@@ -46,6 +46,17 @@ pub fn shown(reading: Reading<f32>, format: impl Fn(f32) -> String) -> Shown {
     }
 }
 
+/// Like [`shown`] for true peak and loudness, which are not validated for every sample rate. A
+/// partial reading cannot say so itself.
+pub fn rated(reading: Reading<f32>, unvalidated: bool) -> Shown {
+    let mut shown = shown(reading, as_text);
+    if unvalidated && matches!(reading, Reading::Partial(_)) {
+        shown.text = format!("\u{2248} {}", shown.text);
+        shown.note = "Some samples were missing or invalid, and this sample rate is not validated";
+    }
+    shown
+}
+
 fn value(reading: Reading<f32>) -> Option<f32> {
     match reading {
         Reading::Valid(value) | Reading::Provisional(value) | Reading::Partial(value) => {
@@ -77,7 +88,7 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
             while let [item, others @ ..] = rest {
                 match item {
                     MeterItem::Loudness => {
-                        loudness(ui, &look, &values.loudness, view.target_lufs);
+                        loudness(ui, &look, values, view.target_lufs);
                         rest = others;
                     }
                     MeterItem::Levels => {
@@ -90,7 +101,7 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
                         };
                         let count = rest.iter().take_while(|item| is_row(item)).count();
                         let (rows, others) = rest.split_at(count);
-                        table(ui, &look, rows, &values.channels, view.peak_limit);
+                        table(ui, &look, rows, values, view.peak_limit);
                         rest = others;
                     }
                 }
@@ -147,7 +158,7 @@ fn summary(channels: &[ChannelMeter], peak_limit: f32) -> Option<(String, bool)>
         let affected: Vec<_> = numbered()
             .filter(|(_, channel)| match item {
                 MeterItem::Clipping => channel.rail_hits > 0,
-                item => cell(item, channel, peak_limit).warn,
+                item => cell(item, channel, false, peak_limit).warn,
             })
             .map(|(index, _)| (index + 1).to_string())
             .collect();
@@ -178,13 +189,14 @@ pub fn grouped(count: u64) -> String {
     text
 }
 
-fn loudness(ui: &mut Ui, look: &Look, values: &Loudness, target: f32) {
+fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32) {
+    let values = &meters.loudness;
     let tokens = look.tokens;
     let wide = ui.available_width() > 250.0;
     let height = if wide { 62.0 } else { 88.0 };
     let size = vec2(ui.available_width(), height);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let lufs = |reading| shown(reading, as_text);
+    let lufs = |reading| rated(reading, meters.unvalidated);
 
     let main = lufs(values.integrated);
     let big = ui.painter().text(
@@ -390,13 +402,8 @@ fn columns(width: f32, channels: usize) -> (f32, usize) {
 }
 
 /// Readings with one column per channel. Channels that do not fit side by side continue below.
-pub fn table(
-    ui: &mut Ui,
-    look: &Look,
-    items: &[MeterItem],
-    channels: &[ChannelMeter],
-    peak_limit: f32,
-) {
+pub fn table(ui: &mut Ui, look: &Look, items: &[MeterItem], meters: &Values, peak_limit: f32) {
+    let channels = &meters.channels;
     let width = ui.available_width();
     // Even without a signal there is a place for both sides.
     let (column, fit) = columns(width, channels.len().max(2));
@@ -418,6 +425,7 @@ pub fn table(
                     *item,
                     &channels[shown.clone()],
                     column,
+                    meters.unvalidated,
                     peak_limit,
                 );
             }
@@ -440,10 +448,10 @@ fn table_head(ui: &mut Ui, look: &Look, shown: Range<usize>, count: usize, colum
     }
 }
 
-fn cell(item: MeterItem, channel: &ChannelMeter, peak_limit: f32) -> Shown {
+fn cell(item: MeterItem, channel: &ChannelMeter, unvalidated: bool, peak_limit: f32) -> Shown {
     match item {
         MeterItem::TruePeak => {
-            let mut cell = shown(channel.true_peak_dbtp, as_text);
+            let mut cell = rated(channel.true_peak_dbtp, unvalidated);
             cell.warn = value(channel.true_peak_dbtp).is_some_and(|value| value > peak_limit);
             cell
         }
@@ -501,6 +509,7 @@ fn table_row(
     item: MeterItem,
     channels: &[ChannelMeter],
     column: f32,
+    unvalidated: bool,
     peak_limit: f32,
 ) {
     let tokens = look.tokens;
@@ -543,7 +552,7 @@ fn table_row(
         font::body()
     };
     for (index, channel) in channels.iter().enumerate() {
-        let mut cell = cell(item, channel, peak_limit);
+        let mut cell = cell(item, channel, unvalidated, peak_limit);
         if item == MeterItem::Clipping && column < 50.0 && channel.rail_hits >= 10_000 {
             cell.text = format!("{}k", grouped(channel.rail_hits / 1000));
         }
@@ -698,6 +707,15 @@ mod tests {
             assert_eq!(fit, 2, "{width}");
             assert!(width - 2.0 * column >= 34.0, "{width}");
         }
+    }
+
+    #[test]
+    fn a_partial_reading_still_tells_that_it_is_not_validated() {
+        assert_eq!(rated(Reading::Partial(-14.0), false).text, "\u{2212}14.0 *");
+        let both = rated(Reading::Partial(-14.0), true);
+        assert_eq!(both.text, "\u{2248} \u{2212}14.0 *");
+        assert!(both.note.contains("missing") && both.note.contains("not validated"));
+        assert_eq!(rated(Reading::Pending, true).text, "\u{2013}");
     }
 
     #[test]

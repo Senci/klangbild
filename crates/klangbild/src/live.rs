@@ -14,6 +14,8 @@ use klangbild_core::{
     ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame,
 };
 
+use crate::{render::Footprint, widgets::number};
+
 /// Rows kept per spectrogram, about 43 s at 48 kHz.
 pub const HISTORY: usize = 4096;
 /// Calibrated range of stored levels, independent of what a panel displays.
@@ -33,7 +35,7 @@ pub struct Ring {
 }
 
 impl Ring {
-    fn new(bins: usize, generation: u32) -> Self {
+    pub fn new(bins: usize, generation: u32) -> Self {
         Self {
             bins,
             data: vec![0; bins * HISTORY],
@@ -54,7 +56,7 @@ impl Ring {
         &self.data[slots.start * self.bins..slots.end * self.bins]
     }
 
-    fn push(&mut self, levels: &[f32]) {
+    pub fn push(&mut self, levels: &[f32]) {
         let slot = slot(self.total);
         let row = &mut self.data[slot * self.bins..][..self.bins];
         for (stored, level) in row.iter_mut().zip(levels) {
@@ -64,7 +66,7 @@ impl Ring {
     }
 
     /// Empty rows keep missing time visible instead of closing the gap.
-    fn push_gap(&mut self, rows: u64) {
+    pub fn push_gap(&mut self, rows: u64) {
         for _ in 0..rows.min(HISTORY as u64) {
             let slot = slot(self.total);
             self.data[slot * self.bins..][..self.bins].fill(0);
@@ -80,6 +82,28 @@ impl Ring {
         [start..start + before_wrap, 0..count - before_wrap]
     }
 
+    /// The loudest level within the footprint of a pixel, and whether time is missing there.
+    pub fn peak(&self, footprint: &Footprint) -> Peak {
+        let mut peak = Peak {
+            level: None,
+            missing: false,
+        };
+        let newest = self.total as i64 - 1;
+        for age in footprint.ages.clone() {
+            let row = newest - age;
+            if age < 0 || row < 0 || age >= HISTORY as i64 {
+                continue;
+            }
+            for bin in footprint.bins.clone() {
+                match self.level(row, bin) {
+                    Some(level) => peak.level = Some(peak.level.unwrap_or(level).max(level)),
+                    None => peak.missing = true,
+                }
+            }
+        }
+        peak
+    }
+
     /// Level at a row counted from the first one ever, or `None` if it is gone or missing.
     pub fn level(&self, row: i64, bin: usize) -> Option<f32> {
         let row = u64::try_from(row).ok()?;
@@ -89,6 +113,35 @@ impl Ring {
         }
         let stored = self.data[slot(row) * self.bins + bin];
         (stored > 0).then(|| dequantize(stored))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Peak {
+    pub level: Option<f32>,
+    pub missing: bool,
+}
+
+impl Peak {
+    /// For people. What lies at the ends of the stored range is only known to be beyond them, so
+    /// it does not get an exact number.
+    pub fn text(self, unit: &str) -> String {
+        let (low, high) = STORED_DB;
+        match self.level {
+            None if self.missing => "missing".to_owned(),
+            None => "no data".to_owned(),
+            Some(level) => {
+                let text = if level <= low + 0.01 {
+                    format!("\u{2264} {}", number(low, 0))
+                } else if level >= high - 0.01 {
+                    format!("\u{2265} {}", number(high, 0))
+                } else {
+                    number(level, 1)
+                };
+                let note = if self.missing { ", partly missing" } else { "" };
+                format!("{text} {unit}{note}")
+            }
+        }
     }
 }
 
@@ -725,6 +778,26 @@ mod tests {
         assert!(audit.running.is_none());
         audit.request("/c.wav".into());
         assert!(audit.failed.is_none(), "a new request replaces the failure");
+    }
+
+    #[test]
+    fn silence_is_read_as_a_bound_instead_of_a_number() {
+        let mut ring = Ring::new(3, 1);
+        ring.push(&[f32::NEG_INFINITY, -140.0, -42.04]);
+        let read = |bin: usize| {
+            let bins = bin..=bin;
+            ring.peak(&Footprint { ages: 0..1, bins }).text("dBFS")
+        };
+        assert_eq!(read(0), "\u{2264} \u{2212}110 dBFS");
+        assert_eq!(read(1), read(0));
+        assert_eq!(read(2), "\u{2212}42.0 dBFS");
+        let ages = 5..6;
+        let before = ring.peak(&Footprint { ages, bins: 0..=0 });
+        assert_eq!(before.text("dBFS"), "no data");
+        ring.push_gap(1);
+        let read = |ages| ring.peak(&Footprint { ages, bins: 2..=2 }).text("dBFS");
+        assert_eq!(read(0..1), "missing");
+        assert_eq!(read(0..2), "\u{2212}42.0 dBFS, partly missing");
     }
 
     #[test]

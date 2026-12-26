@@ -5,7 +5,7 @@ use klangbild_core::MEL_BANDS;
 
 use super::{PanelCx, notice, pixels, tag};
 use crate::{
-    axis::{FrequencyAxis, hz_to_mel, mel_band, mel_range, round_values, stft_bin},
+    axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
     layout::PanelId,
     live::{HISTORY, STORED_DB},
     render::{self, HistoryView, Source, palette_row, premultiplied},
@@ -144,26 +144,16 @@ pub fn show(
         ui.painter().vline(at.x, plot.y_range(), line);
         let hz = axis.hz((plot.bottom() - at.y) / plot.height());
         let age = (plot.right() - at.x) / plot.width() * view.seconds;
-        let row = cx.live.view().edge - f64::from(age) * cx.live.view().rows_per_second() - 1.0;
-        let bin = if mel {
-            mel_band(hz, rate)
-        } else {
-            stft_bin(hz, bins, rate)
-        };
-        let bin = bin.round().max(0.0) as usize;
         let ring = if mel {
             &cx.live.view().mel
         } else {
             &cx.live.view().stft
         };
-        let level = ring
-            .lock()
-            .expect("never poisoned")
-            .level(row.round() as i64, bin);
-        let unit = if mel { "dB in band" } else { "dBFS" };
-        let level = level.map_or("no data".to_owned(), |level| {
-            format!("{} {unit}", number(level, 1))
-        });
+        // Exactly what the pixel under the pointer stands for.
+        let pixel = (at - plot.min) / plot.size() * vec2(size[0], size[1]);
+        let footprint = uniforms.footprint(pixel.x, pixel.y, bins);
+        let peak = ring.lock().expect("never poisoned").peak(&footprint);
+        let level = peak.text(if mel { "dB in band" } else { "dBFS" });
         let text = format!("{}   {level}   {} s", hertz(hz), number(-age, 2));
         let left = at.x > plot.center().x;
         let anchor = if left {
