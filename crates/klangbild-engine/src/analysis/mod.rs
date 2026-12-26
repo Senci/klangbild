@@ -119,6 +119,8 @@ pub(crate) struct Analyzer {
     /// Display publications happen every `tick` frames, about 30 Hz.
     tick: usize,
     until_tick: usize,
+    /// Samples were found missing and no publication has shown it yet.
+    unpublished_loss: bool,
     pub dropped_frames: u64,
 }
 
@@ -138,6 +140,7 @@ impl Analyzer {
             scope: Scope::new(rate, &config, tick),
             tick,
             until_tick: tick,
+            unpublished_loss: false,
             dropped_frames: 0,
         }
     }
@@ -208,6 +211,7 @@ impl Analyzer {
             if n == 0 {
                 // A non-finite frame is missing data, not signal.
                 self.gap(1);
+                self.unpublished_loss = true;
                 samples = &samples[ch..];
                 continue;
             }
@@ -228,9 +232,14 @@ impl Analyzer {
                 self.publish(out);
             }
         }
+        // No tick may ever follow, so a loss cannot wait for one.
+        if std::mem::take(&mut self.unpublished_loss) {
+            out(Event::Meters(self.meters()));
+        }
     }
 
     fn publish(&mut self, out: &mut dyn FnMut(Event)) {
+        self.unpublished_loss = false;
         let end = self.end();
         if let Some(scope) = self.scope.publish(self.epoch) {
             out(Event::Scope(scope));

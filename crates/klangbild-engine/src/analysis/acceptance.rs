@@ -905,6 +905,24 @@ fn non_finite_frames_are_gaps() {
 }
 
 #[test]
+fn a_non_finite_tail_shows_without_a_later_tick() {
+    let mut analyzer = Analyzer::new(F, 1, 1, AnalysisConfig::default());
+    let mut out = Out::default();
+    feed(&mut analyzer, &mut out, &sine(1500.0, 0.5, 4 * F as usize));
+    let peak = |out: &Out| out.meters.last().unwrap().channels[0].true_peak_dbtp;
+    assert!(matches!(peak(&out), Reading::Valid(_)));
+
+    // Less than a tick, and nothing follows.
+    let published = out.meters.len();
+    feed(&mut analyzer, &mut out, &[f32::NAN; 256]);
+    let meters = out.meters.last().unwrap();
+    assert!(matches!(peak(&out), Reading::Partial(_)), "{meters:?}");
+    assert!(matches!(meters.loudness.integrated, Reading::Partial(_)));
+    assert_eq!(meters.end.frame, 4 * F as u64 + 256);
+    assert_eq!(out.meters.len(), published + 1, "one update per call");
+}
+
+#[test]
 fn configure_changes_views_without_resetting_meters() {
     let mut analyzer = Analyzer::new(F, 1, 1, AnalysisConfig::default());
     let mut out = Out::default();
