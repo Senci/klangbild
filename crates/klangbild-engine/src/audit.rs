@@ -1,0 +1,337 @@
+//! Whole-file audit: stream-decode with symphonia at the native rate and layout.
+
+use std::{
+    fs::File,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use klangbild_core::{AuditReport, Channels, Event, Format, Meters, Reading, Stamp, Status};
+use symphonia::core::{
+    audio::GenericAudioBufferRef,
+    codecs::audio::{AudioDecoderOptions, well_known::CODEC_ID_ALAC},
+    errors::Error,
+    formats::{FormatOptions, TrackType, probe::Hint},
+    io::MediaSourceStream,
+    meta::MetadataOptions,
+};
+
+use crate::{
+    analysis::{
+        bandwidth::BandwidthMeter,
+        check_rate,
+        levels::{Meter, RAIL_NEGATIVE, RAIL_POSITIVE, Span, float_flags},
+    },
+    events::Events,
+};
+
+const MAX_CHANNELS: usize = 64;
+
+pub(crate) fn run(path: PathBuf, epoch: u64, events: &Events) {
+    let mut published: Option<Instant> = None;
+    // Called per packet: checks for cancellation and reports at most at 10 Hz.
+    let status = |progress| {
+        if published.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            published = Some(Instant::now());
+            events.push_current(
+                epoch,
+                Event::Status(Status::Auditing {
+                    path: path.clone(),
+                    progress,
+                }),
+            );
+        }
+        events.epoch() == epoch
+    };
+    match audit(&path, epoch, status) {
+        Ok(Some(report)) => {
+            events.push_current(epoch, Event::Audit(report));
+            events.push_current(epoch, Event::Status(Status::Idle));
+        }
+        Ok(None) => {}
+        Err(message) => events.push_current(
+            epoch,
+            Event::Status(Status::Error(format!("{}: {message}", path.display()))),
+        ),
+    }
+}
+
+/// Decoded samples of one packet, with rail tests done in the source format.
+#[derive(Default)]
+struct Pcm {
+    samples: Vec<f32>,
+    /// Empty when the float values themselves decide.
+    flags: Vec<u8>,
+    integers: Vec<i32>,
+    doubles: Vec<f64>,
+}
+
+impl Pcm {
+    /// `bits` is the integer precision the file declares, if it does.
+    fn take(&mut self, buffer: &GenericAudioBufferRef<'_>, bits: Option<u32>) {
+        use GenericAudioBufferRef as Buffer;
+        let len = buffer.samples_interleaved();
+        self.samples.resize(len, 0.0);
+        self.flags.clear();
+        let width = match buffer {
+            Buffer::F32(_) => {
+                buffer.copy_to_slice_interleaved::<f32, _>(&mut self.samples);
+                return;
+            }
+            Buffer::F64(_) => {
+                self.doubles.resize(len, 0.0);
+                buffer.copy_to_slice_interleaved::<f64, _>(&mut self.doubles);
+                self.flags
+                    .extend(self.doubles.iter().map(|&x| float_flags(x)));
+                for (out, &x) in self.samples.iter_mut().zip(&self.doubles) {
+                    *out = x as f32;
+                }
+                return;
+            }
+            Buffer::U8(_) | Buffer::S8(_) => 8,
+            Buffer::U16(_) | Buffer::S16(_) => 16,
+            Buffer::U24(_) | Buffer::S24(_) => 24,
+            Buffer::U32(_) | Buffer::S32(_) => 32,
+        };
+        buffer.copy_to_slice_interleaved::<f32, _>(&mut self.samples);
+        // Left-justified in 32 bits; shift back to the source's own codes.
+        self.integers.resize(len, 0);
+        buffer.copy_to_slice_interleaved::<i32, _>(&mut self.integers);
+        let bits = bits.unwrap_or(width).clamp(2, 32);
+        let top = (1i64 << (bits - 1)) - 1;
+        self.flags.extend(self.integers.iter().map(|&x| {
+            let code = (x >> (32 - bits)) as i64;
+            let mut flags = 0;
+            if code >= top {
+                flags |= RAIL_POSITIVE;
+            }
+            if code < -top {
+                flags |= RAIL_NEGATIVE;
+            }
+            flags
+        }));
+    }
+}
+
+struct Analysis {
+    format: Format,
+    meter: Meter,
+    bandwidth: BandwidthMeter,
+    frames: u64,
+    incomplete: bool,
+}
+
+impl Analysis {
+    fn new(rate: u32, channels: usize) -> Self {
+        Self {
+            format: Format {
+                sample_rate: rate,
+                channels: match channels {
+                    1 => Channels::Mono,
+                    2 => Channels::Stereo,
+                    n => Channels::Other(n as u16),
+                },
+            },
+            meter: Meter::new(rate, channels, Span::File),
+            bandwidth: BandwidthMeter::new(rate, channels),
+            frames: 0,
+            incomplete: false,
+        }
+    }
+
+    fn gap(&mut self) {
+        self.incomplete = true;
+        self.meter.gap();
+        self.bandwidth.gap();
+    }
+
+    fn push(&mut self, pcm: &Pcm, channels: usize) {
+        let flags = |i: usize, n: usize| (!pcm.flags.is_empty()).then(|| &pcm.flags[i..i + n]);
+        let mut start = 0;
+        let mut at = 0;
+        // Non-finite frames are missing data; feed the finite runs between them.
+        for frame in pcm.samples.chunks_exact(channels) {
+            if frame.iter().any(|x| !x.is_finite()) {
+                let run = &pcm.samples[start..at];
+                self.meter.push(run, flags(start, run.len()));
+                self.bandwidth.push(run);
+                self.gap();
+                start = at + channels;
+            } else {
+                self.frames += 1;
+            }
+            at += channels;
+        }
+        let run = &pcm.samples[start..];
+        self.meter.push(run, flags(start, run.len()));
+        self.bandwidth.push(run);
+    }
+
+    /// `clean_end`: decoding reached the end the file declares.
+    fn report(mut self, path: &Path, epoch: u64, clean_end: bool) -> AuditReport {
+        if self.incomplete {
+            self.meter.mark_incomplete();
+        }
+        self.meter.finish(clean_end);
+        let mut bandwidth = self.bandwidth.finish();
+        if self.incomplete
+            && let Reading::Valid(value) = bandwidth
+        {
+            bandwidth = Reading::Partial(value);
+        }
+        AuditReport {
+            path: path.to_owned(),
+            format: self.format,
+            frames: self.frames,
+            incomplete: self.incomplete,
+            meters: Meters {
+                end: Stamp {
+                    epoch,
+                    frame: self.frames,
+                },
+                channels: self.meter.channels(),
+                loudness: self.meter.loudness(),
+                dropped_frames: 0,
+            },
+            bandwidth,
+        }
+    }
+}
+
+/// Opens a regular file. A FIFO or a device must not block the worker, so the
+/// open does not wait and the type is checked on what was actually opened.
+fn open(path: &Path) -> Result<File, String> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    Ok(file)
+}
+
+/// `keep_going` receives the progress fraction and returns false to cancel,
+/// which yields `Ok(None)`. It is asked before and after every step that reads
+/// the file.
+pub(crate) fn audit(
+    path: &Path,
+    epoch: u64,
+    mut keep_going: impl FnMut(Option<f32>) -> bool,
+) -> Result<Option<AuditReport>, String> {
+    if !keep_going(None) {
+        return Ok(None);
+    }
+    let file = open(path)?;
+    if !keep_going(None) {
+        return Ok(None);
+    }
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(extension);
+    }
+    let mut reader = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            MediaSourceStream::new(Box::new(file), Default::default()),
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| format!("unsupported file: {e}"))?;
+    let track = reader
+        .default_track(TrackType::Audio)
+        .ok_or("no audio track")?;
+    let (track_id, expected) = (track.id, track.num_frames);
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or("no audio codec parameters")?;
+    // Refuse what the header declares before a decoder sizes anything by it.
+    if let Some(rate) = params.sample_rate {
+        check_rate(rate)?;
+    }
+    // ALAC in MP4 declares its precision only in the codec's own cookie.
+    let bits = params
+        .bits_per_coded_sample
+        .or(params.bits_per_sample)
+        .or_else(|| {
+            let cookie = params.extra_data.as_deref()?;
+            (params.codec == CODEC_ID_ALAC).then(|| cookie.get(5).map(|&b| b.into()))?
+        });
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
+        .map_err(|e| format!("unsupported codec: {e}"))?;
+
+    let mut pcm = Pcm::default();
+    let mut analysis: Option<Analysis> = None;
+    let mut failed = false;
+    let mut lossless = false;
+    let mut decoded = 0;
+    loop {
+        let progress = expected
+            .filter(|&n| n > 0)
+            .map(|n| (analysis.as_ref().map_or(0, |a| a.frames) as f32 / n as f32).min(1.0));
+        if !keep_going(progress) {
+            return Ok(None);
+        }
+        let packet = match reader.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let buffer = match decoder.decode(&packet) {
+            Ok(buffer) => buffer,
+            Err(Error::DecodeError(_) | Error::IoError(_)) => {
+                match &mut analysis {
+                    Some(analysis) => analysis.gap(),
+                    None => failed = true,
+                }
+                continue;
+            }
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        };
+        if buffer.frames() == 0 {
+            continue;
+        }
+        let (rate, channels) = (buffer.spec().rate(), buffer.spec().channels().count());
+        check_rate(rate)?;
+        if !(1..=MAX_CHANNELS).contains(&channels) {
+            return Err(format!("unsupported layout: {channels} channels"));
+        }
+        let analysis = analysis.get_or_insert_with(|| Analysis::new(rate, channels));
+        let expected_channels = analysis.meter.per_channel.len();
+        if rate != analysis.format.sample_rate || channels != expected_channels {
+            // A format change mid-file cannot be measured as one programme.
+            failed = true;
+            break;
+        }
+        lossless = !matches!(buffer, GenericAudioBufferRef::F32(_));
+        decoded += buffer.frames() as u64;
+        pcm.take(&buffer, bits);
+        analysis.push(&pcm, channels);
+    }
+
+    let mut analysis = analysis.ok_or("no decodable audio")?;
+    // Lossy decoders may legitimately differ from the container by a block.
+    let tolerance = if lossless { 0 } else { 4096 };
+    let truncated = expected.is_some_and(|n| analysis.frames + tolerance < n);
+    analysis.incomplete |= failed || truncated;
+    // Stricter than `truncated`: any missing frame could be the last one.
+    let clean_end = !failed && expected.is_none_or(|n| decoded >= n);
+    Ok(Some(analysis.report(path, epoch, clean_end)))
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -1,0 +1,229 @@
+//! Bounded event queue from the engine threads to the UI. A slow UI loses old
+//! display publications; audio and analysis never wait for it.
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use klangbild_core::{Event, Status, Waker};
+
+pub(crate) const MAX_ROWS: usize = 256;
+const MAX_STATUSES: usize = 64;
+
+#[derive(Default)]
+struct State {
+    queue: VecDeque<Event>,
+    /// The waker has been called and the queue has not been drained since.
+    woken: bool,
+}
+
+pub(crate) struct Events {
+    // A mutex rather than one ring per kind: held only to move an event, never
+    // by the audio thread, and coalescing needs to edit what is queued.
+    state: Mutex<State>,
+    /// The current source session. Results from older ones are discarded.
+    epoch: AtomicU64,
+    waker: Waker,
+}
+
+impl Events {
+    pub fn new(waker: Waker) -> Self {
+        Self {
+            state: Mutex::default(),
+            epoch: AtomicU64::new(0),
+            waker,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Ends the current session: nothing tagged with an older epoch gets in.
+    pub fn next_epoch(&self) -> u64 {
+        let _state = self.lock();
+        self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn push(&self, event: Event) {
+        self.insert(self.lock(), event);
+    }
+
+    /// Pushes only if `epoch` is still the current session.
+    pub fn push_current(&self, epoch: u64, event: Event) {
+        let state = self.lock();
+        if epoch == self.epoch() {
+            self.insert(state, event);
+        }
+    }
+
+    fn insert(&self, mut state: MutexGuard<'_, State>, mut event: Event) {
+        let queue = &mut state.queue;
+        match &mut event {
+            Event::Spectrum(row) => {
+                let rows = queue
+                    .iter()
+                    .filter(|e| matches!(e, Event::Spectrum(_)))
+                    .count();
+                if rows == MAX_ROWS
+                    && let Some(at) = queue.iter().position(|e| matches!(e, Event::Spectrum(_)))
+                    && let Some(Event::Spectrum(old)) = queue.remove(at)
+                    && old.gap_before
+                {
+                    // The loss mark must survive the row that carried it.
+                    let next = queue.iter_mut().find_map(|e| match e {
+                        Event::Spectrum(next) => Some(next),
+                        _ => None,
+                    });
+                    next.unwrap_or(row).gap_before = true;
+                }
+            }
+            // Only the newest of these matters.
+            Event::Scope(_)
+            | Event::Stereo(_)
+            | Event::Meters(_)
+            | Event::Sources(_)
+            | Event::Audit(_) => {
+                let kind = std::mem::discriminant(&event);
+                queue.retain(|e| std::mem::discriminant(e) != kind);
+            }
+            Event::Status(status) => {
+                if let Status::Auditing { .. } = status
+                    && matches!(queue.back(), Some(Event::Status(Status::Auditing { .. })))
+                {
+                    queue.pop_back();
+                }
+                let statuses = queue
+                    .iter()
+                    .filter(|e| matches!(e, Event::Status(_)))
+                    .count();
+                if statuses == MAX_STATUSES
+                    && let Some(at) = queue.iter().position(|e| matches!(e, Event::Status(_)))
+                {
+                    queue.remove(at);
+                }
+            }
+        }
+        queue.push_back(event);
+        let wake = !std::mem::replace(&mut state.woken, true);
+        drop(state);
+        if wake {
+            (self.waker)();
+        }
+    }
+
+    /// Oldest pending event. The waker is armed again once this returns `None`.
+    pub fn pop(&self) -> Option<Event> {
+        let mut state = self.lock();
+        let event = state.queue.pop_front();
+        if event.is_none() {
+            state.woken = false;
+        }
+        event
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    use klangbild_core::{AuditReport, Channels, Format, Meters, Reading, SpectrumRow, Stamp};
+
+    use super::*;
+
+    fn audit(frames: u64) -> Event {
+        Event::Audit(AuditReport {
+            path: "audit".into(),
+            format: Format {
+                sample_rate: 48_000,
+                channels: Channels::Mono,
+            },
+            frames,
+            incomplete: false,
+            meters: Meters::default(),
+            bandwidth: Reading::Unavailable,
+        })
+    }
+
+    #[test]
+    fn unread_audit_results_do_not_pile_up() {
+        let events = Events::new(Arc::new(|| {}));
+        for i in 1..=750 {
+            events.push(audit(i));
+            events.push(Event::Status(Status::Idle));
+        }
+        let audits: Vec<u64> = std::iter::from_fn(|| events.pop())
+            .filter_map(|e| match e {
+                Event::Audit(report) => Some(report.frames),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(audits, [750], "only the newest result is kept");
+    }
+
+    fn row(frame: u64, gap_before: bool) -> Event {
+        Event::Spectrum(SpectrumRow {
+            centre: Stamp { epoch: 0, frame },
+            sample_rate: 48_000,
+            hop: 512,
+            gap_before,
+            stft_db: Arc::new([]),
+            mel_db: Arc::new([]),
+        })
+    }
+
+    #[test]
+    fn slow_ui_loses_only_old_display_events() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let events = Events::new(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        events.push(Event::Status(Status::Idle));
+        events.push(row(0, true));
+        for i in 1..1000 {
+            events.push(row(i, false));
+            events.push(Event::Meters(Meters {
+                dropped_frames: i,
+                ..Meters::default()
+            }));
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        let drained: Vec<Event> = std::iter::from_fn(|| events.pop()).collect();
+        assert_eq!(drained.len(), 1 + MAX_ROWS + 1);
+        assert!(matches!(drained[0], Event::Status(Status::Idle)));
+        let Event::Spectrum(first) = &drained[1] else {
+            panic!("rows stay in order");
+        };
+        assert_eq!(first.centre.frame, 1000 - MAX_ROWS as u64);
+        assert!(first.gap_before, "the dropped row's loss mark moves on");
+        let Some(Event::Meters(last)) = drained.last() else {
+            panic!("newest meters are last");
+        };
+        assert_eq!(last.dropped_frames, 999);
+
+        events.push(Event::Status(Status::Idle));
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn stale_sessions_are_discarded() {
+        let events = Events::new(Arc::new(|| {}));
+        let old = events.next_epoch();
+        let new = events.next_epoch();
+        events.push_current(old, row(1, false));
+        assert!(events.pop().is_none());
+        events.push_current(new, row(2, false));
+        assert!(events.pop().is_some());
+    }
+}

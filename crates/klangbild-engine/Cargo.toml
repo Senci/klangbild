@@ -1,0 +1,32 @@
+[package]
+name = "klangbild-engine"
+description = "PipeWire capture, file decoding, analysis and audits for Klangbild"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+klangbild-core = { path = "../klangbild-core" }
+ebur128 = "=0.1.11"
+libc = "=0.2.192"
+pipewire = { version = "=0.10.1", features = ["v0_3_50"] }
+realfft = "=3.5.1"
+rtrb = "=0.4.1"
+serde_json = "=1.0.157"
+symphonia = { version = "=0.6.1", default-features = false, features = [
+    "aac",
+    "aiff",
+    "alac",
+    "flac",
+    "isomp4",
+    "mp3",
+    "ogg",
+    "opt-simd",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
+
+[lints]
+workspace = true
