@@ -1,0 +1,492 @@
+//! Toolbar, notices and the empty window.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Align2, Color32, Id, Layout, Popup, Rect, Response, RichText, Role, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+};
+use klangbild_core::{Channels, SourceKind, Status};
+
+use crate::{
+    action::Action,
+    app::{App, Overlay},
+    command::Command,
+    layout::{Kind, MAIN},
+    live::Live,
+    settings::Choice as _,
+    theme::font,
+    widgets::{Icon, Look, elided, hairline, hertz, icon_button, menu_item, text_button},
+};
+
+/// A short message at the bottom of the window in use.
+pub struct Notice {
+    text: String,
+    action: Option<(&'static str, Action)>,
+    /// Seconds until it disappears; `None` stays until dismissed.
+    life: Option<f64>,
+    until: Option<f64>,
+}
+
+impl Notice {
+    fn new(text: impl Into<String>, life: Option<f64>) -> Self {
+        Self {
+            text: text.into(),
+            action: None,
+            life,
+            until: None,
+        }
+    }
+
+    pub fn brief(text: impl Into<String>) -> Self {
+        Self::new(text, Some(3.0))
+    }
+
+    /// Long enough to read twice.
+    pub fn welcome(text: impl Into<String>) -> Self {
+        Self::new(text, Some(15.0))
+    }
+
+    pub fn lasting(text: impl Into<String>) -> Self {
+        Self::new(text, None)
+    }
+
+    pub fn with_action(text: impl Into<String>, label: &'static str, action: Action) -> Self {
+        Self {
+            action: Some((label, action)),
+            ..Self::new(text, Some(7.0))
+        }
+    }
+
+    pub fn undoable(text: impl Into<String>) -> Self {
+        Self::with_action(text, "Undo", Action::Undo)
+    }
+}
+
+pub fn notice(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
+    if number != app.in_use {
+        return;
+    }
+    let Some(notice) = &mut app.notice else {
+        return;
+    };
+    let now = ui.input(|input| input.time);
+    if let Some(life) = notice.life {
+        let until = *notice.until.get_or_insert(now + life);
+        if now >= until {
+            app.notice = None;
+            return;
+        }
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(until - now));
+    }
+    let tokens = look.tokens;
+    let screen = ui.ctx().content_rect();
+    let mut dismissed = false;
+    egui::Area::new(Id::unique(("notice", number)))
+        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -14.0))
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            let frame = egui::Frame::new()
+                .fill(tokens.raised)
+                .stroke(Stroke::new(1.0, tokens.hairline))
+                .corner_radius(9.0)
+                .shadow(ui.visuals().popup_shadow)
+                .inner_margin(egui::Margin::symmetric(12, 6));
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let beside = if notice.action.is_some() { 170.0 } else { 90.0 };
+                    let width = (screen.width() - beside).clamp(60.0, 460.0);
+                    let galley =
+                        ui.painter()
+                            .layout(notice.text.clone(), font::body(), tokens.text, width);
+                    ui.label(galley);
+                    if let Some((label, action)) = notice.action {
+                        ui.add_space(4.0);
+                        if text_button(ui, look, label, false).clicked() {
+                            app.commands.push(Command::Action(action));
+                            dismissed = true;
+                        }
+                    }
+                    dismissed |= icon_button(ui, look, Icon::Close, "Dismiss", false).clicked();
+                });
+            });
+        });
+    if dismissed {
+        app.notice = None;
+    }
+}
+
+/// The main window without panels.
+pub fn empty_window(ui: &mut Ui, area: Rect, look: &Look, commands: &mut Vec<Command>) {
+    let tokens = look.tokens;
+    let size = vec2(area.width().min(330.0), 120.0);
+    let block = Rect::from_center_size(area.center(), size);
+    let layout = Layout::top_down(Align::Center);
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(block).layout(layout));
+    let title = RichText::new("This window is empty").font(font::title());
+    ui.label(title.color(tokens.text));
+    let hint = RichText::new("Add a panel, or go back to the saved layout.");
+    ui.label(hint.color(tokens.text_faint));
+    ui.add_space(12.0);
+    let (row, _) = ui.allocate_exact_size(vec2(206.0, 30.0), Sense::hover());
+    let layout = Layout::left_to_right(Align::Center);
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(row).layout(layout));
+    let add = text_button(&mut ui, look, "Add panel", true);
+    Popup::menu(&add).show(|ui| add_menu(ui, look, commands));
+    if text_button(&mut ui, look, "Reset layout", false).clicked() {
+        commands.push(Command::Action(Action::ResetLayout));
+    }
+}
+
+fn add_menu(ui: &mut Ui, look: &Look, commands: &mut Vec<Command>) {
+    ui.set_width(190.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for kind in Kind::ALL {
+        if menu_item(ui, look, None, kind.label(), "").clicked() {
+            commands.push(Command::Action(Action::Add(*kind)));
+            ui.close();
+        }
+    }
+}
+
+pub fn kind_label(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Output => "Output",
+        SourceKind::Input => "Input",
+        SourceKind::Application => "Application",
+    }
+}
+
+pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) {
+    let tokens = look.tokens;
+    let line = Stroke::new(1.0, tokens.hairline);
+    ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, line);
+    let inner = bar.shrink2(vec2(8.0, 0.0));
+
+    let layout = Layout::right_to_left(Align::Center);
+    let builder = UiBuilder::new().max_rect(inner).layout(layout);
+    let mut right = ui.new_child(builder.id_salt("right"));
+    right.spacing_mut().item_spacing.x = 2.0;
+    let settings = matches!(&app.overlay, Some((MAIN, Overlay::Preferences(_))));
+    tool(
+        app,
+        &mut right,
+        look,
+        Icon::Gear,
+        Action::Settings,
+        settings,
+    );
+    tool(
+        app,
+        &mut right,
+        look,
+        Icon::Search,
+        Action::CommandPalette,
+        false,
+    );
+    let add = icon_button(&mut right, look, Icon::Plus, "Add panel", false);
+    Popup::menu(&add).show(|ui| add_menu(ui, look, &mut app.commands));
+    if app.workspace.locked {
+        tool(app, &mut right, look, Icon::Lock, Action::LockLayout, true);
+    }
+    let current = app.document.current();
+    let mut name = current.name.clone();
+    if current.is_modified() {
+        name.push_str(" *");
+    }
+    let width = if bar.width() < 560.0 { 0.0 } else { 170.0 };
+    let mark = Mark::Icon(Icon::Layout);
+    let layouts = dropdown(&mut right, look, "Layout", mark, &name, width);
+    Popup::menu(&layouts).show(|ui| layout_menu(app, ui, look));
+    let end = right.min_rect().left();
+
+    let area = inner.with_max_x(end - 6.0);
+    let layout = Layout::left_to_right(Align::Center);
+    let builder = UiBuilder::new().max_rect(area).layout(layout);
+    let mut left = ui.new_child(builder.id_salt("left"));
+    left.spacing_mut().item_spacing.x = 4.0;
+    let frozen = live.is_frozen();
+    let icon = if frozen { Icon::Play } else { Icon::Pause };
+    tool(app, &mut left, look, icon, Action::Freeze, frozen);
+
+    let signal = live.now();
+    let silent = signal.is_silent(Instant::now());
+
+    let (label, color) = match &signal.status {
+        Status::Running { label, .. } if silent => (label.clone(), tokens.text_faint),
+        Status::Running { label, .. } => (label.clone(), tokens.accent),
+        Status::Idle => ("Choose a source".to_owned(), tokens.text_faint),
+        Status::Connecting => ("Connecting\u{2026}".to_owned(), tokens.text_faint),
+        Status::Lost { label } => (format!("{label}: gone"), tokens.warning),
+        Status::Auditing { .. } => ("Auditing a file".to_owned(), tokens.accent),
+        Status::Error(_) => ("Source error".to_owned(), tokens.warning),
+    };
+    let room = left.available_width().min(260.0);
+    let source = dropdown(&mut left, look, "Source", Mark::Dot(color), &label, room);
+    Popup::menu(&source).show(|ui| source_menu(app, ui, look, live));
+
+    let mut facts = Vec::new();
+    if frozen {
+        // The held picture may show another source than the one that is running now.
+        let text = match live.view().label() {
+            Some(held) if held != label => format!("Frozen: {held}"),
+            _ => "Frozen".to_owned(),
+        };
+        facts.push((text, tokens.accent));
+    } else if silent {
+        facts.push(("Silent".to_owned(), tokens.text_muted));
+    }
+    // The first source's own name already says it.
+    if app.demo && label != "Demo signal" {
+        facts.push(("Demo signal".to_owned(), tokens.text_muted));
+    }
+    if let Some(format) = signal.format() {
+        let channels = match format.channels {
+            Channels::Mono => "mono".to_owned(),
+            Channels::Stereo => "stereo".to_owned(),
+            Channels::Other(count) => format!("{count} channels"),
+        };
+        let text = format!("{} {channels}", hertz(format.sample_rate as f32));
+        facts.push((text, tokens.text_faint));
+    }
+    for (text, color) in facts {
+        let galley = left.painter().layout_no_wrap(text, font::label(), color);
+        if left.available_width() < galley.size().x + 10.0 {
+            break;
+        }
+        left.add_space(8.0);
+        let (rect, _) = left.allocate_exact_size(galley.size(), Sense::hover());
+        left.painter().galley(rect.min, galley, color);
+    }
+}
+
+/// An icon that runs an action, named after it and its shortcut.
+fn tool(app: &mut App, ui: &mut Ui, look: &Look, icon: Icon, action: Action, on: bool) {
+    let title = action.entry().title;
+    let keys = app.keys(action);
+    let name = if keys.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title} ({keys})")
+    };
+    if icon_button(ui, look, icon, &name, on).clicked() {
+        app.commands.push(Command::Action(action));
+    }
+}
+
+enum Mark {
+    Dot(Color32),
+    Icon(Icon),
+}
+
+/// A quiet button that opens a menu. Without enough width it shows only its mark.
+fn dropdown(
+    ui: &mut Ui,
+    look: &Look,
+    name: &str,
+    mark: Mark,
+    text: &str,
+    max_width: f32,
+) -> Response {
+    let tokens = look.tokens;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font::strong(), tokens.text);
+    let compact = max_width < 70.0;
+    let width = if compact {
+        look.metrics.control
+    } else {
+        (galley.size().x + 50.0).min(max_width)
+    };
+    let size = vec2(width, look.metrics.control);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let full = format!("{name}: {text}");
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &full));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 6.0, tokens.control_hover);
+    }
+    if response.has_focus() {
+        let stroke = Stroke::new(1.5, tokens.accent);
+        ui.painter()
+            .rect_stroke(rect, 6.0, stroke, StrokeKind::Inside);
+    }
+    let x = if compact {
+        rect.center().x
+    } else {
+        rect.left() + 14.0
+    };
+    let at = pos2(x, rect.center().y);
+    match mark {
+        Mark::Dot(color) => {
+            ui.painter().circle_filled(at, 3.5, color);
+        }
+        Mark::Icon(icon) => {
+            let place = Rect::from_center_size(at, vec2(16.0, 16.0));
+            icon.paint(ui.painter(), place, tokens.text_muted);
+        }
+    }
+    if !compact {
+        let left = at + vec2(13.0, 0.0);
+        elided(
+            ui.painter(),
+            left,
+            Align2::LEFT_CENTER,
+            rect.right() - 20.0 - left.x,
+            text,
+            font::strong(),
+            tokens.text,
+        );
+        let chevron = Rect::from_center_size(pos2(rect.right() - 11.0, at.y), vec2(12.0, 12.0));
+        Icon::Chevron.paint(ui.painter(), chevron, tokens.text_faint);
+    }
+    response.on_hover_text(full)
+}
+
+fn source_menu(app: &mut App, ui: &mut Ui, look: &Look, live: &Live) {
+    ui.set_width(270.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let check = |on: bool| on.then_some(Icon::Check);
+    let mut chosen = None;
+    let follows = app.following && !app.demo;
+    if menu_item(ui, look, check(follows), "Default output", "").clicked() {
+        chosen = Some(Command::Action(Action::FollowDefault));
+    }
+    let active = live.now().label().filter(|_| !follows);
+    let mut group = |ui: &mut Ui, title: &str, kinds: &[SourceKind]| {
+        let sources = live.sources.iter();
+        for (index, source) in sources
+            .filter(|source| kinds.contains(&source.kind))
+            .enumerate()
+        {
+            if index == 0 {
+                heading(ui, look, title);
+            }
+            let icon = check(active == Some(&source.label));
+            if menu_item(ui, look, icon, &source.label, "").clicked() {
+                chosen = Some(Command::Source(source.id.clone()));
+            }
+        }
+    };
+    let all = [
+        SourceKind::Output,
+        SourceKind::Application,
+        SourceKind::Input,
+    ];
+    if app.demo {
+        group(ui, "Demo", &all);
+    } else {
+        group(ui, "Outputs", &all[..1]);
+        group(ui, "Applications", &all[1..2]);
+        group(ui, "Inputs and microphones", &all[2..]);
+        heading(ui, look, "Demo");
+        if menu_item(ui, look, None, "Demo signal", "").clicked() {
+            chosen = Some(Command::Action(Action::PlayDemo));
+        }
+    }
+    hairline(ui, look);
+    item(app, ui, look, Action::OpenFile);
+    let running = live.now().is_running();
+    ui.add_enabled_ui(running, |ui| {
+        if menu_item(ui, look, None, "Stop listening", "").clicked() {
+            chosen = Some(Command::Action(Action::StopSource));
+        }
+    });
+    if chosen.is_some() {
+        ui.close();
+    }
+    app.commands.extend(chosen);
+}
+
+fn heading(ui: &mut Ui, look: &Look, text: &str) {
+    ui.add_space(6.0);
+    let size = vec2(ui.available_width(), 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().text(
+        rect.left_center() + vec2(9.0, 0.0),
+        Align2::LEFT_CENTER,
+        text,
+        font::label(),
+        look.tokens.text_faint,
+    );
+}
+
+/// A menu entry straight from the registry.
+fn item(app: &mut App, ui: &mut Ui, look: &Look, action: Action) {
+    let keys = app.keys(action);
+    ui.add_enabled_ui(app.can(action, MAIN), |ui| {
+        if menu_item(ui, look, None, action.entry().title, &keys).clicked() {
+            app.commands.push(Command::Action(action));
+            ui.close();
+        }
+    });
+}
+
+fn layout_menu(app: &mut App, ui: &mut Ui, look: &Look) {
+    ui.set_width(270.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let current = app.document.current().name.clone();
+    let mut chosen = None;
+    egui::ScrollArea::vertical()
+        .max_height(270.0)
+        .show(ui, |ui| {
+            for (index, layout) in app.document.layouts.iter().enumerate() {
+                let keys = if index < 9 {
+                    app.keys(Action::Layout(index))
+                } else {
+                    String::new()
+                };
+                let changed = if layout.is_modified() { " *" } else { "" };
+                let check = (layout.name == current).then_some(Icon::Check);
+                let label = format!("{}{changed}", layout.name);
+                if menu_item(ui, look, check, &label, &keys).clicked() {
+                    chosen = Some(layout.name.clone());
+                    ui.close();
+                }
+            }
+        });
+    app.commands.extend(chosen.map(Command::Layout));
+    for group in [
+        &[
+            Action::SaveLayout,
+            Action::SaveLayoutAs,
+            Action::ResetLayout,
+        ][..],
+        &[
+            Action::RenameLayout,
+            Action::DuplicateLayout,
+            Action::DeleteLayout,
+            Action::ImportLayout,
+            Action::ExportLayout,
+        ],
+        &[Action::Equalize, Action::LockLayout, Action::BareMode],
+    ] {
+        hairline(ui, look);
+        for action in group {
+            item(app, ui, look, *action);
+        }
+    }
+}
+
+impl App {
+    /// The shortcut of an action as text, or nothing.
+    pub fn keys(&self, action: Action) -> String {
+        self.keymap.text(action)
+    }
+
+    /// Whether an action would do anything right now.
+    pub fn can(&self, action: Action, number: u32) -> bool {
+        if self.workspace.locked && action.rearranges() {
+            return false;
+        }
+        let current = self.document.current();
+        match action {
+            Action::Undo => self.history.can_undo(),
+            Action::Redo => self.history.can_redo(),
+            Action::SaveLayout | Action::ResetLayout => current.is_modified(),
+            Action::RenameLayout | Action::DeleteLayout => !current.builtin,
+            Action::ReturnWindow => number != MAIN,
+            _ => true,
+        }
+    }
+}

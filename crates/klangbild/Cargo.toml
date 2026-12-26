@@ -1,0 +1,36 @@
+[package]
+name = "klangbild"
+description = "Spectrogram, oscilloscope, stereo field and audio auditing for Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+klangbild-core = { path = "../klangbild-core" }
+klangbild-engine = { path = "../klangbild-engine" }
+eframe = { version = "=0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "system_fonts",
+    "wayland",
+    "wgpu_no_default_features",
+    "x11",
+] }
+egui_dock = { version = "=0.23.0", features = ["serde"] }
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "wgsl", "vulkan"] }
+ashpd = { version = "=0.14.3", default-features = false, features = ["async-io", "file_chooser", "settings"] }
+futures-lite = "=2.7.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+# Demo engine analysis.
+ebur128 = "=0.1.11"
+realfft = "=3.5.1"
+
+[dev-dependencies]
+naga = { version = "=30.0.2", features = ["wgsl-in"] }

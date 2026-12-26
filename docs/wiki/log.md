@@ -79,3 +79,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 
 - Opus 5.6 built the panels, separate windows, layouts, themes, command palette and demo signal. The lead ran it in both themes and with two windows.
 - Its report lists the open work: freeze drops data, final checks, screenshots and tested Hyprland rules.
+
+## 2026-12-26 | build | App finished for the first version and connected to the engine
+
+- Opus 5.6 fixed freeze, the light palette, narrow meters and settings notices, and tested the [Hyprland rules](../hyprland.md) in a nested Hyprland 0.57.2.
+- The lead merged both parts and ran the real app in a private PipeWire graph: a 1.5 kHz test tone showed the right frequency, level and stereo position, and silence and a lost output were shown clearly.
+- README now has screenshots and instructions for running from source.

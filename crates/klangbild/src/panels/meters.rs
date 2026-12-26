@@ -1,0 +1,584 @@
+//! Levels, loudness and signal faults.
+
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use klangbild_core::{ChannelMeter, Loudness, Meters as Values, Reading};
+
+use super::{PanelCx, notice};
+use crate::{
+    axis::nice_step,
+    settings::{Choice as _, MeterItem, Meters},
+    theme::font,
+    widgets::{
+        Icon, Look, icon_button, level as as_text, number, section, setting, slider, toggle,
+    },
+};
+
+/// DC offsets from this size on are marked.
+const DC_LIMIT: f32 = 1e-3;
+
+/// A reading as text, with what to say about it when the pointer rests on it.
+pub struct Shown {
+    pub text: String,
+    pub note: &'static str,
+    pub warn: bool,
+}
+
+pub fn shown(reading: Reading<f32>, format: impl Fn(f32) -> String) -> Shown {
+    let (text, note) = match reading {
+        Reading::Pending => ("\u{2013}".to_owned(), "Not enough signal yet"),
+        Reading::Unavailable => ("n/a".to_owned(), "Not defined for this signal or format"),
+        Reading::Valid(value) => (format(value), ""),
+        Reading::Provisional(value) => (
+            format!("\u{2248} {}", format(value)),
+            "Not validated for this sample rate or layout",
+        ),
+        Reading::Partial(value) => (
+            format!("{} *", format(value)),
+            "Some samples were missing or invalid",
+        ),
+    };
+    Shown {
+        text,
+        note,
+        warn: false,
+    }
+}
+
+fn value(reading: Reading<f32>) -> Option<f32> {
+    match reading {
+        Reading::Valid(value) | Reading::Provisional(value) | Reading::Partial(value) => {
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
+pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
+    let look = cx.look;
+    let area = rect.shrink2(vec2(14.0, 8.0));
+    let empty = Values::default();
+    let values = cx.live.view().meters.as_ref().unwrap_or(&empty);
+    let mut content = ui.new_child(UiBuilder::new().max_rect(area));
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(&mut content, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut in_table = false;
+            for item in &view.items {
+                match item {
+                    MeterItem::Loudness => {
+                        loudness(ui, &look, &values.loudness, view.target_lufs);
+                        in_table = false;
+                    }
+                    MeterItem::Levels => {
+                        levels(ui, &look, &values.channels, view);
+                        in_table = false;
+                    }
+                    item => {
+                        if !in_table {
+                            table_head(ui, &look, values.channels.len());
+                        }
+                        in_table = true;
+                        table_row(ui, &look, *item, &values.channels, view.peak_limit);
+                    }
+                }
+            }
+            if view.items.is_empty() {
+                let color = look.tokens.text_faint;
+                ui.label(egui::RichText::new("All readings are hidden.").color(color));
+            }
+            if values.dropped_frames > 0 {
+                ui.add_space(6.0);
+                let text = format!(
+                    "{} samples lost since start",
+                    grouped(values.dropped_frames)
+                );
+                let color = look.tokens.warning;
+                ui.label(egui::RichText::new(text).font(font::label()).color(color));
+            }
+        });
+    notice(ui, rect, cx);
+}
+
+/// Digits in groups of three.
+pub fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push('\u{2009}');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+fn loudness(ui: &mut Ui, look: &Look, values: &Loudness, target: f32) {
+    let tokens = look.tokens;
+    let wide = ui.available_width() > 250.0;
+    let height = if wide { 62.0 } else { 88.0 };
+    let size = vec2(ui.available_width(), height);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let lufs = |reading| shown(reading, as_text);
+
+    let main = lufs(values.integrated);
+    let big = ui.painter().text(
+        rect.left_top() + vec2(-1.0, 2.0),
+        Align2::LEFT_TOP,
+        &main.text,
+        if rect.width() < 160.0 {
+            FontId::proportional(25.0)
+        } else {
+            font::display()
+        },
+        tokens.text,
+    );
+    let unit = ui.painter().text(
+        big.right_bottom() + vec2(6.0, -7.0),
+        Align2::LEFT_BOTTOM,
+        "LUFS",
+        font::label(),
+        tokens.text_muted,
+    );
+    let distance = value(values.integrated).filter(|value| value.is_finite());
+    let below = match distance {
+        Some(value) => {
+            let distance = value - target;
+            let side = if distance >= 0.0 { "above" } else { "below" };
+            let distance = number(distance.abs(), 1);
+            if rect.width() < 200.0 {
+                format!("{distance} LU {side}")
+            } else {
+                format!("Integrated, {distance} LU {side} target")
+            }
+        }
+        None => "Integrated".to_owned(),
+    };
+    ui.painter().text(
+        pos2(rect.left(), big.bottom() + 6.0),
+        Align2::LEFT_CENTER,
+        below,
+        font::label(),
+        tokens.text_faint,
+    );
+    hint(ui, big.union(unit), "integrated", main.note);
+
+    let others = [
+        ("Momentary", values.momentary),
+        ("Short-term", values.short_term),
+    ];
+    for (index, (name, reading)) in others.into_iter().enumerate() {
+        let reading = lufs(reading);
+        let index = index as f32;
+        let (label_at, value_at) = if wide {
+            let y = rect.top() + 14.0 + index * 20.0;
+            (pos2(rect.right() - 48.0, y), pos2(rect.right(), y))
+        } else {
+            let left = rect.left() + index * rect.width() / 2.0;
+            let label = pos2(left, rect.bottom() - 12.0);
+            let text = ui.painter().text(
+                label,
+                Align2::LEFT_CENTER,
+                &name[..1],
+                font::label(),
+                tokens.text_muted,
+            );
+            let at = pos2(text.right() + 6.0, label.y);
+            ui.painter().text(
+                at,
+                Align2::LEFT_CENTER,
+                reading.text,
+                font::strong(),
+                tokens.text,
+            );
+            continue;
+        };
+        ui.painter().text(
+            label_at,
+            Align2::RIGHT_CENTER,
+            name,
+            font::label(),
+            tokens.text_muted,
+        );
+        let text = ui.painter().text(
+            value_at,
+            Align2::RIGHT_CENTER,
+            reading.text,
+            font::strong(),
+            tokens.text,
+        );
+        hint(ui, text, name, reading.note);
+    }
+}
+
+fn hint(ui: &Ui, rect: Rect, name: &str, note: &'static str) {
+    if !note.is_empty() {
+        ui.interact(rect, ui.scope_id().with(("note", name)), Sense::hover())
+            .on_hover_text(note);
+    }
+}
+
+fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
+    let tokens = look.tokens;
+    let count = channels.len().max(2);
+    let row = 19.0;
+    let size = vec2(ui.available_width(), row * count as f32 + 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let bar = Rect::from_min_max(
+        rect.min + vec2(16.0, 4.0),
+        pos2(rect.right() - 42.0, rect.bottom()),
+    );
+    let top = 3.0;
+    let x = |level: f32| {
+        let unit = (level - view.floor_db) / (top - view.floor_db);
+        bar.left() + unit.clamp(0.0, 1.0) * bar.width()
+    };
+    for index in 0..count {
+        let y = bar.top() + index as f32 * row + 7.0;
+        let slot = Rect::from_x_y_ranges(bar.x_range(), y - 3.5..=y + 3.5);
+        let name = if channels.len() == 1 {
+            "M"
+        } else {
+            name(index)
+        };
+        ui.painter().text(
+            pos2(rect.left(), y),
+            Align2::LEFT_CENTER,
+            name,
+            font::label(),
+            tokens.text_muted,
+        );
+        ui.painter().rect_filled(slot, 2.0, tokens.control);
+        let Some(channel) = channels.get(index) else {
+            if channels.len() == 1 {
+                break;
+            }
+            continue;
+        };
+        let level = channel.peak_dbfs;
+        let fill = |from: f32, to: f32, color: Color32| {
+            if to > from {
+                let part = Rect::from_x_y_ranges(x(from)..=x(to), slot.y_range());
+                ui.painter().rect_filled(part, 2.0, color);
+            }
+        };
+        fill(view.floor_db, level.min(view.peak_limit), tokens.accent);
+        fill(view.peak_limit, level, tokens.warning);
+        let hold = channel.max_peak_dbfs;
+        if hold > view.floor_db {
+            let mark = Rect::from_center_size(pos2(x(hold), y), vec2(2.0, 11.0));
+            let color = if hold > view.peak_limit {
+                tokens.warning
+            } else {
+                tokens.text_muted
+            };
+            ui.painter().rect_filled(mark, 1.0, color);
+        }
+        ui.painter().text(
+            pos2(rect.right(), y),
+            Align2::RIGHT_CENTER,
+            as_text(level),
+            font::strong(),
+            tokens.text,
+        );
+    }
+    let step = nice_step((top - view.floor_db) * 34.0 / bar.width());
+    let first = (view.floor_db / step).ceil() as i32;
+    for level in (first..=0).map(|index| index as f32 * step) {
+        let at = pos2(x(level), bar.top() + count as f32 * row + 4.0);
+        ui.painter().vline(
+            at.x,
+            at.y - 6.0..=at.y - 3.0,
+            Stroke::new(1.0, tokens.hairline),
+        );
+        let color = tokens.text_faint;
+        ui.painter().text(
+            at,
+            Align2::CENTER_TOP,
+            number(level, 0),
+            font::small(),
+            color,
+        );
+    }
+    ui.add_space(8.0);
+}
+
+fn name(channel: usize) -> &'static str {
+    ["L", "R"].get(channel).copied().unwrap_or("\u{2022}")
+}
+
+/// Width of a value column, and how many channels fit.
+pub fn columns(width: f32, channels: usize) -> (f32, usize) {
+    // The label keeps at least enough room for its short form.
+    let column = (width * 0.27).clamp(38.0, 66.0);
+    let fit = ((width - 34.0).min(width * 0.75) / column) as usize;
+    (column, channels.max(1).min(fit.max(1)))
+}
+
+pub fn table_head(ui: &mut Ui, look: &Look, channels: usize) {
+    let tokens = look.tokens;
+    let width = ui.available_width();
+    let (column, fit) = columns(width, channels.max(2));
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    if channels == 1 {
+        return;
+    }
+    for index in 0..fit {
+        let x = rect.right() - (fit - 1 - index) as f32 * column;
+        let text = if fit > 2 {
+            (index + 1).to_string()
+        } else {
+            name(index).to_owned()
+        };
+        ui.painter().text(
+            pos2(x, rect.center().y),
+            Align2::RIGHT_CENTER,
+            text,
+            font::label(),
+            tokens.text_faint,
+        );
+    }
+}
+
+pub fn cell(item: MeterItem, channel: &ChannelMeter, peak_limit: f32) -> Shown {
+    match item {
+        MeterItem::TruePeak => {
+            let mut cell = shown(channel.true_peak_dbtp, as_text);
+            cell.warn = value(channel.true_peak_dbtp).is_some_and(|value| value > peak_limit);
+            cell
+        }
+        MeterItem::SamplePeak => Shown {
+            text: as_text(channel.max_peak_dbfs),
+            note: "Highest sample since the last reset",
+            warn: channel.max_peak_dbfs >= 0.0,
+        },
+        MeterItem::Clipping => Shown {
+            text: grouped(channel.rail_hits),
+            note: if channel.longest_rail_run >= 2 {
+                "Several full-scale samples in a row: possible clipping"
+            } else {
+                "Samples at full scale"
+            },
+            warn: channel.longest_rail_run >= 2,
+        },
+        MeterItem::DcOffset => {
+            let mut cell = shown(channel.dc_offset, |value| number(value * 100.0, 2));
+            cell.warn = value(channel.dc_offset).is_some_and(|value| value.abs() >= DC_LIMIT);
+            cell
+        }
+        MeterItem::QuietRms => shown(channel.quiet_rms_dbfs, as_text),
+        MeterItem::Loudness | MeterItem::Levels => Shown {
+            text: String::new(),
+            note: "",
+            warn: false,
+        },
+    }
+}
+
+fn short_label(item: MeterItem) -> &'static str {
+    match item {
+        MeterItem::TruePeak => "True",
+        MeterItem::SamplePeak => "Peak",
+        MeterItem::Clipping => "Hits",
+        MeterItem::DcOffset => "DC %",
+        MeterItem::QuietRms => "Quiet",
+        MeterItem::Loudness | MeterItem::Levels => item.label(),
+    }
+}
+
+pub fn unit(item: MeterItem) -> &'static str {
+    match item {
+        MeterItem::TruePeak => "dBTP",
+        MeterItem::SamplePeak | MeterItem::QuietRms => "dBFS",
+        MeterItem::DcOffset => "%",
+        _ => "",
+    }
+}
+
+pub fn table_row(
+    ui: &mut Ui,
+    look: &Look,
+    item: MeterItem,
+    channels: &[ChannelMeter],
+    peak_limit: f32,
+) {
+    let tokens = look.tokens;
+    let width = ui.available_width();
+    let size = vec2(width, look.metrics.row - 9.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.top(),
+        Stroke::new(1.0, tokens.hairline),
+    );
+    let (column, fit) = columns(width, channels.len());
+    let label_width = width - fit as f32 * column + 2.0;
+    let label = if width < 200.0 {
+        short_label(item)
+    } else {
+        item.label()
+    };
+    let used = crate::widgets::elided(
+        ui.painter(),
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        label_width,
+        label,
+        font::body(),
+        tokens.text_muted,
+    );
+    if used + 40.0 < label_width && width >= 200.0 {
+        ui.painter().text(
+            rect.left_center() + vec2(used + 6.0, 0.5),
+            Align2::LEFT_CENTER,
+            unit(item),
+            font::small(),
+            tokens.text_faint,
+        );
+    }
+    let size = if column < 50.0 {
+        font::label()
+    } else {
+        font::body()
+    };
+    for (index, channel) in channels.iter().take(fit).enumerate() {
+        let mut cell = cell(item, channel, peak_limit);
+        if item == MeterItem::Clipping && column < 50.0 && channel.rail_hits >= 10_000 {
+            cell.text = format!("{}k", grouped(channel.rail_hits / 1000));
+        }
+        let at = pos2(
+            rect.right() - (fit - 1 - index) as f32 * column,
+            rect.center().y,
+        );
+        let color = if cell.warn {
+            tokens.warning
+        } else {
+            tokens.text
+        };
+        let text = ui
+            .painter()
+            .text(at, Align2::RIGHT_CENTER, cell.text, size.clone(), color);
+        if cell.warn {
+            ui.painter()
+                .circle_filled(text.left_center() - vec2(6.0, 0.0), 2.0, tokens.warning);
+        }
+        hint(ui, text, &format!("{}{index}", item.label()), cell.note);
+    }
+}
+
+pub fn options(ui: &mut Ui, look: &Look, view: &mut Meters) {
+    let default = Meters::default();
+    let lufs = |value| format!("{} LUFS", number(value, 1));
+    let decibels = |value| format!("{} dB", number(value, 1));
+    let target = &mut view.target_lufs;
+    setting(
+        ui,
+        look,
+        "Loudness target",
+        target,
+        &default.target_lufs,
+        |ui, value| {
+            slider(ui, value, -40.0..=-5.0, false, lufs);
+        },
+    );
+    let limit = &mut view.peak_limit;
+    setting(
+        ui,
+        look,
+        "Peak warning above",
+        limit,
+        &default.peak_limit,
+        |ui, value| {
+            slider(ui, value, -20.0..=3.0, false, decibels);
+        },
+    );
+    setting(
+        ui,
+        look,
+        "Bars start at",
+        &mut view.floor_db,
+        &default.floor_db,
+        |ui, value| {
+            slider(ui, value, -90.0..=-20.0, false, decibels);
+        },
+    );
+
+    section(ui, look, "Readings", "");
+    let mut moved = None;
+    let hidden = MeterItem::ALL
+        .iter()
+        .filter(|item| !view.items.contains(item));
+    let all: Vec<MeterItem> = view.items.iter().chain(hidden).copied().collect();
+    let count = view.items.len();
+    for (index, item) in all.into_iter().enumerate() {
+        ui.push_id(item.label(), |ui| {
+            let size = vec2(ui.available_width(), look.metrics.row - 4.0);
+            ui.allocate_ui_with_layout(
+                size,
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let visible = index < count;
+                    let mut on = visible;
+                    if toggle(ui, look, &mut on, item.label()).clicked() {
+                        if on {
+                            view.items.push(item);
+                        } else {
+                            view.items.retain(|other| *other != item);
+                        }
+                    }
+                    if visible {
+                        ui.add_space(4.0);
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_enabled_ui(index + 1 < count, |ui| {
+                            if icon_button(ui, look, Icon::Down, "Move down", false).clicked() {
+                                moved = Some((index, index + 1));
+                            }
+                        });
+                        ui.add_enabled_ui(index > 0, |ui| {
+                            if icon_button(ui, look, Icon::Up, "Move up", false).clicked() {
+                                moved = Some((index, index - 1));
+                            }
+                        });
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let color = if visible {
+                            look.tokens.text
+                        } else {
+                            look.tokens.text_faint
+                        };
+                        ui.label(egui::RichText::new(item.label()).color(color));
+                    });
+                },
+            );
+        });
+    }
+    if let Some((from, to)) = moved.filter(|(from, to)| from.max(to) < &view.items.len()) {
+        view.items.swap(from, to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_channels_fit_even_in_a_narrow_tile() {
+        for width in [112.0, 160.0, 250.0, 600.0] {
+            let (column, fit) = columns(width, 2);
+            assert_eq!(fit, 2, "{width}");
+            assert!(width - 2.0 * column >= 34.0, "{width}");
+        }
+    }
+
+    #[test]
+    fn uncertainty_is_visible() {
+        let text = |reading| shown(reading, |value| number(value, 1)).text;
+        assert_eq!(text(Reading::Pending), "\u{2013}");
+        assert_eq!(text(Reading::Unavailable), "n/a");
+        assert_eq!(text(Reading::Valid(-14.0)), "\u{2212}14.0");
+        assert_eq!(text(Reading::Provisional(-14.0)), "\u{2248} \u{2212}14.0");
+        assert_eq!(text(Reading::Partial(-14.0)), "\u{2212}14.0 *");
+        assert_eq!(grouped(1_234_567), "1\u{2009}234\u{2009}567");
+        assert_eq!(grouped(12), "12");
+    }
+}

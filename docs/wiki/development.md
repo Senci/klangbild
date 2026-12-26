@@ -23,6 +23,8 @@ sources:
 - **Interface:** run on a separate or virtual display, not the user's desktop. Check `DISPLAY` and `WAYLAND_DISPLAY` first.
 - **Numbers:** every measurement has acceptance values in the [signal research](../research/signal.md). Report a mismatch; do not widen the tolerance.
 
+To see the real app with synthetic audio, run it inside the private graph of `isolated-graph.sh`, on a virtual display. `--demo` needs no audio at all.
+
 ## Work in parallel
 
 - One git worktree and branch per worker, one crate per worker.

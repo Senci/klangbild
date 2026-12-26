@@ -1,0 +1,1221 @@
+//! Ties everything together: one state, drawn by any number of windows.
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, TryRecvError, sync_channel},
+    },
+    time::{Duration, Instant},
+};
+
+use eframe::{
+    CreationContext,
+    egui::{
+        self, Context, Event, Id, Key, Rect, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand,
+        ViewportId, vec2,
+    },
+    egui_wgpu::RenderState,
+};
+use egui_dock::DockArea;
+use klangbild_core::{AnalysisConfig, Command as EngineCommand, Engine, Waker};
+
+use crate::{
+    action::{Action, Chord, Keymap},
+    appearance::{self, Chosen, Desktop, choose_file},
+    chrome::{self, Notice},
+    command::Command,
+    document::{self, Document, History, Loaded, Saver},
+    launcher::{Launcher, Prompt, Then},
+    layout::{Axis, MAIN, Panel, PanelId, Side, View},
+    live::{Feed, Live, pump},
+    panels::PanelCx,
+    preferences::Preferences,
+    render::Gpu,
+    settings::{Choice as _, Headers, SCALE_RANGE, ThemeChoice},
+    theme::{self, Metrics, Tokens},
+    widgets::Look,
+    window::Viewer,
+    workspace::Workspace,
+};
+
+pub type Shared = Arc<Mutex<App>>;
+
+/// Starts the live engine or the demo. Returns the engine and whether it is the demo.
+pub type StartEngine = fn(demo: bool, Waker) -> (Box<dyn Engine>, bool);
+
+/// What lies on top of the panels, in the window that asked for it.
+pub enum Overlay {
+    Launcher(Launcher),
+    Prompt(Prompt),
+    Preferences(Preferences),
+}
+
+pub struct App {
+    pub document: Document,
+    pub history: History,
+    saver: Option<Saver>,
+    pub workspace: Workspace,
+    pub keymap: Keymap,
+    feed: Arc<Mutex<Feed>>,
+    desktop: Arc<Mutex<Desktop>>,
+    gpu: RenderState,
+    pub demo: bool,
+    start: StartEngine,
+    waker: Waker,
+    /// What was asked for last, for the time until it answers.
+    target: String,
+    /// Whether the display paces the drawing.
+    vsync: bool,
+    /// Whether the source follows the default output.
+    pub following: bool,
+    pub overlay: Option<(u32, Overlay)>,
+    pub notice: Option<Notice>,
+    /// Panel whose options are open.
+    options: Option<PanelId>,
+    /// Panel whose tab is being dragged, and where the pointer was last seen.
+    dragged: Option<(PanelId, Option<egui::Pos2>)>,
+    audit_path: String,
+    dialog: Option<(Then, Receiver<Chosen>)>,
+    pub commands: Vec<Command>,
+    configured: Option<AnalysisConfig>,
+    styled: Option<(Look, f32, bool)>,
+    /// Passes until changes are recorded, so that the dock can finish a drag first.
+    settle: u8,
+    /// Windows that closed but are still known to egui.
+    leaving: Vec<u32>,
+    /// The window that had the keyboard focus last.
+    pub in_use: u32,
+    /// Numbers of all windows on screen.
+    shown: Vec<u32>,
+}
+
+const DEFAULT_OUTPUT: &str = "the default output";
+
+pub fn app_id(number: u32) -> String {
+    if number == MAIN {
+        "klangbild".to_owned()
+    } else {
+        format!("klangbild.window-{number}")
+    }
+}
+
+/// Stable on purpose: window rules match on it.
+pub fn window_title(number: u32) -> String {
+    if number == MAIN {
+        "Klangbild".to_owned()
+    } else {
+        format!("Klangbild {number}")
+    }
+}
+
+fn viewport_id(number: u32) -> ViewportId {
+    if number == MAIN {
+        ViewportId::ROOT
+    } else {
+        ViewportId::from_hash_of(("window", number))
+    }
+}
+
+fn viewport(number: u32, size: Vec2) -> ViewportBuilder {
+    ViewportBuilder::default()
+        .with_app_id(app_id(number))
+        .with_title(window_title(number))
+        .with_inner_size(size)
+        // Small enough for any tile.
+        .with_min_inner_size(vec2(160.0, 100.0))
+}
+
+pub fn main_viewport(document: &Document) -> ViewportBuilder {
+    viewport(MAIN, document.current().working().windows[0].size.into())
+}
+
+/// The main window. Detached windows run [`frame`] from viewports of their own.
+pub struct Main {
+    app: Shared,
+    skipped: Skipped,
+}
+
+impl Main {
+    pub fn new(app: App) -> Self {
+        Self {
+            app: Arc::new(Mutex::new(app)),
+            skipped: Skipped::default(),
+        }
+    }
+}
+
+/// Input of the main window from passes that eframe skipped because the window is hidden.
+///
+/// eframe 0.38 keeps such input for the next pass of any window. This hands it back to the main
+/// window, so that others do not see its focus changes and keys.
+#[derive(Default)]
+struct Skipped {
+    /// Events at the front of the next input that belong to the main window.
+    pending: usize,
+    events: Vec<Event>,
+}
+
+impl Skipped {
+    fn sort(&mut self, input: &mut egui::RawInput) {
+        if input.viewport_id == ViewportId::ROOT {
+            input.events.splice(..0, self.events.drain(..));
+            self.pending = input.events.len();
+        } else {
+            let pending = self.pending.min(input.events.len());
+            self.events.extend(input.events.drain(..pending));
+            self.pending = 0;
+        }
+    }
+}
+
+impl eframe::App for Main {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.skipped.pending = 0;
+        frame(ui, MAIN, &self.app);
+    }
+
+    fn raw_input_hook(&mut self, _: &Context, input: &mut egui::RawInput) {
+        self.skipped.sort(input);
+    }
+
+    fn on_exit(&mut self) {
+        let mut app = self.app.lock().expect("never poisoned");
+        app.record();
+        // Writes what is pending.
+        app.saver.take();
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+}
+
+fn frame(ui: &mut Ui, number: u32, shared: &Shared) {
+    let mut app = shared.lock().expect("never poisoned");
+    app.frame(ui, number);
+    app.sync_windows(ui.ctx(), number, shared);
+}
+
+impl App {
+    pub fn new(
+        creation: &CreationContext<'_>,
+        loaded: Loaded,
+        path: PathBuf,
+        vsync: bool,
+        demo: bool,
+        start: StartEngine,
+    ) -> Result<Self, String> {
+        let ctx = &creation.egui_ctx;
+        let gpu = creation
+            .wgpu_render_state
+            .clone()
+            .ok_or("No Vulkan graphics device is available")?;
+        Gpu::install(&gpu);
+        theme::install_fonts(ctx);
+        // Shortcuts for the interface size are actions like all others.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+
+        let (sender, wake) = sync_channel(1);
+        // A full channel means that a wake-up is already pending.
+        let waker: Waker = Arc::new(move || {
+            let _ = sender.try_send(());
+        });
+        let (mut engine, demo) = start(demo, Arc::clone(&waker));
+        // The first source is always an output. Microphones are only used when chosen.
+        engine.send(EngineCommand::FollowDefaultOutput);
+        let feed = Arc::new(Mutex::new(Feed {
+            engine,
+            live: Live::new(),
+            viewports: vec![ViewportId::ROOT],
+        }));
+        pump(Arc::clone(&feed), wake, ctx.clone());
+
+        let Loaded {
+            document,
+            notice,
+            first_run,
+        } = loaded;
+        let mut workspace = Workspace::default();
+        workspace.apply(&document.current().working());
+        let welcome = "Right-click any panel for its options. Ctrl+K finds everything else.";
+        let notice = notice
+            .map(Notice::lasting)
+            .or_else(|| first_run.then(|| Notice::welcome(welcome)));
+        Ok(Self {
+            history: History::new(document.clone()),
+            keymap: Keymap::new(&document.settings.shortcuts),
+            document,
+            saver: Some(Saver::new(path)),
+            workspace,
+            feed,
+            desktop: appearance::watch(ctx.clone()),
+            gpu,
+            demo,
+            start,
+            waker,
+            target: DEFAULT_OUTPUT.to_owned(),
+            vsync,
+            following: true,
+            overlay: None,
+            notice,
+            options: None,
+            dragged: None,
+            audit_path: String::new(),
+            dialog: None,
+            commands: Vec::new(),
+            configured: None,
+            styled: None,
+            settle: 0,
+            leaving: Vec::new(),
+            in_use: MAIN,
+            shown: vec![MAIN],
+        })
+    }
+
+    fn frame(&mut self, ui: &mut Ui, number: u32) {
+        let ctx = ui.ctx().clone();
+        let look = self.apply_look(&ctx);
+        let theme = if look.tokens.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        let whole = ui.max_rect();
+        ui.painter().rect_filled(whole, 0.0, look.tokens.canvas);
+
+        if self.workspace.window(number).is_none() {
+            // This window is about to close.
+            return;
+        }
+        if number != MAIN && ctx.input(|input| input.viewport().close_requested()) {
+            let on_close = self.document.settings.windows.on_close;
+            self.workspace.close_window(number, on_close);
+            self.changed();
+            self.finish(&ctx, number);
+            return;
+        }
+        if ctx.input(|input| input.viewport().focused) == Some(true) {
+            self.in_use = number;
+        } else if self.workspace.window(self.in_use).is_none() {
+            self.in_use = MAIN;
+        }
+        self.shortcuts(&ctx, number);
+        self.poll_dialog();
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        let dropped = dropped
+            .into_iter()
+            .next()
+            .map(|file| file.path().to_owned());
+        self.commands.extend(dropped.map(Command::Audit));
+
+        let feed = Arc::clone(&self.feed);
+        let mut feed = feed.lock().expect("never poisoned");
+        feed.live.advance(ctx.input(|input| input.time));
+
+        let bare = self
+            .workspace
+            .window(number)
+            .is_some_and(|window| window.bare);
+        let mut area = whole;
+        if number == MAIN && !bare {
+            let (bar, rest) = area.split_top_bottom_at_y(area.top() + look.metrics.toolbar);
+            chrome::toolbar(self, ui, bar, &look, &feed.live);
+            area = rest;
+        }
+        // A source that sends nothing causes no redraws, so its silence needs one.
+        if !feed.live.is_frozen()
+            && let Some(wait) = feed.live.now().silent_in(Instant::now())
+            && !wait.is_zero()
+        {
+            ctx.request_repaint_after(wait);
+        }
+        let animated = self.panels(ui, area, number, &look, theme, &mut feed.live);
+        self.overlays(&ctx, area, number, &look, theme, &mut feed.live);
+        chrome::notice(self, ui, number, &look);
+        drop(feed);
+
+        self.run_commands(&ctx, number);
+        self.finish(&ctx, number);
+        if animated && self.vsync {
+            ctx.request_repaint();
+        } else if animated {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn apply_look(&mut self, ctx: &Context) -> Look {
+        let appearance = &self.document.settings.appearance;
+        let desktop = *self.desktop.lock().expect("never poisoned");
+        let theme = theme::resolve(appearance.theme, desktop.theme);
+        let look = Look {
+            tokens: Tokens::new(theme, appearance.accent),
+            metrics: Metrics::new(appearance.density),
+        };
+        let wanted = (look, appearance.scale, desktop.reduced_motion);
+        if self.styled != Some(wanted) {
+            self.styled = Some(wanted);
+            ctx.set_theme(theme);
+            let style = theme::style(&look.tokens, &look.metrics, desktop.reduced_motion);
+            ctx.set_style_of(theme, style);
+            ctx.set_zoom_factor(appearance.scale);
+            self.repaint_all(ctx);
+        }
+        look
+    }
+
+    fn repaint_all(&self, ctx: &Context) {
+        for number in &self.shown {
+            ctx.request_repaint_of(viewport_id(*number));
+        }
+    }
+
+    /// Draws the panels of one window. Returns whether something in it moves.
+    fn panels(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        number: u32,
+        look: &Look,
+        theme: egui::Theme,
+        live: &mut Live,
+    ) -> bool {
+        let locked = self.workspace.locked;
+        let Some(window) = self.workspace.window_mut(number) else {
+            return false;
+        };
+        let size = ui.ctx().content_rect().size();
+        if size != window.size && size.x > 0.0 && size.y > 0.0 {
+            window.size = size;
+            self.settle = 2;
+        }
+        let mut space = window.space();
+        let ids: Vec<PanelId> = space.panels().iter().map(|panel| panel.id).collect();
+        if ids.is_empty() {
+            chrome::empty_window(ui, area, look, &mut self.commands);
+            return false;
+        }
+        let axes = [Axis::Row, Axis::Column];
+        let shares = ids
+            .iter()
+            .map(|id| (*id, axes.map(|axis| space.share(*id, axis))))
+            .collect();
+        let headers = if window.bare {
+            Headers::Hidden
+        } else {
+            self.document.settings.appearance.headers
+        };
+        let clock = live.clock;
+        let mut viewer = Viewer {
+            cx: PanelCx {
+                live,
+                settings: &mut self.document.settings,
+                look: *look,
+                theme,
+                commands: &mut self.commands,
+                demo: self.demo,
+                in_use: false,
+                target: &self.target,
+                clock,
+                audit_path: &mut self.audit_path,
+            },
+            keymap: &self.keymap,
+            window: number,
+            headers,
+            locked,
+            focused: window.focused(),
+            shares,
+            options: &mut self.options,
+            pressed: None,
+            dragged: None,
+            closed: Vec::new(),
+            animated: false,
+        };
+
+        let mut content = ui.new_child(UiBuilder::new().max_rect(area));
+        content.set_clip_rect(area);
+        if let Some(id) = window.maximized {
+            let mut panels = window.dock.iter_all_tabs_mut().map(|(_, panel)| panel);
+            if let Some(panel) = panels.find(|panel| panel.id == id) {
+                viewer.maximized(&mut content, panel);
+            }
+        } else {
+            let header = if headers == Headers::Hidden {
+                0.0
+            } else {
+                look.metrics.header
+            };
+            DockArea::new(&mut window.dock)
+                .id(Id::unique(("dock", number)))
+                .style(theme::dock_style(&look.tokens, header, locked))
+                .draggable_tabs(!locked)
+                .show_close_buttons(!locked)
+                .tab_context_menus(false)
+                .show_leaf_close_all_buttons(false)
+                .show_leaf_collapse_buttons(false)
+                .window_bounds(area)
+                .show_inside(&mut content, &mut viewer);
+        }
+        let Viewer {
+            closed,
+            pressed,
+            dragged,
+            animated,
+            ..
+        } = viewer;
+        self.drag_out(ui.ctx(), dragged);
+        if let Some(id) = pressed {
+            self.workspace.focus(number, id);
+        }
+        for panel in closed {
+            self.workspace.remember_closed(number, panel);
+            self.offer_undo("Panel closed");
+            self.changed();
+        }
+        animated
+    }
+
+    /// Opens a panel in its own window when its tab is dropped outside of this one.
+    fn drag_out(&mut self, ctx: &Context, dragged: Option<PanelId>) {
+        let (pointer, released) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            (pointer.latest_pos(), pointer.primary_released())
+        });
+        // The position can be gone by the time the button is released.
+        let pointer = pointer.or(self.dragged.and_then(|(_, at)| at));
+        if let Some(id) = dragged {
+            self.dragged = Some((id, pointer));
+        } else if released && let Some((id, _)) = self.dragged.take() {
+            let window = ctx.content_rect().expand(8.0);
+            if pointer.is_some_and(|at| !window.contains(at)) {
+                self.commands.push(Command::On(id, Action::DetachPanel));
+            }
+        }
+    }
+
+    fn overlays(
+        &mut self,
+        ctx: &Context,
+        area: Rect,
+        number: u32,
+        look: &Look,
+        theme: egui::Theme,
+        live: &mut Live,
+    ) {
+        // Taken out while it draws, because it may change the rest of the app.
+        let Some((at, mut overlay)) = self.overlay.take_if(|(at, _)| *at == number) else {
+            return;
+        };
+        let open = match &mut overlay {
+            Overlay::Launcher(launcher) => launcher.show(ctx, look, self, number, live),
+            Overlay::Prompt(prompt) => prompt.show(ctx, look, &mut self.commands),
+            Overlay::Preferences(preferences) => {
+                preferences.show(ctx, area, look, theme, self, live)
+            }
+        };
+        if open {
+            self.overlay = Some((at, overlay));
+        }
+    }
+
+    fn offer_undo(&mut self, text: &str) {
+        self.notice = Some(Notice::undoable(text));
+    }
+
+    fn changed(&mut self) {
+        self.settle = 2;
+    }
+
+    fn shortcuts(&mut self, ctx: &Context, number: u32) {
+        let here = |(at, overlay): &(u32, Overlay)| (*at == number).then(|| overlay.is_modal());
+        let modal = self.overlay.as_ref().and_then(here);
+        if let Some((at, Overlay::Preferences(preferences))) = &self.overlay
+            && *at == number
+            && preferences.is_recording()
+        {
+            return;
+        }
+        let typing = ctx.text_edit_focused();
+        let widget_focused = ctx.memory(|memory| memory.focused().is_some());
+        let mut actions = Vec::new();
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    repeat,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let Some(chord) = Chord::new(*modifiers, *key) else {
+                    return true;
+                };
+                // Space and arrows belong to the control that has the focus.
+                let control = matches!(
+                    key,
+                    Key::Space | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+                );
+                let plain = !chord.ctrl && !chord.alt;
+                if (typing && chord.is_typing()) || (widget_focused && control && plain) {
+                    return true;
+                }
+                let Some(action) = self.keymap.action(chord) else {
+                    return true;
+                };
+                if modal == Some(true) && !matches!(action, Action::CommandPalette | Action::Quit) {
+                    return true;
+                }
+                if !*repeat || action.repeats() {
+                    actions.push(action);
+                }
+                false
+            });
+        });
+        self.commands
+            .extend(actions.into_iter().map(Command::Action));
+
+        // Escape steps back out of whatever is open. egui itself drops the keyboard focus and
+        // closes menus and dialogs.
+        let handled = modal == Some(true) || widget_focused || ctx.any_popup_open();
+        if !handled && ctx.input(|input| input.key_pressed(Key::Escape)) {
+            if modal.is_some() {
+                self.overlay = None;
+            } else if let Some(window) = self.workspace.window_mut(number)
+                && window.maximized.take().is_none()
+                && window.bare
+            {
+                window.bare = false;
+                self.notice = None;
+                self.changed();
+            }
+        }
+    }
+
+    fn poll_dialog(&mut self) {
+        let Some((then, receiver)) = &self.dialog else {
+            return;
+        };
+        let then = *then;
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Ok(Some(path))) => self.commands.extend(then.with_path(path)),
+            Ok(Ok(None)) | Err(TryRecvError::Disconnected) => {}
+            // Without a portal, ask for the path in the window itself.
+            Ok(Err(_)) => {
+                let prompt = Prompt::path(then, &self.document.current().name);
+                self.overlay = Some((MAIN, Overlay::Prompt(prompt)));
+            }
+        }
+        self.dialog = None;
+    }
+
+    fn run_commands(&mut self, ctx: &Context, number: u32) {
+        // Running a command may queue another one.
+        while !self.commands.is_empty() {
+            for command in std::mem::take(&mut self.commands) {
+                self.run(ctx, number, command);
+                self.changed();
+            }
+        }
+    }
+
+    fn run(&mut self, ctx: &Context, number: u32, command: Command) {
+        match command {
+            Command::Action(action) => self.act(ctx, number, action),
+            Command::On(id, action) => {
+                if let Some(holder) = self.workspace.holder(|panel| panel.id == id) {
+                    self.workspace.focus(holder, id);
+                    self.act(ctx, holder, action);
+                }
+            }
+            Command::Source(id) => {
+                self.following = false;
+                let mut feed = self.feed.lock().expect("never poisoned");
+                let source = feed.live.sources.iter().find(|source| source.id == id);
+                self.target = source.map_or(String::new(), |source| source.label.clone());
+                // A chosen source is what the user wants to see now.
+                feed.live.resume();
+                feed.engine.send(EngineCommand::Select(id));
+            }
+            Command::Layout(name) => {
+                self.record();
+                if let Some(layout) = self.document.switch(&name) {
+                    self.workspace.apply(&layout);
+                }
+            }
+            Command::Share(id, axis, share) => {
+                self.workspace
+                    .edit(number, |space| space.set_share(id, axis, share));
+            }
+            Command::Audit(path) => {
+                self.add(number, View::Audit);
+                let mut feed = self.feed.lock().expect("never poisoned");
+                feed.live.expect_audit(path.clone());
+                feed.engine.send(EngineCommand::AuditFile(path));
+            }
+            Command::Import(path) => self.import(&path),
+            Command::Export(path) => {
+                let name = &self.document.current().name;
+                let text = document::export(name, &self.workspace.capture());
+                self.notice = Some(match document::write(&path, &text) {
+                    Ok(()) => Notice::brief(format!("Exported to {}", path.display())),
+                    Err(error) => Notice::lasting(format!("The layout was not exported: {error}")),
+                });
+            }
+            Command::SaveAs(name) => {
+                self.record();
+                // The copy takes over the changes; the original goes back to its saved state.
+                self.document.reset_layout();
+                let name = self.document.add(&name, self.workspace.capture());
+                self.notice = Some(Notice::brief(format!("Saved as \u{201c}{name}\u{201d}")));
+            }
+            Command::Rename(name) => {
+                self.document.rename(&name);
+            }
+            Command::Search(text) => {
+                self.overlay = Some((number, Overlay::Launcher(Launcher::new(text))));
+            }
+        }
+    }
+
+    fn import(&mut self, path: &Path) {
+        let mut issues = Vec::new();
+        let result = std::fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| document::import(&text, &mut issues));
+        self.notice = Some(match result {
+            Ok((name, layout)) => {
+                self.record();
+                let name = self.document.add(&name, layout);
+                self.workspace.apply(&self.document.current().working());
+                let mut text = format!("Imported \u{201c}{name}\u{201d}");
+                if !issues.is_empty() {
+                    text += &format!(". Left out as invalid: {}", issues.join(", "));
+                }
+                Notice::undoable(text)
+            }
+            Err(error) => Notice::lasting(format!("The layout was not imported: {error}")),
+        });
+    }
+
+    /// Switches between the live engine and the demo.
+    fn connect(&mut self, demo: bool) {
+        let (engine, demo) = (self.start)(demo, Arc::clone(&self.waker));
+        let mut feed = self.feed.lock().expect("never poisoned");
+        let old = std::mem::replace(&mut feed.engine, engine);
+        feed.live.reconnect();
+        drop(feed);
+        // Stopping may take a moment, so it happens without the lock.
+        drop(old);
+        self.demo = demo;
+        self.configured = None;
+    }
+
+    fn follow(&mut self) {
+        self.target = DEFAULT_OUTPUT.to_owned();
+        let mut feed = self.feed.lock().expect("never poisoned");
+        feed.live.resume();
+        feed.engine.send(EngineCommand::FollowDefaultOutput);
+    }
+
+    fn send(&self, command: EngineCommand) {
+        let mut feed = self.feed.lock().expect("never poisoned");
+        feed.engine.send(command);
+    }
+
+    fn act(&mut self, ctx: &Context, number: u32, action: Action) {
+        let locked = self.workspace.locked;
+        let Some(window) = self.workspace.window_mut(number) else {
+            return;
+        };
+        let focused = window.maximized.or_else(|| window.focused());
+        if locked && action.rearranges() {
+            let text = "The layout is locked";
+            self.notice = Some(Notice::with_action(text, "Unlock", Action::LockLayout));
+            return;
+        }
+        match action {
+            Action::Freeze => {
+                let mut feed = self.feed.lock().expect("never poisoned");
+                if feed.live.is_frozen() {
+                    feed.live.resume();
+                } else if !feed.live.freeze() {
+                    self.notice = Some(Notice::brief("There is nothing to freeze yet"));
+                }
+                drop(feed);
+                self.repaint_all(ctx);
+            }
+            Action::ResetMeters => self.send(EngineCommand::ResetMeters),
+            Action::OpenFile => self.choose(ctx, Then::Audit),
+            Action::FollowDefault => {
+                self.following = true;
+                if self.demo {
+                    self.connect(false);
+                }
+                if self.demo {
+                    let text = "This version cannot listen to real audio yet";
+                    self.notice = Some(Notice::brief(text));
+                }
+                self.follow();
+            }
+            Action::PlayDemo => {
+                self.following = false;
+                if !self.demo {
+                    self.connect(true);
+                }
+                self.follow();
+            }
+            Action::StopSource => {
+                self.following = false;
+                self.send(EngineCommand::Stop);
+            }
+            Action::CommandPalette => {
+                let open = matches!(&self.overlay, Some((_, Overlay::Launcher(_))));
+                let launcher = Overlay::Launcher(Launcher::new(String::new()));
+                self.overlay = (!open).then_some((number, launcher));
+            }
+            Action::Settings => {
+                let open = matches!(&self.overlay, Some((_, Overlay::Preferences(_))));
+                let preferences = Overlay::Preferences(Preferences::default());
+                self.overlay = (!open).then_some((number, preferences));
+            }
+            Action::Undo | Action::Redo => {
+                self.record();
+                let document = if action == Action::Undo {
+                    self.history.undo()
+                } else {
+                    self.history.redo()
+                };
+                if let Some(document) = document {
+                    self.workspace.apply(&document.current().working());
+                    self.document = document;
+                }
+                self.notice = None;
+            }
+            Action::Add(kind) => self.add(number, View::new(kind)),
+            Action::PanelOptions => {
+                self.options = focused.filter(|_| self.options != focused);
+            }
+            Action::DuplicatePanel => {
+                let panel = focused.and_then(|id| self.workspace.panel_mut(id));
+                if let Some(view) = panel.map(|panel| panel.view.clone()) {
+                    self.add(number, view);
+                }
+            }
+            Action::ClosePanel => {
+                if let Some(id) = focused {
+                    self.workspace.close_panel(number, id);
+                    self.offer_undo("Panel closed");
+                }
+            }
+            Action::ReopenPanel => {
+                self.workspace.reopen(number);
+            }
+            Action::ResetPanel => {
+                if let Some(panel) = focused.and_then(|id| self.workspace.panel_mut(id)) {
+                    panel.view = View::new(panel.view.kind());
+                    self.offer_undo("Panel settings reset");
+                }
+            }
+            Action::Maximize => {
+                window.maximized = if window.maximized.is_some() {
+                    None
+                } else {
+                    focused
+                };
+            }
+            Action::FocusNext => {
+                let space = window.space();
+                let ids: Vec<_> = space.panels().iter().map(|panel| panel.id).collect();
+                let at = ids.iter().position(|id| Some(*id) == focused);
+                let next = at.map_or(0, |at| (at + 1) % ids.len());
+                if let Some(id) = ids.get(next) {
+                    self.workspace.focus(number, *id);
+                }
+            }
+            Action::Focus(side) => {
+                let space = window.space();
+                if let Some(id) = focused.and_then(|id| space.neighbour(id, side)) {
+                    self.workspace.focus(number, id);
+                }
+            }
+            Action::Move(side) => {
+                if let Some(id) = focused {
+                    self.workspace.edit(number, |space| space.shift(id, side));
+                }
+            }
+            Action::Resize(side) => {
+                let grow = matches!(side, Side::Right | Side::Below);
+                let step = if grow { 0.03 } else { -0.03 };
+                let axis = side.axis();
+                self.workspace.edit(number, |space| {
+                    if let Some(id) = focused
+                        && let Some(share) = space.share(id, axis)
+                    {
+                        space.set_share(id, axis, share + step);
+                    }
+                });
+            }
+            Action::Equalize => {
+                self.workspace.edit(number, |space| space.equalize());
+            }
+            Action::LockLayout => {
+                self.workspace.locked = !locked;
+                let text = if locked {
+                    "Layout unlocked"
+                } else {
+                    "Layout locked"
+                };
+                self.notice = Some(Notice::brief(text));
+            }
+            Action::DetachPanel | Action::DetachGroup => {
+                let group = action == Action::DetachGroup;
+                let detached = focused.and_then(|id| self.workspace.detach(number, id, group));
+                if focused.is_some() && detached.is_none() {
+                    self.notice = Some(Notice::brief("This panel already has its own window"));
+                }
+            }
+            Action::ReturnWindow => {
+                if !self.workspace.return_window(number) {
+                    self.notice = Some(Notice::brief("This is the main window"));
+                }
+            }
+            Action::BareMode => {
+                window.bare = !window.bare;
+                self.notice = window.bare.then(|| {
+                    let keys = self.keymap.chord(Action::BareMode);
+                    let keys =
+                        keys.map_or("Esc".to_owned(), |keys| format!("{} or Esc", keys.label()));
+                    Notice::brief(format!("Bare mode. {keys} brings the controls back."))
+                });
+            }
+            Action::CycleHeaders => {
+                let headers = &mut self.document.settings.appearance.headers;
+                *headers = match headers {
+                    Headers::Shown => Headers::Hover,
+                    Headers::Hover => Headers::Hidden,
+                    Headers::Hidden => Headers::Shown,
+                };
+                let text = format!("Panel headers: {}", headers.label().to_lowercase());
+                self.notice = Some(Notice::brief(text));
+            }
+            Action::Layout(index) => {
+                if let Some(layout) = self.document.layouts.get(index) {
+                    self.commands.push(Command::Layout(layout.name.clone()));
+                }
+            }
+            Action::SaveLayout => {
+                self.record();
+                if self.document.save() {
+                    self.notice = Some(Notice::brief("Layout saved"));
+                } else {
+                    // Built-in layouts stay as they are; offer a copy instead.
+                    self.act(ctx, number, Action::SaveLayoutAs);
+                }
+            }
+            Action::SaveLayoutAs => {
+                let current = self.document.current();
+                let name = if current.builtin {
+                    format!("My {}", current.name.to_lowercase())
+                } else {
+                    current.name.clone()
+                };
+                self.prompt(number, Then::SaveAs, name);
+            }
+            Action::RenameLayout => {
+                let current = self.document.current();
+                if current.builtin {
+                    let text = "Built-in layouts keep their names";
+                    let save = Action::SaveLayoutAs;
+                    self.notice = Some(Notice::with_action(text, "Save as\u{2026}", save));
+                } else {
+                    let name = current.name.clone();
+                    self.prompt(number, Then::Rename, name);
+                }
+            }
+            Action::DuplicateLayout => {
+                self.record();
+                let name = self.document.current().name.clone();
+                let name = self.document.add(&name, self.workspace.capture());
+                self.offer_undo(&format!("Created \u{201c}{name}\u{201d}"));
+            }
+            Action::DeleteLayout => {
+                let name = self.document.current().name.clone();
+                if let Some(layout) = self.document.delete() {
+                    self.workspace.apply(&layout);
+                    self.offer_undo(&format!("Deleted \u{201c}{name}\u{201d}"));
+                } else {
+                    self.notice = Some(Notice::brief("Built-in layouts cannot be deleted"));
+                }
+            }
+            Action::ResetLayout => {
+                self.record();
+                let modified = self.document.current().is_modified();
+                let layout = self.document.reset_layout();
+                self.workspace.apply(&layout);
+                if modified {
+                    self.offer_undo("Layout reset");
+                }
+            }
+            Action::ImportLayout => self.choose(ctx, Then::Import),
+            Action::ExportLayout => self.choose(ctx, Then::Export),
+            Action::CycleTheme => {
+                let theme = &mut self.document.settings.appearance.theme;
+                *theme = match theme {
+                    ThemeChoice::System => ThemeChoice::Light,
+                    ThemeChoice::Light => ThemeChoice::Dark,
+                    ThemeChoice::Dark => ThemeChoice::System,
+                };
+                let text = format!("Theme: {}", theme.label().to_lowercase());
+                self.notice = Some(Notice::brief(text));
+            }
+            Action::ZoomIn | Action::ZoomOut => {
+                let step = if action == Action::ZoomIn { 0.1 } else { -0.1 };
+                let scale = &mut self.document.settings.appearance.scale;
+                let rounded = ((*scale + step) * 10.0).round() / 10.0;
+                *scale = rounded.clamp(*SCALE_RANGE.start(), *SCALE_RANGE.end());
+            }
+            Action::ZoomReset => self.document.settings.appearance.scale = 1.0,
+            Action::ResetSettings => {
+                self.document.settings = Default::default();
+                self.offer_undo("All settings reset");
+            }
+            Action::Quit => ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close),
+        }
+    }
+
+    fn add(&mut self, number: u32, view: View) {
+        // There is one audit at a time, so a second panel would only show the same.
+        if view == View::Audit
+            && let Some(holder) = self.workspace.holder(|panel| panel.view == View::Audit)
+        {
+            let audit = self.workspace.window(holder).and_then(|window| {
+                let mut panels = window.dock.iter_all_tabs().map(|(_, panel)| panel);
+                panels.find(|panel| panel.view == View::Audit)
+            });
+            if let Some(id) = audit.map(|panel| panel.id) {
+                self.workspace.focus(holder, id);
+            }
+            return;
+        }
+        if let Some(window) = self.workspace.window_mut(number) {
+            window.maximized = None;
+        }
+        self.workspace.add(number, Panel::new(view));
+    }
+
+    fn prompt(&mut self, number: u32, then: Then, text: String) {
+        self.overlay = Some((number, Overlay::Prompt(Prompt::new(then, text))));
+    }
+
+    fn choose(&mut self, ctx: &Context, then: Then) {
+        let name = format!("{}.json", self.document.current().name);
+        let save_as = (then == Then::Export).then_some(name);
+        let answer = choose_file(ctx.clone(), then.title(), save_as);
+        self.dialog = Some((then, answer));
+    }
+
+    /// Copies the arrangement on screen into the document and saves what changed.
+    fn record(&mut self) {
+        self.document.record(self.workspace.capture());
+        if self.history.commit(&self.document) != document::Change::None
+            && let Some(saver) = &self.saver
+        {
+            saver.save(&self.document);
+        }
+    }
+
+    /// Applies the consequences of this pass.
+    fn finish(&mut self, ctx: &Context, number: u32) {
+        let config = self.document.settings.analysis.config();
+        if self.configured != Some(config) {
+            self.configured = Some(config);
+            self.send(EngineCommand::Configure(config));
+        }
+        let input = ctx.input(|input| {
+            let moved = |event: &Event| matches!(event, Event::PointerMoved(_));
+            input.raw.events.iter().any(|event| !moved(event))
+        });
+        if input {
+            self.changed();
+        }
+        // One drag or one typed value is one step to undo.
+        let busy = ctx.input(|input| input.pointer.any_down()) || ctx.text_edit_focused();
+        if self.settle == 0 || busy {
+            return;
+        }
+        self.settle -= 1;
+        ctx.request_repaint();
+        if self.settle == 0 {
+            self.record();
+            self.keymap = Keymap::new(&self.document.settings.shortcuts);
+            let panels: HashSet<_> = self.workspace.panels().map(|panel| panel.id).collect();
+            Gpu::retain(&self.gpu, &panels);
+            for other in self.shown.iter().filter(|other| **other != number) {
+                ctx.request_repaint_of(viewport_id(*other));
+            }
+        }
+    }
+
+    /// Opens, keeps and closes system windows to match the workspace.
+    ///
+    /// egui keeps a viewport only while its parent declares it in every pass. The main window
+    /// gets no passes while it is on a hidden workspace, so every detached window becomes its own
+    /// parent, and closes by no longer declaring itself.
+    fn sync_windows(&mut self, ctx: &Context, number: u32, shared: &Shared) {
+        let windows = self.workspace.windows.iter();
+        let wanted: Vec<u32> = windows.map(|window| window.number).collect();
+        if self.shown != wanted {
+            let gone = self.shown.iter().filter(|shown| !wanted.contains(shown));
+            self.leaving.extend(gone);
+            self.shown.clone_from(&wanted);
+            let mut feed = self.feed.lock().expect("never poisoned");
+            feed.viewports = wanted.iter().map(|number| viewport_id(*number)).collect();
+        }
+        for window in &mut self.workspace.windows {
+            let own = window.number == number;
+            if window.number == MAIN || (window.adopted && !own) {
+                continue;
+            }
+            window.adopted |= own;
+            let (number, shared) = (window.number, Arc::clone(shared));
+            let builder = viewport(number, window.requested);
+            ctx.show_viewport_deferred(viewport_id(number), builder, move |ui, _| {
+                frame(ui, number, &shared);
+            });
+        }
+        self.leaving.retain(|gone| {
+            // A window cannot forget itself; the next one that draws does it.
+            if *gone != number && !wanted.contains(gone) {
+                forget_viewport(ctx, viewport_id(*gone));
+            }
+            *gone == number
+        });
+    }
+}
+
+/// Removes a viewport from egui, whatever its parent is.
+///
+/// egui touches a viewport once more after its last pass. For one that closed itself, that
+/// leaves an entry that is its own parent but has nothing to draw, and eframe never stops trying.
+/// Two empty passes of its own remove it for good: the first makes it its own child, the second
+/// does not declare it. Passes may be nested like this, as egui does for immediate viewports.
+fn forget_viewport(ctx: &Context, id: ViewportId) {
+    let mut input = ctx.input(|input| input.raw.clone());
+    let mut info = input.viewport().clone();
+    info.events.clear();
+    input.events.clear();
+    input.viewports.insert(id, info);
+    input.viewport_id = id;
+    for declare in [true, false] {
+        ctx.begin_pass(input.clone());
+        if declare {
+            ctx.show_viewport_deferred(id, ViewportBuilder::default(), |_, _| {});
+        }
+        let mut output = ctx.end_pass();
+        // Glyphs that were added in the surrounding pass still have to reach the GPU.
+        let textures = std::mem::take(&mut output.textures_delta.set);
+        let manager = ctx.tex_manager();
+        for (texture, deltas) in textures {
+            for delta in deltas {
+                manager.write().set(texture, delta);
+            }
+        }
+    }
+}
+
+impl Overlay {
+    /// Whether it takes the keyboard from everything else.
+    fn is_modal(&self) -> bool {
+        !matches!(self, Self::Preferences(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one pass of a viewport and returns the viewports that remain.
+    fn pass(ctx: &Context, id: ViewportId, ui: impl FnMut(&mut Ui)) -> Vec<ViewportId> {
+        let mut input = egui::RawInput {
+            viewport_id: id,
+            ..Default::default()
+        };
+        input.viewports.insert(id, Default::default());
+        let output = ctx.run_ui(input, ui);
+        let remaining = output.viewport_output.keys().copied().collect();
+        output.drop_without_applying_deltas();
+        remaining
+    }
+
+    #[test]
+    fn a_window_that_closed_itself_leaves_nothing_behind() {
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let window = viewport_id(2);
+        let show = |ui: &mut Ui| {
+            let builder = viewport(2, vec2(300.0, 200.0));
+            ui.ctx().show_viewport_deferred(window, builder, |_, _| {});
+        };
+
+        assert!(pass(&ctx, ViewportId::ROOT, show).contains(&window));
+        // It becomes its own parent and then no longer depends on the main window.
+        assert!(pass(&ctx, window, show).contains(&window));
+        assert!(pass(&ctx, ViewportId::ROOT, |_| {}).contains(&window));
+
+        assert!(!pass(&ctx, window, |_| {}).contains(&window));
+        let main = pass(&ctx, ViewportId::ROOT, |ui| {
+            forget_viewport(ui.ctx(), window);
+        });
+        assert_eq!(main, [ViewportId::ROOT]);
+        assert_eq!(pass(&ctx, ViewportId::ROOT, |_| {}), [ViewportId::ROOT]);
+    }
+
+    #[test]
+    fn input_of_a_hidden_main_window_waits_for_it() {
+        let input = |viewport_id, events: &[Event]| egui::RawInput {
+            viewport_id,
+            events: events.to_vec(),
+            ..Default::default()
+        };
+        let (blur, copy, cut) = (Event::WindowFocused(false), Event::Copy, Event::Cut);
+        let mut skipped = Skipped::default();
+        // A skipped pass of the main window, which eframe then puts before the next input.
+        skipped.sort(&mut input(ViewportId::ROOT, std::slice::from_ref(&blur)));
+        let mut other = input(viewport_id(2), &[blur.clone(), copy.clone()]);
+        skipped.sort(&mut other);
+        assert_eq!(other.events, std::slice::from_ref(&copy));
+        let mut other = input(viewport_id(2), std::slice::from_ref(&copy));
+        skipped.sort(&mut other);
+        assert_eq!(other.events, [copy]);
+        let mut main = input(ViewportId::ROOT, std::slice::from_ref(&cut));
+        skipped.sort(&mut main);
+        assert_eq!(main.events, [blur, cut]);
+    }
+
+    #[test]
+    fn any_window_can_close_another() {
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let (first, second) = (viewport_id(2), viewport_id(3));
+        let show = |id| {
+            move |ui: &mut Ui| {
+                let builder = viewport(2, vec2(300.0, 200.0));
+                ui.ctx().show_viewport_deferred(id, builder, |_, _| {});
+            }
+        };
+        for id in [first, second] {
+            pass(&ctx, ViewportId::ROOT, show(id));
+            pass(&ctx, id, show(id));
+        }
+        let remaining = pass(&ctx, first, |ui| {
+            show(first)(ui);
+            forget_viewport(ui.ctx(), second);
+        });
+        assert!(remaining.contains(&first) && !remaining.contains(&second));
+    }
+}
