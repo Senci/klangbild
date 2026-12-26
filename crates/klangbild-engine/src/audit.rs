@@ -19,7 +19,7 @@ use symphonia::core::{
 use crate::{
     analysis::{
         bandwidth::BandwidthMeter,
-        levels::{Meter, OVER, RAIL_NEGATIVE, RAIL_POSITIVE, Span, float_flags},
+        levels::{Meter, RAIL_NEGATIVE, RAIL_POSITIVE, Span, float_flags},
     },
     events::Events,
 };
@@ -107,7 +107,7 @@ impl Pcm {
             if code < -top {
                 flags |= RAIL_NEGATIVE;
             }
-            flags & !OVER
+            flags
         }));
     }
 }
