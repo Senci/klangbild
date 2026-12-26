@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use eframe::egui::{Rect, pos2, vec2};
+use eframe::egui::{Rect, Vec2, pos2, vec2};
 use egui_dock::{DockState, NodeIndex, Split, Surface, SurfaceIndex, Tree};
 use serde::Serialize;
 use serde_json::Value;
@@ -15,9 +15,14 @@ use crate::{
     settings::{Choice as _, Meters, Scale, Scope, Spectrum, Stereo, choices},
 };
 
+// These limits hold for every layout, loaded or edited, so that what is saved can be read again.
 const MAX_DEPTH: usize = 8;
-const MAX_PANELS: usize = 48;
-const MAX_WINDOWS: usize = 16;
+pub const MAX_PANELS: usize = 48;
+pub const MAX_WINDOWS: usize = 16;
+/// Nesting that is still read, to be rebuilt more evenly.
+const MAX_READ_DEPTH: usize = 64;
+const SHARES: std::ops::RangeInclusive<f32> = 0.02..=0.98;
+const WINDOW_SIDES: std::ops::RangeInclusive<f32> = 100.0..=10_000.0;
 const DEFAULT_SIZE: [f32; 2] = [720.0, 480.0];
 /// Number of the main window. Detached windows count up from 2.
 pub const MAIN: u32 = 1;
@@ -253,9 +258,12 @@ impl Node {
                 (rest, None) | (None, rest) => rest,
             },
             Self::Tabs { mut tabs, active } => {
-                if let Some(index) = tabs.iter().position(|panel| panel.id == id) {
+                let removed = tabs.iter().position(|panel| panel.id == id);
+                if let Some(index) = removed {
                     *taken = Some(tabs.remove(index));
                 }
+                // The selected tab stays selected.
+                let active = active - usize::from(removed.is_some_and(|index| index < active));
                 let active = active.min(tabs.len().saturating_sub(1));
                 (!tabs.is_empty()).then_some(Self::Tabs { tabs, active })
             }
@@ -291,6 +299,65 @@ impl Node {
             second.equalize();
             let (a, b) = (first.span(*split), second.span(*split));
             *ratio = a / (a + b);
+        }
+    }
+
+    fn depth(&self) -> usize {
+        match self {
+            Self::Split { first, second, .. } => 1 + first.depth().max(second.depth()),
+            Self::Tabs { .. } => 0,
+        }
+    }
+
+    /// The same picture within the nesting limit, or `None` if that is impossible.
+    fn fitted(self) -> Option<Self> {
+        let node = if self.depth() > MAX_DEPTH {
+            self.balanced()
+        } else {
+            self
+        };
+        (node.depth() <= MAX_DEPTH).then_some(node)
+    }
+
+    /// Nests rows and columns as little as possible. Every group keeps its place and its share.
+    fn balanced(self) -> Self {
+        let Self::Split { split, .. } = &self else {
+            return self;
+        };
+        let axis = *split;
+        let mut parts = Vec::new();
+        self.line(axis, 1.0, &mut parts);
+        let mut parts: Vec<(Self, f32)> = parts
+            .into_iter()
+            .map(|(node, share)| (node.balanced(), share))
+            .collect();
+        while parts.len() > 1 {
+            // Joining the flattest neighbours first keeps the whole flat.
+            let depth = |at: usize| parts[at].0.depth().max(parts[at + 1].0.depth());
+            let at = (0..parts.len() - 1)
+                .min_by_key(|at| depth(*at))
+                .unwrap_or(0);
+            let (second, b) = parts.remove(at + 1);
+            let (first, a) = parts.remove(at);
+            let ratio = (a / (a + b)).clamp(*SHARES.start(), *SHARES.end());
+            parts.insert(at, (Self::split(axis, ratio, first, second), a + b));
+        }
+        parts.remove(0).0
+    }
+
+    /// The groups along one line with their shares of it.
+    fn line(self, axis: Axis, share: f32, out: &mut Vec<(Self, f32)>) {
+        match self {
+            Self::Split {
+                split,
+                ratio,
+                first,
+                second,
+            } if split == axis => {
+                first.line(axis, share * ratio, out);
+                second.line(axis, share * (1.0 - ratio), out);
+            }
+            node => out.push((node, share)),
         }
     }
 
@@ -391,7 +458,7 @@ impl Node {
         }
         let ratio = field(value, "ratio", "a divider position", issues, |value| {
             let ratio = value.as_f64()? as f32;
-            (0.02..=0.98).contains(&ratio).then_some(ratio)
+            SHARES.contains(&ratio).then_some(ratio)
         });
         let ratio = ratio.unwrap_or(0.5);
         let mut child = |key| {
@@ -406,6 +473,21 @@ impl Node {
 }
 
 impl Space {
+    /// Selects the tab with this index in every group, or the last one.
+    #[cfg(test)]
+    pub fn select_tabs(&mut self, index: usize) {
+        fn select(node: &mut Node, index: usize) {
+            match node {
+                Node::Split { first, second, .. } => {
+                    select(first, index);
+                    select(second, index);
+                }
+                Node::Tabs { tabs, active } => *active = index.min(tabs.len() - 1),
+            }
+        }
+        self.nodes_mut().for_each(|node| select(node, index));
+    }
+
     pub fn single(panel: Panel) -> Self {
         Self {
             root: Some(Node::tabs(vec![panel])),
@@ -532,6 +614,21 @@ impl Space {
             })
     }
 
+    /// Brings the nesting within the limit without changing the picture. Returns whether it fits.
+    pub fn fit(&mut self) -> bool {
+        self.nodes_mut().all(|node| {
+            if node.depth() <= MAX_DEPTH {
+                return true;
+            }
+            let fitted = node.clone().fitted();
+            let fits = fitted.is_some();
+            if let Some(fitted) = fitted {
+                *node = fitted;
+            }
+            fits
+        })
+    }
+
     pub fn equalize(&mut self) {
         self.nodes_mut().for_each(Node::equalize);
     }
@@ -549,6 +646,7 @@ impl Space {
         }
     }
 
+    /// Focuses the group that holds `focus`, or the first one. The selected tabs stay as they are.
     pub fn to_dock(&self, focus: Option<PanelId>) -> DockState<Panel> {
         let mut dock = DockState::new(Vec::new());
         if let Some(root) = &self.root {
@@ -562,11 +660,10 @@ impl Space {
                 state.set_position(pos2(x, y)).set_size(vec2(width, height));
             }
         }
+        let focus = focus.filter(|id| self.group(*id).is_some());
         let focus = focus.or_else(|| self.panels().first().map(|panel| panel.id));
         if let Some(path) = dock.find_tab_from(|panel| Some(panel.id) == focus) {
             dock.set_focused_node_and_surface(path.node_path());
-            // Selecting a tab that was just found cannot fail.
-            let _ = dock.set_active_tab(path);
         }
         dock
     }
@@ -584,6 +681,7 @@ impl Space {
                         [80.0, 80.0, DEFAULT_SIZE[0], DEFAULT_SIZE[1]]
                     };
                     if let Some(root) = read_tree(tree, NodeIndex::root()) {
+                        let rect = floating_rect(rect);
                         space.floating.push(Floating { rect, root });
                     }
                 }
@@ -599,16 +697,25 @@ impl Space {
     }
 
     fn parse(value: &Value, budget: &mut usize, issues: &mut Vec<String>) -> Self {
+        let mut read = |value: &Value, issues: &mut Vec<String>| {
+            // Nested more deeply than necessary is fine, as long as it can be rebuilt.
+            let (mut left, mut found) = (*budget, Vec::new());
+            let root = Node::parse(value, MAX_READ_DEPTH, &mut left, &mut found);
+            if let Some(root) = root.and_then(Node::fitted) {
+                *budget = left;
+                issues.extend(found);
+                return Some(root);
+            }
+            Node::parse(value, MAX_DEPTH, budget, issues)
+        };
         let root = value.get("root").filter(|root| !root.is_null());
-        let root = root.and_then(|root| Node::parse(root, MAX_DEPTH, budget, issues));
+        let root = root.and_then(|root| read(root, issues));
         let floating = value.get("floating").and_then(Value::as_array);
         let floating = floating.into_iter().flatten().filter_map(|value| {
-            let root = Node::parse(value.get("root")?, MAX_DEPTH, budget, issues)?;
+            let root = read(value.get("root")?, issues)?;
             let rect = field(value, "rect", "a floating position", issues, numbers);
-            let mut rect = rect.unwrap_or([80.0, 80.0, DEFAULT_SIZE[0], DEFAULT_SIZE[1]]);
-            // The dock keeps floating groups inside the window.
-            rect[2] = rect[2].clamp(120.0, 4000.0);
-            rect[3] = rect[3].clamp(80.0, 4000.0);
+            let rect = rect.unwrap_or([80.0, 80.0, DEFAULT_SIZE[0], DEFAULT_SIZE[1]]);
+            let rect = floating_rect(rect);
             Some(Floating { rect, root })
         });
         Self {
@@ -616,6 +723,17 @@ impl Space {
             floating: floating.collect(),
         }
     }
+}
+
+/// The dock itself keeps floating groups inside the window.
+fn floating_rect([x, y, width, height]: [f32; 4]) -> [f32; 4] {
+    [x, y, width.clamp(120.0, 4000.0), height.clamp(80.0, 4000.0)]
+}
+
+/// A window size that can be read again.
+pub fn window_size(size: Vec2) -> [f32; 2] {
+    let side = |side: f32| side.clamp(*WINDOW_SIDES.start(), *WINDOW_SIDES.end());
+    [side(size.x), side(size.y)]
 }
 
 fn fill(tree: &mut Tree<Panel>, at: NodeIndex, node: &Node) {
@@ -661,7 +779,10 @@ fn read_tree(tree: &Tree<Panel>, at: NodeIndex) -> Option<Node> {
         egui_dock::Node::Vertical(split) => (Axis::Column, split.fraction),
     };
     match (read_tree(tree, at.left()), read_tree(tree, at.right())) {
-        (Some(first), Some(second)) => Some(Node::split(axis, ratio, first, second)),
+        (Some(first), Some(second)) => {
+            let ratio = ratio.clamp(*SHARES.start(), *SHARES.end());
+            Some(Node::split(axis, ratio, first, second))
+        }
         (rest, None) | (None, rest) => rest,
     }
 }
@@ -726,8 +847,9 @@ impl Layout {
             }
             let size = field(value, "size", "a window size", issues, |value| {
                 let size = numbers(value)?;
-                let valid = |side: &f32| (100.0..=10_000.0).contains(side);
-                size.iter().all(valid).then_some(size)
+                size.iter()
+                    .all(|side| WINDOW_SIDES.contains(side))
+                    .then_some(size)
             });
             windows.push(WindowLayout {
                 number,
@@ -901,6 +1023,57 @@ mod tests {
     }
 
     #[test]
+    fn deep_rows_are_rebuilt_without_moving_anything() {
+        let chain = |axis: Axis, count: usize| {
+            let first = Node::tabs(vec![panel(Kind::Mel)]);
+            (1..count).fold(first, |node, _| {
+                Node::split(axis, 0.7, node, Node::tabs(vec![panel(Kind::Scope)]))
+            })
+        };
+        let node = Node::split(Axis::Column, 0.4, chain(Axis::Row, 12), chain(Axis::Row, 3));
+        assert_eq!(node.depth(), 12);
+        let places = |node: &Node| {
+            let mut rects = Vec::new();
+            node.rects(
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 1000.0)),
+                &mut rects,
+            );
+            let place = |(rect, node): &(Rect, &Node)| (*rect, node.panels()[0].id);
+            rects.iter().map(place).collect::<Vec<_>>()
+        };
+        let fitted = node.clone().fitted().unwrap();
+        assert!(fitted.depth() <= MAX_DEPTH);
+        for (before, after) in places(&node).iter().zip(places(&fitted)) {
+            assert_eq!(before.1, after.1);
+            assert!(
+                (before.0.min - after.0.min).length() < 0.1,
+                "{before:?} {after:?}"
+            );
+            assert!(
+                (before.0.max - after.0.max).length() < 0.1,
+                "{before:?} {after:?}"
+            );
+        }
+
+        // An older version saved such trees. They are read whole.
+        let saved = json!({ "windows": [{ "number": 1, "root": node }] });
+        let mut issues = Vec::new();
+        let layout = Layout::parse(&saved, &mut issues).unwrap();
+        assert_eq!(layout.panels().len(), 15);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn alternating_splits_cannot_be_flattened_forever() {
+        let mut node = Node::tabs(vec![panel(Kind::Mel)]);
+        for index in 0..=MAX_DEPTH {
+            let axis = [Axis::Row, Axis::Column][index % 2];
+            node = Node::split(axis, 0.5, node, Node::tabs(vec![panel(Kind::Scope)]));
+        }
+        assert!(node.fitted().is_none());
+    }
+
+    #[test]
     fn floating_groups_survive_the_round_trip() {
         let (mut space, ids) = sample();
         let taken = space.take(ids[0]).unwrap();
@@ -973,9 +1146,9 @@ mod tests {
     #[test]
     fn nesting_and_panel_count_are_bounded() {
         let mut node = json!({ "tabs": [{ "kind": "mel" }] });
-        for _ in 0..30 {
+        for index in 0..30 {
             node = json!({
-                "split": "row", "ratio": 0.5,
+                "split": (["row", "column"][index % 2]), "ratio": 0.5,
                 "first": { "tabs": [{ "kind": "scope" }] }, "second": node,
             });
         }

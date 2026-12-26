@@ -51,6 +51,7 @@ pub enum Action {
     ZoomOut,
     ZoomReset,
     ResetSettings,
+    SaveSettings,
     Quit,
 }
 
@@ -97,6 +98,7 @@ pub const ACTIONS: &[Entry] = &[
     entry(Action::ZoomOut, "zoom-out", "Smaller interface", "General", Some("Ctrl+Minus")),
     entry(Action::ZoomReset, "zoom-reset", "Default interface size", "General", Some("Ctrl+0")),
     entry(Action::ResetSettings, "reset-settings", "Reset all settings", "General", None),
+    entry(Action::SaveSettings, "save-settings", "Save settings now", "General", None),
     entry(Action::Quit, "quit", "Quit", "General", Some("Ctrl+Q")),
 
     entry(Action::Add(Kind::Spectrogram), "add-spectrogram", "Add spectrogram", "Panels", None),

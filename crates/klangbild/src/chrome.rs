@@ -58,6 +58,14 @@ impl Notice {
         }
     }
 
+    /// Stays until it is resolved or dismissed.
+    pub fn pressing(text: impl Into<String>, label: &'static str, action: Action) -> Self {
+        Self {
+            action: Some((label, action)),
+            ..Self::lasting(text)
+        }
+    }
+
     pub fn undoable(text: impl Into<String>) -> Self {
         Self::with_action(text, "Undo", Action::Undo)
     }

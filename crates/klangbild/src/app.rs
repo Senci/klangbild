@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         mpsc::{Receiver, TryRecvError, sync_channel},
@@ -28,7 +28,7 @@ use crate::{
     command::Command,
     document::{self, Document, History, Loaded, Saver},
     launcher::{Launcher, Prompt, Then},
-    layout::{Axis, MAIN, Panel, PanelId, Side, View},
+    layout::{Axis, Layout, MAIN, Panel, PanelId, Side, View},
     live::{Feed, Live, pump},
     panels::PanelCx,
     preferences::Preferences,
@@ -37,7 +37,7 @@ use crate::{
     theme::{self, Metrics, Tokens},
     widgets::Look,
     window::Viewer,
-    workspace::Workspace,
+    workspace::{Refused, Workspace},
 };
 
 pub type Shared = Arc<Mutex<App>>;
@@ -55,7 +55,10 @@ pub enum Overlay {
 pub struct App {
     pub document: Document,
     pub history: History,
-    saver: Option<Saver>,
+    saver: Saver,
+    /// Whether the last attempt to save failed, and what to say once a state is on disk.
+    unsaved: bool,
+    announce: Option<(u64, String)>,
     pub workspace: Workspace,
     pub keymap: Keymap,
     feed: Arc<Mutex<Feed>>,
@@ -78,6 +81,8 @@ pub struct App {
     dragged: Option<(PanelId, Option<egui::Pos2>)>,
     audit_path: String,
     dialog: Option<(Then, Receiver<Chosen>)>,
+    /// A layout file being read or written.
+    transfer: Option<Receiver<Transfer>>,
     pub commands: Vec<Command>,
     configured: Option<AnalysisConfig>,
     styled: Option<(Look, f32, bool)>,
@@ -89,6 +94,12 @@ pub struct App {
     pub in_use: u32,
     /// Numbers of all windows on screen.
     shown: Vec<u32>,
+}
+
+/// Result of reading or writing a layout file.
+enum Transfer {
+    Imported(Result<(String, Layout, Vec<String>), String>),
+    Exported(Result<PathBuf, String>),
 }
 
 const DEFAULT_OUTPUT: &str = "the default output";
@@ -184,11 +195,22 @@ impl eframe::App for Main {
         let mut app = self.app.lock().expect("never poisoned");
         app.record();
         // Writes what is pending.
-        app.saver.take();
+        app.saver.finish();
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
+    }
+}
+
+/// Lets background work redraw every window, because any of them may be hidden.
+fn waker_of_windows(ctx: &Context, feed: &Arc<Mutex<Feed>>) -> impl Fn() + Send + 'static {
+    let (ctx, feed) = (ctx.clone(), Arc::clone(feed));
+    move || {
+        let viewports = feed.lock().expect("never poisoned").viewports.clone();
+        for viewport in viewports {
+            ctx.request_repaint_of(viewport);
+        }
     }
 }
 
@@ -237,18 +259,27 @@ impl App {
             document,
             notice,
             first_run,
+            protected,
         } = loaded;
         let mut workspace = Workspace::default();
         workspace.apply(&document.current().working());
         let welcome = "Right-click any panel for its options. Ctrl+K finds everything else.";
         let notice = notice
-            .map(Notice::lasting)
+            .map(|text| {
+                if protected {
+                    Notice::pressing(text, "Set aside", Action::SaveSettings)
+                } else {
+                    Notice::lasting(text)
+                }
+            })
             .or_else(|| first_run.then(|| Notice::welcome(welcome)));
         Ok(Self {
             history: History::new(document.clone()),
             keymap: Keymap::new(&document.settings.shortcuts),
+            saver: Saver::new(path, &document, protected, waker_of_windows(ctx, &feed)),
+            unsaved: protected,
+            announce: None,
             document,
-            saver: Some(Saver::new(path)),
             workspace,
             feed,
             desktop: appearance::watch(ctx.clone()),
@@ -265,6 +296,7 @@ impl App {
             dragged: None,
             audit_path: String::new(),
             dialog: None,
+            transfer: None,
             commands: Vec::new(),
             configured: None,
             styled: None,
@@ -304,6 +336,8 @@ impl App {
         }
         self.shortcuts(&ctx, number);
         self.poll_dialog();
+        self.poll_transfer();
+        self.poll_saver();
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         let dropped = dropped
             .into_iter()
@@ -391,7 +425,8 @@ impl App {
             window.size = size;
             self.settle = 2;
         }
-        let mut space = window.space();
+        let before = window.space();
+        let mut space = before.clone();
         let ids: Vec<PanelId> = space.panels().iter().map(|panel| panel.id).collect();
         if ids.is_empty() {
             chrome::empty_window(ui, area, look, &mut self.commands);
@@ -465,6 +500,8 @@ impl App {
             animated,
             ..
         } = viewer;
+        let dropped = window.check(&before);
+        self.explain(dropped);
         self.drag_out(ui.ctx(), dragged);
         if let Some(id) = pressed {
             self.workspace.focus(number, id);
@@ -518,6 +555,84 @@ impl App {
         if open {
             self.overlay = Some((at, overlay));
         }
+    }
+
+    /// Tells why a change was refused.
+    fn explain<T>(&mut self, result: Result<T, Refused>) -> Option<T> {
+        result
+            .inspect_err(|reason| self.notice = Some(Notice::brief(*reason)))
+            .ok()
+    }
+
+    /// Reports success only once the state is on disk, and failure until it is resolved.
+    fn poll_saver(&mut self) {
+        let (written, error) = self.saver.progress();
+        if let Some(error) = error {
+            self.announce = None;
+            self.unsaved = true;
+            let text = format!("Not saved: {error}");
+            self.notice = Some(Notice::pressing(text, "Try again", Action::SaveSettings));
+        } else if let Some((_, text)) = self.announce.take_if(|(number, _)| written >= *number) {
+            self.unsaved = false;
+            self.notice = Some(Notice::brief(text));
+        } else if self.unsaved && self.saver.is_clean() {
+            self.unsaved = false;
+            self.notice = Some(Notice::brief("Everything is saved"));
+        }
+    }
+
+    /// Saves right away and shows `text` when that worked.
+    fn announce(&mut self, text: String) {
+        self.record();
+        self.announce = Some((self.saver.flush(), text));
+    }
+
+    /// Reads or writes a file on a thread of its own. A newer request replaces this one.
+    fn transfer(&mut self, ctx: &Context, work: impl FnOnce() -> Transfer + Send + 'static) {
+        let (sender, receiver) = sync_channel(1);
+        let wake = waker_of_windows(ctx, &self.feed);
+        std::thread::spawn(move || {
+            // Nobody listens anymore if another request replaced this one.
+            let _ = sender.send(work());
+            wake();
+        });
+        self.transfer = Some(receiver);
+    }
+
+    fn poll_transfer(&mut self) {
+        let Some(receiver) = &self.transfer else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+            Ok(result) => Some(result),
+        };
+        self.transfer = None;
+        let notice = match result {
+            Some(Transfer::Imported(Ok((name, layout, issues)))) => {
+                self.record();
+                let name = self.document.add(&name, layout);
+                self.workspace.apply(&self.document.current().working());
+                self.changed();
+                let mut text = format!("Imported \u{201c}{name}\u{201d}");
+                if !issues.is_empty() {
+                    text += &format!(". Left out as invalid: {}", issues.join(", "));
+                }
+                Notice::undoable(text)
+            }
+            Some(Transfer::Imported(Err(error))) => {
+                Notice::lasting(format!("The layout was not imported: {error}"))
+            }
+            Some(Transfer::Exported(Ok(path))) => {
+                Notice::brief(format!("Exported to {}", path.display()))
+            }
+            Some(Transfer::Exported(Err(error))) => {
+                Notice::lasting(format!("The layout was not exported: {error}"))
+            }
+            None => return,
+        };
+        self.notice = Some(notice);
     }
 
     fn offer_undo(&mut self, text: &str) {
@@ -649,8 +764,10 @@ impl App {
                 }
             }
             Command::Share(id, axis, share) => {
-                self.workspace
+                let shared = self
+                    .workspace
                     .edit(number, |space| space.set_share(id, axis, share));
+                self.explain(shared);
             }
             Command::Audit(path) => {
                 self.add(number, View::Audit);
@@ -658,13 +775,17 @@ impl App {
                 // Files are always decoded for real, also while the demo plays.
                 feed.audit(path, || (self.start)(false, Arc::clone(&self.waker)).0);
             }
-            Command::Import(path) => self.import(&path),
+            Command::Import(path) => {
+                self.transfer(ctx, move || {
+                    Transfer::Imported(document::import_file(&path))
+                });
+            }
             Command::Export(path) => {
                 let name = &self.document.current().name;
                 let text = document::export(name, &self.workspace.capture());
-                self.notice = Some(match document::write(&path, &text) {
-                    Ok(()) => Notice::brief(format!("Exported to {}", path.display())),
-                    Err(error) => Notice::lasting(format!("The layout was not exported: {error}")),
+                self.transfer(ctx, move || {
+                    let written = document::write(&path, &text);
+                    Transfer::Exported(written.map(|()| path).map_err(|error| error.to_string()))
                 });
             }
             Command::SaveAs(name) => {
@@ -672,7 +793,7 @@ impl App {
                 // The copy takes over the changes; the original goes back to its saved state.
                 self.document.reset_layout();
                 let name = self.document.add(&name, self.workspace.capture());
-                self.notice = Some(Notice::brief(format!("Saved as \u{201c}{name}\u{201d}")));
+                self.announce(format!("Saved as \u{201c}{name}\u{201d}"));
             }
             Command::Rename(name) => {
                 self.document.rename(&name);
@@ -681,26 +802,6 @@ impl App {
                 self.overlay = Some((number, Overlay::Launcher(Launcher::new(text))));
             }
         }
-    }
-
-    fn import(&mut self, path: &Path) {
-        let mut issues = Vec::new();
-        let result = std::fs::read_to_string(path)
-            .map_err(|error| error.to_string())
-            .and_then(|text| document::import(&text, &mut issues));
-        self.notice = Some(match result {
-            Ok((name, layout)) => {
-                self.record();
-                let name = self.document.add(&name, layout);
-                self.workspace.apply(&self.document.current().working());
-                let mut text = format!("Imported \u{201c}{name}\u{201d}");
-                if !issues.is_empty() {
-                    text += &format!(". Left out as invalid: {}", issues.join(", "));
-                }
-                Notice::undoable(text)
-            }
-            Err(error) => Notice::lasting(format!("The layout was not imported: {error}")),
-        });
     }
 
     /// Switches between the live engine and the demo.
@@ -793,6 +894,7 @@ impl App {
                 };
                 if let Some(document) = document {
                     self.workspace.apply(&document.current().working());
+                    self.workspace.closed.clone_from(&document.closed);
                     self.document = document;
                 }
                 self.notice = None;
@@ -814,7 +916,8 @@ impl App {
                 }
             }
             Action::ReopenPanel => {
-                self.workspace.reopen(number);
+                let reopened = self.workspace.reopen(number);
+                self.explain(reopened);
             }
             Action::ResetPanel => {
                 if let Some(panel) = focused.and_then(|id| self.workspace.panel_mut(id)) {
@@ -846,23 +949,26 @@ impl App {
             }
             Action::Move(side) => {
                 if let Some(id) = focused {
-                    self.workspace.edit(number, |space| space.shift(id, side));
+                    let moved = self.workspace.edit(number, |space| space.shift(id, side));
+                    self.explain(moved);
                 }
             }
             Action::Resize(side) => {
                 let grow = matches!(side, Side::Right | Side::Below);
                 let step = if grow { 0.03 } else { -0.03 };
                 let axis = side.axis();
-                self.workspace.edit(number, |space| {
+                let resized = self.workspace.edit(number, |space| {
                     if let Some(id) = focused
                         && let Some(share) = space.share(id, axis)
                     {
                         space.set_share(id, axis, share + step);
                     }
                 });
+                self.explain(resized);
             }
             Action::Equalize => {
-                self.workspace.edit(number, |space| space.equalize());
+                let equal = self.workspace.edit(number, |space| space.equalize());
+                self.explain(equal);
             }
             Action::LockLayout => {
                 self.workspace.locked = !locked;
@@ -875,9 +981,9 @@ impl App {
             }
             Action::DetachPanel | Action::DetachGroup => {
                 let group = action == Action::DetachGroup;
-                let detached = focused.and_then(|id| self.workspace.detach(number, id, group));
-                if focused.is_some() && detached.is_none() {
-                    self.notice = Some(Notice::brief("This panel already has its own window"));
+                if let Some(id) = focused {
+                    let detached = self.workspace.detach(number, id, group);
+                    self.explain(detached);
                 }
             }
             Action::ReturnWindow => {
@@ -912,7 +1018,7 @@ impl App {
             Action::SaveLayout => {
                 self.record();
                 if self.document.save() {
-                    self.notice = Some(Notice::brief("Layout saved"));
+                    self.announce("Layout saved".to_owned());
                 } else {
                     // Built-in layouts stay as they are; offer a copy instead.
                     self.act(ctx, number, Action::SaveLayoutAs);
@@ -985,6 +1091,10 @@ impl App {
                 self.document.settings = Default::default();
                 self.offer_undo("All settings reset");
             }
+            Action::SaveSettings => {
+                self.saver.replace();
+                self.announce("Settings saved".to_owned());
+            }
             Action::Quit => ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close),
         }
     }
@@ -1006,7 +1116,8 @@ impl App {
         if let Some(window) = self.workspace.window_mut(number) {
             window.maximized = None;
         }
-        self.workspace.add(number, Panel::new(view));
+        let added = self.workspace.add(number, Panel::new(view));
+        self.explain(added);
     }
 
     fn prompt(&mut self, number: u32, then: Then, text: String) {
@@ -1023,11 +1134,8 @@ impl App {
     /// Copies the arrangement on screen into the document and saves what changed.
     fn record(&mut self) {
         self.document.record(self.workspace.capture());
-        if self.history.commit(&self.document) != document::Change::None
-            && let Some(saver) = &self.saver
-        {
-            saver.save(&self.document);
-        }
+        self.document.closed.clone_from(&self.workspace.closed);
+        self.saver.record(&mut self.history, &self.document);
     }
 
     /// Applies the consequences of this pass.

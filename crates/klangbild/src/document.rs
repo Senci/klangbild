@@ -1,9 +1,11 @@
 //! The saved state: settings and named layouts, with undo and a versioned file format.
 
 use std::{
-    fs, io,
+    fs::{self, File},
+    io::{self, Read as _, Write as _},
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
     time::Duration,
 };
@@ -12,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    layout::{BUILTIN, Layout, builtin},
+    layout::{BUILTIN, Layout, Panel, builtin},
     lenient,
     settings::Settings,
 };
@@ -20,6 +22,10 @@ use crate::{
 pub const VERSION: u64 = 2;
 const UNDO_STEPS: usize = 100;
 const MAX_NAME: usize = 40;
+/// Largest settings or layout file that is read, in bytes. Real ones have a few kilobytes.
+const MAX_FILE: u64 = 4 << 20;
+/// Changes within this time are written together.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 /// A named layout. Changes collect in `draft` until they are saved or reset, so switching away
 /// never loses them.
@@ -66,6 +72,9 @@ pub struct Document {
     pub settings: Settings,
     current: String,
     pub layouts: Vec<NamedLayout>,
+    /// Panels that can be reopened. Undo covers them, but they are not saved.
+    #[serde(skip)]
+    pub closed: Vec<(u32, Panel)>,
 }
 
 impl Default for Document {
@@ -75,6 +84,7 @@ impl Default for Document {
             settings: Settings::default(),
             current: BUILTIN[0].to_owned(),
             layouts: BUILTIN.map(NamedLayout::factory).to_vec(),
+            closed: Vec::new(),
         }
     }
 }
@@ -237,6 +247,7 @@ impl Document {
     /// The parts that undo restores and that count as a change.
     fn comparable(&self) -> Self {
         let mut document = self.clone();
+        document.closed.clear();
         for layout in &mut document.layouts {
             let changed = layout.is_modified();
             layout.saved = layout.saved.as_ref().map(Layout::arrangement);
@@ -298,6 +309,15 @@ pub fn import(text: &str, issues: &mut Vec<String>) -> Result<(String, Layout), 
         .filter(|layout| !layout.panels().is_empty())
         .ok_or("it contains no usable panels")?;
     Ok((name.unwrap_or("Imported layout").to_owned(), layout))
+}
+
+/// Reads an exported layout. Returns its name, the layout and what was left out as invalid.
+pub fn import_file(path: &Path) -> Result<(String, Layout, Vec<String>), String> {
+    let bytes = read(path).map_err(|error| error.to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| "it is not a text file".to_owned())?;
+    let mut issues = Vec::new();
+    let (name, layout) = import(&text, &mut issues)?;
+    Ok((name, layout, issues))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -383,65 +403,117 @@ pub struct Loaded {
     pub document: Document,
     pub notice: Option<String>,
     pub first_run: bool,
+    /// The file on disk may be the only copy of something, so it must not be replaced.
+    pub protected: bool,
+}
+
+/// Opens only regular files of a sensible size. Pipes and devices could block forever.
+fn read(path: &Path) -> io::Result<Vec<u8>> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(io::Error::other("the file is too large"));
+    }
+    Ok(bytes)
 }
 
 pub fn load(path: &Path) -> Loaded {
-    let defaults = |notice, first_run| Loaded {
-        document: Document::default(),
+    let loaded = |document, notice, protected| Loaded {
+        document,
         notice,
-        first_run,
+        first_run: false,
+        protected,
     };
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return defaults(None, true),
+    let bytes = match read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Loaded {
+                first_run: true,
+                ..loaded(Document::default(), None, false)
+            };
+        }
         Err(error) => {
-            let notice = format!("Settings could not be read: {error}. Using defaults.");
-            return defaults(Some(notice), false);
+            let notice = format!("Settings could not be read: {error}. {PROTECTED}");
+            return loaded(Document::default(), Some(notice), true);
         }
     };
-    let keep = |reason: String| match backup(path) {
+    let keep = |reason: String| match backup(path, &bytes) {
         Ok(kept) => {
             eprintln!("klangbild: {reason} Original: {}", kept.display());
             let name = kept.file_name().unwrap_or(kept.as_os_str());
-            format!("{reason} The original is kept as {}.", name.display())
+            let notice = format!("{reason} The original is kept as {}.", name.display());
+            (notice, false)
         }
-        Err(error) => format!("{reason} The original could not be kept: {error}."),
+        Err(error) => {
+            let notice = format!("{reason} A copy could not be made: {error}. {PROTECTED}");
+            (notice, true)
+        }
     };
     let mut issues = Vec::new();
-    match Document::parse(&text, &mut issues) {
+    let parsed = std::str::from_utf8(&bytes)
+        .map_err(|_| "it is not a text file".to_owned())
+        .and_then(|text| Document::parse(text, &mut issues));
+    match parsed {
+        Ok(document) if issues.is_empty() => loaded(document, None, false),
         Ok(document) => {
             issues.dedup();
-            let notice = (!issues.is_empty()).then(|| {
-                let shown = issues.iter().take(3).cloned().collect::<Vec<_>>();
-                let more = match issues.len() - shown.len() {
-                    0 => String::new(),
-                    more => format!(" and {more} more"),
-                };
-                keep(format!(
-                    "Some saved values were invalid and use defaults: {}{more}.",
-                    shown.join(", ")
-                ))
-            });
-            Loaded {
-                document,
-                notice,
-                first_run: false,
-            }
+            let shown = issues.iter().take(3).cloned().collect::<Vec<_>>();
+            let more = match issues.len() - shown.len() {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            let (notice, protected) = keep(format!(
+                "Some saved values were invalid and use defaults: {}{more}.",
+                shown.join(", ")
+            ));
+            loaded(document, Some(notice), protected)
         }
         Err(reason) => {
-            let notice = keep(format!("Settings could not be used: {reason}."));
-            defaults(Some(notice), false)
+            let (notice, protected) = keep(format!("Settings could not be used: {reason}."));
+            loaded(Document::default(), Some(notice), protected)
         }
     }
 }
 
-fn backup(path: &Path) -> io::Result<PathBuf> {
-    let free = (1..)
-        .map(|number| path.with_extension(format!("backup-{number}.json")))
-        .find(|path| !path.exists())
-        .expect("numbers do not run out");
-    fs::copy(path, &free)?;
-    Ok(free)
+const PROTECTED: &str = "Changes are not saved until you set that file aside.";
+
+/// The first unused name for a copy, tried by `create`.
+fn free_backup(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
+    for number in 1.. {
+        let free = path.with_extension(format!("backup-{number}.json"));
+        match create(&free) {
+            Ok(()) => return Ok(free),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("numbers do not run out")
+}
+
+fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    free_backup(path, |free| {
+        let mut file = File::create_new(free)?;
+        file.write_all(bytes)
+    })
+}
+
+/// Moves a file out of the way without reading it.
+fn set_aside(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    // The empty file reserves the name.
+    let kept = free_backup(path, |free| File::create_new(free).map(drop))?;
+    fs::rename(path, &kept).inspect_err(|_| {
+        let _ = fs::remove_file(&kept);
+    })
 }
 
 /// Writes a sibling file and renames it, so that a crash never leaves half a file.
@@ -457,44 +529,177 @@ pub fn write(path: &Path, text: &str) -> io::Result<()> {
 
 /// Saves in the background, at most a few times per second.
 pub struct Saver {
-    sender: Option<mpsc::Sender<String>>,
+    shared: Arc<(Mutex<Queue>, Condvar)>,
+    /// What was handed over last.
+    last: Document,
     worker: Option<JoinHandle<()>>,
 }
 
+#[derive(Default)]
+struct Queue {
+    /// The newest state that is not on disk yet. Older ones are not worth writing.
+    pending: Option<String>,
+    /// Number of the newest state, and of the one on disk.
+    newest: u64,
+    written: u64,
+    error: Option<String>,
+    /// The last attempt failed. The next change or an explicit request tries again.
+    stuck: bool,
+    protected: bool,
+    hurry: bool,
+    closing: bool,
+}
+
 impl Saver {
-    pub fn new(path: PathBuf) -> Self {
-        let (sender, receiver) = mpsc::channel::<String>();
-        let worker = std::thread::spawn(move || {
-            while let Ok(mut text) = receiver.recv() {
-                while let Ok(newer) = receiver.recv_timeout(Duration::from_millis(400)) {
-                    text = newer;
-                }
-                if let Err(error) = write(&path, &text) {
-                    eprintln!("klangbild: cannot save {}: {error}", path.display());
-                }
-            }
+    /// `document` is what the file holds. `wake` is called after every attempt to write.
+    pub fn new(
+        path: PathBuf,
+        document: &Document,
+        protected: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
+        let queue = Queue {
+            protected,
+            ..Queue::default()
+        };
+        let shared = Arc::new((Mutex::new(queue), Condvar::new()));
+        let worker = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || save_all(&path, &shared, protected, wake)
         });
         Self {
-            sender: Some(sender),
+            shared,
+            last: document.clone(),
             worker: Some(worker),
         }
     }
 
-    pub fn save(&self, document: &Document) {
-        if let Some(sender) = &self.sender {
-            // The worker only stops when this sender is dropped.
-            let _ = sender.send(document.to_json());
+    /// Records a finished change for undo and saves whatever is not on disk yet. After an undo
+    /// there is no new step, but still something to save.
+    pub fn record(&mut self, history: &mut History, document: &Document) {
+        history.commit(document);
+        if *document != self.last {
+            self.last = document.clone();
+            self.update(|queue| {
+                queue.pending = Some(document.to_json());
+                queue.newest += 1;
+                queue.stuck = false;
+            });
         }
     }
-}
 
-/// Dropping the saver writes what is pending.
-impl Drop for Saver {
-    fn drop(&mut self) {
-        self.sender.take();
+    /// Writes without delay, also after a failure. Returns the number of the state.
+    pub fn flush(&self) -> u64 {
+        self.update(|queue| {
+            queue.hurry = true;
+            if queue.protected {
+                queue.error = Some("the file there could not be read".to_owned());
+            }
+            queue.newest
+        })
+    }
+
+    /// Lets a protected file be moved aside, and saves.
+    pub fn replace(&self) {
+        self.update(|queue| {
+            if queue.pending.is_none() && queue.protected {
+                queue.pending = Some(self.last.to_json());
+                queue.newest += 1;
+            }
+            queue.protected = false;
+            queue.hurry = true;
+        });
+    }
+
+    /// Whether the newest state is on disk.
+    pub fn is_clean(&self) -> bool {
+        let queue = self.shared.0.lock().expect("never poisoned");
+        queue.written == queue.newest && !queue.protected
+    }
+
+    /// Number of the state on disk, and an error that was not reported yet.
+    pub fn progress(&self) -> (u64, Option<String>) {
+        let mut queue = self.shared.0.lock().expect("never poisoned");
+        (queue.written, queue.error.take())
+    }
+
+    /// Writes what is pending and stops.
+    pub fn finish(&mut self) {
+        self.update(|queue| queue.closing = true);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+
+    fn update<T>(&self, change: impl FnOnce(&mut Queue) -> T) -> T {
+        let (queue, changed) = &*self.shared;
+        let result = change(&mut queue.lock().expect("never poisoned"));
+        changed.notify_one();
+        result
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn save_all(
+    path: &Path,
+    shared: &(Mutex<Queue>, Condvar),
+    // Whether the file could not be read. It is moved before anything takes its place.
+    mut unread: bool,
+    wake: impl Fn(),
+) {
+    let (queue, changed) = shared;
+    loop {
+        let waiting = |queue: &mut Queue| {
+            let ready = queue.pending.is_some() && (!queue.stuck || queue.hurry);
+            !queue.closing && (queue.protected || !ready)
+        };
+        let guard = queue.lock().expect("never poisoned");
+        let guard = changed.wait_while(guard, waiting).expect("never poisoned");
+        let calm = |queue: &mut Queue| !queue.closing && !queue.hurry;
+        let (mut guard, _) = changed
+            .wait_timeout_while(guard, SAVE_DELAY, calm)
+            .expect("never poisoned");
+        let closing = guard.closing;
+        guard.hurry = false;
+        let (text, number) = (guard.pending.take(), guard.newest);
+        let Some(text) = text else {
+            if closing {
+                return;
+            }
+            continue;
+        };
+        if guard.protected {
+            eprintln!("klangbild: {} was not replaced", path.display());
+            return;
+        }
+        drop(guard);
+
+        // Slow writing does not hold up anyone who has something new.
+        let result = if unread { set_aside(path) } else { Ok(()) };
+        unread &= result.is_err();
+        let result = result.and_then(|()| write(path, &text));
+
+        let mut guard = queue.lock().expect("never poisoned");
+        match result {
+            Ok(()) => guard.written = number,
+            Err(error) => {
+                eprintln!("klangbild: cannot save {}: {error}", path.display());
+                guard.error = Some(error.to_string());
+                // Unless something newer waits already.
+                guard.pending.get_or_insert(text);
+                guard.stuck = true;
+            }
+        }
+        drop(guard);
+        if closing {
+            return;
+        }
+        wake();
     }
 }
 
@@ -573,6 +778,226 @@ mod tests {
         assert_eq!(restored, document);
         let expected = ["the draft layout \"Overview\"", "the saved layout \"Bad\""];
         assert_eq!(issues, expected);
+    }
+
+    /// A folder of its own for one test, removed at the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let name = format!("klangbild-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("workspace.json")
+        }
+
+        fn saver(&self, document: &Document, protected: bool) -> Saver {
+            Saver::new(self.file(), document, protected, || {})
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(found) = check() {
+                return found;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "took too long");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_are_saved_without_another_change() {
+        let mut windows = Document::default();
+        windows.switch("Two windows").unwrap();
+        let mut layout = builtin("Two windows").unwrap();
+        let id = layout.windows[1].space.panels()[0].id;
+        layout.windows[1].space.shift(id, Side::Left);
+        windows.record(layout);
+        let mut light = Document::default();
+        light.settings.appearance.theme = ThemeChoice::Light;
+
+        for (name, changed) in [("theme", light), ("windows", windows)] {
+            let folder = Folder::new(name);
+            let mut start = changed.clone();
+            start.reset_layout();
+            start.settings = Settings::default();
+            let mut history = History::new(start.clone());
+            let mut saver = folder.saver(&start, false);
+            saver.record(&mut history, &changed);
+            let number = saver.flush();
+            wait_for(|| (saver.progress().0 == number).then_some(()));
+            assert_eq!(load(&folder.file()).document, changed);
+
+            let undone = history.undo().unwrap();
+            saver.record(&mut history, &undone);
+            saver.finish();
+            assert_eq!(load(&folder.file()).document, start, "undo: {name}");
+
+            let mut saver = folder.saver(&undone, false);
+            let redone = history.redo().unwrap();
+            saver.record(&mut history, &redone);
+            saver.finish();
+            assert_eq!(load(&folder.file()).document, changed, "redo: {name}");
+        }
+    }
+
+    #[test]
+    fn undo_covers_the_list_of_closed_panels() {
+        use crate::workspace::Workspace;
+        let mut document = Document::default();
+        let mut workspace = Workspace::default();
+        workspace.apply(&document.current().working());
+        let mut history = History::new(document.clone());
+        let count = workspace.panels().count();
+        let id = workspace.windows[0].focused().unwrap();
+        workspace.close_panel(1, id);
+        document.record(workspace.capture());
+        document.closed.clone_from(&workspace.closed);
+        assert_eq!(history.commit(&document), Change::Step);
+
+        // The factory layout is built anew, so its panels cannot be recognised by their ids.
+        let undone = history.undo().unwrap();
+        workspace.apply(&undone.current().working());
+        workspace.closed.clone_from(&undone.closed);
+        assert_eq!(workspace.panels().count(), count);
+        assert!(workspace.reopen(1).is_err());
+
+        let redone = history.redo().unwrap();
+        workspace.apply(&redone.current().working());
+        workspace.closed.clone_from(&redone.closed);
+        assert_eq!(workspace.reopen(1), Ok(1));
+        assert_eq!(workspace.panels().count(), count);
+    }
+
+    #[test]
+    fn failed_saves_are_reported_and_tried_again() {
+        let folder = Folder::new("failed");
+        let obstacle = folder.0.join("workspace.json.partial");
+        fs::create_dir(&obstacle).unwrap();
+        let mut document = Document::default();
+        let mut history = History::new(document.clone());
+        let mut saver = folder.saver(&document, false);
+        document.settings.appearance.scale = 1.5;
+        saver.record(&mut history, &document);
+        let number = saver.flush();
+        wait_for(|| saver.progress().1);
+        assert!(saver.progress().0 < number);
+        assert!(!folder.file().exists());
+
+        fs::remove_dir(&obstacle).unwrap();
+        saver.flush();
+        wait_for(|| (saver.progress().0 == number).then_some(()));
+        assert_eq!(load(&folder.file()).document, document);
+
+        // Leaving tries once more as well.
+        fs::create_dir(&obstacle).unwrap();
+        document.settings.appearance.scale = 1.2;
+        saver.record(&mut history, &document);
+        saver.flush();
+        wait_for(|| saver.progress().1);
+        fs::remove_dir(&obstacle).unwrap();
+        assert!(
+            saver.progress().0 > 0 && !saver.is_clean(),
+            "an old success is no success"
+        );
+        saver.finish();
+        assert!(saver.is_clean());
+        assert_eq!(load(&folder.file()).document, document);
+    }
+
+    #[test]
+    fn only_the_newest_state_waits() {
+        let folder = Folder::new("newest");
+        let mut document = Document::default();
+        let mut history = History::new(document.clone());
+        let mut saver = folder.saver(&document, false);
+        for step in 1..=200 {
+            document.settings.appearance.scale = 1.0 + step as f32 / 1000.0;
+            saver.record(&mut history, &document);
+        }
+        assert!(saver.shared.0.lock().unwrap().newest == 200);
+        saver.finish();
+        assert_eq!(load(&folder.file()).document, document);
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_are_never_replaced_silently() {
+        // Not text: there are bytes to keep, so saving may go on.
+        let folder = Folder::new("bytes");
+        fs::write(folder.file(), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let loaded = load(&folder.file());
+        assert!(!loaded.protected && loaded.notice.is_some());
+        let kept = fs::read(folder.0.join("workspace.backup-1.json")).unwrap();
+        assert_eq!(kept, [0xff, 0xfe, 0x00, 0x80]);
+
+        // Too large to read, so nothing could be kept.
+        let folder = Folder::new("large");
+        let file = File::create(folder.file()).unwrap();
+        file.set_len(MAX_FILE + 1).unwrap();
+        let loaded = load(&folder.file());
+        assert!(loaded.protected && !loaded.first_run);
+        let mut document = loaded.document;
+        let mut history = History::new(document.clone());
+        let mut saver = folder.saver(&document, true);
+        document.settings.appearance.scale = 1.5;
+        saver.record(&mut history, &document);
+        saver.flush();
+        assert!(saver.progress().1.is_some(), "a refused save is an error");
+        saver.finish();
+        assert_eq!(fs::metadata(folder.file()).unwrap().len(), MAX_FILE + 1);
+
+        // Only an explicit answer moves it, and even then nothing is lost.
+        let mut saver = folder.saver(&Document::default(), true);
+        saver.record(&mut history, &document);
+        saver.replace();
+        saver.finish();
+        assert_eq!(load(&folder.file()).document, document);
+        let kept = folder.0.join("workspace.backup-1.json");
+        assert_eq!(fs::metadata(kept).unwrap().len(), MAX_FILE + 1);
+    }
+
+    #[test]
+    fn a_missing_backup_protects_the_original() {
+        let folder = Folder::new("nobackup");
+        // Too long for a file name once the backup number is added.
+        let path = folder.0.join(format!("{}.json", "x".repeat(245)));
+        fs::write(&path, "{ broken").unwrap();
+        let loaded = load(&path);
+        assert!(loaded.protected);
+        assert!(loaded.notice.unwrap().ends_with(PROTECTED));
+    }
+
+    #[test]
+    fn imports_neither_block_nor_read_without_limit() {
+        let folder = Folder::new("import");
+        let pipe = folder.0.join("pipe.json");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let large = folder.0.join("large.json");
+        File::create(&large).unwrap().set_len(1 << 40).unwrap();
+        let (sender, answers) = std::sync::mpsc::channel();
+        let paths = [pipe.clone(), large, folder.0.clone()];
+        std::thread::spawn(move || {
+            for path in paths {
+                sender.send(import_file(&path).is_err()).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            assert_eq!(answers.recv_timeout(Duration::from_secs(5)), Ok(true));
+        }
+        assert!(load(&pipe).protected, "settings are read the same way");
     }
 
     #[test]
