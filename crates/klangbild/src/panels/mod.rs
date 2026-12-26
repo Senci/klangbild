@@ -426,6 +426,16 @@ mod tests {
     }
 
     #[test]
+    fn a_mono_source_has_one_bar() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 900.0));
+        let meters = View::new(Kind::Meters);
+        let texts = painted(&ctx, rect, &meters, &mut live(1), look());
+        assert_eq!(texts.iter().filter(|text| *text == "M").count(), 1);
+    }
+
+    #[test]
     fn a_failed_audit_names_its_file_above_the_previous_result() {
         let ctx = Context::default();
         theme::install_fonts(&ctx);

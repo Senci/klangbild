@@ -297,7 +297,12 @@ fn hint(ui: &Ui, rect: Rect, name: &str, note: &'static str) {
 
 fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
     let tokens = look.tokens;
-    let count = channels.len().max(2);
+    // Without a signal there is a place for both sides.
+    let count = if channels.is_empty() {
+        2
+    } else {
+        channels.len()
+    };
     let row = 19.0;
     let size = vec2(ui.available_width(), row * count as f32 + 20.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -327,9 +332,6 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
             ui.painter().rect_filled(slot, 2.0, tokens.control);
         }
         let Some(channel) = channels.get(index) else {
-            if channels.len() == 1 {
-                break;
-            }
             continue;
         };
         let level = channel.peak_dbfs;
