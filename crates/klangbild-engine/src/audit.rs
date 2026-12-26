@@ -4,11 +4,14 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     os::unix::fs::OpenOptionsExt,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use klangbild_core::{AuditReport, Channels, Event, Format, Meters, Reading, Stamp, Status};
+use klangbild_core::{
+    AuditId, AuditReport, Channels, Event, Format, Meters, Reading, Stamp, Status,
+};
 use symphonia::core::{
     audio::GenericAudioBufferRef,
     codecs::audio::{AudioDecoderOptions, well_known::CODEC_ID_ALAC},
@@ -30,7 +33,7 @@ use crate::{
 
 const MAX_CHANNELS: usize = 64;
 
-pub(crate) fn run(path: PathBuf, epoch: u64, events: &Events) {
+pub(crate) fn run(id: AuditId, path: PathBuf, epoch: u64, events: &Events) {
     let mut published: Option<Instant> = None;
     // Called per packet; reports at most at 10 Hz.
     let progress = |progress| {
@@ -39,6 +42,7 @@ pub(crate) fn run(path: PathBuf, epoch: u64, events: &Events) {
             events.push_current(
                 epoch,
                 Event::Status(Status::Auditing {
+                    id,
                     path: path.clone(),
                     progress,
                 }),
@@ -46,7 +50,14 @@ pub(crate) fn run(path: PathBuf, epoch: u64, events: &Events) {
         }
     };
     let cancelled = || events.epoch() != epoch;
-    match audit(&path, epoch, cancelled, progress) {
+    // Decoders can panic on a malformed file. That must not take the analysis
+    // thread, and every later request, with it. Nothing the unwound audit held
+    // is used again.
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        audit(id, &path, epoch, cancelled, progress)
+    }))
+    .unwrap_or_else(|_| Err("the decoder crashed on this file".into()));
+    match outcome {
         Ok(Some(report)) => {
             events.push_current(epoch, Event::Audit(report));
             events.push_current(epoch, Event::Status(Status::Idle));
@@ -55,6 +66,7 @@ pub(crate) fn run(path: PathBuf, epoch: u64, events: &Events) {
         Err(message) => events.push_current(
             epoch,
             Event::Status(Status::AuditFailed {
+                id,
                 path: path.clone(),
                 reason: message,
             }),
@@ -174,7 +186,7 @@ impl Analysis {
     }
 
     /// `clean_end`: decoding reached the end the file declares.
-    fn report(mut self, path: &Path, epoch: u64, clean_end: bool) -> AuditReport {
+    fn report(mut self, id: AuditId, path: &Path, epoch: u64, clean_end: bool) -> AuditReport {
         if self.incomplete {
             self.meter.mark_incomplete();
         }
@@ -186,6 +198,7 @@ impl Analysis {
             bandwidth = Reading::Partial(value);
         }
         AuditReport {
+            id,
             path: path.to_owned(),
             format: self.format,
             frames: self.frames,
@@ -254,6 +267,7 @@ impl<F: Fn() -> bool + Send + Sync> MediaSource for Cancellable<F> {
 /// `progress` receives the fraction done. Once `cancelled` says so the result
 /// is `Ok(None)`, or an error that the ended session no longer delivers.
 pub(crate) fn audit(
+    id: AuditId,
     path: &Path,
     epoch: u64,
     cancelled: impl Fn() -> bool + Send + Sync,
@@ -374,7 +388,7 @@ pub(crate) fn audit(
     analysis.incomplete |= failed || truncated;
     // Stricter than `truncated`: any missing frame could be the last one.
     let clean_end = !failed && expected.is_none_or(|n| decoded >= n);
-    Ok(Some(analysis.report(path, epoch, clean_end)))
+    Ok(Some(analysis.report(id, path, epoch, clean_end)))
 }
 
 #[cfg(test)]

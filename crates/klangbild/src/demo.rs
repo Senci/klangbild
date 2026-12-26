@@ -7,8 +7,9 @@ use std::{
     f32::consts::{SQRT_2, TAU},
     sync::{
         Arc,
-        mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -50,35 +51,56 @@ const SOURCES: [(&str, SourceKind, &str); 4] = [
 ];
 
 pub struct Demo {
-    commands: Sender<Command>,
-    events: Receiver<Event>,
+    /// Missing only at the end.
+    channels: Option<(Sender<Command>, Receiver<Event>)>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Demo {
     pub fn start(waker: Waker) -> Self {
         let (commands, receiver) = channel();
         let (sender, events) = sync_channel(512);
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("demo-engine".to_owned())
             .spawn(move || run(&receiver, &sender, &waker))
             .expect("threads can be created");
-        Self { commands, events }
+        Self {
+            channels: Some((commands, events)),
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for Demo {
+    fn drop(&mut self) {
+        // Without the channels the worker neither waits nor sends any longer.
+        self.channels = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
 impl Engine for Demo {
     fn send(&mut self, command: Command) {
-        // The worker lives as long as this sender.
-        let _ = self.commands.send(command);
+        if let Some((commands, _)) = &self.channels {
+            // The worker lives as long as this sender.
+            let _ = commands.send(command);
+        }
     }
 
     fn poll(&mut self) -> Option<Event> {
-        self.events.try_recv().ok()
+        self.channels.as_ref()?.1.try_recv().ok()
     }
 }
 
 enum Job {
     Idle,
+    /// A source that takes until then to answer.
+    Connect {
+        source: usize,
+        until: Instant,
+    },
     Play {
         source: usize,
         analyzer: Box<Analyzer>,
@@ -108,17 +130,25 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
 
     let mut config = AnalysisConfig::default();
     let mut epoch = 0;
-    let mut play = |source: usize, config: AnalysisConfig, at: f32| {
+    let connect = |source: usize| {
+        let delay = if source == 3 {
+            send(Event::Status(Status::Connecting));
+            Duration::from_millis(1500)
+        } else {
+            Duration::ZERO
+        };
+        Job::Connect {
+            source,
+            until: Instant::now() + delay,
+        }
+    };
+    let mut play = |source: usize, config: AnalysisConfig| {
         epoch += 1;
         let channels = if source == 1 {
             Channels::Mono
         } else {
             Channels::Stereo
         };
-        if source == 3 {
-            send(Event::Status(Status::Connecting));
-            std::thread::sleep(Duration::from_millis(1500));
-        }
         send(Event::Status(Status::Running {
             label: SOURCES[source].2.to_owned(),
             source: SourceId(SOURCES[source].0.to_owned()),
@@ -132,12 +162,11 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
             source,
             analyzer: Box::new(Analyzer::new(epoch, config, source == 1)),
             start: Instant::now(),
-            frame: (at * RATE as f32) as usize,
+            frame: 0,
             skipped: 0,
         }
     };
     let mut job = Job::Idle;
-    let mut origin = 0;
 
     loop {
         let command = match &job {
@@ -146,6 +175,17 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                 Ok(command) => Some(command),
                 Err(_) => return,
             },
+            Job::Connect { source, until } => {
+                let left = until.saturating_duration_since(Instant::now());
+                match commands.recv_timeout(left) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => {
+                        job = play(*source, config);
+                        None
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
             Job::Play { .. } => match commands.try_recv() {
                 Ok(command) => Some(command),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -154,13 +194,11 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
         };
         match command {
             Some(Command::FollowDefaultOutput) => {
-                origin = 0;
-                job = play(0, config, 0.0);
+                job = connect(0);
             }
             Some(Command::Select(id)) => match SOURCES.iter().position(|source| source.0 == id.0) {
                 Some(source) => {
-                    origin = 0;
-                    job = play(source, config, 0.0);
+                    job = connect(source);
                 }
                 None => {
                     send(Event::Status(Status::Error(
@@ -184,10 +222,10 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                     analyzer.configure(new);
                 }
             }
-            Some(Command::AuditFile(path)) => {
+            Some(Command::AuditFile { id, path }) => {
                 // Generated numbers must never stand next to the name of a real file.
                 let reason = "the demo does not read files".to_owned();
-                send(Event::Status(Status::AuditFailed { path, reason }));
+                send(Event::Status(Status::AuditFailed { id, path, reason }));
             }
             None => {}
         }
@@ -202,7 +240,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
         else {
             continue;
         };
-        let due = (start.elapsed().as_secs_f32() * RATE as f32) as usize + origin;
+        let due = (start.elapsed().as_secs_f32() * RATE as f32) as usize;
         if *frame + BLOCK > due {
             std::thread::sleep(Duration::from_millis(3));
             continue;
@@ -608,6 +646,11 @@ impl Analyzer {
             gap_before: std::mem::take(&mut self.gap_before),
             stft_db: stft.into(),
             mel_db: mel.into(),
+            mel_supported: self
+                .mel
+                .iter()
+                .map(|(_, weights)| weights.iter().any(|&weight| weight > 0.0))
+                .collect(),
         }
     }
 
@@ -753,6 +796,8 @@ impl Analyzer {
 
 #[cfg(test)]
 mod tests {
+    use klangbild_core::AuditId;
+
     use super::*;
 
     fn analyzed(seconds: f32, signal: impl Fn(f32) -> [f32; 2]) -> Analyzer {
@@ -795,17 +840,42 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_ends_with_the_demo() {
+        for source in ["demo:silence", "demo:signal"] {
+            let waker: Waker = Arc::new(|| {});
+            let mut demo = Demo::start(Arc::clone(&waker));
+            demo.send(Command::Select(SourceId(source.to_owned())));
+            let started = Instant::now();
+            // Either it waits for the slow source, or it is busy.
+            while !matches!(
+                demo.poll(),
+                Some(Event::Status(Status::Connecting | Status::Running { .. }))
+            ) {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let started = Instant::now();
+            drop(demo);
+            assert_eq!(Arc::strong_count(&waker), 1, "{source}: it still runs");
+            assert!(started.elapsed() < Duration::from_millis(500), "{source}");
+        }
+    }
+
+    #[test]
     fn the_demo_never_reports_on_a_file() {
         let file = std::env::temp_dir().join(format!("klangbild-demo-{}", std::process::id()));
         std::fs::write(&file, "not audio").unwrap();
         let mut demo = Demo::start(Arc::new(|| {}));
-        demo.send(Command::AuditFile(file.clone()));
+        demo.send(Command::AuditFile {
+            id: AuditId(7),
+            path: file.clone(),
+        });
         let started = Instant::now();
         let answer = loop {
             match demo.poll() {
                 Some(Event::Audit(report)) => panic!("invented a report: {report:?}"),
-                Some(Event::Status(Status::AuditFailed { path, reason })) => {
-                    assert_eq!(path, file);
+                Some(Event::Status(Status::AuditFailed { id, path, reason })) => {
+                    assert_eq!((id, path), (AuditId(7), file.clone()));
                     break reason;
                 }
                 _ => assert!(started.elapsed() < Duration::from_secs(5), "no answer"),

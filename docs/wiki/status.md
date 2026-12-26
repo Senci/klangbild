@@ -12,13 +12,7 @@ sources:
 
 ## Now
 
-- [ ] Second round of review fixes, before new features
-    - [ ] Importing an extremely nested layout can crash the app, and rebalancing can change proportions
-    - [ ] Very many saved layouts can grow the settings file beyond what the app reads back
-    - [ ] A save can be confirmed although a later change replaced it; two exports to one file can overwrite each other
-    - [ ] Auditing the same path again quickly can show the earlier outcome
-    - [ ] Mel bands without data read as silence, and hover can differ from the drawn pixel
-    - [ ] Smaller shutdown, repaint and command findings
+- [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
@@ -48,7 +42,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
-- [x] First round of fixes for the final review, including both blockers
+- [x] All findings of the final review and of the second look at the fixes
 - [x] Install and update script with launcher entry and icon
 - [x] App: panels, separate windows, layouts, themes and demo, connected to the engine
 - [x] Engine: capture, analysis, meters and file audit, independently measured and merged
@@ -65,5 +59,5 @@ Order and acceptance checks: [product design](../research/product-design.md).
 - Capture is tested only in a private PipeWire graph at 48 kHz. Real devices, physical hot-plug and long sessions are **Unverified**.
 - True peak at 96 kHz can read more than 1 dB low (1.24 dB for a 32 kHz tone), so it is marked provisional.
 - GPU load with 40 s of history and FFT 8192, redraw counts of hidden windows and screen readers are **Unverified**.
-- A file read that hangs on a slow network drive can still delay closing.
+- A file read, or saving the settings, that hangs on a slow drive can still delay closing.
 - AAC files can decode with extra samples at the end.

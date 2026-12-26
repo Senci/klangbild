@@ -34,5 +34,7 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 19 | 2026-12-26 | True peak is provisional except at 48 kHz | Review measured errors above 1 dB at 96 kHz | A better interpolator is needed later |
 | 20 | 2026-12-26 | The contract names the running source, its epoch, the file of a failed audit and unvalidated rates | The final review found results and sources mixed up because the app had to guess | App and engine must be updated together |
 | 21 | 2026-12-26 | Files are always audited by the real engine, also while the demo plays | A demo number must never appear under a real file's name | A second engine instance during the demo |
+| 22 | 2026-12-26 | Audits are matched by request ID, and Mel bands without data are marked | A path does not identify a request, and missing data looked like silence | App and engine must be updated together |
+| 23 | 2026-12-26 | One worker writes and reads layout files, in order, through new temporary files | Concurrent exports could overwrite each other, and an existing file could be damaged | Quitting waits for the file in progress |
 
 Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).

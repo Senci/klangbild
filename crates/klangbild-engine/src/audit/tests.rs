@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use klangbild_core::{Command, Engine, Reading};
+use klangbild_core::{AuditId, Command, Engine, Reading};
 
 use crate::test_env::{offline, wait_for};
 
@@ -28,7 +28,7 @@ pub(crate) fn wav(name: &str, format: u16, bits: u16, channels: u16, data: &[u8]
 }
 
 fn wav_at(rate: u32, name: &str, format: u16, bits: u16, channels: u16, data: &[u8]) -> Wav {
-    let block = channels * bits / 8;
+    let block = channels.wrapping_mul(bits / 8);
     let mut file = Vec::new();
     file.extend(b"RIFF");
     file.extend((36 + data.len() as u32).to_le_bytes());
@@ -54,7 +54,7 @@ pub(crate) fn float_wav(name: &str, channels: u16, samples: &[f32]) -> Wav {
 }
 
 fn report(file: &Wav) -> AuditReport {
-    audit(&file.0, 1, || false, |_| ())
+    audit(AuditId(0), &file.0, 1, || false, |_| ())
         .expect("decodable")
         .expect("not cancelled")
 }
@@ -119,7 +119,7 @@ pub(crate) fn programme(seconds: usize) -> Vec<f32> {
 fn whole_file_report() {
     let file = float_wav("programme", 2, &programme(10));
     let mut progress = Vec::new();
-    let report = audit(&file.0, 7, || false, |p| progress.extend(p))
+    let report = audit(AuditId(0), &file.0, 7, || false, |p| progress.extend(p))
         .unwrap()
         .unwrap();
 
@@ -177,9 +177,9 @@ fn damaged_files_are_partial_or_rejected() {
     assert!(damaged.meters.channels[0].max_peak_dbfs < 0.0);
 
     std::fs::write(&file.0, b"not audio at all").unwrap();
-    assert!(audit(&file.0, 1, || false, |_| ()).is_err());
-    assert!(audit(Path::new("/nonexistent"), 1, || false, |_| ()).is_err());
-    assert!(audit(&std::env::temp_dir(), 1, || false, |_| ()).is_err());
+    assert!(audit(AuditId(0), &file.0, 1, || false, |_| ()).is_err());
+    assert!(audit(AuditId(0), Path::new("/nonexistent"), 1, || false, |_| ()).is_err());
+    assert!(audit(AuditId(0), &std::env::temp_dir(), 1, || false, |_| ()).is_err());
 }
 
 /// Four seconds of silence, then 89 ms of a loud tone: all of it after the last
@@ -292,7 +292,7 @@ fn unsupported_sample_rates_are_refused() {
     let data = vec![0; 2 * 4096];
     for rate in [1, 400, 7_999, 768_001, 500_000_000, u32::MAX] {
         let file = wav_at(rate, "rate", 1, 16, 1, &data);
-        let error = audit(&file.0, 1, || false, |_| ()).expect_err("out of range");
+        let error = audit(AuditId(0), &file.0, 1, || false, |_| ()).expect_err("out of range");
         assert!(error.contains("sample rate"), "{rate}: {error}");
     }
     for rate in [8_000, 384_000, 768_000] {
@@ -312,7 +312,7 @@ fn a_fifo_is_rejected_without_blocking() {
     let (done, result) = std::sync::mpsc::channel();
     let audited = fifo.0.clone();
     std::thread::spawn(move || {
-        done.send(audit(&audited, 1, || false, |_| ()).map(|report| report.is_some()))
+        done.send(audit(AuditId(0), &audited, 1, || false, |_| ()).map(|report| report.is_some()))
     });
     let result = result.recv_timeout(Duration::from_secs(2));
     if result.is_err() {
@@ -327,7 +327,7 @@ fn a_fifo_is_rejected_without_blocking() {
 
 #[test]
 fn a_cancelled_audit_touches_no_file() {
-    let result = audit(Path::new("/nonexistent"), 1, || true, |_| ());
+    let result = audit(AuditId(0), Path::new("/nonexistent"), 1, || true, |_| ());
     assert!(matches!(result, Ok(None)));
 }
 
@@ -336,8 +336,15 @@ fn cancellation_stops_without_a_report() {
     let file = float_wav("cancel", 2, &programme(2));
     let calls = AtomicUsize::new(0);
     let cancelled = || calls.fetch_add(1, Ordering::Relaxed) >= 8;
-    let result = audit(&file.0, 1, cancelled, |_| ());
+    let result = audit(AuditId(0), &file.0, 1, cancelled, |_| ());
     assert!(matches!(result, Ok(None)));
+}
+
+fn audit_of(id: u64, path: &Path) -> Command {
+    Command::AuditFile {
+        id: AuditId(id),
+        path: path.to_owned(),
+    }
 }
 
 #[test]
@@ -348,7 +355,7 @@ fn engine_audits_cancels_and_shuts_down() {
     let file = float_wav("engine", 2, &programme(8));
     let mut engine = crate::start(Arc::new(|| {}));
 
-    engine.send(Command::AuditFile(file.0.clone()));
+    engine.send(audit_of(1, &file.0));
     let report = wait_for(&mut engine, |e| match e {
         Event::Audit(report) => Some(report),
         _ => None,
@@ -360,7 +367,7 @@ fn engine_audits_cancels_and_shuts_down() {
     });
 
     // Stop cancels: no report for the second run.
-    engine.send(Command::AuditFile(file.0.clone()));
+    engine.send(audit_of(1, &file.0));
     wait_for(&mut engine, |e| match e {
         Event::Status(Status::Auditing { .. }) => Some(()),
         _ => None,
@@ -381,18 +388,21 @@ fn engine_audits_cancels_and_shuts_down() {
     }
 
     // A new command also cancels, and the engine drops cleanly mid-audit.
-    engine.send(Command::AuditFile(file.0.clone()));
-    engine.send(Command::AuditFile("/nonexistent".into()));
+    engine.send(audit_of(1, &file.0));
+    engine.send(audit_of(2, Path::new("/nonexistent")));
     wait_for(&mut engine, |e| match e {
-        Event::Status(Status::AuditFailed { path, reason }) => {
-            assert_eq!(path, Path::new("/nonexistent"));
+        Event::Status(Status::AuditFailed { id, path, reason }) => {
+            assert_eq!(
+                (id, path.as_path()),
+                (AuditId(2), Path::new("/nonexistent"))
+            );
             assert!(!reason.is_empty() && !reason.contains("/nonexistent"));
             Some(())
         }
         Event::Audit(_) => panic!("replaced audit reported"),
         _ => None,
     });
-    engine.send(Command::AuditFile(file.0.clone()));
+    engine.send(audit_of(1, &file.0));
     let started = Instant::now();
     drop(engine);
     assert!(started.elapsed() < Duration::from_secs(2));

@@ -5,7 +5,10 @@ use std::{
     io::{self, Read as _, Write as _},
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::JoinHandle,
     time::Duration,
 };
@@ -14,9 +17,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    layout::{BUILTIN, Layout, Panel, builtin},
+    layout::{BUILTIN, Layout, NESTED_TOO_DEEPLY, Panel, builtin},
     lenient,
     settings::Settings,
+    workspace::Refused,
 };
 
 pub const VERSION: u64 = 2;
@@ -24,6 +28,7 @@ const UNDO_STEPS: usize = 100;
 const MAX_NAME: usize = 40;
 /// Largest settings or layout file that is read, in bytes. Real ones have a few kilobytes.
 const MAX_FILE: u64 = 4 << 20;
+const TOO_LARGE: Refused = "All layouts together would exceed 4 MB. Delete some of them first";
 /// Changes within this time are written together.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 
@@ -134,6 +139,24 @@ impl Document {
         let current = self.current_mut();
         current.draft = None;
         current.saved()
+    }
+
+    /// Whether a saved layout has this name and content.
+    pub fn holds(&self, name: &str, layout: &Layout) -> bool {
+        let mut layouts = self.layouts.iter();
+        layouts.any(|other| other.name == name && other.saved.as_ref() == Some(layout))
+    }
+
+    /// Like [`Self::add`], unless the result could not be saved.
+    pub fn try_add(&mut self, name: &str, layout: Layout) -> Result<String, Refused> {
+        let before = self.current.clone();
+        let name = self.add(name, layout);
+        if self.to_json().len() as u64 > MAX_FILE {
+            self.layouts.pop();
+            self.current = before;
+            return Err(TOO_LARGE);
+        }
+        Ok(name)
     }
 
     /// Adds a layout under a free name and makes it current.
@@ -305,7 +328,12 @@ pub fn import(text: &str, issues: &mut Vec<String>) -> Result<(String, Layout), 
     let name = value.get("name").and_then(Value::as_str);
     let layout = value
         .get("layout")
-        .and_then(|layout| Layout::parse(layout, issues))
+        .and_then(|layout| Layout::parse(layout, issues));
+    if issues.iter().any(|issue| issue == NESTED_TOO_DEEPLY) {
+        // Without some of its groups, the others would have other sizes as well.
+        return Err("its panels are split too often to keep their sizes".to_owned());
+    }
+    let layout = layout
         .filter(|layout| !layout.panels().is_empty())
         .ok_or("it contains no usable panels")?;
     Ok((name.unwrap_or("Imported layout").to_owned(), layout))
@@ -516,15 +544,36 @@ fn set_aside(path: &Path) -> io::Result<()> {
     })
 }
 
-/// Writes a sibling file and renames it, so that a crash never leaves half a file.
+/// Writes a sibling file and renames it, so that a crash never leaves half a file. Nothing is
+/// written that [`read`] would refuse.
 pub fn write(path: &Path, text: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    if text.len() as u64 > MAX_FILE {
+        return Err(io::Error::other(TOO_LARGE));
     }
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(".partial");
-    fs::write(&partial, text)?;
-    fs::rename(&partial, path)
+    let folder = path.parent().unwrap_or(Path::new(""));
+    fs::create_dir_all(folder)?;
+    let (partial, mut file) = create_partial(folder)?;
+    let written = file.write_all(text.as_bytes());
+    let written = written.and_then(|()| fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written
+}
+
+/// A new file for this one write. Whatever already has its name is left alone and not opened.
+fn create_partial(folder: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".klangbild-{}-{number}.partial", std::process::id());
+        let path = folder.join(name);
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Saves in the background, at most a few times per second.
@@ -598,13 +647,28 @@ impl Saver {
         }
     }
 
-    /// Writes without delay, also after a failure. Returns the number of the state.
-    pub fn flush(&self) -> u64 {
+    /// Writes without delay, also after a failure.
+    pub fn flush(&self) {
         self.update(|queue| {
             queue.hurry = true;
             queue.refuse();
-            queue.newest
-        })
+        });
+    }
+
+    /// Number of the newest state.
+    pub fn revision(&self) -> u64 {
+        self.queue().newest
+    }
+
+    /// Whether nothing is left to write.
+    pub fn is_settled(&self) -> bool {
+        let queue = self.queue();
+        queue.written == queue.newest
+    }
+
+    /// Whether an attempt to write failed and was not reported yet.
+    pub fn has_failed(&self) -> bool {
+        self.queue().error.is_some()
     }
 
     /// Lets a protected file be moved aside, and saves.
@@ -621,27 +685,38 @@ impl Saver {
 
     /// Whether a file that could not be read is in the way.
     pub fn is_protected(&self) -> bool {
-        self.shared.0.lock().expect("never poisoned").protected
+        self.queue().protected
     }
 
     /// Whether the newest state is on disk.
     pub fn is_clean(&self) -> bool {
-        let queue = self.shared.0.lock().expect("never poisoned");
+        let queue = self.queue();
         queue.written == queue.newest && !queue.protected
     }
 
-    /// Number of the state on disk, and an error that was not reported yet.
-    pub fn progress(&self) -> (u64, Option<String>) {
-        let mut queue = self.shared.0.lock().expect("never poisoned");
-        (queue.written, queue.error.take())
+    /// Whether the file holds a layout with this name and content, or `None` while the newest
+    /// state is not on disk. States in between may have been skipped or undone.
+    pub fn holds(&self, name: &str, layout: &Layout) -> Option<bool> {
+        // A clean file holds exactly what was handed over last.
+        self.is_clean().then(|| self.last.holds(name, layout))
     }
 
-    /// Writes what is pending and stops.
-    pub fn finish(&mut self) {
+    /// Takes an error that was not reported yet.
+    pub fn take_error(&self) -> Option<String> {
+        self.queue().error.take()
+    }
+
+    /// Writes what is pending and stops. Returns whether everything is on disk.
+    pub fn finish(&mut self) -> bool {
         self.update(|queue| queue.closing = true);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        self.is_settled()
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.shared.0.lock().expect("never poisoned")
     }
 
     fn update<T>(&self, change: impl FnOnce(&mut Queue) -> T) -> T {
@@ -719,7 +794,10 @@ fn save_all(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{layout::Side, settings::ThemeChoice};
+    use crate::{
+        layout::{Kind, Node, Side, View},
+        settings::ThemeChoice,
+    };
 
     fn edited() -> Layout {
         let mut layout = builtin("Overview").unwrap();
@@ -849,8 +927,8 @@ mod tests {
             let mut history = History::new(start.clone());
             let mut saver = folder.saver(&start, false);
             saver.record(&mut history, &changed);
-            let number = saver.flush();
-            wait_for(|| (saver.progress().0 == number).then_some(()));
+            saver.flush();
+            wait_for(|| saver.is_clean().then_some(()));
             assert_eq!(load(&folder.file()).document, changed);
 
             let undone = history.undo().unwrap();
@@ -897,37 +975,164 @@ mod tests {
     #[test]
     fn failed_saves_are_reported_and_tried_again() {
         let folder = Folder::new("failed");
-        let obstacle = folder.0.join("workspace.json.partial");
+        let obstacle = folder.file();
         fs::create_dir(&obstacle).unwrap();
         let mut document = Document::default();
         let mut history = History::new(document.clone());
         let mut saver = folder.saver(&document, false);
         document.settings.appearance.scale = 1.5;
         saver.record(&mut history, &document);
-        let number = saver.flush();
-        wait_for(|| saver.progress().1);
-        assert!(saver.progress().0 < number);
-        assert!(!folder.file().exists());
+        saver.flush();
+        wait_for(|| saver.take_error());
+        assert!(!saver.is_settled());
+        let files = || fs::read_dir(&folder.0).unwrap().count();
+        assert_eq!(files(), 1, "only the obstacle, nothing temporary");
 
         fs::remove_dir(&obstacle).unwrap();
         saver.flush();
-        wait_for(|| (saver.progress().0 == number).then_some(()));
+        wait_for(|| saver.is_clean().then_some(()));
         assert_eq!(load(&folder.file()).document, document);
 
         // Leaving tries once more as well.
+        fs::remove_file(&obstacle).unwrap();
         fs::create_dir(&obstacle).unwrap();
         document.settings.appearance.scale = 1.2;
         saver.record(&mut history, &document);
         saver.flush();
-        wait_for(|| saver.progress().1);
+        wait_for(|| saver.take_error());
+        assert!(!saver.is_clean(), "an old success is no success");
         fs::remove_dir(&obstacle).unwrap();
-        assert!(
-            saver.progress().0 > 0 && !saver.is_clean(),
-            "an old success is no success"
-        );
-        saver.finish();
-        assert!(saver.is_clean());
+        assert!(saver.finish());
         assert_eq!(load(&folder.file()).document, document);
+
+        fs::remove_file(&obstacle).unwrap();
+        fs::create_dir(&obstacle).unwrap();
+        let mut saver = folder.saver(&Document::default(), false);
+        saver.record(&mut history, &document);
+        assert!(!saver.finish(), "the last attempt tells that it failed");
+    }
+
+    #[test]
+    fn only_what_can_be_read_again_is_written() {
+        // Close to the largest layout there can be.
+        let mut layout = builtin("Metering").unwrap();
+        let spectrograms = (0..48).map(|_| Panel::new(View::new(Kind::Spectrogram)));
+        layout.windows[0].space.root = Some(Node::tabs(spectrograms.collect()));
+        let mut document = Document::default();
+        document.add("Copy", layout.clone());
+        let size = document.to_json().len();
+        for _ in 0..MAX_FILE as usize * 95 / 100 / size {
+            document.add("Copy", layout.clone());
+        }
+        let refused = loop {
+            let before = document.clone();
+            if let Err(refused) = document.try_add("Copy", layout.clone()) {
+                assert_eq!(document, before, "a refusal changes nothing");
+                break refused;
+            }
+            assert!(document.layouts.len() < 1000);
+        };
+        assert_eq!(refused, TOO_LARGE);
+
+        // The largest accepted state survives.
+        let folder = Folder::new("largest");
+        let mut history = History::new(Document::default());
+        let mut saver = folder.saver(&Document::default(), false);
+        saver.record(&mut history, &document);
+        assert!(saver.finish());
+        let size = fs::metadata(folder.file()).unwrap().len();
+        assert!(size <= MAX_FILE && size > MAX_FILE * 9 / 10, "{size}");
+        let loaded = load(&folder.file());
+        assert!(!loaded.protected && loaded.notice.is_none());
+        assert_eq!(loaded.document, document);
+
+        // Drafts can grow beyond the limit without a new layout. The last good file stays.
+        let mut larger = document.clone();
+        for _ in 0..3 {
+            larger.add("Copy", layout.clone());
+        }
+        let mut saver = folder.saver(&document, false);
+        saver.record(&mut history, &larger);
+        saver.flush();
+        assert!(wait_for(|| saver.take_error()).contains("4 MB"));
+        assert_eq!(load(&folder.file()).document, document);
+        // Undoing the change is a way out.
+        saver.record(&mut history, &document);
+        assert!(saver.finish());
+        assert_eq!(load(&folder.file()).document, document);
+    }
+
+    #[test]
+    fn nothing_that_exists_is_used_as_a_temporary_file() {
+        let folder = Folder::new("occupied");
+        // The name that every version so far used, and the next ones of this version.
+        let mut occupied = vec![folder.0.join("workspace.json.partial")];
+        let (probe, _) = create_partial(&folder.0).unwrap();
+        let name = probe.file_name().unwrap().to_str().unwrap().to_owned();
+        let number: u64 = name.rsplit(['-', '.']).nth(1).unwrap().parse().unwrap();
+        let prefix = &name[..name.rfind('-').unwrap()];
+        for next in number + 1..number + 200 {
+            occupied.push(folder.0.join(format!("{prefix}-{next}.partial")));
+        }
+        let made = std::process::Command::new("mkfifo")
+            .args(&occupied)
+            .status();
+        assert!(made.unwrap().success());
+
+        let mut document = Document::default();
+        let mut history = History::new(document.clone());
+        let mut saver = folder.saver(&document, false);
+        document.settings.appearance.scale = 1.5;
+        saver.record(&mut history, &document);
+        let (sender, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(saver.finish()));
+        let finished = finished.recv_timeout(Duration::from_secs(5));
+        assert_eq!(
+            finished,
+            Ok(true),
+            "a pipe without a reader holds nobody up"
+        );
+        assert!(fs::symlink_metadata(folder.file()).unwrap().is_file());
+        assert_eq!(load(&folder.file()).document, document);
+        assert!(occupied.iter().all(|path| path.exists()));
+    }
+
+    #[test]
+    fn a_layout_that_was_undone_before_it_was_written_is_not_announced() {
+        let folder = Folder::new("skipped");
+        let (wrote, writes) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let mut document = Document::default();
+        let mut history = History::new(document.clone());
+        let mut saver = Saver::new(folder.file(), &document, false, move || {
+            let _ = wrote.send(());
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+        });
+        document.settings.appearance.scale = 1.5;
+        saver.record(&mut history, &document);
+        saver.flush();
+        // The saver is held up after its first write, so the next state is skipped.
+        writes.recv_timeout(Duration::from_secs(5)).unwrap();
+        let layout = edited();
+        document.add("Kept", layout.clone());
+        saver.record(&mut history, &document);
+        assert_eq!(saver.holds("Kept", &layout), None);
+        document.add("Discarded", layout.clone());
+        saver.record(&mut history, &document);
+        saver.flush();
+        let undone = history.undo().unwrap();
+        saver.record(&mut history, &undone);
+        saver.flush();
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        wait_for(|| saver.is_clean().then_some(()));
+        assert_eq!(saver.holds("Kept", &layout), Some(true));
+        assert_eq!(saver.holds("Discarded", &layout), Some(false));
+        assert_eq!(
+            saver.holds("Kept", &builtin("Stereo").unwrap()),
+            Some(false)
+        );
+        assert_eq!(load(&folder.file()).document.current().name, "Kept");
     }
 
     #[test]
@@ -967,11 +1172,11 @@ mod tests {
         document.settings.appearance.scale = 1.5;
         saver.record(&mut history, &document);
         assert!(
-            saver.progress().1.is_some(),
+            saver.take_error().is_some(),
             "a change that is not saved is an error"
         );
         saver.flush();
-        assert!(saver.progress().1.is_some(), "and so is a refused save");
+        assert!(saver.take_error().is_some(), "and so is a refused save");
         saver.finish();
         assert_eq!(fs::metadata(folder.file()).unwrap().len(), MAX_FILE + 1);
 
@@ -1122,6 +1327,57 @@ mod tests {
         assert!(!document.current().is_modified());
         assert!(!history.can_undo());
         assert_eq!(document.current().working().windows[0].size, [900.0, 500.0]);
+    }
+
+    #[test]
+    fn an_import_keeps_the_proportions_or_is_refused() {
+        use crate::{
+            layout::{Axis, Kind, Node, View},
+            settings::Choice as _,
+            workspace::Workspace,
+        };
+        let group = |index: usize| {
+            let kind = Kind::ALL[index % Kind::ALL.len()];
+            Node::tabs(vec![Panel::new(View::new(kind))])
+        };
+        let mut accepted = Vec::new();
+        for (ratio, splits) in [
+            (0.05, 40),
+            (0.5, 9),
+            (0.2, 9),
+            (0.8, 9),
+            (0.7, 20),
+            (0.95, 40),
+            (0.02, 47),
+        ] {
+            let row = (1..=splits).fold(group(0), |row, index| {
+                Node::split(Axis::Row, ratio, row, group(index))
+            });
+            let mut layout = builtin("Stereo").unwrap();
+            layout.windows[0].space.root = Some(row);
+            let wanted = layout.windows[0].space.shares();
+
+            let mut issues = Vec::new();
+            let Ok((name, layout)) = import(&export("Deep", &layout), &mut issues) else {
+                continue;
+            };
+            assert!(issues.is_empty(), "{ratio}: {issues:?}");
+            let mut document = Document::default();
+            document.add(&name, layout);
+            let mut workspace = Workspace::default();
+            workspace.apply(&document.current().working());
+            let shown = workspace.windows[0].space().shares();
+            assert_eq!(shown.len(), wanted.len());
+            for (shown, wanted) in shown.iter().zip(&wanted) {
+                assert_eq!(shown.0, wanted.0);
+                let error = (shown.1 / wanted.1 - 1.0).abs();
+                assert!(error < 0.01, "{ratio} x {splits}: {shown:?} for {wanted:?}");
+            }
+            accepted.push((ratio, splits));
+        }
+        for wanted in [(0.5, 9), (0.2, 9), (0.8, 9)] {
+            assert!(accepted.contains(&wanted), "{wanted:?} fits: {accepted:?}");
+        }
     }
 
     #[test]

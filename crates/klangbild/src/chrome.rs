@@ -19,6 +19,7 @@ use crate::{
     widgets::{
         Icon, Look, elided, hairline, hertz, icon_button, menu_body, menu_item, text_button,
     },
+    workspace::Window,
 };
 
 /// A short message at the bottom of the window in use.
@@ -66,6 +67,11 @@ impl Notice {
             action: Some((label, action)),
             ..Self::lasting(text)
         }
+    }
+
+    #[cfg(test)]
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     pub fn undoable(text: impl Into<String>) -> Self {
@@ -526,7 +532,12 @@ impl App {
             return Some("Unlock the layout first");
         }
         let current = self.document.current();
+        let window = self.workspace.window(number);
         let (possible, reason) = match action {
+            action if action.needs_panel() => {
+                let target = window.and_then(Window::target);
+                (target.is_some(), "Open or focus a panel first")
+            }
             Action::Undo => (self.history.can_undo(), "Nothing to undo"),
             Action::Redo => (self.history.can_redo(), "Nothing to redo"),
             Action::SaveLayout | Action::ResetLayout => {
@@ -541,5 +552,92 @@ impl App {
             _ => (true, ""),
         };
         (!possible).then_some(reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Pos2, Shape};
+    use klangbild_core::{Channels, Event, SourceId, SourceInfo};
+
+    use super::*;
+    use crate::{
+        app::tests::Bench, live::tests::running, panels::tests::Script, widgets::tests::look,
+    };
+
+    /// The entries of the source menu that carry a check mark.
+    fn checked(bench: &mut Bench, live: &Live) -> Vec<String> {
+        let (ctx, look) = (bench.ctx.clone(), look());
+        let output = ctx.run_ui(Default::default(), |ui| {
+            source_items(&mut bench.app, ui, &look, live);
+        });
+        let mut texts: Vec<(Pos2, String)> = Vec::new();
+        let mut marks = Vec::new();
+        for shape in &output.shapes {
+            let rect = shape.shape.visual_bounding_rect();
+            match &shape.shape {
+                Shape::Text(text) => {
+                    texts.push((rect.left_center(), text.galley.text().to_owned()));
+                }
+                // Check marks are drawn as lines; there are no other icons in this menu.
+                Shape::Path(_) => marks.push(rect.center()),
+                _ => {}
+            }
+        }
+        output.drop_without_applying_deltas();
+        let mut found = Vec::new();
+        for mark in marks {
+            let row = texts.iter().filter(|(at, _)| (at.y - mark.y).abs() < 10.0);
+            let label = row.min_by(|(a, _), (b, _)| a.x.total_cmp(&b.x));
+            found.push(label.expect("a mark belongs to an entry").1.clone());
+        }
+        found
+    }
+
+    #[test]
+    fn the_menu_marks_the_source_that_runs_and_never_its_namesake() {
+        let source = |number: u32| SourceInfo {
+            id: SourceId(format!("output:1.{number}")),
+            kind: SourceKind::Output,
+            label: "Review".to_owned(),
+            is_default: number == 70,
+        };
+        let mut bench = Bench::new("menu");
+        let mut live = Live::new();
+        let mut apply = |events: Vec<Event>| {
+            live.drain(&mut Script(events.into()));
+            checked(&mut bench, &live)
+        };
+        let run = |number: u32, epoch: u64| {
+            running(&format!("output:1.{number}"), epoch, Channels::Stereo)
+        };
+        let marks = apply(vec![
+            Event::Sources(vec![source(70), source(71)]),
+            run(70, 1),
+        ]);
+        assert_eq!(marks, ["Default output"]);
+
+        bench.run(Command::Source(source(71).id));
+        let mut apply = |events: Vec<Event>| {
+            live.drain(&mut Script(events.into()));
+            checked(&mut bench, &live)
+        };
+        assert_eq!(
+            apply(vec![Event::Status(Status::Connecting)]),
+            ["Review (#71)"]
+        );
+        assert_eq!(apply(vec![run(71, 2)]), ["Review (#71)"]);
+        // It goes away, and its namesake stays.
+        let lost = Event::Status(Status::Lost {
+            label: "Review".to_owned(),
+        });
+        let gone = Event::Sources(vec![source(70)]);
+        assert_eq!(apply(vec![lost, gone]), [""; 0]);
+        // It comes back with another ID, but nobody chose that.
+        assert_eq!(
+            apply(vec![Event::Sources(vec![source(70), source(72)])]),
+            [""; 0]
+        );
+        assert_eq!(apply(vec![run(72, 3)]), ["Review (#72)"]);
     }
 }

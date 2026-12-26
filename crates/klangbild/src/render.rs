@@ -4,7 +4,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ops::{Range, RangeInclusive},
     sync::{Arc, Mutex},
 };
 
@@ -17,7 +16,7 @@ use wgpu::util::DeviceExt as _;
 
 use crate::{
     layout::PanelId,
-    live::{HISTORY, Ring},
+    live::{HISTORY, MISSING, Peak, Ring, UNSUPPORTED, dequantize},
     settings::{Choice as _, Palette},
     theme::{LUT, lut},
 };
@@ -43,45 +42,89 @@ pub struct HistoryView {
     pub gap: [f32; 4],
 }
 
-/// Rows, counted back from the newest one, and bins that one pixel stands for. The shader does the
-/// same, so what the pointer reads is what the pixel shows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Footprint {
-    pub ages: Range<i64>,
-    pub bins: RangeInclusive<usize>,
+impl HistoryView {
+    /// What the pixel at `x`, `y` shows, counted from the top left. The same steps as in the
+    /// shader.
+    pub fn read(&self, ring: &Ring, x: f32, y: f32) -> Peak {
+        let (x, y) = (x.floor(), y.floor());
+        let (low, high) = (self.bin_at(y + 1.0), self.bin_at(y));
+        let row = |age: i64| row_level(ring, age, low, high);
+        let mut level = None;
+        let mut missing = false;
+        if self.rows_per_px < 1.0 {
+            let age = self.age_at(x + 0.5);
+            let base = age.floor();
+            let near = if age - base < 0.5 { base } else { base + 1.0 };
+            level = row(near as i64);
+            missing = level.is_some_and(|level| level < 0.0);
+            let far = row((2.0 * base + 1.0 - near) as i64);
+            if let (Some(near_level), Some(far_level)) = (level, far)
+                && near_level > 0.0
+                && far_level > 0.0
+            {
+                level = Some(near_level + (far_level - near_level) * (age - near).abs());
+            }
+        } else {
+            let first = self.age_at(x + 1.0).ceil() as i64;
+            let end = self.age_at(x).ceil() as i64;
+            for held in (first..end).filter_map(row) {
+                level = Some(level.unwrap_or(held).max(held));
+                missing |= held < 0.0;
+            }
+        }
+        Peak {
+            level: level.filter(|level| *level > 0.0).map(dequantize),
+            missing,
+            unsupported: level == Some(0.0),
+        }
+    }
+
+    fn bin_at(&self, y: f32) -> f32 {
+        let unit = 1.0 - y / self.size[1];
+        let value = self.axis[0] + (self.axis[1] - self.axis[0]) * unit;
+        let value = if self.logarithmic == 1 {
+            value.exp()
+        } else {
+            value
+        };
+        value * self.bin_scale + self.bin_offset
+    }
+
+    fn age_at(&self, x: f32) -> f32 {
+        (self.size[0] - x) * self.rows_per_px + self.lag - 0.5
+    }
 }
 
-impl HistoryView {
-    /// The footprint of the pixel at `x`, `y`, counted from the top left.
-    pub fn footprint(&self, x: f32, y: f32, bins: usize) -> Footprint {
-        let age = |x: f32| (self.size[0] - x) * self.rows_per_px + self.lag - 0.5;
-        let ages = if self.rows_per_px < 1.0 {
-            let nearest = age(x.floor() + 0.5).round() as i64;
-            nearest..nearest + 1
-        } else {
-            age(x.floor() + 1.0).ceil() as i64..age(x.floor()).ceil() as i64
-        };
-        let bin = |y: f32| {
-            let unit = 1.0 - y / self.size[1];
-            let value = self.axis[0] + (self.axis[1] - self.axis[0]) * unit;
-            let value = if self.logarithmic == 1 {
-                value.exp()
-            } else {
-                value
-            };
-            value * self.bin_scale + self.bin_offset
-        };
-        let (low, high) = (bin(y.floor() + 1.0), bin(y.floor()));
-        let clamp = |bin: f32| bin.clamp(0.0, bins as f32 - 1.0) as usize;
-        let bins = if high - low < 1.0 {
-            let nearest = clamp(((low + high) / 2.0).round());
-            nearest..=nearest
-        } else {
-            let first = clamp(low.ceil());
-            first..=clamp(high.ceil() - 1.0).max(first)
-        };
-        Footprint { ages, bins }
+/// As in the shader, but `None` for a row that is not held.
+fn row_level(ring: &Ring, age: i64, low: f32, high: f32) -> Option<f32> {
+    let last = ring.bins() as i64 - 1;
+    let stored = |bin: i64| ring.stored(age, bin.clamp(0, last) as usize);
+    if high - low < 1.0 {
+        let centre = (low + high) * 0.5;
+        let base = centre.floor();
+        let part = centre - base;
+        let (a, b) = (stored(base as i64)?, stored(base as i64 + 1)?);
+        return Some(match (a, b) {
+            (MISSING, _) => -1.0,
+            (UNSUPPORTED, _) | (_, UNSUPPORTED) => {
+                let nearest = if part < 0.5 { a } else { b };
+                if nearest == UNSUPPORTED {
+                    0.0
+                } else {
+                    f32::from(nearest)
+                }
+            }
+            (a, b) => f32::from(a) + (f32::from(b) - f32::from(a)) * part,
+        });
     }
+    let first = (low.ceil() as i64).clamp(0, last);
+    let end = (high.ceil() as i64 - 1).clamp(first, last);
+    let loudest = (first..=end).filter_map(stored).max()?;
+    Some(match loudest {
+        MISSING => -1.0,
+        UNSUPPORTED => 0.0,
+        loudest => f32::from(loudest),
+    })
 }
 
 #[repr(C)]
@@ -947,7 +990,6 @@ mod tests {
         let quiet = screen.draw(&ring(rows, usize::MAX, None), view)[0];
         for phase in 0..2 * per_px {
             let row = rows / 2 + phase;
-            let age = (rows - 1 - row) as i64;
             // A peak at every place within a pixel, in time and in frequency.
             let bin = 21 + phase % 16;
             let peak = ring(rows, row, Some(bin));
@@ -958,10 +1000,11 @@ mod tests {
             assert_eq!(changed.len(), 1, "row {row}, bin {bin}: {changed:?}");
             let (x, y) = (changed[0] % WIDTH, changed[0] / WIDTH);
             // The pointer reads the same pixel.
-            let footprint = view.footprint(x as f32 + 0.5, y as f32 + 0.5, BINS);
-            assert!(footprint.ages.contains(&age), "{age} in {footprint:?}");
-            assert!(footprint.bins.contains(&bin), "{bin} in {footprint:?}");
-            let reading = peak.lock().unwrap().peak(&footprint);
+            let read = |ring: &Arc<Mutex<Ring>>| {
+                let ring = ring.lock().unwrap();
+                view.read(&ring, x as f32 + 0.5, y as f32 + 0.5)
+            };
+            let reading = read(&peak);
             assert_eq!(reading.level.map(f32::round), Some(-5.0));
             assert!(!reading.missing);
 
@@ -971,26 +1014,125 @@ mod tests {
             for (at, pixel) in pixels.iter().enumerate() {
                 assert_eq!(*pixel != quiet, at % WIDTH == x, "row {row}, pixel {at}");
             }
-            assert!(gap.lock().unwrap().peak(&footprint).missing);
+            assert!(read(&gap).missing);
         }
     }
 
+    /// The brightness of flat pictures with these levels.
+    fn brightness(screen: &mut Screen, levels: &[f32]) -> Vec<u32> {
+        let mut found = Vec::new();
+        for levels in levels.chunks(WIDTH) {
+            let mut ring = Ring::new(BINS, 1);
+            for column in 0..WIDTH {
+                ring.push(&[levels.get(column).copied().unwrap_or(-80.0); BINS]);
+            }
+            let pixels = screen.draw(&Arc::new(Mutex::new(ring)), view(WIDTH, 1.0));
+            found.extend(&pixels[..levels.len()]);
+        }
+        found
+    }
+
     #[test]
-    fn a_magnified_picture_shows_every_row_where_the_pointer_reads_it() {
+    fn the_pointer_reads_what_is_drawn_at_every_magnification() {
         let Some(mut screen) = Screen::new() else {
             eprintln!("skipped: no Vulkan device");
             return;
         };
-        let rows = 4;
-        let view = view(rows, 0.25);
-        for row in 0..rows {
-            let pixels = screen.draw(&ring(rows, row, Some(30)), view);
-            let brightest = (0..pixels.len()).max_by_key(|at| pixels[*at]).unwrap();
-            let (x, y) = (brightest % WIDTH, brightest / WIDTH);
-            let footprint = view.footprint(x as f32 + 0.5, y as f32 + 0.5, BINS);
-            assert_eq!(footprint.ages.start, (rows - 1 - row) as i64);
-            assert!(footprint.bins.contains(&30));
+        // Loud and quiet neighbours, a missing row and some bins without data.
+        let mut ring = Ring::new(BINS, 1);
+        let supported: Vec<bool> = (0..BINS).map(|bin| !(20..23).contains(&bin)).collect();
+        for row in 0..200usize {
+            let level = |bin: usize| -90.0 + ((row * 37 + bin * 53) % 83) as f32;
+            let levels: Vec<f32> = (0..BINS).map(level).collect();
+            if row % 23 == 7 {
+                ring.push_gap(1);
+            } else {
+                ring.push_supported(&levels, &supported);
+            }
         }
+        let ring = Arc::new(Mutex::new(ring));
+        let (mut levels, mut drawn) = (Vec::new(), Vec::new());
+        for rows_per_px in [0.23, 0.9, 1.0, 1.7, 12.0] {
+            for (low, high) in [(0.0, 60.0), (2.0, 6.1), (10.3, 19.2), (18.0, 25.0)] {
+                let view = HistoryView {
+                    axis: [low, high],
+                    lag: 0.37,
+                    ..view(200, rows_per_px)
+                };
+                let pixels = screen.draw(&ring, view);
+                let ring = ring.lock().unwrap();
+                for (at, pixel) in pixels.into_iter().enumerate() {
+                    let (x, y) = (at % WIDTH, at / WIDTH);
+                    let reading = view.read(&ring, x as f32 + 0.5, y as f32 + 0.5);
+                    let clean = reading.level.filter(|_| !reading.missing);
+                    if let Some(level) = clean {
+                        levels.push(level);
+                        drawn.push((pixel, rows_per_px, low, x, y));
+                    }
+                }
+            }
+        }
+        assert!(levels.len() > 1000, "{}", levels.len());
+        let expected = brightness(&mut screen, &levels);
+        for ((drawn, expected), level) in drawn.iter().zip(expected).zip(levels) {
+            let error = drawn.0.abs_diff(expected);
+            assert!(error <= 4, "{level} dB is {expected}, but drawn {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn a_band_without_data_is_neither_silent_nor_missing() {
+        let mut ring = Ring::new(BINS, 1);
+        let supported: Vec<bool> = (0..BINS).map(|bin| bin >= 30).collect();
+        for _ in 0..WIDTH {
+            ring.push_supported(&[f32::NEG_INFINITY; BINS], &supported);
+        }
+        for (low, high) in [(0.0, 60.0), (28.0, 32.0)] {
+            let view = HistoryView {
+                axis: [low, high],
+                ..view(WIDTH, 1.0)
+            };
+            let above = view.read(&ring, 3.5, 0.5).text("dB in band");
+            let below = view.read(&ring, 3.5, 7.5).text("dB in band");
+            assert_eq!(above, "\u{2264} \u{2212}110 dB in band");
+            assert_eq!(below, "no data at this FFT size");
+        }
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let pixels = screen.draw(&Arc::new(Mutex::new(ring)), view(WIDTH, 1.0));
+        let (above, below) = pixels.split_at(WIDTH * 4);
+        assert!(
+            above.iter().all(|pixel| *pixel == above[0]),
+            "silence is flat"
+        );
+        assert!(below.contains(&0), "the background shows");
+        assert!(below.iter().any(|pixel| *pixel > 0), "with lines on it");
+    }
+
+    #[test]
+    fn silence_is_read_as_a_bound_instead_of_a_number() {
+        let mut ring = Ring::new(3, 1);
+        ring.push(&[f32::NEG_INFINITY, -140.0, -42.04]);
+        // Every pixel shows only this bin, and one or two rows.
+        let read = |ring: &Ring, bin: f32, rows_per_px: f32, x: f32| {
+            let view = HistoryView {
+                axis: [bin, bin],
+                ..view(1, rows_per_px)
+            };
+            view.read(ring, x, 4.5).text("dBFS")
+        };
+        assert_eq!(read(&ring, 0.0, 1.0, 15.5), "\u{2264} \u{2212}110 dBFS");
+        assert_eq!(read(&ring, 1.0, 1.0, 15.5), read(&ring, 0.0, 1.0, 15.5));
+        assert_eq!(read(&ring, 2.0, 1.0, 15.5), "\u{2212}42.0 dBFS");
+        assert_eq!(read(&ring, 0.0, 1.0, 9.5), "no data");
+        ring.push_gap(1);
+        assert_eq!(read(&ring, 2.0, 1.0, 15.5), "missing");
+        assert_eq!(
+            read(&ring, 2.0, 2.0, 15.5),
+            "\u{2212}42.0 dBFS, partly missing"
+        );
     }
 
     #[test]

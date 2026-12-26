@@ -15,11 +15,11 @@ use std::{
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
-    AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS, Meters,
-    ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame, Waker,
+    AuditId, AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS,
+    Meters, ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame, Waker,
 };
 
-use crate::{render::Footprint, widgets::number};
+use crate::widgets::number;
 
 /// Rows kept per spectrogram, about 43 s at 48 kHz.
 pub const HISTORY: usize = 4096;
@@ -27,6 +27,11 @@ pub const HISTORY: usize = 4096;
 pub const STORED_DB: (f32, f32) = (-110.0, 20.0);
 /// Rows the display stays behind, so that uneven delivery does not make scrolling stutter.
 const LAG: f64 = 3.0;
+
+/// Stored for time without data.
+pub const MISSING: u16 = 0;
+/// Stored for bins that never have data. All other values are levels.
+pub const UNSUPPORTED: u16 = 1;
 
 /// Ring of quantized rows. The GPU texture has the same layout, so uploads are plain slices.
 #[derive(Clone)]
@@ -70,11 +75,23 @@ impl Ring {
         self.total += 1;
     }
 
+    /// Like [`Self::push`], for a row in which some bins never have data.
+    pub fn push_supported(&mut self, levels: &[f32], supported: &[bool]) {
+        self.push(levels);
+        let slot = slot(self.total - 1);
+        let row = &mut self.data[slot * self.bins..][..self.bins];
+        for (stored, supported) in row.iter_mut().zip(supported) {
+            if !supported {
+                *stored = UNSUPPORTED;
+            }
+        }
+    }
+
     /// Empty rows keep missing time visible instead of closing the gap.
     pub fn push_gap(&mut self, rows: u64) {
         for _ in 0..rows.min(HISTORY as u64) {
             let slot = slot(self.total);
-            self.data[slot * self.bins..][..self.bins].fill(0);
+            self.data[slot * self.bins..][..self.bins].fill(MISSING);
             self.total += 1;
         }
     }
@@ -87,44 +104,28 @@ impl Ring {
         [start..start + before_wrap, 0..count - before_wrap]
     }
 
-    /// The loudest level within the footprint of a pixel, and whether time is missing there.
-    pub fn peak(&self, footprint: &Footprint) -> Peak {
-        let mut peak = Peak {
-            level: None,
-            missing: false,
-        };
-        let newest = self.total as i64 - 1;
-        for age in footprint.ages.clone() {
-            let row = newest - age;
-            if age < 0 || row < 0 || age >= HISTORY as i64 {
-                continue;
-            }
-            for bin in footprint.bins.clone() {
-                match self.level(row, bin) {
-                    Some(level) => peak.level = Some(peak.level.unwrap_or(level).max(level)),
-                    None => peak.missing = true,
-                }
-            }
-        }
-        peak
+    /// What is stored for a row, counted back from the newest one, or `None` if it is not held.
+    pub fn stored(&self, age: i64, bin: usize) -> Option<u16> {
+        let age = u64::try_from(age).ok()?;
+        let held = age < self.total.min(HISTORY as u64) && bin < self.bins;
+        held.then(|| self.data[slot(self.total - 1 - age) * self.bins + bin])
     }
 
     /// Level at a row counted from the first one ever, or `None` if it is gone or missing.
+    #[cfg(test)]
     pub fn level(&self, row: i64, bin: usize) -> Option<f32> {
-        let row = u64::try_from(row).ok()?;
-        let held = row < self.total && row + HISTORY as u64 >= self.total;
-        if !held || bin >= self.bins {
-            return None;
-        }
-        let stored = self.data[slot(row) * self.bins + bin];
-        (stored > 0).then(|| dequantize(stored))
+        let stored = self.stored(self.total as i64 - 1 - row, bin)?;
+        (stored > UNSUPPORTED).then(|| dequantize(f32::from(stored)))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Peak {
     pub level: Option<f32>,
+    /// Whether time is missing.
     pub missing: bool,
+    /// Whether the analysis has no data for this frequency.
+    pub unsupported: bool,
 }
 
 impl Peak {
@@ -134,6 +135,7 @@ impl Peak {
         let (low, high) = STORED_DB;
         match self.level {
             None if self.missing => "missing".to_owned(),
+            None if self.unsupported => "no data at this FFT size".to_owned(),
             None => "no data".to_owned(),
             Some(level) => {
                 let text = if level <= low + 0.01 {
@@ -158,12 +160,13 @@ fn slot(row: u64) -> usize {
 fn quantize(level: f32) -> u16 {
     let (low, high) = STORED_DB;
     let unit = ((level - low) / (high - low)).clamp(0.0, 1.0);
-    1 + (unit * 65_534.0).round() as u16
+    (1 + (unit * 65_534.0).round() as u16).max(UNSUPPORTED + 1)
 }
 
-fn dequantize(stored: u16) -> f32 {
+/// Also for levels between two stored ones.
+pub fn dequantize(stored: f32) -> f32 {
     let (low, high) = STORED_DB;
-    low + f32::from(stored - 1) / 65_534.0 * (high - low)
+    low + (stored - 1.0) / 65_534.0 * (high - low)
 }
 
 /// Peaks below this count as silence, in dBFS. Dither alone stays under it.
@@ -360,20 +363,22 @@ impl Signal {
         }
         self.last_row = Some((row.centre.epoch, row.centre.frame));
         stft.push(&row.stft_db);
-        mel.push(&row.mel_db);
+        mel.push_supported(&row.mel_db, &row.mel_supported);
     }
 
-    fn push_stereo(&mut self, frame: StereoFrame) {
+    /// Returns whether the frame belongs to a source with two channels.
+    fn push_stereo(&mut self, frame: StereoFrame) -> bool {
         let stream = self.stream.as_ref();
         let two = stream.is_some_and(|stream| stream.format.channels == Channels::Stereo);
         if !two || !self.belongs(frame.end) {
-            return;
+            return false;
         }
         self.stereo_frames += 1;
         self.stereo.push_back((self.stereo_frames, frame));
         if self.stereo.len() > 32 {
             self.stereo.pop_front();
         }
+        true
     }
 
     fn set_meters(&mut self, meters: Meters) {
@@ -402,6 +407,8 @@ pub struct Live {
 pub struct Audit {
     /// The file being read and how far it is.
     pub running: Option<(PathBuf, Option<f32>)>,
+    /// The newest request. Only its own outcome counts, also if a file is audited again.
+    newest: AuditId,
     /// The last file that could be read. It stays when a later one fails.
     pub report: Option<AuditReport>,
     /// The last request, if it failed, and why.
@@ -409,9 +416,11 @@ pub struct Audit {
 }
 
 impl Audit {
-    fn request(&mut self, path: PathBuf) {
+    fn request(&mut self, path: PathBuf) -> AuditId {
         self.failed = None;
         self.running = Some((path, None));
+        self.newest.0 += 1;
+        self.newest
     }
 
     /// Takes the events of the file engine. Returns whether anything visible changed.
@@ -424,22 +433,22 @@ impl Audit {
     }
 
     fn apply(&mut self, event: Event) -> bool {
-        // Anything about another file belongs to a request that was replaced.
-        let Some((wanted, progress)) = &mut self.running else {
+        // Anything else belongs to a request that was replaced.
+        let newest = self.newest;
+        let Some((_, progress)) = &mut self.running else {
             return false;
         };
         match event {
             Event::Status(Status::Auditing {
-                path,
-                progress: now,
-            }) if path == *wanted => {
+                id, progress: now, ..
+            }) if id == newest => {
                 *progress = now;
             }
-            Event::Audit(report) if report.path == *wanted => {
+            Event::Audit(report) if report.id == newest => {
                 self.running = None;
                 self.report = Some(report);
             }
-            Event::Status(Status::AuditFailed { path, reason }) if path == *wanted => {
+            Event::Status(Status::AuditFailed { id, path, reason }) if id == newest => {
                 self.running = None;
                 self.failed = Some((path, reason));
             }
@@ -525,17 +534,7 @@ impl Live {
         let silent = self.signal.is_silent(Instant::now());
         let mut changed = Parts::NONE;
         while let Some(event) = engine.poll() {
-            changed |= match event {
-                Event::Sources(_) | Event::Status(_) => Parts::STATUS,
-                // The signal goes on behind a frozen picture.
-                _ if self.is_frozen() => Parts::NONE,
-                Event::Spectrum(_) => Parts::SPECTRA,
-                Event::Scope(_) => Parts::SCOPE,
-                Event::Stereo(_) => Parts::STEREO,
-                Event::Meters(_) => Parts::METERS,
-                Event::Audit(_) => Parts::NONE,
-            };
-            self.apply(event);
+            changed |= self.apply(event);
         }
         if silent != self.signal.is_silent(Instant::now()) {
             changed |= Parts::STATUS;
@@ -565,26 +564,47 @@ impl Live {
             && self.signal.received.elapsed() < Duration::from_secs(1)
     }
 
-    fn apply(&mut self, event: Event) {
-        match event {
-            Event::Sources(sources) => self.sources = sources,
-            Event::Status(status) => self.signal.set_status(status),
+    /// Returns what changed on screen.
+    fn apply(&mut self, event: Event) -> Parts {
+        let signal = &mut self.signal;
+        let changed = match event {
+            Event::Sources(sources) => {
+                self.sources = sources;
+                return Parts::STATUS;
+            }
+            Event::Status(status) => {
+                signal.set_status(status);
+                return Parts::STATUS;
+            }
             // Only the file engine is asked for audits.
-            Event::Audit(_) => {}
-            event => {
-                self.signal.received = Instant::now();
-                match event {
-                    Event::Spectrum(row) => self.signal.push_row(&row),
-                    Event::Scope(frame) => {
-                        if self.signal.belongs(frame.start) {
-                            self.signal.scope = Some(frame);
-                        }
-                    }
-                    Event::Stereo(frame) => self.signal.push_stereo(frame),
-                    Event::Meters(meters) => self.signal.set_meters(meters),
-                    Event::Sources(_) | Event::Status(_) | Event::Audit(_) => {}
+            Event::Audit(_) => return Parts::NONE,
+            Event::Spectrum(row) => {
+                signal.push_row(&row);
+                Parts::SPECTRA
+            }
+            Event::Scope(frame) if signal.belongs(frame.start) => {
+                signal.scope = Some(frame);
+                Parts::SCOPE
+            }
+            Event::Scope(_) => Parts::NONE,
+            Event::Stereo(frame) => {
+                if signal.push_stereo(frame) {
+                    Parts::STEREO
+                } else {
+                    Parts::NONE
                 }
             }
+            Event::Meters(meters) => {
+                signal.set_meters(meters);
+                Parts::METERS
+            }
+        };
+        signal.received = Instant::now();
+        // The signal goes on behind a frozen picture.
+        if self.is_frozen() {
+            Parts::NONE
+        } else {
+            changed
         }
     }
 }
@@ -679,9 +699,9 @@ impl Feed {
 
     /// Has a file decoded and measured. The source keeps playing.
     pub fn audit(&mut self, path: PathBuf, start: impl FnOnce() -> Box<dyn Engine>) {
-        self.live.audit.request(path.clone());
+        let id = self.live.audit.request(path.clone());
         let files = self.files.get_or_insert_with(start);
-        files.send(Command::AuditFile(path));
+        files.send(Command::AuditFile { id, path });
     }
 
     /// Takes all pending events. Returns what changed on screen.
@@ -757,19 +777,24 @@ impl Retired {
 
     /// Whether all of them ended within `limit`.
     fn wait(self, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
-        while !self.0.iter().all(JoinHandle::is_finished) {
-            if Instant::now() >= end {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        true
+        wait_until(limit, || self.0.iter().all(JoinHandle::is_finished))
     }
 }
 
+/// Waits for something that happens on another thread. Returns whether it did within `limit`.
+pub fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while !done() {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use klangbild_core::{Reading, SourceKind};
 
     use super::*;
@@ -783,15 +808,16 @@ mod tests {
             gap_before: false,
             stft_db: vec![level; 1025].into(),
             mel_db: vec![level; MEL_BANDS].into(),
+            mel_supported: vec![true; MEL_BANDS].into(),
         }
     }
 
     #[test]
     fn levels_survive_quantization() {
         for level in [-110.0, -60.02, -6.0206, 0.0, 12.0] {
-            assert!((dequantize(quantize(level)) - level).abs() < 0.002);
+            assert!((dequantize(f32::from(quantize(level))) - level).abs() < 0.002);
         }
-        assert_eq!(quantize(f32::NEG_INFINITY), 1);
+        assert_eq!(quantize(f32::NEG_INFINITY), UNSUPPORTED + 1);
     }
 
     #[test]
@@ -854,8 +880,9 @@ mod tests {
         }
     }
 
-    fn report(path: &str, frames: u64) -> Event {
+    fn report(id: u64, path: &str, frames: u64) -> Event {
         Event::Audit(AuditReport {
+            id: AuditId(id),
             path: path.into(),
             format: Format {
                 sample_rate: 44_100,
@@ -879,23 +906,23 @@ mod tests {
         assert!(source.sent.lock().unwrap().is_empty());
         assert!(matches!(
             &files.sent.lock().unwrap()[..],
-            [Command::AuditFile(_)]
+            [Command::AuditFile { .. }]
         ));
-        source.emit(report("/tone.wav", 43 * 48_000));
+        source.emit(report(1, "/tone.wav", 43 * 48_000));
         feed.drain();
         assert_eq!(frames(&feed), None, "a source must not answer for a file");
-        files.emit(report("/tone.wav", 2 * 44_100));
+        files.emit(report(1, "/tone.wav", 2 * 44_100));
         assert_eq!(feed.drain(), Parts::AUDIT);
         assert_eq!(frames(&feed), Some(2 * 44_100));
 
         // Switching to the demo and back changes neither the report nor who makes the next one.
-        for _ in 0..2 {
+        for id in 2..4 {
             let demo = Fake::default();
             feed.replace(Box::new(demo.clone()));
             assert_eq!(frames(&feed), Some(2 * 44_100));
             feed.audit("/tone.wav".into(), || panic!("already started"));
-            demo.emit(report("/tone.wav", 1));
-            files.emit(report("/tone.wav", 2 * 44_100));
+            demo.emit(report(id, "/tone.wav", 1));
+            files.emit(report(id, "/tone.wav", 2 * 44_100));
             feed.drain();
             assert_eq!(frames(&feed), Some(2 * 44_100));
             assert!(demo.sent.lock().unwrap().is_empty());
@@ -935,6 +962,17 @@ mod tests {
         assert_eq!(redrawn(Event::Scope(frame)), [scope]);
         assert_eq!(redrawn(Event::Meters(Meters::default())), [main]);
         assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
+        // A mono source has no stereo picture, and late data changes nothing.
+        feed.set_shown(scope, Parts::STEREO);
+        let mut redrawn = |event: Event| {
+            source.emit(event);
+            let changed = feed.drain();
+            feed.affected(changed).collect::<Vec<_>>()
+        };
+        assert_eq!(redrawn(stereo(1)), [scope]);
+        redrawn(running("input:1.6", 2, Channels::Mono));
+        assert_eq!(redrawn(stereo(2)), []);
+        assert_eq!(redrawn(stereo(1)), []);
 
         feed.live.freeze();
         source.emit(Event::Spectrum(row(1, 512, -10.0)));
@@ -1014,48 +1052,63 @@ mod tests {
         );
     }
 
+    fn failed(id: u64, path: &str) -> Event {
+        Event::Status(Status::AuditFailed {
+            id: AuditId(id),
+            path: path.into(),
+            reason: "not found".to_owned(),
+        })
+    }
+
+    #[test]
+    fn auditing_a_file_again_waits_for_the_new_outcome() {
+        let files = Fake::default();
+        let mut feed = Feed::new(Box::new(Fake::default()));
+        let again = |feed: &mut Feed| {
+            feed.audit("/a.wav".into(), || Box::new(files.clone()));
+            match files.sent.lock().unwrap().last() {
+                Some(Command::AuditFile { id, .. }) => id.0,
+                other => panic!("{other:?}"),
+            }
+        };
+        // The outcome of the first request is on its way when the file is there after all.
+        let first = again(&mut feed);
+        files.emit(failed(first, "/a.wav"));
+        let second = again(&mut feed);
+        assert_ne!(first, second);
+        feed.drain();
+        assert!(feed.live.audit.running.is_some() && feed.live.audit.failed.is_none());
+        files.emit(report(second, "/a.wav", 88_200));
+        feed.drain();
+        let frames = |feed: &Feed| feed.live.audit.report.as_ref().map(|report| report.frames);
+        assert_eq!(frames(&feed), Some(88_200));
+
+        // The other way round: an old success does not hide that the file is gone.
+        let third = again(&mut feed);
+        files.emit(report(third, "/a.wav", 1));
+        let fourth = again(&mut feed);
+        files.emit(failed(fourth, "/a.wav"));
+        feed.drain();
+        assert_eq!(frames(&feed), Some(88_200));
+        assert!(feed.live.audit.failed.is_some() && feed.live.audit.running.is_none());
+    }
+
     #[test]
     fn an_audit_ignores_capture_problems_and_replaced_requests() {
         let mut audit = Audit::default();
         audit.request("/a.wav".into());
         audit.request("/b.wav".into());
-        assert!(!audit.apply(report("/a.wav", 1)));
+        assert!(!audit.apply(report(1, "/a.wav", 1)));
         let problem = Status::Error("capture is unavailable: no PipeWire".to_owned());
         assert!(!audit.apply(Event::Status(problem)));
-        let failed = |path: &str| {
-            Event::Status(Status::AuditFailed {
-                path: path.into(),
-                reason: "not found".to_owned(),
-            })
-        };
-        assert!(!audit.apply(failed("/a.wav")));
+        assert!(!audit.apply(failed(1, "/a.wav")));
         assert!(audit.running.is_some());
-        assert!(audit.apply(failed("/b.wav")));
+        assert!(audit.apply(failed(2, "/b.wav")));
         let (path, reason) = audit.failed.clone().unwrap();
         assert_eq!((path, &reason[..]), (PathBuf::from("/b.wav"), "not found"));
         assert!(audit.running.is_none());
         audit.request("/c.wav".into());
         assert!(audit.failed.is_none(), "a new request replaces the failure");
-    }
-
-    #[test]
-    fn silence_is_read_as_a_bound_instead_of_a_number() {
-        let mut ring = Ring::new(3, 1);
-        ring.push(&[f32::NEG_INFINITY, -140.0, -42.04]);
-        let read = |bin: usize| {
-            let bins = bin..=bin;
-            ring.peak(&Footprint { ages: 0..1, bins }).text("dBFS")
-        };
-        assert_eq!(read(0), "\u{2264} \u{2212}110 dBFS");
-        assert_eq!(read(1), read(0));
-        assert_eq!(read(2), "\u{2212}42.0 dBFS");
-        let ages = 5..6;
-        let before = ring.peak(&Footprint { ages, bins: 0..=0 });
-        assert_eq!(before.text("dBFS"), "no data");
-        ring.push_gap(1);
-        let read = |ages| ring.peak(&Footprint { ages, bins: 2..=2 }).text("dBFS");
-        assert_eq!(read(0..1), "missing");
-        assert_eq!(read(0..2), "\u{2212}42.0 dBFS, partly missing");
     }
 
     #[test]
@@ -1155,7 +1208,7 @@ mod tests {
         assert!(live.now().was_heard());
     }
 
-    fn running(id: &str, epoch: u64, channels: Channels) -> Event {
+    pub fn running(id: &str, epoch: u64, channels: Channels) -> Event {
         Event::Status(Status::Running {
             label: "Review".to_owned(),
             source: SourceId(id.to_owned()),
@@ -1167,7 +1220,7 @@ mod tests {
         })
     }
 
-    fn stereo(epoch: u64) -> Event {
+    pub fn stereo(epoch: u64) -> Event {
         Event::Stereo(StereoFrame {
             end: Stamp { epoch, frame: 1 },
             points: vec![[0.1, 0.2]; 4].into(),

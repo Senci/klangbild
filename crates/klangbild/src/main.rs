@@ -17,6 +17,7 @@ mod preferences;
 mod render;
 mod settings;
 mod theme;
+mod transfer;
 mod widgets;
 mod window;
 mod workspace;
@@ -88,7 +89,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "klangbild",
         options,
         Box::new(move |creation| {
-            let app = app::App::new(creation, loaded, config, vsync, demo, start_engine)?;
+            let launch = app::Launch {
+                loaded,
+                path: config,
+                vsync,
+                demo,
+                start: start_engine,
+            };
+            let app = app::App::new(creation, launch)?;
             Ok(Box::new(app::Main::new(app)))
         }),
     )?;

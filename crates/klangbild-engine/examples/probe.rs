@@ -13,7 +13,7 @@ use std::{
 };
 
 use klangbild_core::{
-    Command, Engine, Event, Meters, Reading, SourceId, SourceInfo, Status, Waker,
+    AuditId, Command, Engine, Event, Meters, Reading, SourceId, SourceInfo, Status, Waker,
 };
 
 fn main() {
@@ -47,7 +47,10 @@ fn main() {
             Command::Select(SourceId(id.clone()))
         }
         [path] if !path.starts_with('-') => {
-            engine.send(Command::AuditFile(path.into()));
+            engine.send(Command::AuditFile {
+                id: AuditId(1),
+                path: path.into(),
+            });
             let finished = listen(&mut engine, Duration::from_secs(3600), &mut |event| {
                 match event {
                     Event::Status(Status::Auditing {
@@ -55,7 +58,7 @@ fn main() {
                     }) => println!("auditing {:3.0} %", p * 100.0),
                     // Capture being unavailable does not stop an audit.
                     Event::Status(Status::Error(message)) => eprintln!("{message}"),
-                    Event::Status(Status::AuditFailed { path, reason }) => {
+                    Event::Status(Status::AuditFailed { path, reason, .. }) => {
                         eprintln!("{}: {reason}", path.display());
                         std::process::exit(1);
                     }

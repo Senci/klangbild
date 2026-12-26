@@ -23,18 +23,19 @@ use klangbild_core::{AnalysisConfig, Command as EngineCommand, Engine, SourceId,
 
 use crate::{
     action::{Action, Chord, Keymap},
-    appearance::{self, Chosen, Desktop, choose_file},
+    appearance::{Chosen, Portal},
     chrome::{self, Notice},
     command::Command,
     document::{self, Document, History, Loaded, Saver},
     launcher::{Launcher, Prompt, Then},
     layout::{Axis, Layout, MAIN, Panel, PanelId, Side, View},
-    live::{Feed, Live, Parts, Pump, Retired},
+    live::{Feed, Live, Parts, Pump, Retired, wait_until},
     panels::PanelCx,
     preferences::Preferences,
     render::Gpu,
     settings::{Choice as _, Headers, SCALE_RANGE, ThemeChoice},
     theme::{self, Metrics, Tokens},
+    transfer::{Transfer, Transfers},
     widgets::Look,
     window::Viewer,
     workspace::{Refused, Workspace},
@@ -56,17 +57,23 @@ pub struct App {
     pub document: Document,
     pub history: History,
     saver: Saver,
-    /// Whether the last attempt to save failed, and what to say once a state is on disk.
+    /// Whether the last attempt to save failed.
     unsaved: bool,
-    announce: Option<(u64, String)>,
+    /// What to say once the file holds it.
+    announce: Option<Promise>,
+    /// Whether the app ends as soon as everything is written.
+    quitting: bool,
+    /// The state that may get lost, because the user was told that it cannot be saved.
+    given_up: Option<u64>,
     pub workspace: Workspace,
     pub keymap: Keymap,
     feed: Arc<Mutex<Feed>>,
     pump: Pump,
     /// Engines that were replaced and still stop.
     retired: Retired,
-    desktop: Arc<Mutex<Desktop>>,
-    gpu: RenderState,
+    portal: Portal,
+    /// Missing only in tests.
+    gpu: Option<RenderState>,
     pub demo: bool,
     start: StartEngine,
     waker: Waker,
@@ -86,8 +93,7 @@ pub struct App {
     dragged: Option<(PanelId, Option<egui::Pos2>)>,
     audit_path: String,
     dialog: Option<(Then, Receiver<Chosen>)>,
-    /// A layout file being read or written.
-    transfer: Option<Receiver<Transfer>>,
+    transfers: Transfers,
     pub commands: Vec<Command>,
     configured: Option<AnalysisConfig>,
     styled: Option<(Look, f32, bool)>,
@@ -101,10 +107,21 @@ pub struct App {
     shown: Vec<u32>,
 }
 
-/// Result of reading or writing a layout file.
-enum Transfer {
-    Imported(Result<(String, Layout, Vec<String>), String>),
-    Exported(Result<PathBuf, String>),
+/// A success message, and the layout that has to be in the file for it to be true.
+struct Promise {
+    text: String,
+    layout: Option<(String, Layout)>,
+}
+
+/// What the app is started with.
+pub struct Launch {
+    pub loaded: Loaded,
+    /// The settings file.
+    pub path: PathBuf,
+    /// Whether the display paces the drawing.
+    pub vsync: bool,
+    pub demo: bool,
+    pub start: StartEngine,
 }
 
 const DEFAULT_OUTPUT: &str = "the default output";
@@ -187,6 +204,18 @@ impl Skipped {
 }
 
 impl eframe::App for Main {
+    /// Also runs while the window is hidden.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let mut app = self.app.lock().expect("never poisoned");
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if !app.may_quit() {
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::CancelClose);
+            }
+        } else {
+            app.keep_quitting(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.skipped.pending = 0;
         frame(ui, MAIN, &self.app);
@@ -226,20 +255,29 @@ fn frame(ui: &mut Ui, number: u32, shared: &Shared) {
 }
 
 impl App {
-    pub fn new(
-        creation: &CreationContext<'_>,
-        loaded: Loaded,
-        path: PathBuf,
-        vsync: bool,
-        demo: bool,
-        start: StartEngine,
-    ) -> Result<Self, String> {
+    pub fn new(creation: &CreationContext<'_>, launch: Launch) -> Result<Self, String> {
         let ctx = &creation.egui_ctx;
         let gpu = creation
             .wgpu_render_state
             .clone()
             .ok_or("No Vulkan graphics device is available")?;
         Gpu::install(&gpu);
+        Ok(Self::assemble(
+            ctx,
+            Some(gpu),
+            Portal::watch(ctx.clone()),
+            launch,
+        ))
+    }
+
+    fn assemble(ctx: &Context, gpu: Option<RenderState>, portal: Portal, launch: Launch) -> Self {
+        let Launch {
+            loaded,
+            path,
+            vsync,
+            demo,
+            start,
+        } = launch;
         theme::install_fonts(ctx);
         // Shortcuts for the interface size are actions like all others.
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
@@ -273,18 +311,21 @@ impl App {
                 }
             })
             .or_else(|| first_run.then(|| Notice::welcome(welcome)));
-        Ok(Self {
+        let transfers = Transfers::new(waker_of_windows(ctx, &feed));
+        Self {
             history: History::new(document.clone()),
             keymap: Keymap::new(&document.settings.shortcuts),
             saver: Saver::new(path, &document, protected, waker_of_windows(ctx, &feed)),
             unsaved: protected,
             announce: None,
+            quitting: false,
+            given_up: None,
             document,
             workspace,
             feed,
             pump,
             retired: Retired::default(),
-            desktop: appearance::watch(ctx.clone()),
+            portal,
             gpu,
             demo,
             start,
@@ -299,7 +340,7 @@ impl App {
             dragged: None,
             audit_path: String::new(),
             dialog: None,
-            transfer: None,
+            transfers,
             commands: Vec::new(),
             configured: None,
             styled: None,
@@ -307,7 +348,7 @@ impl App {
             leaving: Vec::new(),
             in_use: MAIN,
             shown: vec![MAIN],
-        })
+        }
     }
 
     fn frame(&mut self, ui: &mut Ui, number: u32) {
@@ -339,8 +380,10 @@ impl App {
         }
         self.shortcuts(&ctx, number);
         self.poll_dialog();
-        self.poll_transfer();
+        self.poll_transfers();
         self.poll_saver();
+        // The main window may be hidden and get no passes.
+        self.keep_quitting(&ctx);
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         let dropped = dropped
             .into_iter()
@@ -386,7 +429,7 @@ impl App {
 
     fn apply_look(&mut self, ctx: &Context) -> Look {
         let appearance = &self.document.settings.appearance;
-        let desktop = *self.desktop.lock().expect("never poisoned");
+        let desktop = self.portal.desktop();
         let theme = theme::resolve(appearance.theme, desktop.theme);
         let look = Look {
             tokens: Tokens::new(theme, appearance.accent),
@@ -497,6 +540,7 @@ impl App {
                 .show_leaf_collapse_buttons(false)
                 .window_bounds(area)
                 .show_inside(&mut content, &mut viewer);
+            window.note_places(&content);
         }
         let Viewer {
             closed,
@@ -570,80 +614,129 @@ impl App {
             .ok()
     }
 
-    /// Reports success only once the state is on disk, and failure until it is resolved.
+    /// Reports success only for what the file holds, and failure until it is resolved.
     fn poll_saver(&mut self) {
-        let (written, error) = self.saver.progress();
-        if let Some(error) = error {
+        if let Some(error) = self.saver.take_error() {
             self.announce = None;
             self.unsaved = true;
-            let text = format!("Not saved: {error}");
+            let mut text = format!("Not saved: {error}");
+            if std::mem::take(&mut self.quitting) {
+                self.given_up = Some(self.saver.revision());
+                text += ". Quit again to leave without saving";
+            }
             let label = if self.saver.is_protected() {
                 "Set aside"
             } else {
                 "Try again"
             };
             self.notice = Some(Notice::pressing(text, label, Action::SaveSettings));
-        } else if let Some((_, text)) = self.announce.take_if(|(number, _)| written >= *number) {
-            self.unsaved = false;
-            self.notice = Some(Notice::brief(text));
-        } else if self.unsaved && self.saver.is_clean() {
-            self.unsaved = false;
-            self.notice = Some(Notice::brief("Everything is saved"));
+        } else if self.saver.is_clean() {
+            let unsaved = std::mem::take(&mut self.unsaved);
+            let promise = self.announce.take().filter(|promise| {
+                let layout = promise.layout.as_ref();
+                // It may be undone already, although that is not in the file yet.
+                layout.is_none_or(|(name, layout)| {
+                    self.document.holds(name, layout)
+                        && self.saver.holds(name, layout) == Some(true)
+                })
+            });
+            if let Some(promise) = promise {
+                self.notice = Some(Notice::brief(promise.text));
+            } else if unsaved {
+                self.notice = Some(Notice::brief("Everything is saved"));
+            }
         }
     }
 
-    /// Saves right away and shows `text` when that worked.
-    fn announce(&mut self, text: String) {
+    /// Saves right away and shows `text` when that worked, and when the current layout is part of
+    /// it if the text is about that.
+    fn announce(&mut self, text: String, about_layout: bool) {
         self.record();
-        self.announce = Some((self.saver.flush(), text));
+        let current = self.document.current();
+        let layout = about_layout.then(|| (current.name.clone(), current.saved()));
+        self.announce = Some(Promise { text, layout });
+        self.saver.flush();
     }
 
-    /// Reads or writes a file on a thread of its own. A newer request replaces this one.
-    fn transfer(&mut self, ctx: &Context, work: impl FnOnce() -> Transfer + Send + 'static) {
-        let (sender, receiver) = sync_channel(1);
-        let wake = waker_of_windows(ctx, &self.feed);
-        std::thread::spawn(move || {
-            // Nobody listens anymore if another request replaced this one.
-            let _ = sender.send(work());
-            wake();
-        });
-        self.transfer = Some(receiver);
+    /// Whether the app may end now. Otherwise it stays until everything is written, or until the
+    /// user knows what cannot be written and asks again.
+    fn may_quit(&mut self) -> bool {
+        self.record();
+        if self.quitting || self.given_up == Some(self.saver.revision()) {
+            return true;
+        }
+        if !self.is_written() {
+            self.quitting = true;
+            self.saver.flush();
+            // Usually this takes a few milliseconds and nobody notices.
+            wait_until(Duration::from_millis(500), || {
+                self.poll_transfers();
+                self.is_written() || !self.quitting || self.saver.has_failed()
+            });
+            self.poll_saver();
+            if self.quitting && !self.is_written() {
+                let text = "Saving before quitting. Quit again to leave now.";
+                self.notice = Some(Notice::lasting(text));
+            }
+        }
+        self.is_written()
     }
 
-    fn poll_transfer(&mut self) {
-        let Some(receiver) = &self.transfer else {
+    fn is_written(&self) -> bool {
+        self.saver.is_settled() && self.transfers.is_idle()
+    }
+
+    /// Ends the app once the last file is written.
+    fn keep_quitting(&mut self, ctx: &Context) {
+        if !self.quitting {
             return;
-        };
-        let result = match receiver.try_recv() {
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => None,
-            Ok(result) => Some(result),
-        };
-        self.transfer = None;
-        let notice = match result {
-            Some(Transfer::Imported(Ok((name, layout, issues)))) => {
-                self.record();
-                let name = self.document.add(&name, layout);
-                self.workspace.apply(&self.document.current().working());
-                self.changed();
-                let mut text = format!("Imported \u{201c}{name}\u{201d}");
-                if !issues.is_empty() {
-                    text += &format!(". Left out as invalid: {}", issues.join(", "));
+        }
+        self.poll_transfers();
+        self.poll_saver();
+        if self.quitting && self.is_written() {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+        }
+    }
+
+    /// Reads or writes a file on another thread.
+    fn transfer(&mut self, job: impl FnOnce() -> Transfer + Send + 'static) {
+        let started = self.transfers.start(job);
+        self.explain(started);
+    }
+
+    fn poll_transfers(&mut self) {
+        while let Some(result) = self.transfers.poll() {
+            let notice = match result {
+                Transfer::Imported(Ok((name, layout, issues))) => {
+                    self.record();
+                    match self.document.try_add(&name, layout) {
+                        Ok(name) => {
+                            self.workspace.apply(&self.document.current().working());
+                            self.record();
+                            let mut text = format!("Imported \u{201c}{name}\u{201d}");
+                            if !issues.is_empty() {
+                                text += &format!(". Left out as invalid: {}", issues.join(", "));
+                            }
+                            Notice::undoable(text)
+                        }
+                        Err(refused) => Notice::lasting(refused),
+                    }
                 }
-                Notice::undoable(text)
-            }
-            Some(Transfer::Imported(Err(error))) => {
-                Notice::lasting(format!("The layout was not imported: {error}"))
-            }
-            Some(Transfer::Exported(Ok(path))) => {
-                Notice::brief(format!("Exported to {}", path.display()))
-            }
-            Some(Transfer::Exported(Err(error))) => {
-                Notice::lasting(format!("The layout was not exported: {error}"))
-            }
-            None => return,
-        };
-        self.notice = Some(notice);
+                Transfer::Exported(Ok(path)) => {
+                    Notice::brief(format!("Exported to {}", path.display()))
+                }
+                // Whoever wanted to quit has to know this first.
+                Transfer::Imported(Err(error)) => {
+                    self.quitting = false;
+                    Notice::lasting(format!("The layout was not imported: {error}"))
+                }
+                Transfer::Exported(Err(error)) => {
+                    self.quitting = false;
+                    Notice::lasting(format!("The layout was not exported: {error}"))
+                }
+            };
+            self.notice = Some(notice);
+        }
     }
 
     fn offer_undo(&mut self, text: &str) {
@@ -787,24 +880,28 @@ impl App {
                 feed.audit(path, || (self.start)(false, Arc::clone(&self.waker)).0);
             }
             Command::Import(path) => {
-                self.transfer(ctx, move || {
-                    Transfer::Imported(document::import_file(&path))
-                });
+                self.transfer(move || Transfer::Imported(document::import_file(&path)));
             }
             Command::Export(path) => {
                 let name = &self.document.current().name;
                 let text = document::export(name, &self.workspace.capture());
-                self.transfer(ctx, move || {
+                self.transfer(move || {
                     let written = document::write(&path, &text);
                     Transfer::Exported(written.map(|()| path).map_err(|error| error.to_string()))
                 });
             }
             Command::SaveAs(name) => {
                 self.record();
+                let before = self.document.clone();
                 // The copy takes over the changes; the original goes back to its saved state.
                 self.document.reset_layout();
-                let name = self.document.add(&name, self.workspace.capture());
-                self.announce(format!("Saved as \u{201c}{name}\u{201d}"));
+                let added = self.document.try_add(&name, self.workspace.capture());
+                if added.is_err() {
+                    self.document = before;
+                }
+                if let Some(name) = self.explain(added) {
+                    self.announce(format!("Saved as \u{201c}{name}\u{201d}"), true);
+                }
             }
             Command::Rename(name) => {
                 self.document.rename(&name);
@@ -841,15 +938,22 @@ impl App {
 
     fn act(&mut self, ctx: &Context, number: u32, action: Action) {
         let locked = self.workspace.locked;
-        let Some(window) = self.workspace.window_mut(number) else {
-            return;
-        };
-        let focused = window.maximized.or_else(|| window.focused());
         if locked && action.rearranges() {
             let text = "The layout is locked";
             self.notice = Some(Notice::with_action(text, "Unlock", Action::LockLayout));
             return;
         }
+        if let Some(reason) = self
+            .obstacle(action, number)
+            .filter(|_| action.needs_panel())
+        {
+            self.notice = Some(Notice::brief(reason));
+            return;
+        }
+        let Some(window) = self.workspace.window_mut(number) else {
+            return;
+        };
+        let focused = window.target();
         match action {
             Action::Freeze => {
                 let mut feed = self.feed.lock().expect("never poisoned");
@@ -1028,7 +1132,7 @@ impl App {
             Action::SaveLayout => {
                 self.record();
                 if self.document.save() {
-                    self.announce("Layout saved".to_owned());
+                    self.announce("Layout saved".to_owned(), true);
                 } else {
                     // Built-in layouts stay as they are; offer a copy instead.
                     self.act(ctx, number, Action::SaveLayoutAs);
@@ -1057,8 +1161,10 @@ impl App {
             Action::DuplicateLayout => {
                 self.record();
                 let name = self.document.current().name.clone();
-                let name = self.document.add(&name, self.workspace.capture());
-                self.offer_undo(&format!("Created \u{201c}{name}\u{201d}"));
+                let added = self.document.try_add(&name, self.workspace.capture());
+                if let Some(name) = self.explain(added) {
+                    self.offer_undo(&format!("Created \u{201c}{name}\u{201d}"));
+                }
             }
             Action::DeleteLayout => {
                 let name = self.document.current().name.clone();
@@ -1103,7 +1209,7 @@ impl App {
             }
             Action::SaveSettings => {
                 self.saver.replace();
-                self.announce("Settings saved".to_owned());
+                self.announce("Settings saved".to_owned(), false);
             }
             Action::Quit => ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close),
         }
@@ -1137,16 +1243,24 @@ impl App {
     fn choose(&mut self, ctx: &Context, then: Then) {
         let name = format!("{}.json", self.document.current().name);
         let save_as = (then == Then::Export).then_some(name);
-        let answer = choose_file(ctx.clone(), then.title(), save_as);
+        let answer = self.portal.choose_file(ctx.clone(), then.title(), save_as);
         self.dialog = Some((then, answer));
     }
 
     /// Saves what is pending and stops all threads before the process ends.
     fn shut_down(&mut self) {
         self.record();
-        self.saver.finish();
-        let retired = std::mem::take(&mut self.retired);
+        if !self.saver.finish() {
+            eprintln!("klangbild: the last changes are not saved");
+        }
         let limit = Duration::from_secs(3);
+        if !self.transfers.finish(limit) {
+            eprintln!("klangbild: a layout file was not completed");
+        }
+        if !self.portal.close(limit) {
+            eprintln!("klangbild: the desktop portal did not answer in time");
+        }
+        let retired = std::mem::take(&mut self.retired);
         if !self.pump.shut_down(&self.feed, retired, limit) {
             eprintln!("klangbild: the audio engine did not stop in time");
         }
@@ -1184,7 +1298,9 @@ impl App {
             self.record();
             self.keymap = Keymap::new(&self.document.settings.shortcuts);
             let panels: HashSet<_> = self.workspace.panels().map(|panel| panel.id).collect();
-            Gpu::retain(&self.gpu, &panels);
+            if let Some(gpu) = &self.gpu {
+                Gpu::retain(gpu, &panels);
+            }
             for other in self.shown.iter().filter(|other| **other != number) {
                 ctx.request_repaint_of(viewport_id(*other));
             }
@@ -1266,8 +1382,16 @@ impl Overlay {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use klangbild_core::{Channels, Event as EngineEvent};
+
     use super::*;
+    use crate::{
+        action::ACTIONS,
+        layout::{Kind, Node},
+        live::tests::{running, stereo},
+        panels::tests::Script,
+    };
 
     /// Runs one pass of a viewport and returns the viewports that remain.
     fn pass(ctx: &Context, id: ViewportId, ui: impl FnMut(&mut Ui)) -> Vec<ViewportId> {
@@ -1280,6 +1404,275 @@ mod tests {
         let remaining = output.viewport_output.keys().copied().collect();
         output.drop_without_applying_deltas();
         remaining
+    }
+
+    /// An app without a GPU, a portal or a sound, drawn into nothing.
+    pub struct Bench {
+        pub ctx: Context,
+        pub app: App,
+        pub folder: PathBuf,
+    }
+
+    /// An engine that never sends anything.
+    struct Mute;
+
+    impl Engine for Mute {
+        fn send(&mut self, _: EngineCommand) {}
+
+        fn poll(&mut self) -> Option<EngineEvent> {
+            None
+        }
+    }
+
+    impl Bench {
+        pub fn new(name: &str) -> Self {
+            let name = format!("klangbild-app-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let ctx = Context::default();
+            let path = folder.join("workspace.json");
+            let launch = Launch {
+                loaded: document::load(&path),
+                path,
+                vsync: false,
+                demo: false,
+                start: |demo, _| (Box::new(Mute), demo),
+            };
+            let app = App::assemble(&ctx, None, Portal::default(), launch);
+            let mut bench = Self { ctx, app, folder };
+            bench.settle();
+            bench
+        }
+
+        pub fn file(&self) -> PathBuf {
+            self.folder.join("workspace.json")
+        }
+
+        /// Draws the main window once and returns when it wants to be drawn again.
+        pub fn frame(&mut self) -> Duration {
+            let screen = Rect::from_min_size(Default::default(), vec2(1280.0, 800.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let output = self.ctx.run_ui(input, |ui| self.app.frame(ui, MAIN));
+            let delay = output.viewport_output[&ViewportId::ROOT].repaint_delay;
+            output.drop_without_applying_deltas();
+            delay
+        }
+
+        /// Draws until all changes are recorded.
+        pub fn settle(&mut self) {
+            self.frame();
+            while self.app.settle > 0 {
+                self.frame();
+            }
+        }
+
+        pub fn act(&mut self, action: Action) {
+            self.run(Command::Action(action));
+        }
+
+        pub fn run(&mut self, command: Command) {
+            self.app.commands.push(command);
+            self.settle();
+        }
+
+        pub fn notice(&self) -> &str {
+            self.app.notice.as_ref().map_or("", Notice::text)
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            self.app.shut_down();
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[test]
+    fn actions_say_that_they_need_a_panel() {
+        let mut bench = Bench::new("empty");
+        let needy = || ACTIONS.iter().filter(|entry| entry.action.needs_panel());
+        for entry in needy() {
+            assert_eq!(bench.app.obstacle(entry.action, MAIN), None, "{}", entry.id);
+        }
+        while bench.app.workspace.panels().count() > 0 {
+            bench.act(Action::ClosePanel);
+        }
+        let reason = "Open or focus a panel first";
+        for entry in needy() {
+            bench.app.notice = None;
+            let obstacle = bench.app.obstacle(entry.action, MAIN);
+            assert_eq!(obstacle, Some(reason), "{}", entry.id);
+            // A shortcut does not go through the menu or the palette.
+            bench.act(entry.action);
+            assert_eq!(bench.notice(), reason, "{}", entry.id);
+        }
+        assert_eq!(bench.app.workspace.windows.len(), 1);
+        assert_eq!(bench.app.obstacle(Action::Add(Kind::Mel), MAIN), None);
+        assert_eq!(bench.app.obstacle(Action::Settings, MAIN), None);
+    }
+
+    #[test]
+    fn only_a_moving_picture_is_drawn_all_the_time() {
+        let mut bench = Bench::new("still");
+        bench.act(Action::Layout(0));
+        let mut layout = bench.app.workspace.capture();
+        let stereo_panel = Panel::new(View::new(Kind::Stereo));
+        layout.windows[0].space.root = Some(Node::tabs(vec![stereo_panel]));
+        bench.app.workspace.apply(&layout);
+        bench.settle();
+        let mut delay = |events: Vec<EngineEvent>| {
+            let mut script = Script(events.into());
+            bench.app.feed.lock().unwrap().live.drain(&mut script);
+            // Changes of the source are animated for a moment.
+            let mut delay = Duration::ZERO;
+            for _ in 0..5 {
+                delay = bench.frame();
+            }
+            delay
+        };
+        let moving = delay(vec![running("output:1.5", 1, Channels::Stereo), stereo(1)]);
+        assert!(moving < Duration::from_millis(50), "{moving:?}");
+        let meters = EngineEvent::Meters(Default::default());
+        let still = delay(vec![
+            running("input:1.6", 2, Channels::Mono),
+            stereo(2),
+            meters,
+        ]);
+        assert!(still > Duration::from_millis(500), "{still:?}");
+    }
+
+    #[test]
+    fn undo_and_reopen_do_not_bring_a_panel_back_twice() {
+        let mut bench = Bench::new("reopen");
+        let kinds = |bench: &Bench| {
+            let panels = bench.app.workspace.panels();
+            let mut kinds: Vec<_> = panels.map(|panel| panel.view.kind().label()).collect();
+            kinds.sort_unstable();
+            kinds
+        };
+        let all = kinds(&bench);
+        let window = bench.app.workspace.window(MAIN).unwrap();
+        let closed = window.target().unwrap();
+        bench.act(Action::ClosePanel);
+        assert_eq!(kinds(&bench).len(), all.len() - 1);
+        bench.act(Action::Undo);
+        assert_eq!(kinds(&bench), all);
+        // The panel is on screen again, so it cannot be reopened as well.
+        assert!(bench.app.obstacle(Action::ReopenPanel, MAIN).is_some());
+        bench.act(Action::ReopenPanel);
+        assert_eq!(kinds(&bench), all);
+
+        bench.act(Action::Redo);
+        assert_eq!(kinds(&bench).len(), all.len() - 1);
+        bench.act(Action::ReopenPanel);
+        assert_eq!(kinds(&bench), all);
+        assert!(bench.app.workspace.panels().any(|panel| panel.id == closed));
+        assert!(bench.app.obstacle(Action::ReopenPanel, MAIN).is_some());
+    }
+
+    #[test]
+    fn quitting_waits_for_the_last_change_and_for_exports() {
+        let mut bench = Bench::new("quit");
+        let export = bench.folder.join("export.json");
+        bench.act(Action::ZoomIn);
+        bench.run(Command::Export(export.clone()));
+        assert!(bench.app.may_quit());
+        assert_eq!(document::load(&bench.file()).document, bench.app.document);
+        assert!(document::import_file(&export).is_ok());
+    }
+
+    #[test]
+    fn quitting_does_not_hide_that_the_last_change_is_lost() {
+        let mut bench = Bench::new("lost");
+        std::fs::create_dir(bench.file()).unwrap();
+        bench.act(Action::ZoomIn);
+        assert!(!bench.app.may_quit());
+        assert!(
+            bench.notice().starts_with("Not saved: "),
+            "{}",
+            bench.notice()
+        );
+        assert!(bench.notice().contains("Quit again"), "{}", bench.notice());
+        // Something new is at stake.
+        bench.act(Action::ZoomIn);
+        assert!(!bench.app.may_quit());
+        assert!(bench.app.may_quit(), "asked twice for the same state");
+
+        // Once the obstacle is gone, the same request succeeds and saves.
+        bench.act(Action::ZoomIn);
+        std::fs::remove_dir(bench.file()).unwrap();
+        assert!(bench.app.may_quit());
+        assert_eq!(document::load(&bench.file()).document, bench.app.document);
+    }
+
+    #[test]
+    fn quitting_does_not_hide_a_failed_export() {
+        let mut bench = Bench::new("export");
+        let folder = bench.folder.join("folder.json");
+        std::fs::create_dir(&folder).unwrap();
+        bench.run(Command::Export(folder));
+        // Usually the failure is reported long before; here it may still be on its way.
+        if bench.app.may_quit() {
+            assert!(bench.app.transfers.is_idle());
+        }
+        assert!(
+            bench.notice().contains("not exported"),
+            "{}",
+            bench.notice()
+        );
+    }
+
+    #[test]
+    fn a_slow_export_postpones_the_end_until_the_user_insists() {
+        let mut bench = Bench::new("slow");
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        bench.app.transfer(move || {
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+            Transfer::Exported(Ok("/slow.json".into()))
+        });
+        assert!(!bench.app.may_quit());
+        assert!(bench.notice().contains("Quit again"), "{}", bench.notice());
+        let closes = |bench: &mut Bench| {
+            let output = bench.ctx.run_ui(Default::default(), |ui| {
+                bench.app.keep_quitting(ui.ctx());
+            });
+            let commands = output.viewport_output[&ViewportId::ROOT].commands.clone();
+            output.drop_without_applying_deltas();
+            commands.contains(&ViewportCommand::Close)
+        };
+        assert!(!closes(&mut bench));
+        release.send(()).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || closes(&mut bench)));
+        assert!(bench.app.may_quit());
+    }
+
+    #[test]
+    fn saving_as_announces_only_what_is_in_the_file() {
+        let mut bench = Bench::new("announce");
+        bench.run(Command::SaveAs("Mine".to_owned()));
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.notice().contains("Saved as")
+        }));
+        assert_eq!(
+            document::load(&bench.file()).document.current().name,
+            "Mine"
+        );
+
+        // Undone in the same moment, so there is nothing to announce.
+        bench.app.notice = None;
+        bench.app.commands.push(Command::SaveAs("Gone".to_owned()));
+        bench.app.commands.push(Command::Action(Action::Undo));
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            assert!(!bench.notice().contains("Gone"), "{}", bench.notice());
+            bench.app.saver.is_clean() && bench.app.announce.is_none()
+        }));
+        let saved = document::load(&bench.file()).document;
+        assert!(saved.layouts.iter().all(|layout| layout.name != "Gone"));
     }
 
     #[test]

@@ -141,6 +141,7 @@ mod tests {
 
     fn audit(frames: u64) -> Event {
         Event::Audit(AuditReport {
+            id: Default::default(),
             path: "audit".into(),
             format: Format {
                 sample_rate: 48_000,
@@ -177,6 +178,7 @@ mod tests {
             gap_before,
             stft_db: Arc::new([]),
             mel_db: Arc::new([]),
+            mel_supported: Arc::new([]),
         })
     }
 

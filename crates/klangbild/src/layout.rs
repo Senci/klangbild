@@ -3,7 +3,10 @@
 //! This tree is what gets saved, restored, undone and tested. While a window is on screen, its
 //! space lives in an `egui_dock::DockState`; `to_dock` and `from_dock` convert between the two.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use eframe::egui::{Rect, Vec2, pos2, vec2};
 use egui_dock::{DockState, NodeIndex, Split, Surface, SurfaceIndex, Tree};
@@ -21,9 +24,14 @@ pub const MAX_PANELS: usize = 48;
 pub const MAX_WINDOWS: usize = 16;
 /// Nesting that is still read, to be rebuilt more evenly.
 const MAX_READ_DEPTH: usize = 64;
-const SHARES: std::ops::RangeInclusive<f32> = 0.02..=0.98;
+/// Panels with a smaller share cannot be told apart from hidden ones. Wide enough for the ratios
+/// that arise when a row of many panels is nested in another way.
+const SHARES: std::ops::RangeInclusive<f32> = 0.0001..=0.9999;
 const WINDOW_SIDES: std::ops::RangeInclusive<f32> = 100.0..=10_000.0;
 const DEFAULT_SIZE: [f32; 2] = [720.0, 480.0];
+const DEFAULT_PLACE: [f32; 4] = [80.0, 80.0, DEFAULT_SIZE[0], DEFAULT_SIZE[1]];
+/// Named as an issue when groups had to be left out for the nesting limit.
+pub const NESTED_TOO_DEEPLY: &str = "a group nested too deeply";
 /// Number of the main window. Detached windows count up from 2.
 pub const MAIN: u32 = 1;
 
@@ -176,6 +184,10 @@ pub struct Floating {
     pub root: Node,
 }
 
+/// Rectangles of the floating groups of a dock. The dock has them placed, but does not tell where
+/// they are.
+pub type Places = HashMap<SurfaceIndex, [f32; 4]>;
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Node {
@@ -312,7 +324,7 @@ impl Node {
     /// The same picture within the nesting limit, or `None` if that is impossible.
     fn fitted(self) -> Option<Self> {
         let node = if self.depth() > MAX_DEPTH {
-            self.balanced()
+            self.balanced()?
         } else {
             self
         };
@@ -320,33 +332,35 @@ impl Node {
     }
 
     /// Nests rows and columns as little as possible. Every group keeps its place and its share.
-    fn balanced(self) -> Self {
+    /// Returns `None` if a divider cannot express these shares.
+    fn balanced(self) -> Option<Self> {
         let Self::Split { split, .. } = &self else {
-            return self;
+            return Some(self);
         };
         let axis = *split;
+        let mut line = Vec::new();
+        self.line(axis, 1.0, &mut line);
         let mut parts = Vec::new();
-        self.line(axis, 1.0, &mut parts);
-        let mut parts: Vec<(Self, f32)> = parts
-            .into_iter()
-            .map(|(node, share)| (node.balanced(), share))
-            .collect();
+        for (node, share) in line {
+            parts.push((node.balanced()?, share));
+        }
         while parts.len() > 1 {
             // Joining the flattest neighbours first keeps the whole flat.
             let depth = |at: usize| parts[at].0.depth().max(parts[at + 1].0.depth());
-            let at = (0..parts.len() - 1)
-                .min_by_key(|at| depth(*at))
-                .unwrap_or(0);
+            let at = (0..parts.len() - 1).min_by_key(|at| depth(*at))?;
             let (second, b) = parts.remove(at + 1);
             let (first, a) = parts.remove(at);
-            let ratio = (a / (a + b)).clamp(*SHARES.start(), *SHARES.end());
+            let ratio = (a / (a + b)) as f32;
+            if !SHARES.contains(&ratio) {
+                return None;
+            }
             parts.insert(at, (Self::split(axis, ratio, first, second), a + b));
         }
-        parts.remove(0).0
+        parts.pop().map(|(node, _)| node)
     }
 
-    /// The groups along one line with their shares of it.
-    fn line(self, axis: Axis, share: f32, out: &mut Vec<(Self, f32)>) {
+    /// The groups along one line with their shares of it, which can be far too small for `f32`.
+    fn line(self, axis: Axis, share: f64, out: &mut Vec<(Self, f64)>) {
         match self {
             Self::Split {
                 split,
@@ -354,6 +368,7 @@ impl Node {
                 first,
                 second,
             } if split == axis => {
+                let ratio = f64::from(ratio);
                 first.line(axis, share * ratio, out);
                 second.line(axis, share * (1.0 - ratio), out);
             }
@@ -453,7 +468,7 @@ impl Node {
             }
         };
         if depth == 0 {
-            issues.push("a group nested too deeply".to_owned());
+            issues.push(NESTED_TOO_DEEPLY.to_owned());
             return None;
         }
         let ratio = field(value, "ratio", "a divider position", issues, |value| {
@@ -473,19 +488,27 @@ impl Node {
 }
 
 impl Space {
-    /// Selects the tab with this index in every group, or the last one.
+    /// The part of the window that each group takes, with the panel it starts with.
     #[cfg(test)]
-    pub fn select_tabs(&mut self, index: usize) {
-        fn select(node: &mut Node, index: usize) {
+    pub fn shares(&self) -> Vec<(Kind, f64)> {
+        fn collect(node: &Node, share: f64, out: &mut Vec<(Kind, f64)>) {
             match node {
-                Node::Split { first, second, .. } => {
-                    select(first, index);
-                    select(second, index);
+                Node::Split {
+                    ratio,
+                    first,
+                    second,
+                    ..
+                } => {
+                    collect(first, share * f64::from(*ratio), out);
+                    collect(second, share * (1.0 - f64::from(*ratio)), out);
                 }
-                Node::Tabs { tabs, active } => *active = index.min(tabs.len() - 1),
+                Node::Tabs { tabs, .. } => out.push((tabs[0].view.kind(), share)),
             }
         }
-        self.nodes_mut().for_each(|node| select(node, index));
+        let mut shares = Vec::new();
+        self.nodes()
+            .for_each(|node| collect(node, 1.0, &mut shares));
+        shares
     }
 
     pub fn single(panel: Panel) -> Self {
@@ -647,14 +670,16 @@ impl Space {
     }
 
     /// Focuses the group that holds `focus`, or the first one. The selected tabs stay as they are.
-    pub fn to_dock(&self, focus: Option<PanelId>) -> DockState<Panel> {
+    pub fn to_dock(&self, focus: Option<PanelId>) -> (DockState<Panel>, Places) {
         let mut dock = DockState::new(Vec::new());
+        let mut places = Places::new();
         if let Some(root) = &self.root {
             fill(dock.main_surface_mut(), NodeIndex::root(), root);
         }
         for floating in &self.floating {
             let surface = dock.add_window(vec![floating.root.panels()[0].clone()]);
             fill(&mut dock[surface], NodeIndex::root(), &floating.root);
+            places.insert(surface, floating.rect);
             let [x, y, width, height] = floating.rect;
             if let Some(state) = dock.get_window_state_mut(surface) {
                 state.set_position(pos2(x, y)).set_size(vec2(width, height));
@@ -665,21 +690,16 @@ impl Space {
         if let Some(path) = dock.find_tab_from(|panel| Some(panel.id) == focus) {
             dock.set_focused_node_and_surface(path.node_path());
         }
-        dock
+        (dock, places)
     }
 
-    pub fn from_dock(dock: &DockState<Panel>) -> Self {
+    pub fn from_dock(dock: &DockState<Panel>, places: &Places) -> Self {
         let mut space = Self::default();
         for (index, surface) in dock.iter_surfaces_indexed() {
             match surface {
-                Surface::Window(tree, state) => {
-                    let rect = state.rect();
-                    let known = rect.is_finite() && rect.is_positive();
-                    let rect = if known {
-                        [rect.left(), rect.top(), rect.width(), rect.height()]
-                    } else {
-                        [80.0, 80.0, DEFAULT_SIZE[0], DEFAULT_SIZE[1]]
-                    };
+                Surface::Window(tree, _) => {
+                    // One that was just dragged out has not been drawn yet.
+                    let rect = places.get(&index).copied().unwrap_or(DEFAULT_PLACE);
                     if let Some(root) = read_tree(tree, NodeIndex::root()) {
                         let rect = floating_rect(rect);
                         space.floating.push(Floating { rect, root });
@@ -714,8 +734,7 @@ impl Space {
         let floating = floating.into_iter().flatten().filter_map(|value| {
             let root = read(value.get("root")?, issues)?;
             let rect = field(value, "rect", "a floating position", issues, numbers);
-            let rect = rect.unwrap_or([80.0, 80.0, DEFAULT_SIZE[0], DEFAULT_SIZE[1]]);
-            let rect = floating_rect(rect);
+            let rect = floating_rect(rect.unwrap_or(DEFAULT_PLACE));
             Some(Floating { rect, root })
         });
         Self {
@@ -1016,8 +1035,8 @@ mod tests {
             assert_eq!(Layout::parse(&json, &mut issues), Some(layout.clone()));
             assert!(issues.is_empty(), "{issues:?}");
             for window in &layout.windows {
-                let dock = window.space.to_dock(None);
-                assert_eq!(Space::from_dock(&dock), window.space);
+                let (dock, places) = window.space.to_dock(None);
+                assert_eq!(Space::from_dock(&dock, &places), window.space);
             }
         }
     }
@@ -1081,9 +1100,8 @@ mod tests {
             rect: [10.0, 20.0, 300.0, 200.0],
             root: Node::tabs(vec![taken]),
         });
-        let restored = Space::from_dock(&space.to_dock(None));
-        assert_eq!(restored.root, space.root);
-        assert_eq!(restored.floating[0].root, space.floating[0].root);
+        let (dock, places) = space.to_dock(None);
+        assert_eq!(Space::from_dock(&dock, &places), space);
     }
 
     #[test]

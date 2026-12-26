@@ -77,7 +77,9 @@ pub fn has_options(view: &View) -> bool {
 /// Whether the panel moves by itself and needs a frame on every refresh.
 pub fn is_animated(view: &View, live: &Live) -> bool {
     match view {
-        View::Spectrogram(_) | View::Mel(_) | View::Stereo(_) => live.is_scrolling(),
+        View::Spectrogram(_) | View::Mel(_) => live.is_scrolling(),
+        // The light also has to fade.
+        View::Stereo(_) => live.is_scrolling() && live.view().stereo_reading().is_some(),
         _ => false,
     }
 }
@@ -239,7 +241,7 @@ fn pixels(ui: &Ui, rect: Rect) -> [f32; 2] {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::collections::VecDeque;
 
     use eframe::egui::{Context, RawInput, Shape, epaint::ClippedShape};
@@ -257,7 +259,7 @@ mod tests {
     };
 
     /// Hands out prepared events.
-    struct Script(VecDeque<Event>);
+    pub struct Script(pub VecDeque<Event>);
 
     impl Engine for Script {
         fn send(&mut self, _: EngineCommand) {}
@@ -311,6 +313,7 @@ mod tests {
             Event::Meters(meters.clone()),
         ])));
         live.audit.report = Some(AuditReport {
+            id: Default::default(),
             path: "/music/file.wav".into(),
             format,
             frames: 480_000,

@@ -242,6 +242,46 @@ fn mel_marks_bands_without_fft_support() {
     );
 }
 
+#[test]
+fn mel_bands_without_a_bin_are_marked_apart_from_silence() {
+    // At 96 kHz with FFT 1024, band 0 spans about 20–82 Hz and bin 1 is at
+    // 93.75 Hz.
+    for (rate, fft_size) in [(96_000, 1024), (48_000, 256), (48_000, 2048)] {
+        let config = AnalysisConfig {
+            fft_size,
+            hop: fft_size / 2,
+            ..Default::default()
+        };
+        // The band edges of signal.md, independent of the filter bank.
+        let mel = |f: f64| 2595.0 * (1.0 + f / 700.0).log10();
+        let (low, high) = (mel(20.0), mel(20_000f64.min(rate as f64 / 2.0)));
+        let edge =
+            |i: usize| 700.0 * (10f64.powf((low + (high - low) * i as f64 / 81.0) / 2595.0) - 1.0);
+        let bin_hz = rate as f64 / fft_size as f64;
+        let expected: Vec<bool> = (0..80)
+            .map(|j| {
+                (0..=fft_size / 2)
+                    .map(|k| k as f64 * bin_hz)
+                    .any(|f| f > edge(j) && f < edge(j + 2))
+            })
+            .collect();
+        assert_eq!(expected[0], fft_size == 2048, "{rate} {fft_size}");
+
+        for amplitude in [0.0, 0.5] {
+            let mut analyzer = Analyzer::new(rate, 1, 1, config);
+            let mut out = Out::default();
+            let signal = sine_at(rate, 1500.0, amplitude, 0.0, fft_size);
+            feed(&mut analyzer, &mut out, &signal);
+            let row = &out.rows[0];
+            assert_eq!(&row.mel_supported[..], &expected[..], "{rate} {fft_size}");
+            for (&level, &supported) in row.mel_db.iter().zip(row.mel_supported.iter()) {
+                // Supported bands always carry a level, silent ones the floor.
+                assert_eq!(level.is_finite(), supported, "{rate} {fft_size}: {level}");
+            }
+        }
+    }
+}
+
 // --- Oscilloscope ---
 
 #[test]
