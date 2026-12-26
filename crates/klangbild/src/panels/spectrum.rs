@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{Align2, Color32, Mesh, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
+use eframe::egui::{
+    Align2, Color32, Mesh, Rect, Response, RichText, Sense, Shape, Stroke, Ui, pos2, vec2,
+};
 use klangbild_core::MEL_BANDS;
 
 use super::{PanelCx, notice, pixels, tag};
@@ -273,7 +275,9 @@ pub fn show(
             pos2(plot.right() + 13.0, plot.bottom()),
         );
         ui.painter().add(gradient(bar, palette, cx.theme, true));
-        for level in round_values(view.min_db, view.max_db, plot.height(), 34.0).values {
+        let levels = round_values(view.min_db, view.max_db, plot.height(), 34.0);
+        let decimals = levels.decimals();
+        for level in levels.values {
             let y = plot.bottom() - (level - view.min_db) / range * plot.height();
             let y = y.clamp(plot.top() + 5.0, plot.bottom() - 5.0);
             let at = pos2(bar.right() + 6.0, y);
@@ -281,9 +285,27 @@ pub fn show(
             ui.painter().text(
                 at,
                 Align2::LEFT_CENTER,
-                number(level, 0),
+                number(level, decimals),
                 font::small(),
                 color,
+            );
+        }
+    }
+
+    let timeline = &cx.live.seen(cx.link.linked).timeline;
+    if let Some(end) = timeline.forgotten() {
+        // It would look as if nothing had been there.
+        let room = projection.x(plot, end) - plot.left() - 16.0;
+        let kept = (projection.edge - end) / f64::from(rate);
+        if room > 60.0 {
+            elided(
+                ui.painter(),
+                pos2(plot.left() + 8.0 + room / 2.0, plot.center().y),
+                Align2::CENTER_CENTER,
+                room,
+                &format!("Only {} s are kept", number(kept as f32, 1)),
+                font::small(),
+                tokens.text_faint,
             );
         }
     }
@@ -420,6 +442,7 @@ struct Times {
 fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) {
     let end = times.back + times.seconds;
     let ticks = round_values(times.back, end, plot.width(), 70.0);
+    let decimals = ticks.decimals();
     let y = plot.bottom() + 11.0;
     for age in ticks.values {
         let x = plot.right() - (age - times.back) / times.seconds * plot.width();
@@ -432,7 +455,6 @@ fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) {
             // It would be cut off.
             continue;
         } else {
-            let decimals = usize::from(ticks.step < 1.0);
             (
                 Align2::CENTER_CENTER,
                 format!("{} s", number(-age, decimals)),
@@ -542,6 +564,16 @@ pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: 
             });
         },
     );
+    let timeline = &cx.live.seen(cx.link.linked).timeline;
+    if timeline.horizon() < f64::from(*SPAN_RANGE.end()) {
+        let text = format!(
+            "At {} the last {} s are kept.",
+            hertz(timeline.sample_rate() as f32),
+            number(timeline.horizon() as f32, 0)
+        );
+        let text = RichText::new(text).font(font::small());
+        ui.label(text.color(look.tokens.text_faint));
+    }
     if seconds != view.seconds {
         // It also belongs to the other linked panels.
         cx.commands.push(Command::Span(panel, seconds, None));

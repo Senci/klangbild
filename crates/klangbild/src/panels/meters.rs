@@ -457,12 +457,9 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
             tokens.text,
         );
     }
-    let scale = if has_bar {
-        round_values(view.floor_db, top, bar.width(), 34.0).values
-    } else {
-        Vec::new()
-    };
-    for level in scale {
+    let scale = round_values(view.floor_db, top, bar.width(), 34.0);
+    let decimals = scale.decimals();
+    for level in scale.values.into_iter().filter(|_| has_bar) {
         let at = pos2(x(level), bar.top() + count as f32 * row + 4.0);
         ui.painter().vline(
             at.x,
@@ -473,7 +470,7 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
         ui.painter().text(
             at,
             Align2::CENTER_TOP,
-            number(level, 0),
+            number(level, decimals),
             font::small(),
             color,
         );

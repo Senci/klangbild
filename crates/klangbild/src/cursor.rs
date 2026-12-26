@@ -848,6 +848,61 @@ mod tests {
     }
 
     #[test]
+    fn numbers_on_the_time_axes_are_all_different() {
+        let mut bench = bench("axis-numbers");
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": tabs("scope") },
+        ] }));
+        bench.size = Some(vec2(1600.0, 500.0));
+        for (seconds, milliseconds, back) in
+            [(1.0, 1.0, 0.0), (1.0, 2.0, 60_000.0), (12.0, 20.0, 0.0)]
+        {
+            let picture = panel(&bench, MAIN, 0);
+            bench.app.workspace.set_span(picture, seconds);
+            bench.app.document.settings.analysis.scope_ms = milliseconds;
+            bench.run(Command::Pan(-back));
+            assert!(bench.rest());
+            for number in [MAIN, 2] {
+                let (shapes, _) = bench.pass(number, Vec::new());
+                let unit = if number == MAIN { " s" } else { " ms" };
+                let mut labels = texts(&shapes);
+                labels.retain(|text| text.ends_with(unit) && text.len() < 16);
+                let count = labels.len();
+                labels.sort_unstable();
+                labels.dedup();
+                assert!(count > 5 && labels.len() == count, "{seconds}: {labels:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn history_that_is_not_kept_is_not_offered_in_silence() {
+        let mut bench = Bench::new("horizon");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        let mut feed = |rows: std::ops::Range<u64>| {
+            let rows = rows.map(|index| {
+                let row = row(1, 1024 + index * 512, -30.0);
+                let sample_rate = 192_000;
+                EngineEvent::Spectrum(klangbild_core::SpectrumRow { sample_rate, ..row })
+            });
+            bench.feed(rows.collect());
+            for _ in 0..80 {
+                bench.pass(MAIN, Vec::new());
+            }
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes);
+            texts
+                .into_iter()
+                .find(|text| text.contains("kept"))
+                .map(str::to_owned)
+        };
+        // At first it only has not been recorded yet. 12 s never fit at this rate.
+        assert_eq!(feed(0..1000), None);
+        assert_eq!(feed(1000..5000).unwrap(), "Only 10.2 s are kept");
+    }
+
+    #[test]
     fn different_changes_are_undone_one_by_one() {
         let mut bench = bench("link-kinds");
         let picture = panel(&bench, MAIN, 0);

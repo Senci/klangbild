@@ -118,7 +118,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
     let grid = Stroke::new(1.0, tokens.grid);
     let start = -TRIGGER_AT * milliseconds;
     let times = round_values(start, start + milliseconds, plot.width(), 80.0);
-    let step = times.step;
+    let decimals = times.decimals();
     let ticks: Vec<(f32, f32)> = times
         .values
         .into_iter()
@@ -179,7 +179,6 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
     }
     if labels {
         for (time, x) in &ticks {
-            let decimals = usize::from(step < 1.0);
             let text = format!("{} ms", number(*time, decimals));
             let at = pos2(*x, plot.bottom() + 11.0);
             if at.x > plot.left() + 14.0 && at.x < plot.right() - 14.0 {

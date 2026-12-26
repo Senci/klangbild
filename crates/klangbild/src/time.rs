@@ -267,6 +267,16 @@ impl Timeline {
         piece.offset.map(|_| piece.era)
     }
 
+    /// Seconds of history that are kept if nothing is missing.
+    pub fn horizon(&self) -> f64 {
+        KEPT as f64 * self.hop() / f64::from(self.sample_rate)
+    }
+
+    /// Where older history was dropped, if it was.
+    pub fn forgotten(&self) -> Option<f64> {
+        (self.total > KEPT).then(|| self.oldest() as f64)
+    }
+
     /// Position up to which the input is known.
     pub fn end(&self) -> f64 {
         self.pieces.back().map_or(0, |piece| piece.to) as f64
