@@ -79,58 +79,93 @@ impl Notice {
     }
 }
 
-pub fn notice(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
+/// What the app has to tell, at the bottom of the window in use.
+pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
     if number != app.in_use {
         return;
     }
-    let Some(notice) = &mut app.notice else {
-        return;
-    };
-    let now = ui.input(|input| input.time);
-    if let Some(life) = notice.life {
+    if let Some(notice) = &mut app.notice
+        && let Some(life) = notice.life
+    {
+        let now = ui.input(|input| input.time);
         let until = *notice.until.get_or_insert(now + life);
         if now >= until {
             app.notice = None;
-            return;
+        } else {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(until - now));
         }
-        ui.ctx()
-            .request_repaint_after(Duration::from_secs_f64(until - now));
     }
-    let tokens = look.tokens;
-    let screen = ui.ctx().content_rect();
-    let mut dismissed = false;
+    if app.notice.is_none() && app.question.is_none() {
+        return;
+    }
     egui::Area::new(Id::unique(("notice", number)))
         .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -14.0))
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            let frame = egui::Frame::new()
-                .fill(tokens.raised)
-                .stroke(Stroke::new(1.0, tokens.hairline))
-                .corner_radius(9.0)
-                .shadow(ui.visuals().popup_shadow)
-                .inner_margin(egui::Margin::symmetric(12, 6));
-            frame.show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let beside = if notice.action.is_some() { 170.0 } else { 90.0 };
-                    let width = (screen.width() - beside).clamp(60.0, 460.0);
-                    let galley =
-                        ui.painter()
-                            .layout(notice.text.clone(), font::body(), tokens.text, width);
-                    ui.label(galley);
-                    if let Some((label, action)) = notice.action {
-                        ui.add_space(4.0);
-                        if text_button(ui, look, label, false).clicked() {
-                            app.commands.push(Command::Action(action));
-                            dismissed = true;
-                        }
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if let Some(notice) = &app.notice {
+                match message(ui, look, &notice.text, notice.action) {
+                    Some(Answer::Act(action)) => {
+                        app.commands.push(Command::Action(action));
+                        app.notice = None;
                     }
-                    dismissed |= icon_button(ui, look, Icon::Close, "Dismiss", false).clicked();
-                });
-            });
+                    Some(Answer::Dismiss) => app.notice = None,
+                    None => {}
+                }
+            }
+            if let Some(question) = &app.question {
+                let quit = Some(("Quit anyway", Action::Quit));
+                match message(ui, look, &question.text, quit) {
+                    // It has to stay, because it is what the user agrees to.
+                    Some(Answer::Act(action)) => app.commands.push(Command::Action(action)),
+                    Some(Answer::Dismiss) => app.question = None,
+                    None => {}
+                }
+            }
         });
-    if dismissed {
-        app.notice = None;
-    }
+}
+
+enum Answer {
+    Act(Action),
+    Dismiss,
+}
+
+fn message(
+    ui: &mut Ui,
+    look: &Look,
+    text: &str,
+    action: Option<(&'static str, Action)>,
+) -> Option<Answer> {
+    let tokens = look.tokens;
+    let screen = ui.ctx().content_rect();
+    let frame = egui::Frame::new()
+        .fill(tokens.raised)
+        .stroke(Stroke::new(1.0, tokens.hairline))
+        .corner_radius(9.0)
+        .shadow(ui.visuals().popup_shadow)
+        .inner_margin(egui::Margin::symmetric(12, 6));
+    let mut answer = None;
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let beside = if action.is_some() { 170.0 } else { 90.0 };
+            let width = (screen.width() - beside).clamp(60.0, 460.0);
+            let galley = ui
+                .painter()
+                .layout(text.to_owned(), font::body(), tokens.text, width);
+            ui.label(galley);
+            if let Some((label, action)) = action {
+                ui.add_space(4.0);
+                if text_button(ui, look, label, false).clicked() {
+                    answer = Some(Answer::Act(action));
+                }
+            }
+            if icon_button(ui, look, Icon::Close, "Dismiss", false).clicked() {
+                answer = Some(Answer::Dismiss);
+            }
+        });
+    });
+    answer
 }
 
 /// The main window without panels.

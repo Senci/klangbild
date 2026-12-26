@@ -35,7 +35,7 @@ use crate::{
     render::Gpu,
     settings::{Choice as _, Headers, SCALE_RANGE, ThemeChoice},
     theme::{self, Metrics, Tokens},
-    transfer::{Transfer, Transfers},
+    transfer::{Request, Transfer, Transfers},
     widgets::Look,
     window::Viewer,
     workspace::{Refused, Workspace},
@@ -63,10 +63,8 @@ pub struct App {
     unsaved: bool,
     /// What to say once the file holds it.
     announce: Option<Promise>,
-    /// Whether the app ends as soon as everything is written.
-    quitting: bool,
-    /// The state that may get lost, because the user was told that it cannot be saved.
-    given_up: Option<u64>,
+    /// What the user was asked before the app may end.
+    pub question: Option<Question>,
     pub workspace: Workspace,
     pub keymap: Keymap,
     feed: Arc<Mutex<Feed>>,
@@ -107,6 +105,24 @@ pub struct App {
     pub in_use: u32,
     /// Numbers of all windows on screen.
     shown: Vec<u32>,
+}
+
+/// Something that would be lost if the app ended now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stake {
+    /// Settings and layouts up to this revision.
+    Changes(u64),
+    /// A layout file that is not read or written yet.
+    File(u64),
+}
+
+/// Asks whether the app may end although something would be lost. It holds only for what it names,
+/// and only as long as it is on screen.
+pub struct Question {
+    stakes: Vec<Stake>,
+    /// Whether the app ends by itself once nothing is at stake any longer.
+    waiting: bool,
+    pub text: String,
 }
 
 /// A success message, and the layout that has to be in the file for it to be true.
@@ -210,7 +226,7 @@ impl eframe::App for Main {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let mut app = self.app.lock().expect("never poisoned");
         if ctx.input(|input| input.viewport().close_requested()) {
-            if !app.may_quit() {
+            if !app.may_quit(ctx) {
                 ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::CancelClose);
             }
         } else {
@@ -321,8 +337,7 @@ impl App {
             saver: Saver::new(path, &document, protected, waker_of_windows(ctx, &feed)),
             unsaved: protected,
             announce: None,
-            quitting: false,
-            given_up: None,
+            question: None,
             document,
             workspace,
             feed,
@@ -418,7 +433,7 @@ impl App {
         let (animated, shown) = self.panels(ui, area, number, &look, theme, &mut feed.live);
         feed.set_shown(viewport_id(number), shown);
         self.overlays(&ctx, area, number, &look, theme, &mut feed.live);
-        chrome::notice(self, ui, number, &look);
+        chrome::notices(self, ui, number, &look);
         drop(feed);
 
         self.run_commands(&ctx, number);
@@ -622,11 +637,7 @@ impl App {
         if let Some(error) = self.saver.take_error() {
             self.announce = None;
             self.unsaved = true;
-            let mut text = format!("Not saved: {error}");
-            if std::mem::take(&mut self.quitting) {
-                self.given_up = Some(self.saver.revision());
-                text += ". Quit again to leave without saving";
-            }
+            let text = format!("Not saved: {error}");
             let label = if self.saver.is_protected() {
                 "Set aside"
             } else {
@@ -661,49 +672,102 @@ impl App {
         self.saver.flush();
     }
 
-    /// Whether the app may end now. Otherwise it stays until everything is written, or until the
-    /// user knows what cannot be written and asks again.
-    fn may_quit(&mut self) -> bool {
+    /// Everything that would be lost if the app ended now.
+    fn at_stake(&self) -> Vec<Stake> {
+        let changes = !self.saver.is_settled();
+        let changes = changes.then(|| Stake::Changes(self.saver.revision()));
+        let files = self.transfers.pending().map(|file| Stake::File(file.id));
+        changes.into_iter().chain(files).collect()
+    }
+
+    /// Whether waiting could still bring some of that to its end.
+    fn is_writing(&self) -> bool {
+        let saving = !self.saver.is_settled() && !self.unsaved;
+        saving || !self.transfers.is_idle()
+    }
+
+    /// Whether the app may end now. There is one rule: nothing is lost that the question on screen
+    /// does not name. If there is no such question yet, it is asked.
+    fn may_quit(&mut self, ctx: &Context) -> bool {
+        // A file may have been chosen a moment ago.
+        self.poll_dialog();
+        self.run_commands(ctx, self.in_use);
         self.record();
-        if self.quitting || self.given_up == Some(self.saver.revision()) {
+        let named = self.question.as_ref().map(|question| &question.stakes[..]);
+        let named = named.unwrap_or_default();
+        if self.at_stake().iter().all(|stake| named.contains(stake)) {
             return true;
         }
-        if !self.is_written() {
-            self.quitting = true;
-            self.saver.flush();
-            // Usually this takes a few milliseconds and nobody notices.
-            wait_until(Duration::from_millis(500), || {
-                self.poll_transfers();
-                self.is_written() || !self.quitting || self.saver.has_failed()
-            });
+        // Another attempt, whose outcome is not known yet.
+        self.unsaved = false;
+        self.saver.flush();
+        // Usually this takes a few milliseconds and nobody notices.
+        wait_until(Duration::from_millis(500), || {
+            self.poll_transfers();
             self.poll_saver();
-            if self.quitting && !self.is_written() {
-                let text = "Saving before quitting. Quit again to leave now.";
-                self.notice = Some(Notice::lasting(text));
-            }
+            !self.is_writing()
+        });
+        if self.at_stake().is_empty() {
+            return true;
         }
-        self.is_written()
+        self.ask();
+        // The main window may be hidden.
+        ctx.request_repaint_of(viewport_id(self.in_use));
+        false
     }
 
-    fn is_written(&self) -> bool {
-        self.saver.is_settled() && self.transfers.is_idle()
+    /// Asks whether everything that is at stake now may be lost.
+    fn ask(&mut self) {
+        let mut text = String::new();
+        if !self.saver.is_settled() && self.unsaved {
+            text += "The last changes are not saved. ";
+        } else if !self.saver.is_settled() {
+            text += "The last changes are still being saved. ";
+        }
+        let name = |file: &Request| {
+            let name = file.path.file_name().unwrap_or(file.path.as_os_str());
+            format!("\u{201c}{}\u{201d}", name.display())
+        };
+        let files: Vec<_> = self.transfers.pending().map(name).collect();
+        match &files[..] {
+            [] => {}
+            [file] => text += &format!("{file} is not finished yet. "),
+            files => text += &format!("{} are not finished yet. ", files.join(", ")),
+        }
+        text += "Quit again to leave anyway.";
+        self.question = Some(Question {
+            stakes: self.at_stake(),
+            waiting: self.is_writing() && !self.unsaved,
+            text,
+        });
     }
 
-    /// Ends the app once the last file is written.
+    /// Ends the app as soon as nothing is at stake any longer, if it was asked to.
     fn keep_quitting(&mut self, ctx: &Context) {
-        if !self.quitting {
+        let Some(question) = &self.question else {
             return;
-        }
+        };
+        let waiting = question.waiting;
         self.poll_transfers();
         self.poll_saver();
-        if self.quitting && self.is_written() {
+        let stakes = self.at_stake();
+        if waiting && stakes.is_empty() {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+        } else if waiting && self.unsaved {
+            // Waiting does not help any longer.
+            self.ask();
+        } else {
+            // Without anything that it asks about, the question is settled.
+            let open = |question: &mut Question| {
+                question.waiting || question.stakes.iter().any(|stake| stakes.contains(stake))
+            };
+            self.question = self.question.take_if(open);
         }
     }
 
     /// Reads or writes a file on another thread.
-    fn transfer(&mut self, job: impl FnOnce() -> Transfer + Send + 'static) {
-        let started = self.transfers.start(job);
+    fn transfer(&mut self, path: PathBuf, job: impl FnOnce() -> Transfer + Send + 'static) {
+        let started = self.transfers.start(path, job);
         self.explain(started);
     }
 
@@ -728,13 +792,10 @@ impl App {
                 Transfer::Exported(Ok(path)) => {
                     Notice::brief(format!("Exported to {}", path.display()))
                 }
-                // Whoever wanted to quit has to know this first.
                 Transfer::Imported(Err(error)) => {
-                    self.quitting = false;
                     Notice::lasting(format!("The layout was not imported: {error}"))
                 }
                 Transfer::Exported(Err(error)) => {
-                    self.quitting = false;
                     Notice::lasting(format!("The layout was not exported: {error}"))
                 }
             };
@@ -883,13 +944,15 @@ impl App {
                 feed.audit(path, || (self.start)(false, Arc::clone(&self.waker)).0);
             }
             Command::Import(path) => {
-                self.transfer(move || Transfer::Imported(document::import_file(&path)));
+                self.transfer(path.clone(), move || {
+                    Transfer::Imported(document::import_file(&path))
+                });
             }
             Command::Export(path) => {
                 let name = &self.document.current().name;
                 let text = document::export(name, &self.workspace.capture());
                 let settings = self.settings_file.clone();
-                self.transfer(move || {
+                self.transfer(path.clone(), move || {
                     let written = document::export_file(&path, &text, &settings);
                     Transfer::Exported(written.map(|()| path).map_err(|error| error.to_string()))
                 });
@@ -1482,8 +1545,17 @@ pub mod tests {
             self.settle();
         }
 
-        pub fn notice(&self) -> &str {
-            self.app.notice.as_ref().map_or("", Notice::text)
+        /// Everything that the app tells at the moment.
+        pub fn notice(&self) -> String {
+            let notice = self.app.notice.as_ref().map(Notice::text);
+            let question = self.app.question.as_ref().map(|it| &it.text[..]);
+            let texts: Vec<_> = notice.into_iter().chain(question).collect();
+            texts.join("\n")
+        }
+
+        /// Asks the app to end, as closing the main window does.
+        pub fn quits(&mut self) -> bool {
+            self.app.may_quit(&self.ctx)
         }
     }
 
@@ -1588,7 +1660,7 @@ pub mod tests {
                 bench.frame();
                 bench.app.transfers.is_idle()
             }));
-            let said = bench.notice().to_owned();
+            let said = bench.notice();
             assert!(said.contains("settings"), "{}: {said:?}", path.display());
         };
         let (file, folder) = (bench.file(), bench.folder.clone());
@@ -1638,7 +1710,7 @@ pub mod tests {
         let export = bench.folder.join("export.json");
         bench.act(Action::ZoomIn);
         bench.run(Command::Export(export.clone()));
-        assert!(bench.app.may_quit());
+        assert!(bench.quits());
         assert_eq!(document::load(&bench.file()).document, bench.app.document);
         assert!(document::import_file(&export).is_ok());
     }
@@ -1648,7 +1720,7 @@ pub mod tests {
         let mut bench = Bench::new("lost");
         std::fs::create_dir(bench.file()).unwrap();
         bench.act(Action::ZoomIn);
-        assert!(!bench.app.may_quit());
+        assert!(!bench.quits());
         assert!(
             bench.notice().starts_with("Not saved: "),
             "{}",
@@ -1657,13 +1729,13 @@ pub mod tests {
         assert!(bench.notice().contains("Quit again"), "{}", bench.notice());
         // Something new is at stake.
         bench.act(Action::ZoomIn);
-        assert!(!bench.app.may_quit());
-        assert!(bench.app.may_quit(), "asked twice for the same state");
+        assert!(!bench.quits());
+        assert!(bench.quits(), "asked twice for the same state");
 
         // Once the obstacle is gone, the same request succeeds and saves.
         bench.act(Action::ZoomIn);
         std::fs::remove_dir(bench.file()).unwrap();
-        assert!(bench.app.may_quit());
+        assert!(bench.quits());
         assert_eq!(document::load(&bench.file()).document, bench.app.document);
     }
 
@@ -1674,7 +1746,7 @@ pub mod tests {
         std::fs::create_dir(&folder).unwrap();
         bench.run(Command::Export(folder));
         // Usually the failure is reported long before; here it may still be on its way.
-        if bench.app.may_quit() {
+        if bench.quits() {
             assert!(bench.app.transfers.is_idle());
         }
         assert!(
@@ -1688,11 +1760,11 @@ pub mod tests {
     fn a_slow_export_postpones_the_end_until_the_user_insists() {
         let mut bench = Bench::new("slow");
         let (release, gate) = std::sync::mpsc::channel::<()>();
-        bench.app.transfer(move || {
+        bench.app.transfer("/slow.json".into(), move || {
             let _ = gate.recv_timeout(Duration::from_secs(5));
             Transfer::Exported(Ok("/slow.json".into()))
         });
-        assert!(!bench.app.may_quit());
+        assert!(!bench.quits());
         assert!(bench.notice().contains("Quit again"), "{}", bench.notice());
         let closes = |bench: &mut Bench| {
             let output = bench.ctx.run_ui(Default::default(), |ui| {
@@ -1705,7 +1777,63 @@ pub mod tests {
         assert!(!closes(&mut bench));
         release.send(()).unwrap();
         assert!(wait_until(Duration::from_secs(5), || closes(&mut bench)));
-        assert!(bench.app.may_quit());
+        assert!(bench.quits());
+    }
+
+    /// Starts an export that waits until it is released.
+    fn held_export(bench: &mut Bench, name: &str) -> std::sync::mpsc::Sender<()> {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let path = bench.folder.join(name);
+        bench.app.transfer(path.clone(), move || {
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+            document::write(&path, "written").unwrap();
+            Transfer::Exported(Ok(path))
+        });
+        release
+    }
+
+    #[test]
+    fn a_second_quit_drops_only_what_the_first_one_named() {
+        let mut bench = Bench::new("consent");
+        let rescue = bench.folder.join("rescue.json");
+        std::fs::create_dir(bench.file()).unwrap();
+        bench.act(Action::ZoomIn);
+        assert!(!bench.quits());
+        // Whoever reads that nothing can be saved exports the layout instead.
+        let release = held_export(&mut bench, "first.json");
+        bench.run(Command::Export(rescue.clone()));
+        assert!(!bench.quits(), "nobody was asked about the exports");
+        assert!(bench.notice().contains("rescue.json"), "{}", bench.notice());
+        // They are done by the time of the next answer, which only drops the settings.
+        release.send(()).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || rescue.exists()));
+        assert!(bench.quits());
+        assert!(document::import_file(&rescue).is_ok());
+    }
+
+    #[test]
+    fn work_that_starts_while_the_app_waits_to_end_needs_its_own_answer() {
+        let mut bench = Bench::new("waiting");
+        let release = held_export(&mut bench, "first.json");
+        assert!(!bench.quits());
+        let release_second = held_export(&mut bench, "second.json");
+        assert!(!bench.quits(), "only the first one was named");
+        assert!(bench.notice().contains("second.json"), "{}", bench.notice());
+        // Insisting on it leaves at once.
+        assert!(bench.quits());
+        release.send(()).unwrap();
+        release_second.send(()).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_was_chosen_just_before_quitting_is_written() {
+        let mut bench = Bench::new("chosen");
+        let path = bench.folder.join("chosen.json");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        bench.app.dialog = Some((Then::Export, receiver));
+        sender.send(Ok(Some(path.clone()))).unwrap();
+        assert!(bench.quits());
+        assert!(document::import_file(&path).is_ok());
     }
 
     #[test]

@@ -725,11 +725,6 @@ impl Saver {
         queue.written == queue.newest
     }
 
-    /// Whether an attempt to write failed and was not reported yet.
-    pub fn has_failed(&self) -> bool {
-        self.queue().error.is_some()
-    }
-
     /// Lets a protected file be moved aside, and saves.
     pub fn replace(&self) {
         self.update(|queue| {
