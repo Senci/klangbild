@@ -1,4 +1,4 @@
-# Phasewright
+# Klangbild
 
 A Linux desktop app, written in Rust, for seeing and auditing audio signals. Designed for Hyprland first.
 
