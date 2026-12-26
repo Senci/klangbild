@@ -8,7 +8,7 @@ sources:
 
 # Capture and threading
 
-Specification; the implementation is in progress, see [status](status.md).
+Implemented in `klangbild-engine`. Open points are in [status](status.md).
 
 - **Path:** PipeWire callback, lock-free ring, analysis worker, bounded event queue, interface.
 - **Callback:** copies samples into preallocated blocks. No allocation, locks, logging or waiting.
@@ -19,9 +19,21 @@ Specification; the implementation is in progress, see [status](status.md).
 
 - System output is captured from one sink's monitor, never from "all sinks".
 - Applications are chosen by stream, not by display name.
+- A chosen device reconnects by itself only when its hardware identity matches exactly and uniquely. Virtual devices, a changed profile and usually another USB port need a new selection.
 - When a source disappears, show `Lost`. Never switch to another source silently, least of all to a microphone.
 - The connection serial is not a lasting identity; do not save it as a preference.
 - Live capture accepts mono or front left/right only. Files with more channels get per-channel audits.
+
+## Without PipeWire
+
+If PipeWire is missing or broken, the status says capture is unavailable and the engine keeps retrying. File audits, Stop and shutdown keep working.
+
+## Limits
+
+- Sample rates from 8 to 768 kHz are accepted; others are refused before any memory is reserved.
+- Waiting commands and results are bounded: the newest source command, setting and audit result win.
+- A loss is shown at once, even when no more audio follows.
+- Only regular files can be audited. A read that hangs on a slow network drive can still delay closing.
 
 ## Pitfalls
 

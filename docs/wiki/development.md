@@ -19,7 +19,7 @@ sources:
 
 ## Test safely
 
-- **Audio:** use synthetic signals. Test capture in an isolated PipeWire graph; never record the user's output or microphone, change default devices or restart audio services.
+- **Audio:** use synthetic signals. Test capture in an isolated PipeWire graph with `crates/klangbild-engine/tests/isolated-graph.sh`; never record the user's output or microphone, change default devices or restart audio services.
 - **Interface:** run on a separate or virtual display, not the user's desktop. Check `DISPLAY` and `WAYLAND_DISPLAY` first.
 - **Numbers:** every measurement has acceptance values in the [signal research](../research/signal.md). Report a mismatch; do not widen the tolerance.
 

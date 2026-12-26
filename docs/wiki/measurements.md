@@ -29,6 +29,9 @@ Formulas, defaults and tolerances live in the [signal research](../research/sign
 
 - Undefined is not zero. Silence has no correlation; use `Reading::Unavailable`.
 - Average channel power, not samples: averaging left and right first hides out-of-phase sound.
+- True peak is valid at 48 kHz only and provisional at other rates. At 96 kHz it can read more than 1 dB low.
+- For files, momentary and short-term loudness are read at the last sample. A damaged ending never adds an invented peak.
+- Integrated loudness uses our own gate over `ebur128` blocks, so gaps do not join separate audio. It matched FFmpeg within 0.05 LU.
 - LUFS is a candidate for validation at 48 kHz only. Below that it is provisional; above it is withheld for now.
 
 Input: [capture](capture.md). Display: [rendering](rendering.md).

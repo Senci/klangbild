@@ -68,3 +68,14 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 
 - Astra 6.3 reviewed the manual, screenshots, GIF frames and reviews; the plugin itself was not run. Results: [benchmark](../research/benchmark-vision4x.md), [product design](../research/product-design.md).
 - Adopted as decisions 11 to 17, with one change: first start follows the system output instead of the demo.
+
+## 2026-12-26 | verify | Engine fixes confirmed and merged
+
+- Sonnet 5.6 fixed all nine review findings and the start-up bug, each with a regression test. CI passes with 75 tests ([pull request 1](https://github.com/Senci/klangbild/pull/1)).
+- Sol 6.2 repeated its live measurements on the fixed build without regressions. The provider's safety filter then stopped its run, so the lead reran the remaining reproductions with Sol's test programs. All ten fixes held.
+- An independent code review of the fixes is still open and is part of the final review.
+
+## 2026-12-26 | build | App runs in demo mode
+
+- Opus 5.6 built the panels, separate windows, layouts, themes, command palette and demo signal. The lead ran it in both themes and with two windows.
+- Its report lists the open work: freeze drops data, final checks, screenshots and tested Hyprland rules.
