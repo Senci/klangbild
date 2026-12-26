@@ -1,0 +1,841 @@
+//! Synthetic engine for `--demo`: generated signals, measured for real.
+//!
+//! The analysis follows `docs/research/signal.md` closely enough to exercise every view. It is not
+//! the reference implementation.
+
+use std::{
+    f32::consts::{SQRT_2, TAU},
+    path::PathBuf,
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
+    },
+    time::{Duration, Instant},
+};
+
+use ebur128::{EbuR128, Mode};
+use klangbild_core::{
+    AnalysisConfig, AuditReport, Bandwidth, ChannelMeter, Channels, Command, Edge, Engine, Event,
+    FLOOR_DB, Format, Loudness, MEL_BANDS, Meters, Reading, ScopeFrame, SourceId, SourceInfo,
+    SourceKind, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WIDTH_BAND_EDGES, Waker,
+};
+use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
+
+use crate::axis::{mel_range, mel_to_hz};
+
+const RATE: usize = 48_000;
+const BLOCK: usize = 256;
+/// Length of the programme, and the silence at its end that is dropped as a gap.
+const PROGRAMME: f32 = 48.0;
+const GAP: f32 = 0.35;
+/// How long the disconnecting source lasts.
+const LIFETIME: f32 = 8.0;
+
+const SOURCES: [(&str, SourceKind, &str); 3] = [
+    ("demo:signal", SourceKind::Output, "Demo signal"),
+    (
+        "demo:microphone",
+        SourceKind::Input,
+        "Demo microphone (mono)",
+    ),
+    (
+        "demo:player",
+        SourceKind::Application,
+        "Demo player (disconnects)",
+    ),
+];
+
+pub struct Demo {
+    commands: Sender<Command>,
+    events: Receiver<Event>,
+}
+
+impl Demo {
+    pub fn start(waker: Waker) -> Self {
+        let (commands, receiver) = channel();
+        let (sender, events) = sync_channel(512);
+        std::thread::Builder::new()
+            .name("demo-engine".to_owned())
+            .spawn(move || run(&receiver, &sender, &waker))
+            .expect("threads can be created");
+        Self { commands, events }
+    }
+}
+
+impl Engine for Demo {
+    fn send(&mut self, command: Command) {
+        // The worker lives as long as this sender.
+        let _ = self.commands.send(command);
+    }
+
+    fn poll(&mut self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+}
+
+enum Job {
+    Idle,
+    Play {
+        source: usize,
+        analyzer: Box<Analyzer>,
+        start: Instant,
+        frame: usize,
+        skipped: u64,
+    },
+}
+
+fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) {
+    let sources = SOURCES.map(|(id, kind, label)| SourceInfo {
+        id: SourceId(id.to_owned()),
+        kind,
+        label: label.to_owned(),
+        is_default: id == SOURCES[0].0,
+    });
+    // Only display events may be dropped when the interface is slow.
+    let send = |event: Event| {
+        let sent = match event {
+            Event::Sources(_) | Event::Status(_) | Event::Audit(_) => events.send(event).is_ok(),
+            _ => events.try_send(event).is_ok(),
+        };
+        waker();
+        sent
+    };
+    send(Event::Sources(sources.to_vec()));
+
+    let mut config = AnalysisConfig::default();
+    let mut epoch = 0;
+    let mut play = |source: usize, config: AnalysisConfig, at: f32| {
+        epoch += 1;
+        let channels = if source == 1 {
+            Channels::Mono
+        } else {
+            Channels::Stereo
+        };
+        send(Event::Status(Status::Running {
+            label: SOURCES[source].2.to_owned(),
+            format: Format {
+                sample_rate: RATE as u32,
+                channels,
+            },
+        }));
+        Job::Play {
+            source,
+            analyzer: Box::new(Analyzer::new(epoch, config, source == 1)),
+            start: Instant::now(),
+            frame: (at * RATE as f32) as usize,
+            skipped: 0,
+        }
+    };
+    let mut job = Job::Idle;
+    let mut origin = 0;
+
+    loop {
+        let command = match &job {
+            // Nothing to do: sleep until a command arrives.
+            Job::Idle => match commands.recv() {
+                Ok(command) => Some(command),
+                Err(_) => return,
+            },
+            Job::Play { .. } => match commands.try_recv() {
+                Ok(command) => Some(command),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(_) => return,
+            },
+        };
+        match command {
+            Some(Command::FollowDefaultOutput) => {
+                origin = 0;
+                job = play(0, config, 0.0);
+            }
+            Some(Command::Select(id)) => match SOURCES.iter().position(|source| source.0 == id.0) {
+                Some(source) => {
+                    origin = 0;
+                    job = play(source, config, 0.0);
+                }
+                None => {
+                    send(Event::Status(Status::Error(
+                        "This source is gone.".to_owned(),
+                    )));
+                    job = Job::Idle;
+                }
+            },
+            Some(Command::Stop) => {
+                send(Event::Status(Status::Idle));
+                job = Job::Idle;
+            }
+            Some(Command::ResetMeters) => {
+                if let Job::Play { analyzer, .. } = &mut job {
+                    analyzer.reset_meters();
+                }
+            }
+            Some(Command::Configure(new)) => {
+                config = new;
+                if let Job::Play { analyzer, .. } = &mut job {
+                    analyzer.configure(new);
+                }
+            }
+            Some(Command::AuditFile(path)) => {
+                match audit(&path, &send) {
+                    Ok(report) => send(Event::Audit(report)),
+                    Err(message) => send(Event::Status(Status::Error(message))),
+                };
+                job = match job {
+                    Job::Play { source, frame, .. } => {
+                        play(source, config, frame as f32 / RATE as f32)
+                    }
+                    Job::Idle => {
+                        send(Event::Status(Status::Idle));
+                        Job::Idle
+                    }
+                };
+                if let Job::Play { frame, .. } = &job {
+                    origin = *frame;
+                }
+            }
+            None => {}
+        }
+
+        let Job::Play {
+            source,
+            analyzer,
+            start,
+            frame,
+            skipped,
+        } = &mut job
+        else {
+            continue;
+        };
+        let due = (start.elapsed().as_secs_f32() * RATE as f32) as usize + origin;
+        if *frame + BLOCK > due {
+            std::thread::sleep(Duration::from_millis(3));
+            continue;
+        }
+        let seconds = *frame as f32 / RATE as f32;
+        if *source == 2 && seconds > LIFETIME {
+            send(Event::Status(Status::Lost {
+                label: SOURCES[2].2.to_owned(),
+            }));
+            job = Job::Idle;
+            continue;
+        }
+        if *source == 0 && seconds % PROGRAMME > PROGRAMME - GAP {
+            analyzer.gap(BLOCK);
+            *skipped += BLOCK as u64;
+        } else {
+            let samples: Vec<[f32; 2]> = (*frame..*frame + BLOCK)
+                .map(|frame| sample(*source, frame))
+                .collect();
+            for event in analyzer.process(&samples, *skipped) {
+                send(event);
+            }
+        }
+        *frame += BLOCK;
+    }
+}
+
+/// One frame of a demo source.
+fn sample(source: usize, frame: usize) -> [f32; 2] {
+    let t = frame as f32 / RATE as f32;
+    match source {
+        1 => {
+            // A voice-like buzz with moving formants and room noise.
+            let gate = (t * 0.45).sin().max(0.0).sqrt() * (0.6 + 0.4 * (t * 9.0).sin());
+            let pitch = 118.0 + 9.0 * (t * 1.7).sin();
+            let formant = 700.0 + 420.0 * (t * 2.3).sin();
+            let voice: f32 = (1..28)
+                .map(|harmonic| {
+                    let hz = pitch * harmonic as f32;
+                    let near = |centre: f32| (-((hz - centre) / 260.0).powi(2)).exp();
+                    let gain = near(formant) + 0.5 * near(formant * 2.6) + 0.05;
+                    // Phase from the integrated pitch keeps the glide continuous.
+                    let cycles = harmonic as f32 * (118.0 * t - 9.0 / 1.7 * (t * 1.7).cos() / TAU);
+                    gain * (TAU * cycles.fract()).sin()
+                })
+                .sum();
+            [0.11 * gate * voice + 0.0015 * noise(frame, 7) + 0.002; 2]
+        }
+        2 => music(t, frame),
+        _ => tour(t % PROGRAMME, frame),
+    }
+}
+
+/// Music, a sweep, moving stereo noise, clipping, silence.
+fn tour(t: f32, frame: usize) -> [f32; 2] {
+    match t {
+        ..24.0 => music(t, frame),
+        ..32.0 => {
+            // Logarithmic sweep from 30 Hz to 18 kHz while the phase between channels turns.
+            let (t, length) = (t - 24.0, 8.0);
+            let rate = (18_000.0f64 / 30.0).ln() / length;
+            let phase = std::f64::consts::TAU * 30.0 / rate * ((rate * f64::from(t)).exp() - 1.0);
+            let phase = (phase % std::f64::consts::TAU) as f32;
+            let edge = (t * 20.0).min((length as f32 - t) * 20.0).clamp(0.0, 1.0);
+            let turn = TAU * 0.25 * t;
+            [0.4 * edge * phase.sin(), 0.4 * edge * (phase + turn).sin()]
+        }
+        ..39.0 => {
+            // Noise that widens from mono to fully out of phase.
+            let angle = (t - 32.0) / 7.0 * TAU / 4.0;
+            let (mid, side) = (
+                noise(frame, 1),
+                noise(frame, 2) * 0.6 + noise(frame, 1) * 0.4,
+            );
+            let (mid, side) = (0.11 * mid * angle.cos(), 0.11 * side * angle.sin());
+            [mid + side, mid - side]
+        }
+        ..43.0 => {
+            // Driven past full scale, once hard at the rail and once over it.
+            let drive = if t < 41.0 { 1.0 } else { 1.06 };
+            let wave = 1.5 * (TAU * 220.0 * t).sin() * (0.7 + 0.3 * (TAU * t).sin());
+            let left = wave.clamp(-drive, drive);
+            [left, 0.8 * left + 0.01]
+        }
+        _ => [0.0; 2],
+    }
+}
+
+fn music(t: f32, frame: usize) -> [f32; 2] {
+    const CHORDS: [[f32; 3]; 4] = [
+        [220.0, 261.63, 329.63],
+        [174.61, 220.0, 261.63],
+        [130.81, 196.0, 329.63],
+        [196.0, 246.94, 293.66],
+    ];
+    let chord = CHORDS[(t / 3.0) as usize % 4];
+    let into_chord = t % 3.0;
+    let swell = (into_chord * 4.0).min((3.0 - into_chord) * 4.0).min(1.0);
+    let mut out = [0.0f32; 2];
+    let mut add = |value: f32, pan: f32| {
+        out[0] += value * (1.0 - pan).sqrt();
+        out[1] += value * (1.0 + pan).sqrt();
+    };
+
+    // Each note sounds on both sides with a slowly turning phase, which makes the chords wide.
+    let brightness = 3.5 + 2.5 * (t * 0.5).sin();
+    for (voice, root) in chord.iter().enumerate() {
+        let pan = (voice as f32 - 1.0) * 0.6;
+        for harmonic in 1..=9 {
+            let harmonic = harmonic as f32;
+            let gain = swell * 0.105 / harmonic * (-harmonic / brightness).exp();
+            let phase = TAU * root * harmonic * t;
+            let turn = 1.2 * harmonic.sqrt() * (0.6 * t + voice as f32 * 2.1).sin();
+            add(gain * phase.sin(), pan - 0.4);
+            add(gain * (phase + turn).sin(), pan + 0.4);
+        }
+    }
+
+    let beat = t % 0.5;
+    let kick = (TAU * (48.0 * beat + 6.0 * (1.0 - (-beat * 28.0).exp()))).sin();
+    add(0.28 * (-beat * 9.0).exp() * kick, 0.0);
+    let bass = chord[0] / 4.0;
+    add(0.1 * (-beat * 3.0).exp() * (TAU * bass * t).sin(), 0.0);
+
+    let step = (t / 0.125) as usize;
+    let into_step = t % 0.125;
+    let note = chord[step * 2 % 3] * [2.0, 4.0, 3.0, 8.0][step % 4];
+    let pan = (step as f32 * 2.4).sin() * 0.8;
+    for (partial, gain) in [(1.0, 0.085), (2.0, 0.035), (3.01, 0.018), (5.02, 0.008)] {
+        let decay = (-into_step * 16.0 * partial).exp() * (into_step * 900.0).min(1.0);
+        add(gain * decay * (TAU * note * partial * t).sin(), pan);
+    }
+
+    let off_beat = (t + 0.25) % 0.5;
+    let hiss = noise(frame, 3) - noise(frame.wrapping_sub(1), 3);
+    add(0.028 * (-off_beat * 38.0).exp() * hiss, 0.25);
+    add(0.0006 * noise(frame, 4), 0.0);
+    out
+}
+
+/// White noise between -1 and 1 that depends only on the position.
+fn noise(frame: usize, seed: u32) -> f32 {
+    let mut x = (frame as u32).wrapping_mul(0x9E37_79B9) ^ seed.wrapping_mul(0x85EB_CA6B);
+    x = (x ^ (x >> 15)).wrapping_mul(0x2C1B_3C6D);
+    x = (x ^ (x >> 12)).wrapping_mul(0x297A_2D39);
+    x ^= x >> 15;
+    x as f32 / u32::MAX as f32 * 2.0 - 1.0
+}
+
+/// Measures the demo programme. The file itself is not decoded, and the interface says so.
+fn audit(path: &PathBuf, send: &dyn Fn(Event) -> bool) -> Result<AuditReport, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a file", path.display()));
+    }
+    let mut analyzer = Analyzer::new(0, AnalysisConfig::default(), false);
+    let frames = 43 * RATE;
+    for (index, start) in (0..frames).step_by(BLOCK).enumerate() {
+        let samples: Vec<_> = (start..start + BLOCK)
+            .map(|frame| sample(0, frame))
+            .collect();
+        analyzer.measure(&samples);
+        if index % 400 == 0 {
+            send(Event::Status(Status::Auditing {
+                path: path.clone(),
+                progress: Some(start as f32 / frames as f32),
+            }));
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    Ok(AuditReport {
+        path: path.clone(),
+        format: Format {
+            sample_rate: RATE as u32,
+            channels: Channels::Stereo,
+        },
+        frames: frames as u64,
+        incomplete: false,
+        meters: analyzer.meters(0),
+        bandwidth: Reading::Valid(Bandwidth {
+            energy_99_hz: 12_400.0,
+            possible_edge_hz: Some(16_000.0),
+            edge_drop_db: Some(38.0),
+        }),
+    })
+}
+
+fn db(amplitude: f32) -> f32 {
+    20.0 * amplitude.log10()
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChannelState {
+    max: f32,
+    hits: u64,
+    run: u64,
+    run_sign: i8,
+    longest_run: u64,
+    overs: u64,
+}
+
+struct Analyzer {
+    epoch: u64,
+    config: AnalysisConfig,
+    mono: bool,
+    frame: u64,
+    /// Most recent samples; long enough for every window.
+    recent: Vec<[f32; 2]>,
+    gap_before: bool,
+    since_hop: usize,
+    since_publish: usize,
+    fft: Arc<dyn RealToComplex<f32>>,
+    window: Vec<f32>,
+    /// First bin and weights of each Mel band.
+    mel: Vec<(usize, Vec<f32>)>,
+    width: [[f32; 2]; WIDTH_BAND_EDGES.len()],
+    ebu: EbuR128,
+    channels: [ChannelState; 2],
+    /// RMS of finished 50 ms blocks.
+    quiet: [Vec<f32>; 2],
+    since_block: usize,
+}
+
+impl Analyzer {
+    fn new(epoch: u64, config: AnalysisConfig, mono: bool) -> Self {
+        let mut analyzer = Self {
+            epoch,
+            config,
+            mono,
+            frame: 0,
+            recent: Vec::new(),
+            gap_before: false,
+            since_hop: 0,
+            since_publish: 0,
+            fft: RealFftPlanner::new().plan_fft_forward(config.fft_size),
+            window: Vec::new(),
+            mel: Vec::new(),
+            width: Default::default(),
+            ebu: Self::loudness_meter(mono),
+            channels: Default::default(),
+            quiet: Default::default(),
+            since_block: 0,
+        };
+        analyzer.configure(config);
+        analyzer
+    }
+
+    fn loudness_meter(mono: bool) -> EbuR128 {
+        let mode = Mode::M | Mode::S | Mode::I | Mode::TRUE_PEAK;
+        EbuR128::new(if mono { 1 } else { 2 }, RATE as u32, mode).expect("a common format")
+    }
+
+    fn configure(&mut self, config: AnalysisConfig) {
+        self.config = config;
+        let size = config.fft_size;
+        self.fft = RealFftPlanner::new().plan_fft_forward(size);
+        self.window = (0..size)
+            .map(|index| 0.5 - 0.5 * (TAU * index as f32 / size as f32).cos())
+            .collect();
+        let (low, high) = mel_range(RATE as u32);
+        let step = (high - low) / (MEL_BANDS + 1) as f32;
+        let bin_hz = RATE as f32 / size as f32;
+        self.mel = (0..MEL_BANDS)
+            .map(|band| {
+                let edge = |index: usize| mel_to_hz(low + step * (band + index) as f32);
+                let (from, centre, to) = (edge(0), edge(1), edge(2));
+                let first = (from / bin_hz).ceil() as usize;
+                let last = (to / bin_hz) as usize;
+                let weight = |bin: usize| {
+                    let hz = bin as f32 * bin_hz;
+                    ((hz - from) / (centre - from))
+                        .min((to - hz) / (to - centre))
+                        .max(0.0)
+                };
+                (first, (first..=last).map(weight).collect())
+            })
+            .collect();
+    }
+
+    fn reset_meters(&mut self) {
+        self.channels = Default::default();
+        self.quiet = Default::default();
+        self.ebu = Self::loudness_meter(self.mono);
+    }
+
+    fn gap(&mut self, frames: usize) {
+        self.frame += frames as u64;
+        self.recent.clear();
+        self.gap_before = true;
+        self.since_hop = 0;
+    }
+
+    fn stamp(&self, back: usize) -> Stamp {
+        Stamp {
+            epoch: self.epoch,
+            frame: self.frame.saturating_sub(back as u64),
+        }
+    }
+
+    fn latest(&self, seconds: f32) -> &[[f32; 2]] {
+        let count = (seconds * RATE as f32) as usize;
+        &self.recent[self.recent.len().saturating_sub(count)..]
+    }
+
+    fn process(&mut self, samples: &[[f32; 2]], skipped: u64) -> Vec<Event> {
+        self.measure(samples);
+        let mut events = Vec::new();
+        self.since_hop += samples.len();
+        if self.since_hop >= self.config.hop && self.recent.len() >= self.config.fft_size {
+            self.since_hop = 0;
+            events.push(Event::Spectrum(self.spectrum()));
+        }
+        self.since_publish += samples.len();
+        if self.since_publish >= RATE / 30 {
+            self.since_publish = 0;
+            events.extend(self.scope().map(Event::Scope));
+            events.push(Event::Stereo(self.stereo()));
+            events.push(Event::Meters(self.meters(skipped)));
+        }
+        events
+    }
+
+    /// Feeds the running measurements.
+    fn measure(&mut self, samples: &[[f32; 2]]) {
+        self.frame += samples.len() as u64;
+        self.recent.extend_from_slice(samples);
+        let excess = self.recent.len().saturating_sub(RATE + RATE / 2);
+        if excess > RATE / 4 {
+            self.recent.drain(..excess);
+        }
+        let added = if self.mono {
+            let mono: Vec<f32> = samples.iter().map(|frame| frame[0]).collect();
+            self.ebu.add_frames_f32(&mono)
+        } else {
+            self.ebu.add_frames_f32(samples.as_flattened())
+        };
+        added.expect("the frame count matches");
+        for frame in samples {
+            for (state, sample) in self.channels.iter_mut().zip(frame) {
+                state.max = state.max.max(sample.abs());
+                state.overs += u64::from(sample.abs() > 1.0);
+                let sign = if sample.abs() >= 1.0 {
+                    sample.signum() as i8
+                } else {
+                    0
+                };
+                state.hits += u64::from(sign != 0);
+                state.run = if sign != 0 && sign == state.run_sign {
+                    state.run + 1
+                } else {
+                    1
+                };
+                state.run_sign = sign;
+                if sign != 0 {
+                    state.longest_run = state.longest_run.max(state.run);
+                }
+            }
+        }
+        self.since_block += samples.len();
+        if self.since_block >= RATE / 20 {
+            self.since_block = 0;
+            for channel in 0..2 {
+                let block = self.latest(0.05);
+                let count = block.len() as f32;
+                let mean = block.iter().map(|frame| frame[channel]).sum::<f32>() / count;
+                let square = |frame: &[f32; 2]| (frame[channel] - mean).powi(2);
+                let rms = (block.iter().map(square).sum::<f32>() / count).sqrt();
+                if rms > 0.0 {
+                    self.quiet[channel].push(rms);
+                }
+                if self.quiet[channel].len() > 600 {
+                    self.quiet[channel].remove(0);
+                }
+            }
+        }
+    }
+
+    fn spectrum(&mut self) -> SpectrumRow {
+        let size = self.config.fft_size;
+        let frames = &self.recent[self.recent.len() - size..];
+        let spectra: [Vec<Complex<f32>>; 2] = std::array::from_fn(|channel| {
+            let mut input: Vec<f32> = frames
+                .iter()
+                .zip(&self.window)
+                .map(|(frame, window)| frame[channel] * window)
+                .collect();
+            let mut output = self.fft.make_output_vec();
+            self.fft
+                .process(&mut input, &mut output)
+                .expect("the sizes match");
+            output
+        });
+        let sum: f32 = self.window.iter().sum();
+        let square_sum: f32 = self.window.iter().map(|window| window * window).sum();
+        let last = size / 2;
+        let sides = |bin: usize| if bin == 0 || bin == last { 1.0f32 } else { 2.0 };
+        let mean_square =
+            |bin: usize| (spectra[0][bin].norm_sqr() + spectra[1][bin].norm_sqr()) / 2.0;
+        let stft: Vec<f32> = (0..=last)
+            .map(|bin| {
+                let amplitude = sides(bin) / sum;
+                (10.0 * (mean_square(bin) * amplitude * amplitude).log10()).max(FLOOR_DB)
+            })
+            .collect();
+        let power = |square: f32, bin: usize| sides(bin) * square / (size as f32 * square_sum);
+        let mel: Vec<f32> = self
+            .mel
+            .iter()
+            .map(|(first, weights)| {
+                let bins = weights.iter().zip(*first..);
+                let band: f32 = bins
+                    .filter(|(_, bin)| *bin <= last)
+                    .map(|(weight, bin)| weight * power(mean_square(bin), bin))
+                    .sum();
+                (10.0 * band.log10()).max(FLOOR_DB)
+            })
+            .collect();
+
+        // Smoothed mid and side power per band.
+        for (band, [mid, side]) in self.width.iter_mut().enumerate() {
+            let bin = |hz: f32| (hz * size as f32 / RATE as f32).ceil() as usize;
+            let from = bin(WIDTH_BAND_EDGES[band]);
+            let to = WIDTH_BAND_EDGES
+                .get(band + 1)
+                .map_or(last + 1, |hz| bin(*hz));
+            let (mut new_mid, mut new_side) = (0.0, 0.0);
+            let bins = spectra[0].iter().zip(&spectra[1]).enumerate();
+            for (bin, (left, right)) in bins.skip(from).take(to - from) {
+                new_mid += power((left + right).norm_sqr() / 2.0, bin);
+                new_side += power((left - right).norm_sqr() / 2.0, bin);
+            }
+            *mid += (new_mid - *mid) * 0.15;
+            *side += (new_side - *side) * 0.15;
+        }
+
+        SpectrumRow {
+            centre: self.stamp(size / 2),
+            sample_rate: RATE as u32,
+            hop: self.config.hop,
+            gap_before: std::mem::take(&mut self.gap_before),
+            stft_db: stft.into(),
+            mel_db: mel.into(),
+        }
+    }
+
+    fn scope(&self) -> Option<ScopeFrame> {
+        let length = (self.config.scope_ms / 1000.0 * RATE as f32) as usize;
+        let samples = self.latest(length as f32 / RATE as f32 + 0.1);
+        if samples.len() <= length {
+            return None;
+        }
+        let channel = if self.mono {
+            0
+        } else {
+            self.config.trigger_channel
+        };
+        let sign = match self.config.trigger_edge {
+            Edge::Rising => 1.0,
+            Edge::Falling => -1.0,
+        };
+        let level = self.config.trigger_level * sign;
+        let value = |index: usize| samples[index][channel] * sign;
+        let before = length / 4;
+        // The newest crossing with a complete record that was armed below the level.
+        let crossing = (before + 1..=samples.len() - (length - before))
+            .rev()
+            .find(|&index| {
+                value(index - 1) < level && value(index) >= level && {
+                    let earlier = (0..index).rev().map(value);
+                    let mut armed = earlier.take_while(|value| *value < level);
+                    armed.any(|value| value <= level - 0.01)
+                }
+            });
+        let (start, trigger) = match crossing {
+            Some(index) => {
+                let (a, b) = (value(index - 1), value(index));
+                let start = index - before;
+                let position = (index - 1 - start) as f64 + f64::from((level - a) / (b - a));
+                (start, Some(position))
+            }
+            None if self.config.trigger_mode == TriggerMode::Normal => return None,
+            None => (samples.len() - length, None),
+        };
+        Some(ScopeFrame {
+            start: self.stamp(samples.len() - start),
+            sample_rate: RATE as u32,
+            trigger,
+            samples: samples[start..start + length].into(),
+        })
+    }
+
+    fn stereo(&self) -> StereoFrame {
+        let samples = self.latest(0.05);
+        let points = samples
+            .iter()
+            .step_by(samples.len().div_ceil(2048).max(1))
+            .map(|[left, right]| [(left - right) / SQRT_2, (left + right) / SQRT_2])
+            .collect();
+        let window = self.latest(0.1);
+        let count = window.len() as f64;
+        let mean = |channel: usize| {
+            window
+                .iter()
+                .map(|frame| f64::from(frame[channel]))
+                .sum::<f64>()
+                / count
+        };
+        let (left, right) = (mean(0), mean(1));
+        let (mut ll, mut rr, mut lr) = (0.0, 0.0, 0.0);
+        for frame in window {
+            let (l, r) = (f64::from(frame[0]) - left, f64::from(frame[1]) - right);
+            ll += l * l;
+            rr += r * r;
+            lr += l * r;
+        }
+        let defined = !self.mono && ll / count > 1e-10 && rr / count > 1e-10;
+        let correlation = if defined {
+            Reading::Valid((lr / (ll * rr).sqrt()).clamp(-1.0, 1.0) as f32)
+        } else {
+            Reading::Unavailable
+        };
+        StereoFrame {
+            end: self.stamp(0),
+            points,
+            correlation,
+            width: self.width.map(|[mid, side]| {
+                if self.mono || mid + side < 1e-8 {
+                    Reading::Unavailable
+                } else {
+                    Reading::Valid(side / (mid + side))
+                }
+            }),
+        }
+    }
+
+    fn meters(&self, dropped_frames: u64) -> Meters {
+        let since_start = self.frame as f32 / RATE as f32;
+        let channels = (0..if self.mono { 1 } else { 2 })
+            .map(|channel| {
+                let state = &self.channels[channel];
+                let samples =
+                    |seconds: f32| self.latest(seconds).iter().map(move |frame| frame[channel]);
+                let true_peak = self.ebu.true_peak(channel as u32).unwrap_or(0.0) as f32;
+                let mut quiet = self.quiet[channel].clone();
+                quiet.sort_by(f32::total_cmp);
+                ChannelMeter {
+                    peak_dbfs: db(samples(0.1).map(f32::abs).fold(0.0, f32::max)),
+                    max_peak_dbfs: db(state.max),
+                    true_peak_dbtp: Reading::Valid(db(true_peak.max(state.max))),
+                    rail_hits: state.hits,
+                    longest_rail_run: state.longest_run,
+                    overs: state.overs,
+                    dc_offset: if since_start < 1.0 {
+                        Reading::Pending
+                    } else {
+                        let sum: f64 = samples(1.0).map(f64::from).sum();
+                        Reading::Valid((sum / self.latest(1.0).len() as f64) as f32)
+                    },
+                    quiet_rms_dbfs: if quiet.len() < 20 {
+                        Reading::Pending
+                    } else {
+                        Reading::Valid(db(quiet[quiet.len().div_ceil(10) - 1]))
+                    },
+                }
+            })
+            .collect();
+        let reading = |value: Result<f64, ebur128::Error>, after: f32| match value {
+            Ok(value) if since_start >= after => Reading::Valid(value as f32),
+            _ => Reading::Pending,
+        };
+        Meters {
+            end: self.stamp(0),
+            channels,
+            loudness: Loudness {
+                momentary: reading(self.ebu.loudness_momentary(), 0.4),
+                short_term: reading(self.ebu.loudness_shortterm(), 3.0),
+                integrated: reading(self.ebu.loudness_global(), 0.4),
+            },
+            dropped_frames,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn analyzed(seconds: f32, signal: impl Fn(f32) -> [f32; 2]) -> Analyzer {
+        let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), false);
+        let samples: Vec<_> = (0..(seconds * RATE as f32) as usize)
+            .map(|frame| signal(frame as f32 / RATE as f32))
+            .collect();
+        analyzer.measure(&samples);
+        analyzer
+    }
+
+    #[test]
+    fn a_tone_lands_in_its_bin_and_band() {
+        let mut analyzer = analyzed(0.5, |t| {
+            let tone = 0.5 * (TAU * 1500.0 * t).sin();
+            [tone, -tone]
+        });
+        let row = analyzer.spectrum();
+        assert!((row.stft_db[64] + 6.02).abs() < 0.05);
+        assert!((row.mel_db[26] + 9.627).abs() < 0.1);
+        let Reading::Valid(correlation) = analyzer.stereo().correlation else {
+            panic!("a tone has a correlation");
+        };
+        assert!((correlation + 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_tour_contains_what_the_views_need() {
+        let at = |seconds: f32| sample(0, (seconds * RATE as f32) as usize);
+        assert_eq!(at(45.0), [0.0; 2]);
+        let loudest = (39 * RATE..43 * RATE)
+            .map(|frame| sample(0, frame)[0].abs())
+            .fold(0.0, f32::max);
+        assert!(loudest > 1.0);
+        let music = (0..24 * RATE)
+            .step_by(7)
+            .map(|frame| sample(0, frame)[0].abs())
+            .fold(0.0, f32::max);
+        assert!((0.3..1.0).contains(&music), "{music}");
+    }
+
+    #[test]
+    fn a_file_that_does_not_exist_is_an_error() {
+        let path = PathBuf::from("/nonexistent/file.wav");
+        assert!(audit(&path, &|_| true).is_err());
+    }
+}

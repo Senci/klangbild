@@ -1,0 +1,596 @@
+//! Small building blocks shared by panels, menus and settings.
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Role, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
+};
+
+use crate::{
+    settings::Choice,
+    theme::{Metrics, Tokens, font},
+};
+
+/// Colours and sizes, passed to everything that draws.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Look {
+    pub tokens: Tokens,
+    pub metrics: Metrics,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon {
+    Pause,
+    Play,
+    Search,
+    Sliders,
+    Gear,
+    Layout,
+    Plus,
+    Minus,
+    More,
+    Expand,
+    Restore,
+    Window,
+    Return,
+    Close,
+    Chevron,
+    Check,
+    Reset,
+    Lock,
+    Up,
+    Down,
+    File,
+}
+
+impl Icon {
+    pub fn paint(self, painter: &Painter, rect: Rect, color: Color32) {
+        let c = rect.center();
+        let s = 7.0;
+        let at = |x: f32, y: f32| c + vec2(x, y) * s;
+        let stroke = Stroke::new(1.3, color);
+        let line = |points: &[(f32, f32)]| {
+            let points = points.iter().map(|(x, y)| at(*x, *y)).collect();
+            painter.add(Shape::line(points, stroke));
+        };
+        let frame = |min: (f32, f32), max: (f32, f32)| {
+            let rect = Rect::from_min_max(at(min.0, min.1), at(max.0, max.1));
+            painter.rect_stroke(rect, 1.5, stroke, StrokeKind::Middle);
+        };
+        match self {
+            Self::Pause => {
+                for x in [-0.4, 0.4] {
+                    let bar = Rect::from_center_size(at(x, 0.0), vec2(2.4, 1.5 * s));
+                    painter.rect_filled(bar, 1.0, color);
+                }
+            }
+            Self::Play => {
+                let points = vec![at(-0.5, -0.75), at(0.75, 0.0), at(-0.5, 0.75)];
+                painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+            }
+            Self::Search => {
+                painter.circle_stroke(at(-0.15, -0.15), 0.6 * s, stroke);
+                line(&[(0.3, 0.3), (0.8, 0.8)]);
+            }
+            Self::Sliders => {
+                for (y, knob) in [(-0.55, 0.3), (0.0, -0.35), (0.55, 0.15)] {
+                    line(&[(-0.85, y), (knob - 0.24, y)]);
+                    line(&[(knob + 0.24, y), (0.85, y)]);
+                    painter.circle_stroke(at(knob, y), 0.24 * s, stroke);
+                }
+            }
+            Self::Gear => {
+                painter.circle_stroke(c, 0.3 * s, stroke);
+                painter.circle_stroke(c, 0.66 * s, stroke);
+                for tooth in 0..8 {
+                    let angle = tooth as f32 * std::f32::consts::FRAC_PI_4;
+                    let (x, y) = (angle.cos(), angle.sin());
+                    painter.line_segment([at(0.7 * x, 0.7 * y), at(x, y)], Stroke::new(2.2, color));
+                }
+            }
+            Self::Layout => {
+                frame((-0.85, -0.7), (0.85, 0.7));
+                line(&[(0.15, -0.7), (0.15, 0.7)]);
+                line(&[(0.15, 0.0), (0.85, 0.0)]);
+            }
+            Self::Plus => {
+                line(&[(-0.7, 0.0), (0.7, 0.0)]);
+                line(&[(0.0, -0.7), (0.0, 0.7)]);
+            }
+            Self::Minus => line(&[(-0.7, 0.0), (0.7, 0.0)]),
+            Self::More => {
+                for x in [-0.65, 0.0, 0.65] {
+                    painter.circle_filled(at(x, 0.0), 1.3, color);
+                }
+            }
+            Self::Expand => {
+                line(&[(0.1, -0.7), (0.7, -0.7), (0.7, -0.1)]);
+                line(&[(-0.1, 0.7), (-0.7, 0.7), (-0.7, 0.1)]);
+                line(&[(0.7, -0.7), (0.15, -0.15)]);
+                line(&[(-0.7, 0.7), (-0.15, 0.15)]);
+            }
+            Self::Restore => {
+                line(&[(0.15, -0.7), (0.15, -0.15), (0.7, -0.15)]);
+                line(&[(-0.15, 0.7), (-0.15, 0.15), (-0.7, 0.15)]);
+                line(&[(0.15, -0.15), (0.75, -0.75)]);
+                line(&[(-0.15, 0.15), (-0.75, 0.75)]);
+            }
+            Self::Window => {
+                line(&[
+                    (-0.1, -0.7),
+                    (-0.7, -0.7),
+                    (-0.7, 0.7),
+                    (0.7, 0.7),
+                    (0.7, 0.1),
+                ]);
+                line(&[(0.25, -0.75), (0.75, -0.75), (0.75, -0.25)]);
+                line(&[(0.75, -0.75), (0.05, -0.05)]);
+            }
+            Self::Return => {
+                line(&[
+                    (-0.1, -0.7),
+                    (-0.7, -0.7),
+                    (-0.7, 0.7),
+                    (0.7, 0.7),
+                    (0.7, 0.1),
+                ]);
+                line(&[(0.05, -0.55), (0.05, -0.05), (0.55, -0.05)]);
+                line(&[(0.05, -0.05), (0.75, -0.75)]);
+            }
+            Self::Close => {
+                line(&[(-0.55, -0.55), (0.55, 0.55)]);
+                line(&[(0.55, -0.55), (-0.55, 0.55)]);
+            }
+            Self::Chevron => line(&[(-0.42, -0.2), (0.0, 0.24), (0.42, -0.2)]),
+            Self::Check => line(&[(-0.6, 0.02), (-0.18, 0.45), (0.62, -0.42)]),
+            Self::Reset => {
+                let arc = (0..=14).map(|step| {
+                    let angle = -2.2 + step as f32 / 14.0 * 4.9;
+                    at(0.6 * angle.cos(), 0.6 * angle.sin())
+                });
+                painter.add(Shape::line(arc.collect(), stroke));
+                line(&[(-0.4, -0.95), (-0.36, -0.46), (0.1, -0.56)]);
+            }
+            Self::Lock => {
+                frame((-0.55, -0.05), (0.55, 0.75));
+                line(&[
+                    (-0.33, -0.05),
+                    (-0.33, -0.45),
+                    (-0.15, -0.72),
+                    (0.15, -0.72),
+                    (0.33, -0.45),
+                    (0.33, -0.05),
+                ]);
+            }
+            Self::Up => line(&[(-0.42, 0.2), (0.0, -0.24), (0.42, 0.2)]),
+            Self::Down => line(&[(-0.42, -0.2), (0.0, 0.24), (0.42, -0.2)]),
+            Self::File => {
+                line(&[
+                    (0.1, -0.85),
+                    (-0.6, -0.85),
+                    (-0.6, 0.85),
+                    (0.6, 0.85),
+                    (0.6, -0.35),
+                    (0.1, -0.85),
+                ]);
+                line(&[(0.1, -0.85), (0.1, -0.35), (0.6, -0.35)]);
+            }
+        }
+    }
+}
+
+fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: u8, tokens: &Tokens) {
+    if response.has_focus() {
+        let stroke = Stroke::new(1.5, tokens.accent);
+        ui.painter()
+            .rect_stroke(rect, CornerRadius::same(radius), stroke, StrokeKind::Inside);
+    }
+}
+
+pub fn icon_button(ui: &mut Ui, look: &Look, icon: Icon, name: &str, on: bool) -> Response {
+    let size = Vec2::splat(look.metrics.control);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, on, name));
+    let tokens = &look.tokens;
+    let (fill, color) = if on {
+        (tokens.accent_soft, tokens.accent)
+    } else if response.hovered() || response.has_focus() {
+        (tokens.control_hover, tokens.text)
+    } else {
+        (Color32::TRANSPARENT, tokens.text_muted)
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    icon.paint(ui.painter(), rect, color);
+    focus_ring(ui, &response, rect, 6, tokens);
+    response.on_hover_text(name)
+}
+
+/// A button with text; `primary` marks the one suggested action.
+pub fn text_button(ui: &mut Ui, look: &Look, text: &str, primary: bool) -> Response {
+    let tokens = &look.tokens;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font::strong(), Color32::PLACEHOLDER);
+    let size = vec2(galley.size().x + 24.0, look.metrics.control + 2.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
+    let hovered = response.hovered();
+    let (fill, color) = match (primary, hovered) {
+        (true, false) => (tokens.accent, tokens.on_accent),
+        (true, true) => (tokens.accent.gamma_multiply(0.88), tokens.on_accent),
+        (false, false) => (tokens.control, tokens.text),
+        (false, true) => (tokens.control_hover, tokens.text),
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    let at = rect.center() - galley.size() / 2.0;
+    ui.painter().galley(at, galley, color);
+    focus_ring(ui, &response, rect.expand(2.0), 8, tokens);
+    response
+}
+
+/// All options of a setting side by side.
+pub fn choose<T: Choice>(ui: &mut Ui, look: &Look, value: &mut T) {
+    let options: Vec<_> = T::ALL.iter().map(|it| (*it, it.label())).collect();
+    segmented(ui, look, value, &options);
+}
+
+/// Mutually exclusive options side by side.
+pub fn segmented<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    look: &Look,
+    value: &mut T,
+    options: &[(T, &str)],
+) {
+    let tokens = &look.tokens;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let height = look.metrics.control;
+    let galleys: Vec<_> = options
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font::label(), Color32::PLACEHOLDER)
+        })
+        .collect();
+    let widths: Vec<f32> = galleys
+        .iter()
+        .map(|galley| galley.size().x + 18.0)
+        .collect();
+    let total = widths.iter().sum::<f32>() + 4.0;
+    let (outer, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
+    ui.painter().rect_filled(outer, 6.0, tokens.control);
+    let mut left = outer.left() + 2.0;
+    for (((option, label), galley), width) in options.iter().zip(galleys).zip(widths) {
+        let rect = Rect::from_min_size(
+            pos2(left, outer.top() + 2.0),
+            vec2(width, outer.height() - 4.0),
+        );
+        left += width;
+        let id = ui.scope_id().with(("segment", *label, outer.left() as i32));
+        let response = ui.interact(rect, id, Sense::click());
+        let on = value == option;
+        let enabled = ui.is_enabled();
+        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, on, *label));
+        if on {
+            let fill = if tokens.dark {
+                tokens.control_hover
+            } else {
+                tokens.raised
+            };
+            ui.painter().rect_filled(rect, 4.5, fill);
+        }
+        let color = if on || response.hovered() {
+            tokens.text
+        } else {
+            tokens.text_muted
+        };
+        let at = rect.center() - galley.size() / 2.0;
+        ui.painter().galley(at, galley, color);
+        focus_ring(ui, &response, rect, 5, tokens);
+        if response.clicked() {
+            *value = *option;
+        }
+    }
+}
+
+pub fn toggle(ui: &mut Ui, look: &Look, on: &mut bool, name: &str) -> Response {
+    let tokens = &look.tokens;
+    let (rect, response) = ui.allocate_exact_size(vec2(30.0, 18.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+    }
+    let (enabled, state) = (ui.is_enabled(), *on);
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, state, name));
+    let amount = ui.ctx().animate_bool(response.id, *on);
+    let off = if response.hovered() {
+        tokens.control_hover
+    } else {
+        tokens.control
+    };
+    let fill = if *on { tokens.accent } else { off };
+    ui.painter().rect_filled(rect, 9.0, fill);
+    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, amount);
+    let knob = if *on {
+        tokens.on_accent
+    } else {
+        tokens.text_muted
+    };
+    ui.painter()
+        .circle_filled(pos2(x, rect.center().y), 5.5, knob);
+    focus_ring(ui, &response, rect.expand(2.0), 11, tokens);
+    response
+}
+
+/// A labelled setting. An arrow to restore the default appears once it differs.
+pub fn setting<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    look: &Look,
+    label: &str,
+    value: &mut T,
+    default: &T,
+    control: impl FnOnce(&mut Ui, &mut T),
+) {
+    let height = look.metrics.row;
+    ui.push_id(label, |ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let tokens = &look.tokens;
+        let text = ui.painter().text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            font::body(),
+            tokens.text_muted,
+        );
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        control(&mut row, value);
+        if value != default {
+            let at = Rect::from_center_size(
+                pos2(text.right() + 12.0, rect.center().y),
+                Vec2::splat(18.0),
+            );
+            let response = ui.interact(at, ui.scope_id().with("reset"), Sense::click());
+            let name = format!("Reset {label}");
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
+            let color = if response.hovered() || response.has_focus() {
+                tokens.accent
+            } else {
+                tokens.text_faint
+            };
+            Icon::Reset.paint(ui.painter(), at, color);
+            if response.on_hover_text("Restore default").clicked() {
+                *value = default.clone();
+            }
+        }
+    });
+}
+
+pub fn slider(
+    ui: &mut Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    logarithmic: bool,
+    format: impl Fn(f32) -> String + 'static,
+) {
+    // Typed numbers may lie between the steps of the rail.
+    let speed = (range.end() - range.start()) / 300.0;
+    let entry = range.clone();
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = 118.0;
+        ui.spacing_mut().interact_size.y = 14.0;
+        let accent = ui.visuals().selection.stroke.color;
+        let visuals = ui.visuals_mut();
+        visuals.selection.bg_fill = accent.gamma_multiply(0.55);
+        let widgets = &mut visuals.widgets;
+        widgets.inactive.bg_fill = accent;
+        for state in [&mut widgets.hovered, &mut widgets.active] {
+            state.bg_fill = accent;
+            state.expansion = 1.0;
+        }
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.fg_stroke = Stroke::NONE;
+        }
+        let rail = egui::Slider::new(value, range)
+            .logarithmic(logarithmic)
+            .smart_aim(true)
+            .show_value(false);
+        ui.add(rail);
+    });
+    ui.spacing_mut().interact_size.x = 66.0;
+    ui.add(
+        egui::DragValue::new(value)
+            .range(entry)
+            .speed(speed)
+            .custom_formatter(move |value, _| format(value as f32))
+            .custom_parser(parse_number),
+    );
+}
+
+/// Reads "1.5k", "-12 dB" or "80 %".
+pub fn parse_number(text: &str) -> Option<f64> {
+    let text = text.trim().replace('\u{2212}', "-").replace(',', ".");
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || ".-+".contains(c)))
+        .unwrap_or(text.len());
+    let number: f64 = text[..end].parse().ok()?;
+    let kilo = text[end..].trim_start().starts_with(['k', 'K']);
+    Some(if kilo { number * 1000.0 } else { number })
+}
+
+/// Heading of a group of settings.
+pub fn section(ui: &mut Ui, look: &Look, title: &str, note: &str) {
+    ui.add_space(10.0);
+    ui.label(
+        egui::RichText::new(title)
+            .font(font::strong())
+            .color(look.tokens.text),
+    );
+    if !note.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(note)
+                    .font(font::label())
+                    .color(look.tokens.text_faint),
+            )
+            .wrap(),
+        );
+    }
+    ui.add_space(2.0);
+}
+
+/// One line of a menu, with an optional check mark and shortcut.
+pub fn menu_item(
+    ui: &mut Ui,
+    look: &Look,
+    icon: Option<Icon>,
+    label: &str,
+    shortcut: &str,
+) -> Response {
+    let tokens = &look.tokens;
+    let enabled = ui.is_enabled();
+    let layout = |text: &str, font: FontId| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+    };
+    let text = layout(label, font::body());
+    let keys = layout(shortcut, font::label());
+    let gap = if shortcut.is_empty() { 0.0 } else { 28.0 };
+    let wanted = 30.0 + text.size().x + gap + keys.size().x + 10.0;
+    let size = vec2(wanted.max(ui.available_width()), look.metrics.control + 1.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    if enabled && (response.hovered() || response.has_focus()) {
+        ui.painter().rect_filled(rect, 5.0, tokens.control_hover);
+    }
+    let color = if enabled {
+        tokens.text
+    } else {
+        tokens.text_faint
+    };
+    if let Some(icon) = icon {
+        let at = Rect::from_center_size(rect.left_center() + vec2(15.0, 0.0), Vec2::splat(16.0));
+        let color = if icon == Icon::Check {
+            tokens.accent
+        } else {
+            tokens.text_muted
+        };
+        icon.paint(ui.painter(), at, color);
+    }
+    let y = |height: f32| rect.center().y - height / 2.0;
+    let text_at = pos2(rect.left() + 30.0, y(text.size().y));
+    let keys_at = pos2(rect.right() - 9.0 - keys.size().x, y(keys.size().y));
+    ui.painter().galley(text_at, text, color);
+    ui.painter().galley(keys_at, keys, tokens.text_faint);
+    focus_ring(ui, &response, rect, 5, tokens);
+    response
+}
+
+pub fn hairline(ui: &mut Ui, look: &Look) {
+    let width = ui.available_width().max(10.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 9.0), Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, look.tokens.hairline),
+    );
+}
+
+/// A key combination in its own small box.
+pub fn keycap(ui: &mut Ui, look: &Look, text: &str) {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font::label(), look.tokens.text_muted);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(12.0, 5.0), Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, look.tokens.control);
+    let at = rect.center() - galley.size() / 2.0;
+    ui.painter().galley(at, galley, look.tokens.text_muted);
+}
+
+/// Text that is cut off with an ellipsis instead of overflowing. Returns the used width.
+pub fn elided(
+    painter: &Painter,
+    at: Pos2,
+    anchor: Align2,
+    width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> f32 {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    let galley = painter.layout_job(job);
+    let rect = anchor.anchor_size(at, galley.size());
+    let used = galley.size().x;
+    painter.galley(rect.min, galley, color);
+    used
+}
+
+/// Number with a real minus sign.
+pub fn number(value: f32, decimals: usize) -> String {
+    if value == f32::NEG_INFINITY {
+        return "\u{2212}\u{221e}".to_owned();
+    }
+    // Avoid "-0.0".
+    let rounded = format!("{value:.decimals$}");
+    let zero = rounded
+        .trim_start_matches('-')
+        .chars()
+        .all(|c| "0.".contains(c));
+    if zero {
+        rounded.trim_start_matches('-').to_owned()
+    } else {
+        rounded.replace('-', "\u{2212}")
+    }
+}
+
+pub fn hertz(hz: f32) -> String {
+    let trim = |text: String| text.trim_end_matches('0').trim_end_matches('.').to_owned();
+    if hz >= 9_995.0 {
+        format!("{} kHz", trim(format!("{:.1}", hz / 1000.0)))
+    } else if hz >= 1000.0 {
+        format!("{} kHz", trim(format!("{:.2}", hz / 1000.0)))
+    } else {
+        format!("{hz:.0} Hz")
+    }
+}
+
+/// Short axis label: 500, 2k, 10k.
+pub fn hertz_short(hz: f32) -> String {
+    if hz >= 1000.0 {
+        format!("{}k", (hz / 100.0).round() / 10.0)
+    } else {
+        format!("{hz:.0}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_read_well() {
+        assert_eq!(number(-12.34, 1), "\u{2212}12.3");
+        assert_eq!(number(-0.01, 1), "0.0");
+        assert_eq!(number(f32::NEG_INFINITY, 1), "\u{2212}\u{221e}");
+        assert_eq!(hertz(440.0), "440 Hz");
+        assert_eq!(hertz(1500.0), "1.5 kHz");
+        assert_eq!(hertz(20_000.0), "20 kHz");
+        assert_eq!(hertz_short(2500.0), "2.5k");
+    }
+
+    #[test]
+    fn typed_values_may_carry_units() {
+        assert_eq!(parse_number("1.5k"), Some(1500.0));
+        assert_eq!(parse_number("2 kHz"), Some(2000.0));
+        assert_eq!(parse_number("\u{2212}12 dB"), Some(-12.0));
+        assert_eq!(parse_number("80 %"), Some(80.0));
+        assert_eq!(parse_number("loud"), None);
+    }
+}

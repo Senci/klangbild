@@ -1,0 +1,280 @@
+//! Audit of a whole file.
+
+use eframe::egui::{
+    self, Align2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+};
+use klangbild_core::{AuditReport, Channels, Reading, Status};
+
+use super::{
+    PanelCx,
+    meters::{shown, table_head, table_row},
+};
+use crate::{
+    action::Action,
+    appearance::parse_path,
+    command::Command,
+    settings::{MeterItem, Meters},
+    theme::font,
+    widgets::{Icon, elided, hertz, number, text_button},
+};
+
+pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
+    let area = rect.shrink2(vec2(14.0, 8.0));
+    let mut content = ui.new_child(UiBuilder::new().max_rect(area));
+    if let Status::Auditing { path, progress } = cx.live.status.clone() {
+        progress_view(&mut content, area, &path, progress, cx);
+    } else if cx.live.audit.is_some() {
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(&mut content, |ui| {
+                if let Some(report) = cx.live.audit.clone() {
+                    report_view(ui, &report, cx);
+                }
+            });
+    } else {
+        empty_view(&mut content, area, cx);
+    }
+
+    let hovering = ui.input(|input| !input.raw.hovered_files.is_empty());
+    if hovering {
+        let tokens = cx.look.tokens;
+        let frame = rect.shrink(6.0);
+        ui.painter()
+            .rect_filled(frame, 8.0, tokens.raised.gamma_multiply(0.9));
+        let stroke = Stroke::new(1.5, tokens.accent);
+        ui.painter()
+            .rect_stroke(frame, 8.0, stroke, StrokeKind::Inside);
+        ui.painter().text(
+            frame.center(),
+            Align2::CENTER_CENTER,
+            "Drop to audit",
+            font::strong(),
+            tokens.text,
+        );
+    }
+}
+
+fn empty_view(ui: &mut Ui, area: Rect, cx: &mut PanelCx<'_>) {
+    let look = cx.look;
+    let tokens = look.tokens;
+    let roomy = area.height() > 210.0;
+    let height = if roomy { 190.0 } else { 100.0 };
+    let block = Rect::from_center_size(area.center(), vec2(area.width().min(340.0), height));
+    let mut ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(block)
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    if roomy {
+        let (at, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+        ui.painter()
+            .circle_filled(at.center(), 19.0, tokens.control);
+        Icon::File.paint(ui.painter(), at, tokens.text_muted);
+        ui.add_space(6.0);
+    }
+    ui.label(
+        RichText::new("Audit an audio file")
+            .font(font::strong())
+            .color(tokens.text),
+    );
+    ui.label(
+        RichText::new("Loudness, peaks, clipping and bandwidth of the whole file.")
+            .font(font::label())
+            .color(tokens.text_faint),
+    );
+    if let Some(error) = &cx.live.audit_error {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(error)
+                .font(font::label())
+                .color(tokens.warning),
+        );
+    }
+    ui.add_space(8.0);
+    path_field(&mut ui, cx);
+}
+
+/// Path entry that also accepts pasted `file://` addresses.
+fn path_field(ui: &mut Ui, cx: &mut PanelCx<'_>) {
+    let look = cx.look;
+    ui.horizontal(|ui| {
+        let button = 76.0;
+        let field = egui::TextEdit::singleline(cx.audit_path)
+            .hint_text("Path, or drop a file here")
+            .desired_width(ui.available_width() - button - 8.0)
+            .margin(egui::Margin::symmetric(8, 5));
+        let response = ui.add(field);
+        let entered =
+            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let path = parse_path(cx.audit_path);
+        if path.is_some() {
+            if text_button(ui, &look, "Audit", true).clicked() || entered {
+                cx.commands.extend(path.map(Command::Audit));
+            }
+        } else if text_button(ui, &look, "Browse", false).clicked() {
+            cx.commands.push(Command::Action(Action::OpenFile));
+        }
+    });
+}
+
+fn progress_view(
+    ui: &mut Ui,
+    area: Rect,
+    path: &std::path::Path,
+    progress: Option<f32>,
+    cx: &PanelCx<'_>,
+) {
+    let tokens = cx.look.tokens;
+    let width = area.width().min(300.0);
+    let bar = Rect::from_center_size(area.center(), vec2(width, 3.0));
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy();
+    elided(
+        ui.painter(),
+        bar.center_top() - vec2(0.0, 18.0),
+        Align2::CENTER_CENTER,
+        width,
+        &name,
+        font::strong(),
+        tokens.text,
+    );
+    ui.painter().rect_filled(bar, 1.5, tokens.control);
+    let (fill, text) = match progress {
+        Some(progress) => (progress, format!("{:.0} %", progress * 100.0)),
+        None => (0.0, "Reading\u{2026}".to_owned()),
+    };
+    let done = bar.with_max_x(bar.left() + bar.width() * fill.clamp(0.0, 1.0));
+    ui.painter().rect_filled(done, 1.5, tokens.accent);
+    ui.painter().text(
+        bar.center_bottom() + vec2(0.0, 14.0),
+        Align2::CENTER_CENTER,
+        text,
+        font::label(),
+        tokens.text_muted,
+    );
+}
+
+fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
+    let look = cx.look;
+    let tokens = look.tokens;
+    let width = ui.available_width();
+    let note = |ui: &mut Ui, text: &str, color| {
+        let text = RichText::new(text).font(font::label()).color(color);
+        ui.add(egui::Label::new(text).wrap());
+    };
+    ui.spacing_mut().item_spacing.y = 2.0;
+
+    let name = report.path.file_name().unwrap_or(report.path.as_os_str());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+    elided(
+        ui.painter(),
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        width,
+        &name.to_string_lossy(),
+        font::strong(),
+        tokens.text,
+    );
+    response.on_hover_text(report.path.display().to_string());
+    let seconds = report.frames / u64::from(report.format.sample_rate.max(1));
+    let channels = match report.format.channels {
+        Channels::Mono => "mono".to_owned(),
+        Channels::Stereo => "stereo".to_owned(),
+        Channels::Other(count) => format!("{count} channels"),
+    };
+    let facts = format!(
+        "{}:{:02}  \u{b7}  {}  \u{b7}  {channels}",
+        seconds / 60,
+        seconds % 60,
+        hertz(report.format.sample_rate as f32),
+    );
+    note(ui, &facts, tokens.text_faint);
+    if cx.demo {
+        let text = "Demo: these are readings of the demo signal. The file was not analysed.";
+        note(ui, text, tokens.warning);
+    }
+    if report.incomplete {
+        let text = "Parts of the file could not be decoded. Readings marked * cover the rest.";
+        note(ui, text, tokens.warning);
+    }
+
+    ui.add_space(8.0);
+    let integrated = shown(report.meters.loudness.integrated, |value| number(value, 1));
+    line(
+        ui,
+        cx,
+        "Integrated loudness",
+        &format!("{} LUFS", integrated.text),
+    );
+    ui.add_space(4.0);
+    let channels = &report.meters.channels;
+    table_head(ui, &look, channels.len());
+    let limit = Meters::default().peak_limit;
+    for item in [
+        MeterItem::TruePeak,
+        MeterItem::SamplePeak,
+        MeterItem::Clipping,
+        MeterItem::DcOffset,
+        MeterItem::QuietRms,
+    ] {
+        table_row(ui, &look, item, channels, limit);
+    }
+    if channels.iter().any(|channel| channel.longest_rail_run >= 2) {
+        let longest = channels
+            .iter()
+            .map(|channel| channel.longest_rail_run)
+            .max();
+        let text = format!(
+            "Possible clipping: up to {} full-scale samples in a row. Clipping that was turned \
+             down later cannot be seen here.",
+            longest.unwrap_or(0)
+        );
+        note(ui, &text, tokens.text_faint);
+    }
+
+    ui.add_space(8.0);
+    match report.bandwidth {
+        Reading::Valid(bandwidth)
+        | Reading::Provisional(bandwidth)
+        | Reading::Partial(bandwidth) => {
+            let text = format!("up to {}", hertz(bandwidth.energy_99_hz));
+            line(ui, cx, "99 % of the energy", &text);
+            if let Some(edge) = bandwidth.possible_edge_hz {
+                let drop = bandwidth.edge_drop_db.map_or(String::new(), |drop| {
+                    format!(", dropping by about {} dB", number(drop, 0))
+                });
+                let text = format!(
+                    "The level falls sharply near {}{drop}. Lossy encoding can cause this, and so \
+                     can mastering, filtering or resampling. It proves none of them.",
+                    hertz(edge)
+                );
+                note(ui, &text, tokens.text_faint);
+            } else {
+                note(ui, "No sharp high-frequency edge found.", tokens.text_faint);
+            }
+        }
+        _ => line(ui, cx, "Bandwidth", "not enough signal"),
+    }
+    ui.add_space(12.0);
+    path_field(ui, cx);
+}
+
+fn line(ui: &mut Ui, cx: &PanelCx<'_>, name: &str, value: &str) {
+    let tokens = cx.look.tokens;
+    let size = vec2(ui.available_width(), 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        name,
+        font::body(),
+        tokens.text_muted,
+    );
+    ui.painter().text(
+        pos2(rect.right(), rect.center().y),
+        Align2::RIGHT_CENTER,
+        value,
+        font::strong(),
+        tokens.text,
+    );
+}
