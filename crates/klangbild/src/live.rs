@@ -402,6 +402,8 @@ pub struct Live {
 pub struct Audit {
     /// The file being read and how far it is.
     pub running: Option<(PathBuf, Option<f32>)>,
+    /// The newest request. Only its own outcome counts, also if a file is audited again.
+    newest: AuditId,
     /// The last file that could be read. It stays when a later one fails.
     pub report: Option<AuditReport>,
     /// The last request, if it failed, and why.
@@ -409,9 +411,11 @@ pub struct Audit {
 }
 
 impl Audit {
-    fn request(&mut self, path: PathBuf) {
+    fn request(&mut self, path: PathBuf) -> AuditId {
         self.failed = None;
         self.running = Some((path, None));
+        self.newest.0 += 1;
+        self.newest
     }
 
     /// Takes the events of the file engine. Returns whether anything visible changed.
@@ -424,23 +428,22 @@ impl Audit {
     }
 
     fn apply(&mut self, event: Event) -> bool {
-        // Anything about another file belongs to a request that was replaced.
-        let Some((wanted, progress)) = &mut self.running else {
+        // Anything else belongs to a request that was replaced.
+        let newest = self.newest;
+        let Some((_, progress)) = &mut self.running else {
             return false;
         };
         match event {
             Event::Status(Status::Auditing {
-                path,
-                progress: now,
-                ..
-            }) if path == *wanted => {
+                id, progress: now, ..
+            }) if id == newest => {
                 *progress = now;
             }
-            Event::Audit(report) if report.path == *wanted => {
+            Event::Audit(report) if report.id == newest => {
                 self.running = None;
                 self.report = Some(report);
             }
-            Event::Status(Status::AuditFailed { path, reason, .. }) if path == *wanted => {
+            Event::Status(Status::AuditFailed { id, path, reason }) if id == newest => {
                 self.running = None;
                 self.failed = Some((path, reason));
             }
@@ -680,12 +683,9 @@ impl Feed {
 
     /// Has a file decoded and measured. The source keeps playing.
     pub fn audit(&mut self, path: PathBuf, start: impl FnOnce() -> Box<dyn Engine>) {
-        self.live.audit.request(path.clone());
+        let id = self.live.audit.request(path.clone());
         let files = self.files.get_or_insert_with(start);
-        files.send(Command::AuditFile {
-            id: AuditId::default(),
-            path,
-        });
+        files.send(Command::AuditFile { id, path });
     }
 
     /// Takes all pending events. Returns what changed on screen.
@@ -864,9 +864,9 @@ mod tests {
         }
     }
 
-    fn report(path: &str, frames: u64) -> Event {
+    fn report(id: u64, path: &str, frames: u64) -> Event {
         Event::Audit(AuditReport {
-            id: AuditId::default(),
+            id: AuditId(id),
             path: path.into(),
             format: Format {
                 sample_rate: 44_100,
@@ -892,21 +892,21 @@ mod tests {
             &files.sent.lock().unwrap()[..],
             [Command::AuditFile { .. }]
         ));
-        source.emit(report("/tone.wav", 43 * 48_000));
+        source.emit(report(1, "/tone.wav", 43 * 48_000));
         feed.drain();
         assert_eq!(frames(&feed), None, "a source must not answer for a file");
-        files.emit(report("/tone.wav", 2 * 44_100));
+        files.emit(report(1, "/tone.wav", 2 * 44_100));
         assert_eq!(feed.drain(), Parts::AUDIT);
         assert_eq!(frames(&feed), Some(2 * 44_100));
 
         // Switching to the demo and back changes neither the report nor who makes the next one.
-        for _ in 0..2 {
+        for id in 2..4 {
             let demo = Fake::default();
             feed.replace(Box::new(demo.clone()));
             assert_eq!(frames(&feed), Some(2 * 44_100));
             feed.audit("/tone.wav".into(), || panic!("already started"));
-            demo.emit(report("/tone.wav", 1));
-            files.emit(report("/tone.wav", 2 * 44_100));
+            demo.emit(report(id, "/tone.wav", 1));
+            files.emit(report(id, "/tone.wav", 2 * 44_100));
             feed.drain();
             assert_eq!(frames(&feed), Some(2 * 44_100));
             assert!(demo.sent.lock().unwrap().is_empty());
@@ -1025,24 +1025,58 @@ mod tests {
         );
     }
 
+    fn failed(id: u64, path: &str) -> Event {
+        Event::Status(Status::AuditFailed {
+            id: AuditId(id),
+            path: path.into(),
+            reason: "not found".to_owned(),
+        })
+    }
+
+    #[test]
+    fn auditing_a_file_again_waits_for_the_new_outcome() {
+        let files = Fake::default();
+        let mut feed = Feed::new(Box::new(Fake::default()));
+        let again = |feed: &mut Feed| {
+            feed.audit("/a.wav".into(), || Box::new(files.clone()));
+            match files.sent.lock().unwrap().last() {
+                Some(Command::AuditFile { id, .. }) => id.0,
+                other => panic!("{other:?}"),
+            }
+        };
+        // The outcome of the first request is on its way when the file is there after all.
+        let first = again(&mut feed);
+        files.emit(failed(first, "/a.wav"));
+        let second = again(&mut feed);
+        assert_ne!(first, second);
+        feed.drain();
+        assert!(feed.live.audit.running.is_some() && feed.live.audit.failed.is_none());
+        files.emit(report(second, "/a.wav", 88_200));
+        feed.drain();
+        let frames = |feed: &Feed| feed.live.audit.report.as_ref().map(|report| report.frames);
+        assert_eq!(frames(&feed), Some(88_200));
+
+        // The other way round: an old success does not hide that the file is gone.
+        let third = again(&mut feed);
+        files.emit(report(third, "/a.wav", 1));
+        let fourth = again(&mut feed);
+        files.emit(failed(fourth, "/a.wav"));
+        feed.drain();
+        assert_eq!(frames(&feed), Some(88_200));
+        assert!(feed.live.audit.failed.is_some() && feed.live.audit.running.is_none());
+    }
+
     #[test]
     fn an_audit_ignores_capture_problems_and_replaced_requests() {
         let mut audit = Audit::default();
         audit.request("/a.wav".into());
         audit.request("/b.wav".into());
-        assert!(!audit.apply(report("/a.wav", 1)));
+        assert!(!audit.apply(report(1, "/a.wav", 1)));
         let problem = Status::Error("capture is unavailable: no PipeWire".to_owned());
         assert!(!audit.apply(Event::Status(problem)));
-        let failed = |path: &str| {
-            Event::Status(Status::AuditFailed {
-                id: AuditId::default(),
-                path: path.into(),
-                reason: "not found".to_owned(),
-            })
-        };
-        assert!(!audit.apply(failed("/a.wav")));
+        assert!(!audit.apply(failed(1, "/a.wav")));
         assert!(audit.running.is_some());
-        assert!(audit.apply(failed("/b.wav")));
+        assert!(audit.apply(failed(2, "/b.wav")));
         let (path, reason) = audit.failed.clone().unwrap();
         assert_eq!((path, &reason[..]), (PathBuf::from("/b.wav"), "not found"));
         assert!(audit.running.is_none());
