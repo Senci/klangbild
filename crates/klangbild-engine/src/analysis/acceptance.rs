@@ -736,6 +736,16 @@ fn quiet_block_rms() {
 }
 
 #[test]
+fn ultraquiet_blocks_are_not_silence() {
+    // About −194 dBFS: far below the histogram, yet every block varies.
+    let x = noise(11, 2e-10, 5 * F as usize);
+    let quiet = |span| value(measure(F, 1, span, &x).channels()[0].quiet_rms_dbfs);
+    // A file's histogram saturates in its lowest bin, −160 to −159.9 dB.
+    near(quiet(Span::File), -159.95, 0.001);
+    near(quiet(Span::Live), -194.0, 0.5);
+}
+
+#[test]
 fn live_quiet_blocks_cover_30_seconds() {
     let mut meter = measure(F, 1, Span::Live, &noise(1, 0.001, 5 * F as usize));
     meter.push(&noise(2, 0.1, 31 * F as usize), None);

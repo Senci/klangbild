@@ -92,15 +92,16 @@ impl Quiet {
         if self.n < self.block {
             return;
         }
+        // Constant blocks (digital silence) carry no noise information. Their
+        // variance is exactly zero; any other block counts, however quiet.
         let rms = (self.m2 / self.n as f64).sqrt();
         self.restart_block();
         self.total += 1;
         self.stale = true;
-        // Constant blocks (digital silence) carry no noise information.
-        let nonzero = rms > 1e-9;
+        let nonzero = rms > 0.0;
         match &mut self.blocks {
             Blocks::Recent(recent) => {
-                if recent.len() == LIVE_BLOCKS && recent.pop_front().is_some_and(|r| r > 1e-9) {
+                if recent.len() == LIVE_BLOCKS && recent.pop_front().is_some_and(|r| r > 0.0) {
                     self.eligible -= 1;
                 }
                 recent.push_back(rms);
@@ -131,7 +132,7 @@ impl Quiet {
         let rank = (self.eligible as f64 * 0.1).ceil() as u64;
         let db = match &self.blocks {
             Blocks::Recent(recent) => {
-                let mut sorted: Vec<f64> = recent.iter().copied().filter(|&r| r > 1e-9).collect();
+                let mut sorted: Vec<f64> = recent.iter().copied().filter(|&r| r > 0.0).collect();
                 let (_, r, _) = sorted.select_nth_unstable_by(rank as usize - 1, f64::total_cmp);
                 db_amplitude(*r)
             }
