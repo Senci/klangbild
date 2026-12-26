@@ -178,6 +178,53 @@ fn damaged_files_are_partial_or_rejected() {
     assert!(audit(&std::env::temp_dir(), 1, |_| true).is_err());
 }
 
+fn true_peak(report: &AuditReport) -> Reading<f32> {
+    report.meters.channels[0].true_peak_dbtp
+}
+
+#[test]
+fn a_truncated_file_gets_no_invented_over() {
+    // Faded in and out, so that the complete file has no overshoot anywhere.
+    let n = 48_000;
+    let tone: Vec<f32> = (0..n)
+        .map(|i| {
+            let fade = (i.min(n - 1 - i) as f64 / 480.0).min(1.0);
+            (0.99 * fade * (TAU * 997.0 * i as f64 / 48_000.0).sin()) as f32
+        })
+        .collect();
+    let file = float_wav("cut", 1, &tone);
+    let Reading::Valid(complete) = true_peak(&report(&file)) else {
+        panic!("a complete file has a valid true peak");
+    };
+    assert!(complete < 0.0, "{complete}");
+
+    // Cut 1000 frames without telling the header.
+    let bytes = std::fs::read(&file.0).unwrap();
+    std::fs::write(&file.0, &bytes[..bytes.len() - 4 * 1000]).unwrap();
+    let cut = report(&file);
+    assert!(cut.incomplete);
+    let Reading::Partial(peak) = true_peak(&cut) else {
+        panic!("{:?}", true_peak(&cut));
+    };
+    near(peak, complete, 0.01);
+}
+
+#[test]
+fn a_complete_file_is_measured_to_its_end() {
+    // The overshoot exists only after the last sample.
+    let mut x = vec![0.0f32; 4800];
+    x[4798] = 0.5;
+    x[4799] = 0.5;
+    let report = report(&float_wav("end", 1, &x));
+    let Reading::Valid(peak) = true_peak(&report) else {
+        panic!("{:?}", true_peak(&report));
+    };
+    assert!(
+        peak > report.meters.channels[0].max_peak_dbfs + 1.0,
+        "{peak}"
+    );
+}
+
 #[test]
 fn unsupported_sample_rates_are_refused() {
     let data = vec![0; 2 * 4096];

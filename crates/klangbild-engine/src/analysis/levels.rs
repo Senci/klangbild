@@ -333,9 +333,12 @@ impl Meter {
         self.gapped = true;
     }
 
-    /// End of a file.
-    pub fn finish(&mut self) {
-        self.true_peak.flush();
+    /// End of a file. `clean_end` says that the signal is known to end here;
+    /// if it may go on, silence must not be assumed to follow.
+    pub fn finish(&mut self, clean_end: bool) {
+        if clean_end {
+            self.true_peak.flush();
+        }
         if let Some(loudness) = &mut self.loudness {
             loudness.integrate();
         }

@@ -168,11 +168,12 @@ impl Analysis {
         self.bandwidth.push(run);
     }
 
-    fn report(mut self, path: &Path, epoch: u64) -> AuditReport {
+    /// `clean_end`: decoding reached the end the file declares.
+    fn report(mut self, path: &Path, epoch: u64, clean_end: bool) -> AuditReport {
         if self.incomplete {
             self.meter.mark_incomplete();
         }
-        self.meter.finish();
+        self.meter.finish(clean_end);
         let mut bandwidth = self.bandwidth.finish();
         if self.incomplete
             && let Reading::Valid(value) = bandwidth
@@ -268,6 +269,7 @@ pub(crate) fn audit(
     let mut analysis: Option<Analysis> = None;
     let mut failed = false;
     let mut lossless = false;
+    let mut decoded = 0;
     loop {
         let progress = expected
             .filter(|&n| n > 0)
@@ -316,6 +318,7 @@ pub(crate) fn audit(
             break;
         }
         lossless = !matches!(buffer, GenericAudioBufferRef::F32(_));
+        decoded += buffer.frames() as u64;
         pcm.take(&buffer, bits);
         analysis.push(&pcm, channels);
     }
@@ -325,7 +328,9 @@ pub(crate) fn audit(
     let tolerance = if lossless { 0 } else { 4096 };
     let truncated = expected.is_some_and(|n| analysis.frames + tolerance < n);
     analysis.incomplete |= failed || truncated;
-    Ok(Some(analysis.report(path, epoch)))
+    // Stricter than `truncated`: any missing frame could be the last one.
+    let clean_end = !failed && expected.is_none_or(|n| decoded >= n);
+    Ok(Some(analysis.report(path, epoch, clean_end)))
 }
 
 #[cfg(test)]

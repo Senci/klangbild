@@ -499,7 +499,7 @@ fn sample_peak() {
 
 fn true_peak(rate: u32, samples: &[f32]) -> (f64, Reading<f32>) {
     let mut meter = measure(rate, 1, Span::File, samples);
-    meter.finish();
+    meter.finish(true);
     let channel = meter.channels()[0];
     (channel.max_peak_dbfs as f64, channel.true_peak_dbtp)
 }
@@ -592,7 +592,7 @@ fn peaks_are_independent_of_block_partition() {
     let measured = |block: usize| {
         let mut meter = Meter::new(F, 1, Span::File);
         x.chunks(block).for_each(|c| meter.push(c, None));
-        meter.finish();
+        meter.finish(true);
         meter.channels()
     };
     let whole = measured(x.len());
@@ -608,7 +608,7 @@ fn loudness(channels: usize, samples: &[f32], block: usize) -> (f64, f64, f64) {
     samples
         .chunks(block * channels)
         .for_each(|c| meter.push(c, None));
-    meter.finish();
+    meter.finish(true);
     let l = meter.loudness();
     (value(l.momentary), value(l.short_term), value(l.integrated))
 }
