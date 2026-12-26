@@ -328,8 +328,9 @@ pub fn dock_style(tokens: &Tokens, header: f32, locked: bool) -> egui_dock::Styl
     style
 }
 
-/// Colour table of a palette. It starts at the panel colour, so silence blends into the panel,
-/// and its steps are equally large in OKLab.
+/// Colour table of a palette. It starts at the panel colour, so silence blends into the panel.
+/// Its steps in OKLab grow evenly with the level: noise stays in the background and loud, close
+/// bands stay apart. On paper they grow faster, because a tint on white stands out more.
 pub fn lut(palette: Palette, theme: Theme) -> [Color32; LUT] {
     const FINE: usize = 1024;
     let dark = theme == Theme::Dark;
@@ -343,7 +344,8 @@ pub fn lut(palette: Palette, theme: Theme) -> [Color32; LUT] {
     }
     let total = length[FINE - 1];
     std::array::from_fn(|index| {
-        let wanted = total * index as f32 / (LUT - 1) as f32;
+        let unit = index as f32 / (LUT - 1) as f32;
+        let wanted = total * unit.powf(if dark { 1.3 } else { 1.5 });
         let after = length.partition_point(|at| *at < wanted).min(FINE - 1);
         from_oklab(curve[after])
     })
@@ -388,8 +390,9 @@ fn palette_curve(palette: Palette, dark: bool, t: f32) -> [f32; 3] {
     let (lightness, chroma) = if dark {
         (0.182 + (0.965 - 0.182) * t, sample(along).1)
     } else {
-        // Colour fades in from the panel and stays until the darkest end.
-        let chroma = sample(along.max(0.25)).1 * (t * 6.0).min(1.0);
+        // Quiet levels are nearly grey, like pencil; colour comes with loudness.
+        let ink = (t / 0.65).min(1.0);
+        let chroma = sample(along.max(0.25)).1 * ink * ink * (3.0 - 2.0 * ink);
         (0.99 + (0.24 - 0.99) * t, chroma)
     };
     let radians = hue.to_radians();
@@ -481,6 +484,22 @@ mod tests {
                     let rising = theme == Theme::Dark;
                     assert!((b > a) == rising, "{palette:?} at {index}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_levels_recede_on_paper() {
+        let panel = Tokens::new(Theme::Light, Accent::Teal).panel;
+        let tint = |color: Color32| {
+            let [r, g, b, _] = color.to_array();
+            r.max(g).max(b) - r.min(g).min(b)
+        };
+        for palette in Palette::ALL {
+            let lut = lut(*palette, Theme::Light);
+            for color in &lut[..LUT / 4] {
+                assert!(contrast(*color, panel) < 1.4, "{palette:?}: {color:?}");
+                assert!(tint(*color) < 24, "{palette:?}: {color:?}");
             }
         }
     }
