@@ -1,0 +1,58 @@
+---
+title: Log
+type: log
+updated: 2026-12-26
+sources: []
+---
+
+# Log
+
+Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
+
+## 2026-12-26 | setup | Repository created
+
+- Published as Phasewright, public and MIT-licensed (commit `6ed349b`).
+
+## 2026-12-26 | research | Rendering stack chosen
+
+- Astra 6.3 compared egui, iced, GPUI, Slint and raw wgpu, and recommended egui with wgpu: [research](../research/rendering.md).
+- A test project compiled and its shader validated. No window was opened.
+
+## 2026-12-26 | research | Capture and signal processing specified
+
+- Sol 6.2 defined capture, formulas and tolerances: [research](../research/signal.md).
+- Four probe tests passed. Capture was tried in an isolated PipeWire graph with synthetic tones.
+
+## 2026-12-26 | decision | Renamed to Klangbild
+
+- The owner chose the name. Repository, documents and project folder were renamed (commit `73940d9`).
+
+## 2026-12-26 | build | Shared contract added
+
+- `klangbild-core` defines the types and the `Engine` trait (commit `51921be`).
+
+## 2026-12-26 | build | App and engine started in parallel
+
+- Opus 5.6 builds the app on `build/app`; Sonnet 5.6 builds the engine on `build/engine`.
+
+## 2026-12-26 | docs | Wiki and agent setup added
+
+- Added this wiki, `AGENTS.md`, a pinned toolchain, `scripts/check.sh`, the wiki lint and CI.
+
+## 2026-12-26 | decision | Customization and UX made acceptance criteria
+
+- Owner requirement, recorded in [user experience](ux.md) while the app was being built.
+
+## 2026-12-26 | decision | Layout and multiple windows come first
+
+- The owner clarified that customization mainly means arrangement, sizes and multi-window use on Hyprland: [user experience](ux.md).
+
+## 2026-12-26 | build | Engine built, one bug found by CI
+
+- Sonnet 5.6 finished capture, analysis, meters and file audit. 53 tests and the private-graph capture test pass locally.
+- CI failed one test: without PipeWire's client configuration the engine stops handling commands. Reproduced locally; fix pending.
+- Sol 6.2 started an independent review of measurements, threading and behaviour.
+
+## 2026-12-26 | research | VISION 4X benchmark study started
+
+- The owner set VISION 4X as the benchmark, to be surpassed without copying its design. Astra 6.3 is studying the manual, screenshots, GIFs and reviews.
