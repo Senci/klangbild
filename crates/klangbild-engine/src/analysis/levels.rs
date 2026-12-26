@@ -340,7 +340,7 @@ impl Meter {
             self.true_peak.flush();
         }
         if let Some(loudness) = &mut self.loudness {
-            loudness.integrate();
+            loudness.finish();
         }
     }
 

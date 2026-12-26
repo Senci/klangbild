@@ -1,6 +1,6 @@
-//! EBU R 128 loudness. `ebur128` does K-weighting and the 400 ms / 3 s windows;
-//! the integrated gate runs over our own list of block energies so that a gap
-//! restarts the filters without losing the programme measured so far.
+//! EBU R 128 loudness. `ebur128` does K-weighting and the 400 ms / 3 s windows.
+//! The integrated gate is our own, over a list of block energies: restarting
+//! the filters at a gap must not lose the programme measured so far.
 
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{Loudness, Reading};
@@ -51,6 +51,9 @@ pub(crate) struct Lufs {
     short_term: Reading<f32>,
     integrated: Reading<f32>,
     partial: bool,
+    /// A gap ended the segment. The filters restart with the next samples, so
+    /// that a file ending in damage still has its last segment to read.
+    restart: bool,
 }
 
 fn meter(channels: usize, rate: u32) -> Option<EbuR128> {
@@ -76,19 +79,23 @@ impl Lufs {
             short_term: Reading::Pending,
             integrated: Reading::Pending,
             partial: false,
+            restart: false,
         })
     }
 
     pub fn gap(&mut self) {
-        self.meter = meter(self.channels, self.rate).expect("same parameters as before");
-        self.in_step = 0;
-        self.segment_steps = 0;
+        self.restart = true;
         self.momentary = Reading::Pending;
         self.short_term = Reading::Pending;
         self.partial = true;
     }
 
     pub fn push(&mut self, mut samples: &[f32]) {
+        if !samples.is_empty() && std::mem::take(&mut self.restart) {
+            self.meter = meter(self.channels, self.rate).expect("same parameters as before");
+            self.in_step = 0;
+            self.segment_steps = 0;
+        }
         while !samples.is_empty() {
             let frames = (self.step - self.in_step).min(samples.len() / self.channels);
             let (now, rest) = samples.split_at(frames * self.channels);
@@ -134,8 +141,23 @@ impl Lufs {
         }
     }
 
-    /// Updates the integrated reading now; used once more at the end of a file.
-    pub fn integrate(&mut self) {
+    /// End of a file: momentary and short-term are read at the last sample of
+    /// the last contiguous segment, not at its last 100 ms tick. No partial
+    /// block enters the integrated reading.
+    pub fn finish(&mut self) {
+        let frames = self.segment_steps * self.step as u64 + self.in_step as u64;
+        if frames >= 4 * self.step as u64 {
+            let m = self.meter.loudness_momentary().expect("momentary mode");
+            self.momentary = self.reading(m);
+        }
+        if frames >= 30 * self.step as u64 {
+            let s = self.meter.loudness_shortterm().expect("short-term mode");
+            self.short_term = self.reading(s);
+        }
+        self.integrate();
+    }
+
+    fn integrate(&mut self) {
         if !self.blocks.is_empty() {
             self.integrated = self.reading(gated(&self.blocks));
         }

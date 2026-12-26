@@ -178,6 +178,52 @@ fn damaged_files_are_partial_or_rejected() {
     assert!(audit(&std::env::temp_dir(), 1, |_| true).is_err());
 }
 
+/// Four seconds of silence, then 89 ms of a loud tone: all of it after the last
+/// 100 ms tick.
+fn late_burst() -> Vec<f32> {
+    let mut x = vec![0.0f32; 4 * 48_000];
+    x.extend((0..48 * 89).map(|i| (0.9 * (TAU * 997.0 * i as f64 / 48_000.0).sin()) as f32));
+    x
+}
+
+fn valid(reading: Reading<f32>) -> f32 {
+    match reading {
+        Reading::Valid(v) => v,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn file_loudness_reaches_the_last_sample() {
+    let loudness = report(&float_wav("burst", 1, &late_burst()))
+        .meters
+        .loudness;
+    // Independent BS.1770 K-weighting and direct trailing sums.
+    near(valid(loudness.momentary), -10.4502, 0.1);
+    near(valid(loudness.short_term), -19.2008, 0.1);
+    // Gating blocks stay whole and on the 100 ms grid.
+    assert_eq!(valid(loudness.integrated), f32::NEG_INFINITY);
+}
+
+#[test]
+fn file_loudness_uses_the_last_contiguous_segment() {
+    // Damage in the very last frame: the segment before it is the last one.
+    let mut x = late_burst();
+    x.push(f32::NAN);
+    let loudness = report(&float_wav("damaged-end", 1, &x)).meters.loudness;
+    near(valid(loudness.momentary), -10.4502, 0.1);
+    near(valid(loudness.short_term), -19.2008, 0.1);
+
+    // Less than a window after the last damage: nothing to show for it.
+    x.extend([0.0; 4800]);
+    let loudness = report(&float_wav("short-end", 1, &x)).meters.loudness;
+    assert_eq!(loudness.momentary, Reading::Pending);
+    assert_eq!(loudness.short_term, Reading::Pending);
+
+    let short = report(&float_wav("short", 1, &[0.1; 19_199]));
+    assert_eq!(short.meters.loudness.momentary, Reading::Pending);
+}
+
 fn true_peak(report: &AuditReport) -> Reading<f32> {
     report.meters.channels[0].true_peak_dbtp
 }
