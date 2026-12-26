@@ -14,7 +14,8 @@ sources:
 
 - [ ] App crate `klangbild`: panels, GPU views, themes, layouts, demo mode (branch `build/app`)
 - [ ] Flexible layouts, sizes and multiple windows, and impeccable UX, per [user experience](ux.md)
-- [ ] Engine crate `klangbild-engine`: capture, analysis, meters, file audit (branch `build/engine`)
+- [ ] Engine crate `klangbild-engine`: built, in independent review ([pull request 1](https://github.com/Senci/klangbild/pull/1), branch `build/engine`)
+- [ ] Engine bug: when PipeWire cannot be initialized, the control thread ends and file audits stop working too. CI fails on it
 
 ## Next
 
@@ -42,4 +43,5 @@ sources:
 ## Known gaps
 
 - Frame rate, idle load and GPU start-up are **Unverified** on real hardware.
-- Physical device hot-plug and real-time callback timing are **Unverified**.
+- Capture is tested only in a private PipeWire graph at 48 kHz. Real devices, physical hot-plug and long sessions are **Unverified**.
+- True peak at 96 kHz can read 0.68 dB low for a 24 kHz tone. The 16 kHz edge test sits exactly at its tolerance limit. Both are under review.

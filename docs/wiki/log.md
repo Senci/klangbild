@@ -46,3 +46,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 ## 2026-12-26 | decision | Layout and multiple windows come first
 
 - The owner clarified that customization mainly means arrangement, sizes and multi-window use on Hyprland: [user experience](ux.md).
+
+## 2026-12-26 | build | Engine built, one bug found by CI
+
+- Sonnet 5.6 finished capture, analysis, meters and file audit. 53 tests and the private-graph capture test pass locally.
+- CI failed one test: without PipeWire's client configuration the engine stops handling commands. Reproduced locally; fix pending.
+- Sol 6.2 started an independent review of measurements, threading and behaviour.
