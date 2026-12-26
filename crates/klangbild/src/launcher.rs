@@ -15,7 +15,7 @@ use crate::{
     appearance::parse_path,
     chrome::kind_label,
     command::Command,
-    live::Live,
+    live::{Live, source_name},
     settings::Choice as _,
     theme::font,
     widgets::{Look, elided, text_button},
@@ -254,7 +254,7 @@ fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
         ready: true,
     });
     let sources = live.sources.iter().map(|source| Entry {
-        title: format!("Source: {}", source.label),
+        title: format!("Source: {}", source_name(&live.sources, source)),
         detail: kind_label(source.kind).to_owned(),
         command: Command::Source(source.id.clone()),
         ready: true,

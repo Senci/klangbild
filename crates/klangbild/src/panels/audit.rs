@@ -23,13 +23,17 @@ pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
     if let Some((path, progress)) = cx.live.audit.running.clone() {
         progress_view(&mut content, area, &path, progress, cx);
-    } else if cx.live.audit.report.is_some() {
+    } else if let Some(report) = cx.live.audit.report.clone() {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(&mut content, |ui| {
-                if let Some(report) = cx.live.audit.report.clone() {
-                    report_view(ui, &report, cx);
+                if cx.live.audit.failed.is_some() {
+                    failure(ui, cx);
+                    ui.add_space(10.0);
+                    let previous = RichText::new("Previous result").font(font::label());
+                    ui.label(previous.color(cx.look.tokens.text_faint));
                 }
+                report_view(ui, &report, cx);
             });
     } else {
         empty_view(&mut content, area, cx);
@@ -87,16 +91,29 @@ fn invitation(ui: &mut Ui, roomy: bool, cx: &mut PanelCx<'_>) {
             .font(font::label())
             .color(tokens.text_faint),
     );
-    if let Some(error) = &cx.live.audit.error {
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(error)
-                .font(font::label())
-                .color(tokens.warning),
-        );
+    if cx.live.audit.failed.is_some() {
+        ui.add_space(6.0);
+        failure(ui, cx);
     }
     ui.add_space(8.0);
     path_field(ui, cx);
+}
+
+/// Names the file that could not be audited, so that no other result is taken for its own.
+fn failure(ui: &mut Ui, cx: &mut PanelCx<'_>) {
+    let Some((path, reason)) = &cx.live.audit.failed else {
+        return;
+    };
+    let tokens = cx.look.tokens;
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let title = format!("{} was not audited", name.to_string_lossy());
+    let title = RichText::new(title).font(font::strong());
+    ui.add(egui::Label::new(title.color(tokens.warning)).wrap())
+        .on_hover_text(path.display().to_string());
+    remark(ui, reason, tokens.text_muted);
+    if text_button(ui, &cx.look, "Try again", false).clicked() {
+        cx.commands.push(Command::Audit(path.clone()));
+    }
 }
 
 /// Path entry that also accepts pasted `file://` addresses.

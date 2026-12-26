@@ -23,6 +23,7 @@ struct Progress {
     end: Option<(u64, u64)>,
     size: [f32; 2],
     pass: u64,
+    stream: Option<u64>,
     clock: f64,
     /// Until when old light is still visible.
     glows_until: f64,
@@ -111,7 +112,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut
         );
     }
 
-    let latest = cx.live.view().stereo.back().map(|(_, frame)| frame.clone());
+    let latest = cx.live.view().stereo_reading().cloned();
     let latest = latest.filter(|_| cx.live.view().is_running() || cx.live.is_frozen());
     let mut top = info.top();
     if info.width() > 90.0 {
@@ -141,13 +142,15 @@ fn phosphor(
     let elapsed = (cx.clock - progress.clock).max(0.0);
     let size = pixels(ui, picture);
     let pass = ui.ctx().cumulative_pass_nr();
+    let stream = cx.live.view().stream.as_ref().map(|stream| stream.epoch);
     // After a resize or a time out of sight the light is drawn again from the recent frames. That
-    // also brings back a held picture.
-    let restart = progress.size != size || pass > progress.pass + 1;
+    // also brings back a held picture. Light of another source does not linger.
+    let restart = progress.size != size || pass > progress.pass + 1 || progress.stream != stream;
     if restart {
         progress = Progress::default();
     }
     (progress.clock, progress.size, progress.pass) = (cx.clock, size, pass);
+    progress.stream = stream;
 
     let scale = size[0] / picture.width();
     let centre = [size[0] / 2.0, size[1] / 2.0];

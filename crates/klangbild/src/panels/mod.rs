@@ -107,8 +107,8 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
         Status::Connecting => ("Connecting\u{2026}".to_owned(), Vec::new()),
         Status::Lost { label } if cx.in_use => (format!("{label} is gone"), vec![choose, output]),
         Status::Lost { .. } => ("Source is gone".to_owned(), Vec::new()),
-        Status::Auditing { .. } => ("Auditing a file\u{2026}".to_owned(), Vec::new()),
-        Status::AuditFailed { reason, .. } => (reason.clone(), vec![choose, other]),
+        // Files have an engine of their own and a panel that shows its state.
+        Status::Auditing { .. } | Status::AuditFailed { .. } => return false,
         Status::Error(message) => (message.clone(), vec![choose, other]),
     };
     let tokens = cx.look.tokens;
@@ -281,8 +281,6 @@ mod tests {
         live.drain(&mut Script(VecDeque::from([
             Event::Status(Status::Running {
                 label: "Test".to_owned(),
-                source: SourceId("test".to_owned()),
-                epoch: 0,
                 format,
                 source: SourceId("test".to_owned()),
                 epoch: 0,
@@ -414,6 +412,38 @@ mod tests {
             let table = texts.iter().position(|text| text == "6");
             assert!(first.is_some() && first < table, "{kind:?}: {texts:?}");
         }
+    }
+
+    #[test]
+    fn a_failed_audit_names_its_file_above_the_previous_result() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut live = live(2);
+        live.audit.failed = Some(("/music/missing.wav".into(), "not found".to_owned()));
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 900.0));
+        let texts = painted(&ctx, rect, &View::Audit, &mut live, look());
+        let at = |wanted: &str| texts.iter().position(|text| text == wanted);
+        let order = [
+            "missing.wav was not audited",
+            "not found",
+            "Try again",
+            "Previous result",
+            "file.wav",
+        ]
+        .map(at);
+        assert!(
+            order.iter().all(Option::is_some) && order.is_sorted(),
+            "{texts:?}"
+        );
+
+        live.audit.report = None;
+        let texts = painted(&ctx, rect, &View::Audit, &mut live, look());
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "missing.wav was not audited")
+        );
+        assert!(texts.iter().all(|text| text != "Previous result"));
     }
 
     #[test]

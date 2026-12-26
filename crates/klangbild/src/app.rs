@@ -19,7 +19,7 @@ use eframe::{
     egui_wgpu::RenderState,
 };
 use egui_dock::DockArea;
-use klangbild_core::{AnalysisConfig, Command as EngineCommand, Engine, Waker};
+use klangbild_core::{AnalysisConfig, Command as EngineCommand, Engine, SourceId, Waker};
 
 use crate::{
     action::{Action, Chord, Keymap},
@@ -69,6 +69,8 @@ pub struct App {
     waker: Waker,
     /// What was asked for last, for the time until it answers.
     target: String,
+    /// The source that was chosen by hand.
+    pub requested: Option<SourceId>,
     /// Whether the display paces the drawing.
     vsync: bool,
     /// Whether the source follows the default output.
@@ -288,6 +290,7 @@ impl App {
             start,
             waker,
             target: DEFAULT_OUTPUT.to_owned(),
+            requested: None,
             vsync,
             following: true,
             overlay: None,
@@ -751,8 +754,8 @@ impl App {
             Command::Source(id) => {
                 self.following = false;
                 let mut feed = self.feed.lock().expect("never poisoned");
-                let source = feed.live.sources.iter().find(|source| source.id == id);
-                self.target = source.map_or(String::new(), |source| source.label.clone());
+                self.target = feed.live.name_of(&id, "the chosen source");
+                self.requested = Some(id.clone());
                 // A chosen source is what the user wants to see now.
                 feed.live.resume();
                 feed.engine.send(EngineCommand::Select(id));
@@ -819,6 +822,7 @@ impl App {
 
     fn follow(&mut self) {
         self.target = DEFAULT_OUTPUT.to_owned();
+        self.requested = None;
         let mut feed = self.feed.lock().expect("never poisoned");
         feed.live.resume();
         feed.engine.send(EngineCommand::FollowDefaultOutput);

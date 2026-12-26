@@ -11,7 +11,7 @@ use std::{
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
     AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS, Meters,
-    ScopeFrame, SourceInfo, SpectrumRow, Status, StereoFrame,
+    ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame,
 };
 
 /// Rows kept per spectrogram, about 43 s at 48 kHz.
@@ -113,9 +113,19 @@ const SILENCE_DB: f32 = -90.0;
 /// How long a source must be silent before it is worth mentioning.
 const SILENCE_AFTER: Duration = Duration::from_secs(2);
 
+/// One run of one source. Labels are no identity: two devices can share one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stream {
+    pub source: SourceId,
+    pub epoch: u64,
+    pub format: Format,
+}
+
 /// Everything the panels draw. A copy of it is a held moment.
 pub struct Signal {
     pub status: Status,
+    /// The run that all readings below belong to. It outlasts the loss of its source.
+    pub stream: Option<Stream>,
     pub stft: Arc<Mutex<Ring>>,
     pub mel: Arc<Mutex<Ring>>,
     pub sample_rate: u32,
@@ -139,6 +149,7 @@ impl Signal {
         let now = Instant::now();
         Self {
             status: Status::Connecting,
+            stream: None,
             stft: Arc::new(Mutex::new(Ring::new(1025, 0))),
             mel: Arc::new(Mutex::new(Ring::new(MEL_BANDS, 0))),
             sample_rate: 48_000,
@@ -163,6 +174,7 @@ impl Signal {
         };
         Self {
             status: self.status.clone(),
+            stream: self.stream.clone(),
             stft: copy(&self.stft),
             mel: copy(&self.mel),
             scope: self.scope.clone(),
@@ -199,8 +211,27 @@ impl Signal {
     }
 
     pub fn is_mono(&self) -> bool {
-        self.format()
-            .is_some_and(|format| format.channels == Channels::Mono)
+        let stream = self.stream.as_ref();
+        stream.is_some_and(|stream| stream.format.channels == Channels::Mono)
+    }
+
+    /// The source being captured right now.
+    pub fn source(&self) -> Option<&SourceId> {
+        match &self.status {
+            Status::Running { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
+    /// The newest stereo readings, if the source has two channels.
+    pub fn stereo_reading(&self) -> Option<&StereoFrame> {
+        self.stereo.back().map(|(_, frame)| frame)
+    }
+
+    /// Whether data belongs to the current run. Late data of an earlier one does not.
+    fn belongs(&self, stamp: Stamp) -> bool {
+        let stream = self.stream.as_ref();
+        stream.is_some_and(|stream| stream.epoch == stamp.epoch)
     }
 
     /// Time until the source counts as silent, zero if it does, `None` if nothing is running.
@@ -220,12 +251,24 @@ impl Signal {
     }
 
     fn set_status(&mut self, status: Status) {
-        if let Status::Running { label, .. } = &status {
-            let same = matches!(&self.status, Status::Running { label: old, .. } if old == label);
-            if !same {
-                // Readings of another source would be misleading.
+        if let Status::Running {
+            source,
+            epoch,
+            format,
+            ..
+        } = &status
+        {
+            let stream = Some(Stream {
+                source: source.clone(),
+                epoch: *epoch,
+                format: *format,
+            });
+            if self.stream != stream {
+                // Readings of another run would be misleading.
+                self.stream = stream;
                 self.meters = None;
                 self.scope = None;
+                self.stereo.clear();
                 self.heard = None;
                 self.started = Instant::now();
             }
@@ -263,6 +306,11 @@ impl Signal {
     }
 
     fn push_stereo(&mut self, frame: StereoFrame) {
+        let stream = self.stream.as_ref();
+        let two = stream.is_some_and(|stream| stream.format.channels == Channels::Stereo);
+        if !two || !self.belongs(frame.end) {
+            return;
+        }
         self.stereo_frames += 1;
         self.stereo.push_back((self.stereo_frames, frame));
         if self.stereo.len() > 32 {
@@ -296,13 +344,15 @@ pub struct Live {
 pub struct Audit {
     /// The file being read and how far it is.
     pub running: Option<(PathBuf, Option<f32>)>,
+    /// The last file that could be read. It stays when a later one fails.
     pub report: Option<AuditReport>,
-    pub error: Option<String>,
+    /// The last request, if it failed, and why.
+    pub failed: Option<(PathBuf, String)>,
 }
 
 impl Audit {
     fn request(&mut self, path: PathBuf) {
-        self.error = None;
+        self.failed = None;
         self.running = Some((path, None));
     }
 
@@ -333,7 +383,7 @@ impl Audit {
             }
             Event::Status(Status::AuditFailed { path, reason }) if path == *wanted => {
                 self.running = None;
-                self.error = Some(format!("{}: {reason}", path.display()));
+                self.failed = Some((path, reason));
             }
             _ => return false,
         }
@@ -341,7 +391,26 @@ impl Audit {
     }
 }
 
+/// The name of a source in lists. Sources that share a label also show the number that PipeWire
+/// gave them.
+pub fn source_name(sources: &[SourceInfo], source: &SourceInfo) -> String {
+    let same = |other: &&SourceInfo| other.kind == source.kind && other.label == source.label;
+    if sources.iter().filter(same).count() < 2 {
+        return source.label.clone();
+    }
+    let number = source.id.0.rsplit([':', '.']).next().unwrap_or_default();
+    format!("{} (#{number})", source.label)
+}
+
 impl Live {
+    /// What to call a source on screen, or its label if it is no longer listed.
+    pub fn name_of(&self, id: &SourceId, label: &str) -> String {
+        let source = self.sources.iter().find(|source| source.id == *id);
+        source.map_or(label.to_owned(), |source| {
+            source_name(&self.sources, source)
+        })
+    }
+
     pub fn new() -> Self {
         Self {
             sources: Vec::new(),
@@ -387,6 +456,8 @@ impl Live {
         self.resume();
         self.sources.clear();
         self.signal.status = Status::Connecting;
+        // The next engine counts its epochs from the start again.
+        self.signal.stream = None;
         self.signal.stereo.clear();
         self.signal.last_row = self.signal.last_row.map(|_| (u64::MAX, 0));
     }
@@ -434,7 +505,11 @@ impl Live {
                 self.signal.received = Instant::now();
                 match event {
                     Event::Spectrum(row) => self.signal.push_row(&row),
-                    Event::Scope(frame) => self.signal.scope = Some(frame),
+                    Event::Scope(frame) => {
+                        if self.signal.belongs(frame.start) {
+                            self.signal.scope = Some(frame);
+                        }
+                    }
                     Event::Stereo(frame) => self.signal.push_stereo(frame),
                     Event::Meters(meters) => self.signal.set_meters(meters),
                     Event::Sources(_) | Event::Status(_) | Event::Audit(_) => {}
@@ -490,6 +565,8 @@ pub fn pump(feed: Arc<Mutex<Feed>>, wake: Receiver<()>, ctx: Context) {
 
 #[cfg(test)]
 mod tests {
+    use klangbild_core::{Reading, SourceKind};
+
     use super::*;
     use klangbild_core::Stamp;
 
@@ -643,7 +720,11 @@ mod tests {
         assert!(!audit.apply(failed("/a.wav")));
         assert!(audit.running.is_some());
         assert!(audit.apply(failed("/b.wav")));
-        assert!(audit.running.is_none() && audit.error.is_some());
+        let (path, reason) = audit.failed.clone().unwrap();
+        assert_eq!((path, &reason[..]), (PathBuf::from("/b.wav"), "not found"));
+        assert!(audit.running.is_none());
+        audit.request("/c.wav".into());
+        assert!(audit.failed.is_none(), "a new request replaces the failure");
     }
 
     #[test]
@@ -741,6 +822,103 @@ mod tests {
         live.apply(meters(-20.0));
         assert!(!live.now().is_silent(Instant::now()));
         assert!(live.now().was_heard());
+    }
+
+    fn running(id: &str, epoch: u64, channels: Channels) -> Event {
+        Event::Status(Status::Running {
+            label: "Review".to_owned(),
+            source: SourceId(id.to_owned()),
+            epoch,
+            format: Format {
+                sample_rate: 48_000,
+                channels,
+            },
+        })
+    }
+
+    fn stereo(epoch: u64) -> Event {
+        Event::Stereo(StereoFrame {
+            end: Stamp { epoch, frame: 1 },
+            points: vec![[0.1, 0.2]; 4].into(),
+            correlation: Reading::Valid(0.5),
+            width: [Reading::Valid(0.1); 6],
+        })
+    }
+
+    #[test]
+    fn mono_never_shows_stereo_readings_of_an_earlier_source() {
+        let mut live = Live::new();
+        live.apply(stereo(1));
+        assert!(
+            live.now().stereo_reading().is_none(),
+            "nothing is running yet"
+        );
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(stereo(1));
+        live.apply(Event::Meters(Meters::default()));
+        live.apply(Event::Spectrum(row(1, 0, -10.0)));
+        assert!(live.now().stereo_reading().is_some());
+        assert!(live.freeze());
+
+        // The same label, another run.
+        live.apply(running("input:1.6", 2, Channels::Mono));
+        for epoch in [1, 2] {
+            live.apply(stereo(epoch));
+            assert!(live.now().stereo_reading().is_none(), "epoch {epoch}");
+        }
+        assert!(live.now().meters.is_none() && live.now().is_mono());
+        assert!(
+            live.view().stereo_reading().is_some(),
+            "the held moment is stereo"
+        );
+        assert!(!live.view().is_mono());
+        live.resume();
+        assert!(live.view().stereo_reading().is_none());
+
+        live.apply(running("output:1.5", 3, Channels::Stereo));
+        live.apply(stereo(2));
+        assert!(
+            live.now().stereo_reading().is_none(),
+            "late data of the mono run"
+        );
+        live.apply(stereo(3));
+        assert!(live.now().stereo_reading().is_some());
+        // Only the format changed.
+        live.apply(running("output:1.5", 4, Channels::Mono));
+        assert!(live.now().stereo_reading().is_none());
+    }
+
+    #[test]
+    fn sources_with_the_same_label_stay_apart() {
+        let source = |id: &str, label: &str| SourceInfo {
+            id: SourceId(id.to_owned()),
+            kind: SourceKind::Output,
+            label: label.to_owned(),
+            is_default: false,
+        };
+        let (first, second) = (
+            source("output:1.70", "Review"),
+            source("output:1.71", "Review"),
+        );
+        let mut live = Live::new();
+        let all = vec![
+            first.clone(),
+            second.clone(),
+            source("output:1.4", "Speakers"),
+        ];
+        live.apply(Event::Sources(all.clone()));
+        let names: Vec<_> = all.iter().map(|it| source_name(&all, it)).collect();
+        assert_eq!(names, ["Review (#70)", "Review (#71)", "Speakers"]);
+
+        live.apply(running("output:1.70", 1, Channels::Stereo));
+        assert_eq!(live.now().source(), Some(&first.id));
+        assert_eq!(live.name_of(&first.id, "Review"), "Review (#70)");
+        // Its namesake is not what was lost, so nothing is selected.
+        live.apply(Event::Sources(vec![second]));
+        live.apply(Event::Status(Status::Lost {
+            label: "Review".to_owned(),
+        }));
+        assert_eq!(live.now().source(), None);
     }
 
     #[test]
