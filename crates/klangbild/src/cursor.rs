@@ -3041,6 +3041,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_is_kept_does_not_depend_on_where_one_looks() {
+        let mut bench = Bench::new("kept");
+        let mut root = tabs("spectrogram");
+        root["tabs"][0]["settings"] = json!({ "seconds": 40.0 });
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        let levels = [(Projection::Stereo, -20.0)];
+        bench.feed(vec![named("Mic", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..4500, &levels));
+        bench.act(Action::Freeze);
+        let kept = |bench: &mut Bench, back: f64| {
+            let [end, oldest] = {
+                let mut feed = bench.feed_lock();
+                let end = feed.live.view().timeline.end();
+                feed.live.look_at(end - back * 48_000.0, 40.0 * 48_000.0);
+                [end, feed.live.view().timeline.forgotten().unwrap()]
+            };
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes);
+            let text = texts.iter().find(|text| text.contains("kept"));
+            let text = text.expect("the picture begins before that");
+            ((*text).to_owned(), (end - oldest) / 48_000.0)
+        };
+        for back in [8.0, 14.0, 20.0] {
+            let (text, seconds) = kept(&mut bench, back);
+            assert_eq!(text, format!("Only {seconds:.1} s are kept"), "{back}");
+        }
+        // Nobody knows how long ago it was before another source.
+        bench.act(Action::Freeze);
+        bench.feed(vec![named("Music", 2, Channels::Stereo)]);
+        bench.feed(rows(2, 0..500, &levels));
+        bench.act(Action::Freeze);
+        assert_eq!(kept(&mut bench, 12.0).0, "Older time is not kept");
+    }
+
     /// Presses an arrow until the cursor stays where it is, and returns where it was.
     fn walk(bench: &mut Bench, key: Key) -> Vec<Moment> {
         let mut moments = Vec::new();

@@ -208,7 +208,10 @@ pub fn before_the_end(seconds: f32) -> String {
 pub fn ruler(ui: &Ui, plot: Rect, axis: &TimeAxis, parts: &[Part<'_>], cx: &PanelCx<'_>) {
     let color = cx.look.tokens.text_faint;
     let times = Times::new(axis, cx.live, cx.link.linked);
-    let taken = time_labels(ui, plot, &times, color);
+    let newest = cx.live.newest_edge(cx.link.linked);
+    let rate = f64::from(cx.live.seen(cx.link.linked).sample_rate());
+    let x = |age: f32| axis.x(plot, newest - f64::from(age) * rate);
+    let taken = time_labels(ui, plot, &times, x, color);
     // Before that there are only names.
     for (index, part) in parts.iter().enumerate().filter(|(_, it)| !it.is_newest) {
         let x = (axis.x(plot, part.to) - 6.0).min(taken - 8.0);
@@ -233,15 +236,15 @@ pub fn ruler(ui: &Ui, plot: Rect, axis: &TimeAxis, parts: &[Part<'_>], cx: &Pane
     }
 }
 
-/// Returns where the leftmost label begins.
-fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) -> f32 {
+/// `x` is the place of an age. Returns where the leftmost label begins.
+fn time_labels(ui: &Ui, plot: Rect, times: &Times, x: impl Fn(f32) -> f32, color: Color32) -> f32 {
     let mut taken = plot.right() + 8.0;
     let end = times.back + times.seconds;
     let ticks = round_values(times.back, end, plot.width(), 70.0);
     let decimals = ticks.decimals();
     let y = plot.bottom() + 11.0;
     for age in ticks.values {
-        let x = plot.right() - (age - times.back) / times.seconds * plot.width();
+        let x = x(age);
         if x < plot.left() + 12.0 || (age > 0.0 && age > times.known) {
             break;
         }
@@ -271,14 +274,21 @@ pub fn tell_forgotten(ui: &Ui, plot: Rect, axis: &TimeAxis, cx: &PanelCx<'_>) {
         return;
     };
     let room = axis.x(plot, end) - plot.left() - 16.0;
-    let kept = (axis.edge - end) / f64::from(signal.sample_rate());
+    // Before another source, nobody knows how long that is.
+    let kept = signal
+        .timeline
+        .age(end, cx.live.newest_edge(cx.link.linked));
+    let text = match kept {
+        Some(seconds) => format!("Only {} s are kept", number(seconds as f32, 1)),
+        None => "Older time is not kept".to_owned(),
+    };
     if room > 60.0 {
         elided(
             ui.painter(),
             pos2(plot.left() + 8.0 + room / 2.0, plot.center().y),
             Align2::CENTER_CENTER,
             room,
-            &format!("Only {} s are kept", number(kept as f32, 1)),
+            &text,
             font::small(),
             cx.look.tokens.text_faint,
         );
