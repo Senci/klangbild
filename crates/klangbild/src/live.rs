@@ -262,6 +262,8 @@ pub struct Signal {
     /// At least one, and besides those above others that were shown before, as long as there is
     /// memory for them.
     histories: Vec<History>,
+    /// Number of the first row of the newest source.
+    first: u64,
     /// Where the rows of all rings lie in time, and what the input was. It also knows a source of
     /// which nothing has arrived yet, unlike the rows.
     pub timeline: Timeline,
@@ -288,6 +290,7 @@ impl Signal {
             stream: None,
             wanted: vec![Projection::Stereo],
             histories: vec![History::new(Projection::Stereo, 1025, 0)],
+            first: 0,
             timeline: Timeline::new(512, 2048, 48_000),
             engine: 0,
             edge: 0.0,
@@ -434,6 +437,7 @@ impl Signal {
         };
         let name = self.label().unwrap_or_default().to_owned();
         self.timeline.begin(era, &name);
+        self.first = self.timeline.total();
         if self.is_mono() {
             self.timeline.mark_mono();
         }
@@ -458,10 +462,22 @@ impl Signal {
         histories.find(|history| history.projection == projection)
     }
 
-    /// The rows of a projection. If there are none it is the ring of another one, of which
-    /// [`Self::columns`] then shows nothing.
+    /// The history to show for a projection, and the first row that is about it. One without a
+    /// history of its own shows the only channel of a mono source from another one.
+    fn source_of(&self, projection: Projection) -> (&History, u64) {
+        if let Some(own) = self.history(projection) {
+            return (own, 0);
+        }
+        let mut wanted = self.wanted.iter().filter_map(|it| self.history(*it));
+        match wanted.next().filter(|_| self.is_mono()) {
+            Some(other) => (other, self.first),
+            None => (&self.histories[0], u64::MAX),
+        }
+    }
+
+    /// The rows for a projection. Only [`Self::columns`] tells which of them are about it.
     pub fn ring(&self, projection: Projection, mel: bool) -> &Arc<Mutex<Ring>> {
-        let history = self.history(projection).unwrap_or(&self.histories[0]);
+        let (history, _) = self.source_of(projection);
         if mel { &history.mel } else { &history.stft }
     }
 
@@ -470,9 +486,10 @@ impl Signal {
     pub fn columns(&self, projection: Projection, strip: &Strip) -> (Vec<Column>, Vec<bool>) {
         let all = self.timeline.columns(strip);
         let mut columns = all.clone();
-        let none = VecDeque::new();
-        let known = self.history(projection).map_or(&none, |it| &it.known);
-        self.timeline.restrict(&mut columns, known);
+        let (history, first) = self.source_of(projection);
+        let known = history.known.iter().filter(|range| range.end > first);
+        let known = known.map(|range| range.start.max(first)..range.end);
+        self.timeline.restrict(&mut columns, &known.collect());
         let pairs = all.iter().zip(&columns);
         let missing = pairs.map(|(all, own)| all.count > 0 && own.count == 0);
         let missing = missing.collect();
@@ -1863,6 +1880,43 @@ pub mod tests {
         assert_eq!(ring.level(1, 0).map(f32::round), Some(-20.0));
         let mono = |epoch| now.timeline.is_mono_at(place(now, epoch, 1024));
         assert_eq!([mono(1), mono(2)], [false, true]);
+    }
+
+    #[test]
+    fn a_mono_source_needs_only_one_place() {
+        use Projection::{Left, Side, Stereo};
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        // Something that was shown before still has its history, but no part in what follows.
+        live.apply(Event::Spectrum(row_of(1, 1024, &[(Stereo, -10.0)])));
+        assert_eq!(live.want(&[Left, Side], 8192), [Left]);
+        let both = [(Left, -30.0), (Side, -40.0)];
+        live.apply(Event::Spectrum(row_of(1, 1536, &both[..1])));
+        live.apply(running("input:1.5", 2, Channels::Mono));
+        for index in 0..4 {
+            let mono = row_of(2, 1024 + index * 512, &[(Stereo, -20.0)]);
+            live.apply(Event::Spectrum(mono));
+        }
+        assert!(live.refuses(Side));
+        assert!(live.freeze());
+        for signal in [live.now(), live.view()] {
+            for projection in [Left, Side] {
+                let mono = picture(signal, projection, 4);
+                assert_eq!(mono, [Some(-20.0); 4], "{projection:?}");
+            }
+            // What came before was another source, whose side nobody knows.
+            let strip = Strip::new(place(signal, 1, 1536) + 256.0, 512.0, 1);
+            assert_eq!(
+                signal.columns(Side, &strip).0[0].gap(),
+                Some(Gap::Unanalysed)
+            );
+            assert_eq!(signal.columns(Left, &strip).0[0].count, 1);
+        }
+        // With two channels again there is none for it.
+        live.resume();
+        live.apply(running("output:1.5", 3, Channels::Stereo));
+        live.apply(Event::Spectrum(row_of(3, 1024, &both[..1])));
+        assert_eq!(picture(live.now(), Side, 1), [None]);
     }
 
     /// Memory of all histories, held ones included.

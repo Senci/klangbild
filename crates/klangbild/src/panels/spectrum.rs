@@ -335,7 +335,9 @@ pub fn show(
     let [from, to] = [from, to].map(|x| plot.left() + x as f32 / scale);
     if to - from > 80.0 {
         // The lines there could also be a loss, or a source that delivered nothing.
-        let text = if cx.live.refuses(shown) && !cx.live.holds(cx.link.linked) {
+        let signal = cx.live.seen(cx.link.linked);
+        let refused = cx.live.refuses(shown) && !signal.is_mono();
+        let text = if refused && !cx.live.holds(cx.link.linked) {
             let size = cx.settings.analysis.fft_size;
             format!("No memory for another channel at FFT size {size}")
         } else {
