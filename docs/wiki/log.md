@@ -150,3 +150,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Sonnet 5.6 replaced the path rules for exports and saving. Six of the seven new tests failed on the old code; one is a guard.
 - The lead ran Astra's unchanged probes: both ways to lose a file are closed. 151 app and 85 engine tests pass.
 - No second model has read this change yet.
+
+## 2026-12-27 | release | Linked time
+
+- Opus 5.6 built it and Astra 6.3 reviewed it four times. All findings but touch pinch and a touchpad detail are fixed; the lead reran Astra's probes after each round.
+- The last review advised against a release because of touch pinch. The lead released it as a known gap; see decision 30.
+- The same review confirmed that the two known ways to lose a file are closed, and found four more points about saving, listed in [status](status.md).
+- 218 app and 86 engine tests pass. Not verified: a real Hyprland desktop, real audio devices, touch devices.

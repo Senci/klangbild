@@ -1,7 +1,7 @@
 ---
 title: Rendering and interface
 type: concept
-updated: 2026-12-26
+updated: 2026-12-27
 sources:
   - docs/research/rendering.md
 ---
@@ -14,6 +14,10 @@ Implemented in `crates/klangbild`. Open points are in [status](status.md).
 - **Spectrogram:** a ring texture on the GPU. Upload only new rows; scrolling changes an offset. Never re-upload the full texture.
 - **Traces:** anti-aliased segments. Afterglow uses two targets that decay by elapsed time, not by frame count.
 - **Freeze:** holds a snapshot of the picture while the history keeps running. Resuming returns to the live edge without an invented gap.
+- **Time axis:** `time.rs` counts samples from the stamps; rows are only storage. Sources are separated by a border without time. Losses, unanalysed and expired parts are kept apart.
+- **Pixel columns:** `Strip` divides the picture in whole samples. Picture, pointer, ruler, keys and marks all ask it. A column on a border has no level and no moment, every kept row is in the column of its centre, and a moment outside the picture has no reading.
+- **Late pictures:** a pass names the rows it needs. Rows overwritten before the upload are drawn as expired, never as other data.
+- **Wheel:** `wheel.rs` smooths each window by itself, because egui's smoothing cannot be cancelled.
 - **Hover:** the pointer repeats the shader's steps, so it reads what is drawn. Change both together; a test compares them on Vulkan.
 - **Palettes:** quiet levels recede into the background in both themes; the default range is -90 to 0 dBFS.
 - **Repaint:** only windows that show something that changed. A frozen or idle window requests no frames.
