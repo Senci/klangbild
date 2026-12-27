@@ -336,13 +336,13 @@ fn draw_bands(
     let tokens = look.tokens;
     let painter = ui.painter();
     let color = tokens.text_muted;
-    painter.text(
-        rect.left_top() + vec2(0.0, 6.0),
-        Align2::LEFT_CENTER,
-        "Side energy by band",
-        font::label(),
-        color,
-    );
+    // Fewer words where there is no room for all of them.
+    let names = ["Side energy by band", "Side by band", "Side"];
+    let names = names.map(|name| painter.layout_no_wrap(name.to_owned(), font::label(), color));
+    if let Some(name) = names.into_iter().find(|it| it.size().x <= rect.width()) {
+        let at = rect.left_top() + vec2(0.0, 6.0 - name.size().y / 2.0);
+        painter.galley(at, name, color);
+    }
     let column = rect.width() / 6.0;
     let bars = Rect::from_min_max(rect.min + vec2(0.0, 18.0), rect.max - vec2(0.0, 14.0));
     for (index, name) in BANDS.iter().enumerate() {

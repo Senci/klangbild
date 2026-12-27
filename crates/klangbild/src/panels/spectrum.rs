@@ -439,6 +439,7 @@ pub fn show(
     let channel = channel.map(|name| format!("{name}   "));
     let channel = channel.unwrap_or_default();
     let text = format!("{channel}{}   {level}{when}", hertz(hz));
+    cx.link.reading = Some(text.clone());
     let left = at.x > plot.center().x;
     let anchor = if left {
         Align2::RIGHT_BOTTOM

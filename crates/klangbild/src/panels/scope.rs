@@ -316,7 +316,7 @@ fn cursor(
     plot: Rect,
     panel: PanelId,
     milliseconds: f32,
-    channel: ChannelMode,
+    channel_mode: ChannelMode,
     cx: &mut PanelCx<'_>,
 ) {
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
@@ -357,9 +357,21 @@ fn cursor(
     ui.painter().vline(x, plot.y_range(), line);
     if own {
         let after = (sample - start) / length - f64::from(TRIGGER_AT);
-        let channel = channel.name(signal.is_mono());
+        let channel = channel_mode.name(signal.is_mono());
         let channel = channel.map(|name| format!("{name}   ")).unwrap_or_default();
         let text = format!("{channel}{} ms", number(after as f32 * milliseconds, 2));
+        cx.link.reading = frame.samples.get(sample as usize).map(|sample| {
+            let level = |channel| number(value(channel, *sample), 2);
+            let levels = match cx.live.seen(cx.link.linked).is_mono() {
+                false if channel_mode == ChannelMode::Stereo => {
+                    let [left, right] = [ChannelMode::Left, ChannelMode::Right].map(level);
+                    format!("left {left}, right {right}")
+                }
+                true => level(ChannelMode::Left),
+                false => level(channel_mode),
+            };
+            format!("{text}   {levels}")
+        });
         let left = x > plot.center().x;
         let (anchor, offset) = if left {
             (Align2::RIGHT_BOTTOM, -8.0)

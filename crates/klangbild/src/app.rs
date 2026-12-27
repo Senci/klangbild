@@ -30,7 +30,7 @@ use crate::{
     chrome::{self, Notice},
     command::Command,
     cursor::{Cursor, Link, Mark, When},
-    document::{self, Document, History, Loaded, Saver},
+    document::{self, Document, History, Kept, Loaded, Saver},
     launcher::{Launcher, Prompt, Then},
     layout::{Axis, Layout, MAIN, Panel, PanelId, Side, View},
     live::{Feed, Live, Parts, Pump, Retired, Shown, wait_until},
@@ -841,7 +841,15 @@ impl App {
             }
         }
         if let Some(kept) = self.saver.take_moved() {
-            let text = format!("Set aside: the old file is kept as {}", kept.display());
+            let text = match kept {
+                Kept::SetAside(file) => {
+                    format!("Set aside: the old file is kept as {}", file.display())
+                }
+                Kept::CopiedAgain(file) => {
+                    let file = file.display();
+                    format!("The original settings are now kept as {file}")
+                }
+            };
             self.notice = Some(Notice::brief(text));
         }
     }
@@ -1966,6 +1974,8 @@ pub mod tests {
         pub scale: f32,
         /// Windows that something wants to have drawn soon. Timers for later do not count.
         asked: Arc<Mutex<HashSet<ViewportId>>>,
+        /// What the last pass told screen readers, if they are switched on: names and values.
+        pub spoken: Vec<(String, String)>,
     }
 
     /// An engine that never sends anything.
@@ -2003,6 +2013,7 @@ pub mod tests {
                 size: None,
                 scale: 1.0,
                 asked: Arc::default(),
+                spoken: Vec::new(),
             };
             let asked = Arc::clone(&bench.asked);
             bench.ctx.set_request_repaint_callback(move |request| {
@@ -2071,6 +2082,12 @@ pub mod tests {
                 }
             });
             let shapes = output.shapes.clone();
+            let update = output.platform_output.accesskit_update.as_ref();
+            let nodes = update.into_iter().flat_map(|update| &update.nodes);
+            let text = |text: Option<&str>| text.unwrap_or_default().to_owned();
+            self.spoken = nodes
+                .map(|(_, node)| (text(node.label()), text(node.value())))
+                .collect();
             let delay = output
                 .viewport_output
                 .get(&viewport_id(number))
@@ -2823,6 +2840,41 @@ pub mod tests {
         let said = save_now(&mut bench);
         assert!(said.contains("has not read"), "{said}");
         assert!(!folder.join("workspace.backup-1.json").exists());
+    }
+
+    #[test]
+    fn a_copy_that_was_made_again_is_not_called_set_aside() {
+        const LOSSY: &str =
+            r#"{"settings":{},"version":2,"layouts":[],"current":"Overview","notes":"mine"}"#;
+        let mut bench = Bench::new("copied-again");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        std::fs::write(&file, LOSSY).unwrap();
+        restart(&mut bench, file.clone());
+        // Somebody writes something else into the copy that was announced.
+        std::fs::write(folder.join("workspace.backup-1.json"), "other").unwrap();
+        bench.app.problems.clear();
+        bench.app.notice = None;
+        bench.run(Command::SaveAs("Mine".to_owned()));
+        assert!(bench.quits(), "{}", bench.notice());
+        let second = folder.join("workspace.backup-2.json");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), LOSSY);
+        bench.app.poll_saver();
+        let said = bench.notice();
+        assert!(said.contains(&second.display().to_string()), "{said}");
+        assert!(
+            said.contains("The original settings are now kept as"),
+            "{said}"
+        );
+        assert!(!said.contains("Set aside"), "{said}");
+
+        // A file that really was set aside is still called that.
+        std::fs::write(&file, "theirs").unwrap();
+        assert!(save_now(&mut bench).contains("has not read"));
+        bench.app.question = None;
+        bench.act(Action::SetAside);
+        assert!(bench.quits(), "{}", bench.notice());
+        bench.app.poll_saver();
+        assert!(bench.notice().contains("Set aside"), "{}", bench.notice());
     }
 
     #[test]

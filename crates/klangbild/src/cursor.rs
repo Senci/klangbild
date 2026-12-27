@@ -75,6 +75,8 @@ pub struct Link {
     pub note: Option<String>,
     /// Whether that panel shares its time with others.
     pub linked: bool,
+    /// What that panel reads at the cursor, for screen readers.
+    pub reading: Option<String>,
     pub window: u32,
 }
 
@@ -1748,6 +1750,62 @@ mod tests {
             }
         }
         assert!(faults.is_empty(), "{}: {:?}", faults.len(), &faults[..3]);
+    }
+
+    #[test]
+    fn screen_readers_hear_what_a_plot_shows_from_when_and_at_the_cursor() {
+        let mut bench = bench("spoken");
+        bench.ctx.enable_accesskit();
+        let hear = |bench: &mut Bench, window: u32, name: &str| {
+            bench.pass(window, Vec::new());
+            // The tab has the same name, but tells nothing else.
+            let start = format!("{name}: ");
+            let mut all = bench.spoken.iter();
+            let found = all.find(|(label, _)| label.starts_with(&start)).cloned();
+            found.unwrap_or_else(|| panic!("{name}: {:?}", bench.spoken))
+        };
+        let (label, value) = hear(&mut bench, MAIN, "Spectrogram");
+        assert_eq!(label, "Spectrogram: 12 s up to the end, frozen");
+        assert_eq!(value, "");
+        assert_eq!(
+            hear(&mut bench, 2, "Mel").0,
+            "Mel: 5 s up to the end, frozen"
+        );
+        let scope = hear(&mut bench, MAIN, "Oscilloscope").0;
+        assert_eq!(scope, "Oscilloscope: 20 ms, frozen 0.10 s before the end");
+        let (label, value) = hear(&mut bench, 4, "Stereo field");
+        assert_eq!(label, "Stereo field: frozen 0.01 s before the end");
+        assert!(value.starts_with("Correlation "), "{value}");
+        let (label, value) = hear(&mut bench, 2, "Meters");
+        assert_eq!(label, "Meters: frozen 0.01 s before the end");
+        assert!(
+            value.contains("Integrated loudness: not enough signal"),
+            "{value}"
+        );
+
+        // The reading is the one at the cursor, also if the keyboard moves it.
+        let shown = reading(&mut bench, MAIN, 0, [0.5, 0.5]);
+        let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(area, 0.5, 0.5))]);
+        assert!(shown.contains("dBFS"), "{shown}");
+        assert_eq!(
+            hear(&mut bench, MAIN, "Spectrogram").1,
+            shown.replace("   ", ", ")
+        );
+        bench.pass(MAIN, vec![Event::PointerGone]);
+        let id = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, id);
+        for _ in 0..3 {
+            bench.pass(MAIN, press(Key::ArrowLeft));
+        }
+        let before = hear(&mut bench, MAIN, "Spectrogram").1;
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        let after = hear(&mut bench, MAIN, "Spectrogram").1;
+        assert!(
+            before.contains("dBFS") && after.contains("dBFS"),
+            "{before}, {after}"
+        );
+        assert_ne!(before, after);
     }
 
     #[test]

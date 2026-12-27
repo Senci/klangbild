@@ -4,6 +4,7 @@ mod audit;
 mod meters;
 pub mod scope;
 pub mod spectrum;
+mod spoken;
 mod stereo;
 
 use std::time::Instant;
@@ -17,7 +18,7 @@ use crate::{
     cursor::{Cursor, Link, Mark, When},
     layout::{Panel, Side, View},
     live::{Live, Parts, Signal},
-    settings::{ChannelMode, Settings, Trigger},
+    settings::{ChannelMode, Choice as _, Scale, Settings, Trigger},
     theme::font,
     time::{Moment, Part},
     widgets::{Look, choose, elided, number, section, setting, toggle},
@@ -45,6 +46,16 @@ pub struct PanelCx<'a> {
     pub link: Link,
 }
 
+/// The channel comes first, because a title without enough room loses its end.
+pub fn title(panel: &Panel, live: &Live) -> String {
+    let title = match &panel.view {
+        View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => "Spectrogram (linear)",
+        view => view.kind().label(),
+    };
+    let channel = channel_name(panel, live);
+    channel.map_or(title.to_owned(), |name| format!("{name} \u{b7} {title}"))
+}
+
 /// Draws a panel into `rect`. The ui may be clipped to less when a header covers the top.
 pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let id = panel.id;
@@ -52,6 +63,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     if !rect.is_finite() || rect.width() < 1.0 || rect.height() < 1.0 {
         return;
     }
+    cx.link.reading = None;
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::show(ui, rect, id, view, false, cx),
         View::Mel(view) => spectrum::show(ui, rect, id, view, true, cx),
@@ -60,6 +72,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         View::Meters(view) => meters::show(ui, rect, view, cx),
         View::Audit => audit::show(ui, rect, cx),
     }
+    spoken::tell(ui, panel, cx);
 }
 
 /// What a panel shows of the cursor.
@@ -601,7 +614,7 @@ pub mod tests {
     use super::*;
     use crate::{
         layout::Kind,
-        settings::{Accent, Choice as _, Density, Scale},
+        settings::{Accent, Density, Scale},
         theme::{self, Metrics, Tokens},
         widgets::tests::{assert_reachable, look},
     };
@@ -886,6 +899,33 @@ pub mod tests {
                 .any(|text| text == "missing.wav was not audited")
         );
         assert!(texts.iter().all(|text| text != "Previous result"));
+    }
+
+    #[test]
+    fn the_name_of_the_width_bands_is_never_cut_off() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut live = live(2);
+        let view = View::new(Kind::Stereo);
+        let mut names = std::collections::HashSet::new();
+        for width in 100..500 {
+            for height in [240.0, 330.0, 700.0] {
+                let rect = Rect::from_min_size(pos2(5.0, 5.0), vec2(width as f32, height));
+                for shape in draw(&ctx, rect, &view, &mut live, look()) {
+                    let Shape::Text(text) = &shape.shape else {
+                        continue;
+                    };
+                    let name = text.galley.text();
+                    if name.starts_with("Side") {
+                        names.insert(name.to_owned());
+                        let place = text.galley.rect.translate(text.pos.to_vec2());
+                        let inside = rect.contains_rect(place) && !text.galley.elided;
+                        assert!(inside, "{name}, {width}x{height}");
+                    }
+                }
+            }
+        }
+        assert!(names.contains("Side energy by band"), "{names:?}");
     }
 
     #[test]
