@@ -74,6 +74,15 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 - Panels behind a tab or a maximized panel keep their history.
 - Two fingers zoom the picture they were put down on, around the point between them.
 
+## Waveform
+
+- Peaks with the running RMS (300 ms) inside, on the same time axis as the spectrogram, with the same cursor, freeze, zoom, link and channel choice. Stereo has two lanes.
+- Samples at full scale have a thin bar at the edge of the lane, samples above it a thick one. Mid and side have none, because they can pass 1 without clipping.
+- Lost audio is hatched and never joined over. Scale (linear or dB) and gain are options with undo.
+- The panel is added from the menu or the palette; no existing layout changes.
+
+Every plot has a text for screen readers: what is shown, from when, and the reading at the cursor.
+
 ## Windows on Hyprland
 
 - Detached panels are real top-level windows, so Hyprland can tile, float, group, pin and move them between workspaces and monitors.

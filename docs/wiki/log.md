@@ -191,3 +191,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 
 - The release check confirmed the earlier fixes and found one more wrong source name, in the toolbar. Opus 5.6 fixed it and three small points.
 - Released after the lead ran the reviewer's cases on the merged code. The last change has not been read by a second model; that comes with the waveform view.
+
+## 2026-12-27 | build | Waveform with running RMS
+
+- Opus 5.6 built contract, engine and panel, and checked its tests with 33 deliberate faults. 291 app and 103 engine tests pass.
+- It also fixed a cut-off label and a misleading message about copies, and gave every plot a text for screen readers.
+- Not verified: a real screen reader, a real Hyprland desktop, real audio.
