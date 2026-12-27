@@ -541,9 +541,31 @@ fn link(ui: &mut Ui, look: &Look, at: Rect, text: &str) -> bool {
 /// Label on the picture itself, readable on any colour. It takes as many lines as it needs, so that
 /// nothing of it is cut off: one for each reading, then one for each part of a reading, and in the
 /// end wherever there is a space, but never between a number and its unit.
+///
+/// If that is higher than the picture, it says less: first without what follows a comma, then
+/// without the notes between the readings. The levels and the time, which comes last, always stay.
 fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds: Rect) {
+    let room = bounds.size() - vec2(22.0, 16.0);
+    let mut galley = wrapped(ui, look, text, room.x);
+    if galley.size().y > room.y {
+        let parts = text.split("   ").map(|part| part.split(", ").next());
+        let mut parts: Vec<_> = parts.flatten().collect();
+        galley = wrapped(ui, look, &parts.join("   "), room.x);
+        let is_note =
+            |part: &&str| !part.contains(|it: char| it.is_ascii_digit() || it == '\u{221e}');
+        while galley.size().y > room.y
+            && let Some(note) = parts[..parts.len() - 1].iter().position(is_note)
+        {
+            parts.remove(note);
+            galley = wrapped(ui, look, &parts.join("   "), room.x);
+        }
+    }
+    boxed(ui, look, at, anchor, galley, bounds);
+}
+
+fn wrapped(ui: &Ui, look: &Look, text: &str, room: f32) -> std::sync::Arc<egui::Galley> {
     let color = look.tokens.text;
-    let room = (bounds.width() - 22.0).max(1.0);
+    let room = room.max(1.0);
     let layout = |text: &str| {
         let painter = ui.painter();
         painter.layout_no_wrap(text.to_owned(), font::label(), color)
@@ -566,7 +588,7 @@ fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds:
         let painter = ui.painter();
         galley = painter.layout(joined.collect(), font::label(), color, room);
     }
-    boxed(ui, look, at, anchor, galley, bounds);
+    galley
 }
 
 /// Says something in the middle of an area, in several lines if it is narrow.

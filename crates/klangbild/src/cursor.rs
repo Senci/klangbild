@@ -3023,18 +3023,18 @@ mod tests {
                             let place = text.galley.rect.translate(text.pos.to_vec2());
                             let window = Rect::from_min_size(Pos2::ZERO, bench.size.unwrap());
                             let area = clip.intersect(window);
-                            // The longest one has too many lines for the smallest windows.
-                            let fits = width >= 145 || height >= 200.0;
-                            let whole = area.x_range().contains(place.left())
-                                && area.x_range().contains(place.right())
-                                && (!fits || area.contains_rect(place));
+                            // Also in the smallest windows, which leave out what matters less.
+                            let whole = area.contains_rect(place);
+                            let has_level = plain.contains("dB") || kind == "scope";
+                            let has_time = plain.contains("\u{2212}") && plain.ends_with(" s");
+                            let has_time = has_time || kind == "scope";
                             // A unit stays with its number.
                             let torn = text.galley.rows.iter().skip(1).any(|row| {
                                 let row = row.text();
                                 ["dBFS", "dB", "ms", "Hz", "kHz", "s"]
                                     .contains(&row.split_whitespace().next().unwrap_or("s"))
                             });
-                            if !whole || torn || text.galley.elided {
+                            if !whole || torn || !has_level || !has_time {
                                 faults.push(format!("{kind} {name} {width}x{height}: {plain:?}"));
                             }
                         }
