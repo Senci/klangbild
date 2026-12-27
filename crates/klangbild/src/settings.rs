@@ -269,6 +269,94 @@ impl Checked for Spectrum {
     }
 }
 
+/// Display settings of a spectrum panel. Only what differs from the default is saved.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Graph {
+    pub channel: ChannelMode,
+    pub scale: Scale,
+    pub min_hz: f32,
+    pub max_hz: f32,
+    pub min_db: f32,
+    pub max_db: f32,
+    /// Which curves are shown.
+    pub live: bool,
+    pub mean: bool,
+    pub max: bool,
+    /// How many columns there are instead of lines.
+    pub columns: Option<usize>,
+    pub grid: bool,
+    pub labels: bool,
+    pub readout: bool,
+}
+
+impl Graph {
+    pub const COLUMNS: [usize; 3] = [24, 48, 96];
+}
+
+impl Default for Graph {
+    fn default() -> Self {
+        let Spectrum {
+            channel,
+            scale,
+            min_hz,
+            max_hz,
+            min_db,
+            ..
+        } = Spectrum::default();
+        Self {
+            channel,
+            scale,
+            min_hz,
+            max_hz,
+            min_db,
+            // Mid can be above 0 dBFS without any clipping.
+            max_db: 6.0,
+            live: true,
+            mean: true,
+            max: true,
+            columns: None,
+            grid: true,
+            labels: true,
+            readout: true,
+        }
+    }
+}
+
+impl Serialize for Graph {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let usual = Self::default();
+        let mut map = serializer.serialize_map(None)?;
+        macro_rules! fields {
+            ($($name:ident),+) => {
+                // Fails to compile if one is forgotten.
+                let Self { $($name),+ } = self;
+                $(if *$name != usual.$name {
+                    map.serialize_entry(stringify!($name), $name)?;
+                })+
+            };
+        }
+        fields!(
+            channel, scale, min_hz, max_hz, min_db, max_db, live, mean, max, columns, grid, labels,
+            readout
+        );
+        map.end()
+    }
+}
+
+impl Checked for Graph {
+    fn check(&self) -> bool {
+        self.min_hz >= 10.0
+            && self.max_hz <= 96_000.0
+            && self.max_hz >= self.min_hz * 1.5
+            && self.min_db >= FLOOR_DB
+            && self.max_db <= 20.0
+            && self.max_db >= self.min_db + 10.0
+            && self.columns.is_none_or(|it| Self::COLUMNS.contains(&it))
+    }
+}
+
 /// Display settings of a waveform panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Wave {

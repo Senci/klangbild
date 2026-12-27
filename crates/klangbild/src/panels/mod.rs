@@ -1,6 +1,7 @@
 //! What the panels show, and the options each of them has.
 
 mod audit;
+mod graph;
 mod history;
 mod meters;
 pub mod scope;
@@ -69,6 +70,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::show(ui, rect, id, view, false, cx),
         View::Mel(view) => spectrum::show(ui, rect, id, view, true, cx),
+        View::Spectrum(_) => graph::show(ui, rect, panel, cx),
         View::Waveform(view) => waveform::show(ui, rect, id, view, cx),
         View::Scope(view) => scope::show(ui, rect, id, view, cx),
         View::Stereo(view) => stereo::show(ui, rect, id, view, cx),
@@ -87,6 +89,7 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
     match &panel.view {
         View::Spectrogram(view) => spectrum::mark(view, false, signal, cursor),
         View::Mel(view) => spectrum::mark(view, true, signal, cursor),
+        View::Spectrum(view) => graph::mark(view, signal, cursor),
         View::Waveform(view) => waveform::mark(view, signal, cursor),
         View::Scope(_) => scope::mark(live.scope_ms, signal, cursor),
         View::Stereo(_) => stereo::mark(signal, cursor),
@@ -137,6 +140,10 @@ fn waiting_text(age: f64) -> String {
 /// A view without a history tells which moment its reading is from. `told` says that the header
 /// calls it held already.
 pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String> {
+    // It has a history, but no place on screen that would say from when it is.
+    if let View::Spectrum(_) = panel.view {
+        return graph::note(panel, live, mark, told);
+    }
     let signal = live.seen(panel.linked);
     let held = live.holds(panel.linked);
     let (age, waits) = age_of_reading(panel, live);
@@ -184,12 +191,15 @@ pub fn gestures(view: &View, keymap: &Keymap) -> Vec<(String, &'static str)> {
         let pan = "Look back and forth in a frozen picture, as with a wheel to the side.";
         all.push((sides(Action::Pan), pan));
         all.push((sides(Action::Cursor), "Move the cursor in time."));
-        if matches!(view, View::Spectrogram(_) | View::Mel(_)) {
-            let frequency = [Side::Above, Side::Below].map(Action::Cursor);
-            all.push((keys(&frequency), "Move the cursor in frequency."));
-        }
     } else if has_cursor(view) {
         all.push((sides(Action::Cursor), "Move the cursor in time."));
+    }
+    if matches!(
+        view,
+        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_)
+    ) {
+        let frequency = [Side::Above, Side::Below].map(Action::Cursor);
+        all.push((keys(&frequency), "Move the cursor in frequency."));
     }
     let freeze = "Freeze or resume all linked panels. Measuring goes on.";
     all.push((keys(&[Action::Freeze]), freeze));
@@ -218,6 +228,7 @@ pub fn step(
     match &panel.view {
         View::Spectrogram(view) => Some(spectrum::step(view, false, signal, from, side)),
         View::Mel(view) => Some(spectrum::step(view, true, signal, from, side)),
+        View::Spectrum(view) => Some(graph::step(view, signal, from, side)),
         View::Waveform(view) => Some((waveform::step(view, signal, from, side), None)),
         View::Scope(_) => scope::step(live.scope_ms, signal, from, side),
         _ => None,
@@ -227,7 +238,11 @@ pub fn step(
 /// Whether the keyboard can move the cursor in this view.
 pub fn has_cursor(view: &View) -> bool {
     match view {
-        View::Spectrogram(_) | View::Mel(_) | View::Waveform(_) | View::Scope(_) => true,
+        View::Spectrogram(_)
+        | View::Mel(_)
+        | View::Spectrum(_)
+        | View::Waveform(_)
+        | View::Scope(_) => true,
         View::Stereo(_) | View::Meters(_) | View::Audit => false,
     }
 }
@@ -243,6 +258,7 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
         View::Mel(view) => spectrum::options(ui, id, view, true, cx),
+        View::Spectrum(view) => graph::options(ui, id, view, cx),
         View::Waveform(view) => waveform::options(ui, id, view, cx),
         View::Scope(view) => scope::options(ui, view, cx),
         View::Stereo(view) => stereo::options(ui, &look, view),
@@ -264,8 +280,10 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
 /// Explains the colours and marks of a view that has more than one meaning in them. The scale says
 /// it all for the others.
 pub fn legend(ui: &mut Ui, look: &Look, view: &View) {
-    if let View::Waveform(_) = view {
-        waveform::legend(ui, look);
+    match view {
+        View::Spectrum(_) => graph::legend(ui, look),
+        View::Waveform(_) => waveform::legend(ui, look),
+        _ => {}
     }
 }
 
@@ -287,7 +305,7 @@ pub fn is_animated(panel: &Panel, live: &Live) -> bool {
 /// The data that a panel draws.
 pub fn parts(view: &View, trigger: Trigger) -> Parts {
     match view {
-        View::Spectrogram(_) | View::Mel(_) => Parts::SPECTRA,
+        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) => Parts::SPECTRA,
         View::Waveform(_) => Parts::WAVE,
         // A trace that waits for its trigger gets older with everything else that arrives.
         View::Scope(_) if trigger == Trigger::Normal => {
@@ -313,6 +331,7 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
             View::Spectrogram(view) | View::Mel(view) => {
                 demand.spectra.push(view.channel.projection());
             }
+            View::Spectrum(view) => demand.spectra.push(view.channel.projection()),
             // It has all channels, so another choice shows no gap.
             View::Waveform(_) => demand.wave = true,
             // The oscilloscope gets the samples of both channels.
@@ -358,11 +377,12 @@ impl Kinds {
     }
 }
 
-/// The sources in a picture with a history, oldest first.
+/// The sources in a view with a history, oldest first.
 fn sources<'a>(view: &View, signal: &'a Signal) -> Vec<Part<'a>> {
     match view {
         View::Spectrogram(view) => spectrum::parts(view, false, signal),
         View::Mel(view) => spectrum::parts(view, true, signal),
+        View::Spectrum(_) => graph::parts(signal),
         View::Waveform(view) => waveform::parts(view, signal),
         _ => Vec::new(),
     }

@@ -15,7 +15,9 @@ use serde_json::Value;
 
 use crate::{
     lenient,
-    settings::{ChannelMode, Choice as _, Meters, Scale, Scope, Spectrum, Stereo, Wave, choices},
+    settings::{
+        ChannelMode, Choice as _, Graph, Meters, Scale, Scope, Spectrum, Stereo, Wave, choices,
+    },
 };
 
 // These limits hold for every layout, loaded or edited, so that what is saved can be read again.
@@ -39,6 +41,7 @@ choices!(
     Kind {
         Spectrogram = "Spectrogram",
         Mel = "Mel",
+        Spectrum = "Spectrum",
         Waveform = "Waveform",
         Scope = "Oscilloscope",
         Stereo = "Stereo field",
@@ -80,6 +83,7 @@ impl Side {
 pub enum View {
     Spectrogram(Spectrum),
     Mel(Spectrum),
+    Spectrum(Graph),
     Waveform(Wave),
     Scope(Scope),
     Stereo(Stereo),
@@ -92,6 +96,7 @@ impl View {
         match kind {
             Kind::Spectrogram => Self::Spectrogram(Spectrum::default()),
             Kind::Mel => Self::Mel(Spectrum::default()),
+            Kind::Spectrum => Self::Spectrum(Graph::default()),
             Kind::Waveform => Self::Waveform(Wave::default()),
             Kind::Scope => Self::Scope(Scope::default()),
             Kind::Stereo => Self::Stereo(Stereo::default()),
@@ -121,6 +126,7 @@ impl View {
     pub fn channel(&self) -> Option<ChannelMode> {
         match self {
             Self::Spectrogram(view) | Self::Mel(view) => Some(view.channel),
+            Self::Spectrum(view) => Some(view.channel),
             Self::Waveform(view) => Some(view.channel),
             Self::Scope(view) => Some(view.channel),
             _ => None,
@@ -130,6 +136,7 @@ impl View {
     pub fn channel_mut(&mut self) -> Option<&mut ChannelMode> {
         match self {
             Self::Spectrogram(view) | Self::Mel(view) => Some(&mut view.channel),
+            Self::Spectrum(view) => Some(&mut view.channel),
             Self::Waveform(view) => Some(&mut view.channel),
             Self::Scope(view) => Some(&mut view.channel),
             _ => None,
@@ -140,6 +147,7 @@ impl View {
         match self {
             Self::Spectrogram(_) => Kind::Spectrogram,
             Self::Mel(_) => Kind::Mel,
+            Self::Spectrum(_) => Kind::Spectrum,
             Self::Waveform(_) => Kind::Waveform,
             Self::Scope(_) => Kind::Scope,
             Self::Stereo(_) => Kind::Stereo,
@@ -158,6 +166,7 @@ impl View {
         Some(match kind {
             Kind::Spectrogram => Self::Spectrogram(lenient::read(settings, issues)),
             Kind::Mel => Self::Mel(lenient::read(settings, issues)),
+            Kind::Spectrum => Self::Spectrum(lenient::read(settings, issues)),
             Kind::Waveform => Self::Waveform(lenient::read(settings, issues)),
             Kind::Scope => Self::Scope(lenient::read(settings, issues)),
             Kind::Stereo => Self::Stereo(lenient::read(settings, issues)),

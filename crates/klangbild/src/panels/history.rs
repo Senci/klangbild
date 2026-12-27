@@ -351,19 +351,23 @@ pub fn name_parts(
     }
 }
 
-/// How long ago a position was, or which source it is from if nobody knows that.
+/// The end of a reading: how long ago a position was, or which source it is from.
 pub fn age_text(cx: &PanelCx<'_>, position: Option<f64>) -> String {
-    let timeline = &cx.live.seen(cx.link.linked).timeline;
-    let newest = cx.live.newest_edge(cx.link.linked);
-    match position.map(|position| (timeline.age(position, newest), position)) {
-        Some((Some(age), _)) => format!("   {} s", number(-age as f32, 2)),
-        Some((None, position)) => match timeline.earlier_source(position) {
-            Some("") => "   earlier source".to_owned(),
-            Some(name) => format!("   from {name}"),
-            None => String::new(),
-        },
-        None => String::new(),
+    let age = position.and_then(|position| age_of(cx.live, cx.link.linked, position));
+    age.map(|age| format!("   {age}")).unwrap_or_default()
+}
+
+/// How long ago a position was, or which source it is from if nobody knows that.
+pub fn age_of(live: &Live, linked: bool, position: f64) -> Option<String> {
+    let timeline = &live.seen(linked).timeline;
+    if let Some(age) = timeline.age(position, live.newest_edge(linked)) {
+        // The edge of a running picture is a little behind the newest row.
+        return Some(format!("{} s", number(-age.max(0.0) as f32, 2)));
     }
+    Some(match timeline.earlier_source(position)? {
+        "" => "earlier source".to_owned(),
+        name => format!("from {name}"),
+    })
 }
 
 /// Where the longest stretch of columns begins and ends.

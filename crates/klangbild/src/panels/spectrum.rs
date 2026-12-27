@@ -19,10 +19,12 @@ use crate::{
     layout::{PanelId, Side},
     live::{STORED_DB, Signal},
     render::{HistoryPaint, HistoryView, palette_row, premultiplied},
-    settings::{Choice as _, FFT_SIZES, Palette, Spectrum},
+    settings::{Choice as _, FFT_SIZES, Palette, Scale, Spectrum},
     theme::{self, font},
     time::{Moment, Part},
-    widgets::{choose, hertz, hertz_short, number, section, segmented, setting, slider, toggle},
+    widgets::{
+        Look, choose, hertz, hertz_short, number, section, segmented, setting, slider, toggle,
+    },
 };
 
 /// Where time and frequency lie in a picture.
@@ -34,20 +36,15 @@ struct Projection {
 impl Projection {
     fn new(view: &Spectrum, mel: bool, signal: &Signal) -> Self {
         let rate = signal.sample_rate();
-        let nyquist = rate as f32 / 2.0;
-        let (min, max) = if mel {
-            let (low, high) = mel_range(rate);
-            let (low, high) = (crate::axis::mel_to_hz(low), crate::axis::mel_to_hz(high));
-            (view.min_hz.max(low), view.max_hz.min(high))
-        } else {
-            (view.min_hz, view.max_hz.min(nyquist))
-        };
-        let min = min.min(max * 0.6);
         Self {
             axis: if mel {
+                let (low, high) = mel_range(rate);
+                let (low, high) = (crate::axis::mel_to_hz(low), crate::axis::mel_to_hz(high));
+                let max = view.max_hz.min(high);
+                let min = view.min_hz.max(low).min(max * 0.6);
                 FrequencyAxis::Mel { min, max }
             } else {
-                FrequencyAxis::new(view.scale, min, max)
+                frequency_axis(view.scale, view.min_hz, view.max_hz, rate)
             },
             time: TimeAxis::new(view.seconds, signal),
         }
@@ -82,6 +79,21 @@ impl Projection {
     }
 }
 
+/// The part of a range that a sample rate has.
+pub fn frequency_axis(scale: Scale, min: f32, max: f32, sample_rate: u32) -> FrequencyAxis {
+    let max = max.min(sample_rate as f32 / 2.0);
+    FrequencyAxis::new(scale, min.min(max * 0.6), max)
+}
+
+/// What an axis shows of the frequencies of the cursor. A range that is only partly on it is cut
+/// off at the edge.
+pub fn mark_hz(axis: FrequencyAxis, hz: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    let [low, high] = hz?;
+    let shown = axis.position(high) >= 0.0 && axis.position(low) <= 1.0;
+    let (bottom, top) = (axis.hz(0.0), axis.hz(1.0));
+    shown.then(|| [low, high].map(|hz| hz.clamp(bottom, top)))
+}
+
 /// The sources in the picture, oldest first.
 pub fn parts<'a>(view: &Spectrum, mel: bool, signal: &'a Signal) -> Vec<Part<'a>> {
     let projection = Projection::new(view, mel, signal);
@@ -92,15 +104,9 @@ pub fn mark(view: &Spectrum, mel: bool, signal: &Signal, cursor: &Cursor) -> Mar
     let projection = Projection::new(view, mel, signal);
     let when = |moment| projection.time.when(&signal.timeline, moment);
     let time = cursor.moment.map(when);
-    let unit = |hz: f32| projection.axis.position(hz);
-    // A range that is only partly on screen is cut off at the edge.
-    let hz = cursor
-        .hz
-        .filter(|[low, high]| unit(*high) >= 0.0 && unit(*low) <= 1.0);
-    let (bottom, top) = (projection.axis.hz(0.0), projection.axis.hz(1.0));
     Mark {
         time: time.unwrap_or_default(),
-        hz: hz.map(|range| range.map(|hz| hz.clamp(bottom, top))),
+        hz: mark_hz(projection.axis, cursor.hz),
     }
 }
 
@@ -376,66 +382,73 @@ pub fn gradient(rect: Rect, palette: Palette, theme: eframe::egui::Theme, vertic
     Shape::mesh(mesh)
 }
 
-pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: &mut PanelCx<'_>) {
-    let look = cx.look;
-    let default = Spectrum::default();
-    if !mel {
-        setting(
-            ui,
-            &look,
-            "Frequency scale",
-            &mut view.scale,
-            &default.scale,
-            |ui, value| {
-                choose(ui, &look, value);
-            },
-        );
-    }
-    let top = view.max_hz;
+pub fn scale_setting(ui: &mut Ui, look: &Look, scale: &mut Scale, default: &Scale) {
+    setting(ui, look, "Frequency scale", scale, default, |ui, value| {
+        choose(ui, look, value);
+    });
+}
+
+/// The lowest and the highest frequency.
+pub fn frequency_settings(
+    ui: &mut Ui,
+    look: &Look,
+    [min, max]: [&mut f32; 2],
+    [usual_min, usual_max]: [f32; 2],
+) {
+    let top = *max;
     setting(
         ui,
-        &look,
+        look,
         "Lowest frequency",
-        &mut view.min_hz,
-        &default.min_hz,
+        min,
+        &usual_min,
         |ui, value| {
             slider(ui, value, 10.0..=(top / 1.5).min(10_000.0), true, hertz);
         },
     );
-    let bottom = view.min_hz;
+    let bottom = *min;
     setting(
         ui,
-        &look,
+        look,
         "Highest frequency",
-        &mut view.max_hz,
-        &default.max_hz,
+        max,
+        &usual_max,
         |ui, value| {
             slider(ui, value, (bottom * 1.5).max(100.0)..=48_000.0, true, hertz);
         },
     );
+}
+
+/// The lowest and the highest level.
+pub fn level_settings(
+    ui: &mut Ui,
+    look: &Look,
+    [lowest, highest]: [&str; 2],
+    [min, max]: [&mut f32; 2],
+    [usual_min, usual_max]: [f32; 2],
+) {
     let decibels = |value| format!("{} dB", number(value, 0));
-    let top = view.max_db;
-    setting(
-        ui,
-        &look,
-        "Darkest level",
-        &mut view.min_db,
-        &default.min_db,
-        |ui, value| {
-            slider(ui, value, -110.0..=(top - 10.0), false, decibels);
-        },
-    );
-    let bottom = view.min_db;
-    setting(
-        ui,
-        &look,
-        "Brightest level",
-        &mut view.max_db,
-        &default.max_db,
-        |ui, value| {
-            slider(ui, value, (bottom + 10.0)..=10.0, false, decibels);
-        },
-    );
+    let top = *max;
+    setting(ui, look, lowest, min, &usual_min, |ui, value| {
+        slider(ui, value, -110.0..=(top - 10.0), false, decibels);
+    });
+    let bottom = *min;
+    setting(ui, look, highest, max, &usual_max, |ui, value| {
+        slider(ui, value, (bottom + 10.0)..=10.0, false, decibels);
+    });
+}
+
+pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: &mut PanelCx<'_>) {
+    let look = cx.look;
+    let default = Spectrum::default();
+    if !mel {
+        scale_setting(ui, &look, &mut view.scale, &default.scale);
+    }
+    let range = [&mut view.min_hz, &mut view.max_hz];
+    frequency_settings(ui, &look, range, [default.min_hz, default.max_hz]);
+    let names = ["Darkest level", "Brightest level"];
+    let range = [&mut view.min_db, &mut view.max_db];
+    level_settings(ui, &look, names, range, [default.min_db, default.max_db]);
     span_setting(ui, panel, view.seconds, default.seconds, cx);
     let theme = cx.theme;
     let general = cx.settings.appearance.palette;

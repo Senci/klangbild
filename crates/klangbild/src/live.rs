@@ -22,6 +22,7 @@ use klangbild_core::{
 
 use crate::{
     layout::PanelId,
+    slice::Slice,
     time::{Column, Era, Gap, Moment, Strip, Timeline},
     wave::Waveform,
     widgets::number,
@@ -310,6 +311,15 @@ const SILENCE_DB: f32 = -90.0;
 /// How long a source must be silent before it is worth mentioning.
 const SILENCE_AFTER: Duration = Duration::from_secs(2);
 
+/// Why there is no spectrum for a moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Missing {
+    /// There is no row at all.
+    Row(Option<Gap>),
+    /// There is one, but not of this channel.
+    Channel,
+}
+
 /// One run of one source. Labels are no identity: two devices can share one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stream {
@@ -340,6 +350,8 @@ pub struct Signal {
     engine: u32,
     /// Right edge of the spectrograms on the axis of the timeline, slightly behind the input.
     pub edge: f64,
+    /// Whether this is a held moment.
+    is_held: bool,
     pub scope: Option<ScopeFrame>,
     /// Recent frames with a running number, so that every goniometer draws each one once.
     pub stereo: VecDeque<(u64, StereoFrame)>,
@@ -364,6 +376,7 @@ impl Signal {
             timeline: Timeline::new(512, 2048, 48_000),
             engine: 0,
             edge: 0.0,
+            is_held: false,
             scope: None,
             stereo: VecDeque::new(),
             stereo_frames: 0,
@@ -387,6 +400,7 @@ impl Signal {
             scope: self.scope.clone(),
             stereo: self.stereo.clone(),
             meters: self.meters.clone(),
+            is_held: true,
             ..*self
         }
     }
@@ -526,7 +540,7 @@ impl Signal {
         self.edge = 0.0;
     }
 
-    fn bins(&self) -> usize {
+    pub fn bins(&self) -> usize {
         let ring = self.histories[0].stft.lock().expect("never poisoned");
         ring.bins
     }
@@ -557,6 +571,37 @@ impl Signal {
         let missing = pairs.map(|(all, own)| all.count > 0 && own.count == 0);
         let missing = missing.collect();
         (columns, missing)
+    }
+
+    /// Centre of the row that a view shows if nobody asks for another moment: the newest one, or in
+    /// a held picture the last one up to its right edge. An earlier source never stands in for one
+    /// that has none yet.
+    pub fn row_now(&self) -> Option<f64> {
+        if self.is_held {
+            return self.timeline.last_row(self.edge);
+        }
+        let newest = self.timeline.last_row(self.timeline.end());
+        newest.filter(|row| *row >= self.timeline.era_start())
+    }
+
+    /// The spectrum at a position, or why there is none.
+    pub fn slice(&self, projection: Projection, position: f64) -> Result<Slice<'_>, Missing> {
+        let Some(row) = self.timeline.row_at(position) else {
+            return Err(Missing::Row(self.timeline.gap_at(position)));
+        };
+        let own = self.history(projection).map(|it| &it.known);
+        let mut known = own.into_iter().flatten().chain(&self.mono);
+        let Some(known) = known.find(|range| range.contains(&row.number)) else {
+            return Err(Missing::Channel);
+        };
+        let ring = self.ring(projection, false);
+        Ok(Slice {
+            ring: ring.lock().expect("never poisoned"),
+            row: row.number,
+            before: row.before.min(row.number - known.start),
+            hop: self.timeline.hop() as i64,
+            sample_rate: self.sample_rate(),
+        })
     }
 
     /// The part of a row that belongs into the history of a projection. The only channel of a mono
