@@ -2777,6 +2777,62 @@ pub mod tests {
     }
 
     #[test]
+    fn a_folder_that_another_writer_holds_is_waited_for_briefly() {
+        let mut bench = Bench::new("locked");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        assert!(change_and_quit(&mut bench, "Mine"));
+        let mine = folder.join("mine.json");
+        assert!(export_to(&mut bench, &mine).contains("Exported to"));
+        let exported = std::fs::read(&mine).unwrap();
+        let names = || std::fs::read_dir(&folder).unwrap().count();
+        assert_eq!(names(), 2, "nothing is left behind");
+
+        // As another instance does while it writes, only for much longer.
+        let hold = || {
+            let lock = std::fs::File::create(folder.join(".klangbild.lock")).unwrap();
+            lock.lock().unwrap();
+            lock
+        };
+        let lock = hold();
+        let saved = std::fs::read(&file).unwrap();
+        let began = Instant::now();
+        bench.act(Action::CycleTheme);
+        let said = save_now(&mut bench);
+        assert!(said.contains("Not saved"), "{said}");
+        assert!(said.contains(".klangbild.lock"), "{said}");
+        let said = export_to(&mut bench, &mine);
+        assert!(said.contains("was not exported"), "{said}");
+        assert!(said.contains(".klangbild.lock"), "{said}");
+        assert!(!bench.quits());
+        assert!(began.elapsed() < Duration::from_secs(8));
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        assert_eq!(std::fs::read(&mine).unwrap(), exported);
+
+        // Setting aside waits for it too.
+        std::fs::write(&file, "theirs").unwrap();
+        drop(lock);
+        assert!(save_now(&mut bench).contains("has not read"));
+        let lock = hold();
+        bench.app.problems.clear();
+        bench.app.question = None;
+        bench.act(Action::SetAside);
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.notice().contains(".klangbild.lock")
+        }));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+        assert!(offers_to_set_aside(&bench));
+        assert!(!folder.join("workspace.backup-1.json").exists());
+
+        drop(lock);
+        bench.app.question = None;
+        bench.act(Action::SetAside);
+        assert!(bench.quits(), "{}", bench.notice());
+        assert_eq!(document::load(&file).document, bench.app.document);
+        assert!(!folder.join(".klangbild.lock").exists());
+    }
+
+    #[test]
     fn quitting_waits_for_the_last_change_and_for_exports() {
         let mut bench = Bench::new("quit");
         let export = bench.folder.join("export.json");

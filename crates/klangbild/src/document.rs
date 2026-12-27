@@ -3,7 +3,7 @@
 use std::{
     ffi::{OsStr, OsString},
     fmt,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, Read as _, Write as _},
     os::{
         fd::AsRawFd as _,
@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -473,7 +473,24 @@ impl Destination {
         })
     }
 
+    /// The system leads this path to the open folder itself.
+    fn held(&self) -> io::Result<PathBuf> {
+        let folder = PathBuf::from(format!("/proc/self/fd/{}", self.folder.as_raw_fd()));
+        if node(&folder)? != Some(identity(&self.folder.metadata()?)) {
+            return Err(io::Error::other("the folder could not be identified"));
+        }
+        Ok(folder)
+    }
+
+    /// Keeps Klangbild's other writers out of the folder until the lock is dropped. It is not the
+    /// file that is locked, because a new one takes its place.
+    fn lock(&self) -> io::Result<Lock> {
+        Lock::take(self.held()?.join(LOCK_FILE))
+    }
+
     fn replace(&self, text: &str, settings: &Path) -> io::Result<()> {
+        // What is there is read and replaced without anyone in between.
+        let _lock = self.lock()?;
         self.replace_if(text, |path| match is_same_file(path, settings) {
             Ok(false) => may_take_an_export(path),
             Ok(true) => Err(io::Error::other(
@@ -491,13 +508,74 @@ impl Destination {
         text: &str,
         check: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        // The system leads this path to the open folder itself.
-        let folder = PathBuf::from(format!("/proc/self/fd/{}", self.folder.as_raw_fd()));
-        if node(&folder)? != Some(identity(&self.folder.metadata()?)) {
-            return Err(io::Error::other("the folder could not be identified"));
-        }
-        let path = folder.join(&self.name);
+        let path = self.held()?.join(&self.name);
         replace(&path, text, || check(&path))
+    }
+}
+
+/// Is in a folder only while somebody writes there.
+const LOCK_FILE: &str = ".klangbild.lock";
+/// Writing takes milliseconds, so this is long for another writer and short for a waiting user.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// An exclusive hold of a lock file, which goes away with it.
+struct Lock {
+    file: File,
+    path: PathBuf,
+}
+
+impl Lock {
+    fn take(path: PathBuf) -> io::Result<Self> {
+        let failed = |error: io::Error| {
+            let reason = format!("its folder cannot be locked: {error}");
+            io::Error::new(error.kind(), reason)
+        };
+        let until = Instant::now() + LOCK_WAIT;
+        loop {
+            let file = File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+                .map_err(failed)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    let lock = Self {
+                        file,
+                        path: path.clone(),
+                    };
+                    // The writer before may have removed the file that was just opened.
+                    if lock.is_in_place() {
+                        return Ok(lock);
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(failed(error)),
+            }
+            if Instant::now() >= until {
+                return Err(io::Error::other(format!(
+                    "another program keeps {LOCK_FILE} in its folder locked"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn is_in_place(&self) -> bool {
+        let there = fs::symlink_metadata(&self.path).map(|data| identity(&data));
+        let held = self.file.metadata().map(|data| identity(&data));
+        matches!((there, held), (Ok(there), Ok(held)) if there == held)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Only what is certainly the lock file and holds nothing. Removed while still locked.
+        let empty = self.file.metadata().is_ok_and(|data| data.len() == 0);
+        if empty && self.is_in_place() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -820,8 +898,6 @@ fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 
 /// Moves a file out of the way without reading it, and says where to.
 fn set_aside(path: &Path) -> io::Result<Option<PathBuf>> {
-    // As when loading: only then does the path lead to what saving would replace.
-    reach(folder_of(path))?;
     if fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
         return Ok(None);
     }
@@ -854,10 +930,26 @@ const UNSEEN: &str = "the settings file holds something that Klangbild has not r
                       It stays as it is until you set it aside";
 
 /// Writes the settings, but only where there is nothing, or in place of `known`, which is what was
-/// read or written there. Anything else stays and sets `unseen`.
-fn save(path: &Path, text: &str, known: Option<&[u8]>, unseen: &mut bool) -> io::Result<()> {
+/// read or written there. Anything else stays and sets `unseen`. With `aside` the user has asked
+/// for that to be moved away first; `moved` says where to.
+fn save(
+    path: &Path,
+    text: &str,
+    known: Option<&[u8]>,
+    aside: bool,
+    moved: &mut Option<PathBuf>,
+    unseen: &mut bool,
+) -> io::Result<()> {
     reach(folder_of(path))?;
-    Destination::open(path)?.replace_if(text, |file| {
+    let destination = Destination::open(path)?;
+    let _lock = destination.lock()?;
+    let known = if aside {
+        *moved = set_aside(path)?;
+        None
+    } else {
+        known
+    };
+    destination.replace_if(text, |file| {
         match fs::symlink_metadata(file) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
@@ -1129,16 +1221,9 @@ fn save_all(
         drop(guard);
 
         // Slow writing does not hold up anyone who has something new.
-        let moved = if aside { set_aside(path) } else { Ok(None) };
-        let (moved, result) = match moved {
-            Ok(moved) => (moved, Ok(())),
-            Err(error) => (None, Err(error)),
-        };
-        if aside && result.is_ok() {
-            known = None;
-        }
-        let mut unseen = false;
-        let result = result.and_then(|()| save(path, &text, known.as_deref(), &mut unseen));
+        let (mut moved, mut unseen) = (None, false);
+        let known_now = known.as_deref();
+        let result = save(path, &text, known_now, aside, &mut moved, &mut unseen);
 
         failing = result.is_err();
         let mut guard = queue.lock().expect("never poisoned");
@@ -1504,6 +1589,38 @@ mod tests {
         let mut saver = folder.saver(&Document::default(), false);
         saver.record(&mut history, &document);
         assert!(!saver.finish(), "the last attempt tells that it failed");
+    }
+
+    #[test]
+    fn writers_at_the_same_moment_do_not_lose_a_state_unnoticed() {
+        let folder = Folder::new("together");
+        let path = folder.file();
+        let start = Document::default().to_json();
+        for trial in 0..100 {
+            fs::write(&path, &start).unwrap();
+            // Two instances that loaded the same file and changed it in different ways.
+            let writer = |name: &str| {
+                let mut document = load(&path).document;
+                let mut history = History::new(document.clone());
+                let mut saver = folder.saver(&document, false);
+                document.add(name, edited());
+                saver.record(&mut history, &document);
+                saver
+            };
+            let (mut a, mut b) = (writer("Personal"), writer("Studio"));
+            a.flush();
+            b.flush();
+            let (saved_a, saved_b) = (a.finish(), b.finish());
+            assert!(saved_a != saved_b, "{trial}: {saved_a} {saved_b}");
+            let (winner, loser) = if saved_a {
+                ("Personal", &b)
+            } else {
+                ("Studio", &a)
+            };
+            assert_eq!(load(&path).document.current().name, winner, "{trial}");
+            assert!(loser.is_protected(), "{trial}");
+            assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1, "{trial}");
+        }
     }
 
     #[test]
