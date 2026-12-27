@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    Align2, Color32, Mesh, Rect, Response, RichText, Sense, Shape, Stroke, Ui,
+    Align2, Color32, Mesh, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, Ui,
     emath::GuiRounding as _, pos2, vec2,
 };
 use klangbild_core::MEL_BANDS;
@@ -419,7 +419,8 @@ pub fn show(
     tag(ui, &cx.look, at + offset, anchor, &text, plot);
 }
 
-/// The wheel over the picture changes the time span, and sideways it moves a frozen picture.
+/// The wheel over the picture and two fingers on it change the time span. Sideways the wheel moves a
+/// frozen picture.
 fn navigate(
     ui: &Ui,
     plot: Rect,
@@ -429,20 +430,25 @@ fn navigate(
     response: &Response,
     cx: &mut PanelCx<'_>,
 ) {
-    let Some(at) = response.hover_pos() else {
-        return;
-    };
-    let (seconds_passed, touch) = ui.input(|input| (input.stable_dt.min(0.1), input.multi_touch()));
-    let (aside, zoom) = cx.link.wheel.take(panel, seconds_passed);
-    let factor = zoom * touch.map_or(1.0, |touch| touch.zoom_delta);
     let frozen = cx.live.holds(cx.link.linked);
-    if factor != 1.0 {
+    let zoom = |factor: f32, at: Pos2| {
         // The newest moment stays at the edge while the picture runs.
         let strip = projection.strip(pixels(ui, plot)[0]);
         let anchor = frozen.then(|| strip.centre(pixel_at(ui, plot, at)[0]));
-        let command = Command::Span(panel, seconds / factor, anchor);
-        cx.commands.push(command);
+        (factor != 1.0).then(|| Command::Span(panel, seconds / factor, anchor))
+    };
+    // The first finger counts as a button that is held down, so nothing is hovered meanwhile.
+    let shows = |at| plot.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+    if let Some((factor, centre)) = cx.link.wheel.pinch(panel, shows) {
+        cx.commands.extend(zoom(factor, centre));
+        return;
     }
+    let Some(at) = response.hover_pos() else {
+        return;
+    };
+    let seconds_passed = ui.input(|input| input.stable_dt.min(0.1));
+    let (aside, factor) = cx.link.wheel.take(panel, seconds_passed);
+    cx.commands.extend(zoom(factor, at));
     if aside != 0.0 && frozen {
         let samples = f64::from(aside / plot.width()) * projection.span;
         cx.commands.push(Command::Pan(-samples));

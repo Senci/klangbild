@@ -141,7 +141,10 @@ impl Link {
 mod tests {
     use std::time::Duration;
 
-    use eframe::egui::{Event, Key, Modifiers, Pos2, Shape, epaint::ClippedShape, pos2};
+    use eframe::egui::{
+        Event, Key, Modifiers, PointerButton, Pos2, Shape, TouchDeviceId, TouchId, TouchPhase,
+        epaint::ClippedShape, pos2,
+    };
     use klangbild_core::{Channels, Event as EngineEvent, Meters, ScopeFrame, Stamp, StereoFrame};
     use serde_json::json;
 
@@ -1105,6 +1108,170 @@ mod tests {
             assert!(bench.rest());
             assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
         }
+    }
+
+    /// What a touchscreen reports for two fingers, as winit and egui pass it on: the first one is
+    /// also a pointer with its button down.
+    struct Fingers([Pos2; 2]);
+
+    impl Fingers {
+        fn touch(&self, finger: usize, phase: TouchPhase) -> Event {
+            Event::Touch {
+                device_id: TouchDeviceId(1),
+                id: TouchId(finger as u64),
+                phase,
+                pos: self.0[finger],
+                force: None,
+            }
+        }
+
+        fn button(&self, pressed: bool) -> Event {
+            Event::PointerButton {
+                pos: self.0[0],
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        fn first(&self) -> Vec<Event> {
+            let moved = Event::PointerMoved(self.0[0]);
+            vec![self.touch(0, TouchPhase::Start), moved, self.button(true)]
+        }
+
+        fn second(&self) -> Vec<Event> {
+            vec![self.touch(1, TouchPhase::Start)]
+        }
+
+        fn slide(&mut self, to: [Pos2; 2]) -> Vec<Event> {
+            self.0 = to;
+            let moved = Event::PointerMoved(to[0]);
+            let [first, second] = [0, 1].map(|finger| self.touch(finger, TouchPhase::Move));
+            vec![first, moved, second]
+        }
+
+        fn lift(&self) -> Vec<Event> {
+            let [first, second] = [0, 1].map(|finger| self.touch(finger, TouchPhase::End));
+            vec![first, self.button(false), Event::PointerGone, second]
+        }
+    }
+
+    /// Two fingers around a point, one next to the other.
+    fn around(centre: Pos2, half: f32) -> [Pos2; 2] {
+        [centre - vec2(half, 0.0), centre + vec2(half, 0.0)]
+    }
+
+    #[test]
+    fn two_fingers_zoom_the_picture_they_began_on() {
+        // In both windows, with both fingers at once or one after the other.
+        for (over, together) in [(1, true), (1, false), (2, true), (2, false)] {
+            let mut bench = bench("touch-pinch");
+            let picture = plot(&bench.pass(over, Vec::new()).0, 0);
+            let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+            let before = edge(&bench);
+            let centre = at(picture, 0.6, 0.5);
+            // The moment in the middle between the fingers.
+            let seconds = if over == 1 { 12.0 } else { 5.0 };
+            let under = |edge: f64, span: f64| edge - 0.4 * span * 48_000.0;
+            let anchor = under(before, seconds);
+
+            let mut fingers = Fingers(around(centre, 40.0));
+            if together {
+                let both = [fingers.first(), fingers.second()].concat();
+                bench.pass(over, both);
+            } else {
+                bench.pass(over, fingers.first());
+                bench.pass(over, fingers.second());
+            }
+            bench.pass(over, Vec::new());
+            for half in [50.0, 60.0, 70.0, 80.0] {
+                bench.pass(over, fingers.slide(around(centre, half)));
+            }
+            let half = seconds as f32 / 2.0;
+            for span in spans(&bench) {
+                assert!((span - half).abs() < 0.001, "{over} {together}: {span}");
+            }
+            let moved = under(edge(&bench), seconds / 2.0) - anchor;
+            let pixel = seconds * 48_000.0 / f64::from(picture.width());
+            assert!(moved.abs() < pixel, "{over} {together}: {moved} samples");
+            bench.pass(over, fingers.lift());
+            bench.settle();
+            assert!(bench.rest());
+            assert!((spans(&bench)[0] - half).abs() < 0.001);
+            // All of it is one step.
+            bench.act(Action::Undo);
+            assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
+        }
+    }
+
+    #[test]
+    fn two_fingers_change_nothing_but_the_picture_they_began_on() {
+        let mut bench = bench("touch-elsewhere");
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let [picture, trace] = [0, 1].map(|index| plot(&shapes, index));
+        // From the oscilloscope on to the spectrogram.
+        let mut fingers = Fingers(around(trace.center(), 40.0));
+        bench.pass(MAIN, [fingers.first(), fingers.second()].concat());
+        for half in [60.0, 90.0, 120.0] {
+            bench.pass(MAIN, fingers.slide(around(picture.center(), half)));
+        }
+        bench.pass(MAIN, fingers.lift());
+        bench.settle();
+        assert_eq!(spans(&bench), [12.0, 5.0], "it began on the oscilloscope");
+
+        // The other way round it goes on.
+        let mut fingers = Fingers(around(picture.center(), 40.0));
+        bench.pass(MAIN, [fingers.first(), fingers.second()].concat());
+        bench.pass(MAIN, Vec::new());
+        bench.pass(MAIN, fingers.slide(around(trace.center(), 80.0)));
+        bench.pass(MAIN, fingers.lift());
+        bench.settle();
+        assert_eq!(spans(&bench), [6.0, 6.0], "it began on the picture");
+        bench.act(Action::Undo);
+
+        // Something that lies over the picture keeps it for itself, also if it closes meanwhile.
+        let open = Command::Action(Action::CommandPalette);
+        bench.app.commands.push(open);
+        for _ in 0..3 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let centre = pos2(640.0, picture.top() + 90.0);
+        let above = bench.ctx.layer_id_at(centre).unwrap();
+        assert_ne!(above.order, eframe::egui::Order::Background);
+        let mut fingers = Fingers(around(centre, 40.0));
+        bench.pass(MAIN, [fingers.first(), fingers.second()].concat());
+        bench.pass(MAIN, fingers.slide(around(centre, 60.0)));
+        bench.app.overlay = None;
+        bench.pass(MAIN, fingers.slide(around(centre, 90.0)));
+        bench.pass(MAIN, fingers.lift());
+        bench.settle();
+        assert_eq!(spans(&bench), [12.0, 5.0], "it began on the palette");
+    }
+
+    #[test]
+    fn a_finger_that_rests_during_a_pinch_opens_no_menu() {
+        let mut bench = bench("touch-menu");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        let menu = |shapes: &[ClippedShape]| texts(shapes).contains(&"Duplicate");
+        let from = around(picture.center(), 40.0);
+        let mut fingers = Fingers(from);
+        bench.pass(MAIN, [fingers.first(), fingers.second()].concat());
+        // For longer than a long press takes.
+        for step in 0..100 {
+            let to = from[1] + vec2(step as f32, 0.0);
+            let (shapes, _) = bench.pass(MAIN, fingers.slide([from[0], to]));
+            assert!(!menu(&shapes), "after {step} passes");
+        }
+        assert!(spans(&bench)[0] < 7.0);
+        bench.pass(MAIN, fingers.lift());
+        bench.settle();
+        // One finger alone still opens it.
+        let mut shown = false;
+        bench.pass(MAIN, fingers.first());
+        for _ in 0..100 {
+            shown |= menu(&bench.pass(MAIN, Vec::new()).0);
+        }
+        assert!(shown);
     }
 
     #[test]

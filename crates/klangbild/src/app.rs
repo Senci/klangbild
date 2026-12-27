@@ -1028,6 +1028,8 @@ impl App {
                     wheel.feed(event, &options, input.viewport_rect().height());
                 }
             }
+            let wheel = self.wheels.entry(number).or_default();
+            wheel.touch(input.multi_touch());
         });
         if ended && self.turn.take().is_some() {
             self.record();

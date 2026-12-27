@@ -238,7 +238,14 @@ impl Viewer<'_> {
         content
             .painter()
             .rect_filled(clip, 0.0, self.cx.look.tokens.panel);
-        let background = content.interact(clip, content.scope_id().with("menu"), Sense::click());
+        // The first of two fingers may rest, which is no long press for the menu.
+        let fingers = content.input(|input| input.multi_touch().is_some());
+        let sense = if fingers {
+            Sense::hover()
+        } else {
+            Sense::click()
+        };
+        let background = content.interact(clip, content.scope_id().with("menu"), sense);
         self.cx.in_use = self.focused == Some(id);
         let link = &mut self.cx.link;
         link.linked = panel.linked;
