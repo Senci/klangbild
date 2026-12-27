@@ -11,6 +11,7 @@ use std::{
 use crate::{
     axis::{FrequencyAxis, stft_bin},
     live::{Ring, dequantize},
+    widgets::hertz_apart,
 };
 
 /// Powers of all levels that a ring can store. `10^(level / 10)` for each bin of so many rows would
@@ -161,6 +162,11 @@ impl Partition {
 
     pub fn hz(&self, bin: usize) -> f32 {
         bin as f32 * self.sample_rate as f32 / (2 * (self.bins - 1)) as f32
+    }
+
+    /// The frequency of a bin in words. No other bin has the same.
+    pub fn name(&self, bin: usize) -> String {
+        hertz_apart(self.hz(bin), self.hz(1))
     }
 
     /// Where a bin is on the axis, from 0 to 1.
@@ -488,5 +494,24 @@ mod tests {
                 assert_eq!(next, width);
             }
         }
+    }
+
+    #[test]
+    fn every_bin_has_a_name_of_its_own() {
+        for sample_rate in [8_000, 44_100, 48_000, 96_000, 192_000] {
+            for size in [1024, 2048, 4096, 8192] {
+                let bins = size / 2 + 1;
+                let axis = FrequencyAxis::new(Scale::Log, 30.0, 20_000.0);
+                let partition = Partition::new(axis, 100, bins, sample_rate);
+                let names = (0..bins).map(|bin| partition.name(bin));
+                let names: std::collections::HashSet<_> = names.collect();
+                assert_eq!(names.len(), bins, "{sample_rate} {size}");
+            }
+        }
+        // No more digits than that takes.
+        let axis = FrequencyAxis::new(Scale::Log, 30.0, 20_000.0);
+        let partition = Partition::new(axis, 100, 1025, RATE);
+        let names = [2, 43, 64, 437].map(|bin| partition.name(bin));
+        assert_eq!(names, ["47 Hz", "1.01 kHz", "1.5 kHz", "10.24 kHz"]);
     }
 }

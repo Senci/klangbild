@@ -72,6 +72,8 @@ pub struct Link {
     pub mark: Mark,
     /// What that panel says about the moment, if it does not show it.
     pub note: Option<String>,
+    /// Whether it is a view that has only its newest reading.
+    pub only_newest: bool,
     /// Where a header ends that can come up over that panel. What can be pointed at is below it.
     pub clear: f32,
     /// Whether that panel shares its time with others.
@@ -134,7 +136,7 @@ impl Link {
             .rect_filled(place, 4.0, tokens.panel.gamma_multiply(0.9));
         ui.painter()
             .galley(place.min + vec2(4.0, 2.0), galley, tokens.text_muted);
-        if matches!(self.mark.time, When::Newest | When::Unmarked) {
+        if self.only_newest && matches!(self.mark.time, When::Newest | When::Unmarked) {
             ui.interact(place, ui.scope_id().with("note"), Sense::hover())
                 .on_hover_text(ONLY_NEWEST);
         }

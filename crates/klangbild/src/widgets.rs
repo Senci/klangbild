@@ -709,6 +709,25 @@ pub fn hertz(hz: f32) -> String {
     }
 }
 
+/// Like [`hertz`], with as many digits as it takes to tell frequencies apart that are `step` Hz from
+/// each other.
+pub fn hertz_apart(hz: f32, step: f32) -> String {
+    let (value, unit, usual) = match hz {
+        ..999.5 => (hz, "Hz", 0),
+        ..9_995.0 => (hz / 1000.0, "kHz", 2),
+        _ => (hz / 1000.0, "kHz", 1),
+    };
+    let step = if unit == "Hz" { step } else { step / 1000.0 };
+    let needed = (-step.log10()).ceil().max(0.0) as usize;
+    let text = format!("{value:.0$}", usual.max(needed));
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &text
+    };
+    format!("{text} {unit}")
+}
+
 /// Short axis label: 500, 2k, 10k.
 pub fn hertz_short(hz: f32) -> String {
     if hz >= 1000.0 {

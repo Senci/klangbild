@@ -264,7 +264,7 @@ pub struct Peak {
 
 impl Peak {
     /// For people. What lies at the ends of the stored range is only known to be beyond them, so
-    /// it does not get an exact number.
+    /// it does not get an exact number. Or why there is no level.
     pub fn text(self, unit: &str) -> String {
         let (low, high) = STORED_DB;
         match self.level {
@@ -278,13 +278,18 @@ impl Peak {
                 } else {
                     number(level, 1)
                 };
-                let note = match self.gap {
-                    Some(Gap::Lost) => ", beside a gap with input loss",
-                    Some(Gap::Unanalysed) => ", some not analysed",
-                    _ => "",
-                };
-                format!("{text} {unit}{note}")
+                format!("{text} {unit}")
             }
+        }
+    }
+
+    /// What is missing beside a level.
+    pub fn note(self) -> Option<&'static str> {
+        self.level?;
+        match self.gap? {
+            Gap::Lost => Some("beside a gap with input loss"),
+            Gap::Unanalysed => Some("some not analysed"),
+            _ => None,
         }
     }
 }
@@ -2399,8 +2404,9 @@ pub mod tests {
             unsupported: false,
         };
         assert_eq!(peak(None).text("dBFS"), "analysis gap with input loss");
-        let beside = peak(Some(-10.0)).text("dBFS");
-        assert_eq!(beside, "\u{2212}10.0 dBFS, beside a gap with input loss");
+        let beside = peak(Some(-10.0));
+        assert_eq!(beside.text("dBFS"), "\u{2212}10.0 dBFS");
+        assert_eq!(beside.note(), Some("beside a gap with input loss"));
     }
 
     #[test]

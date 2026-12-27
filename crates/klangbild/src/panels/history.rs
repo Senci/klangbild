@@ -5,7 +5,7 @@ use eframe::egui::{
     Align2, Color32, Pos2, Rect, Response, Ui, emath::GuiRounding as _, pos2, vec2,
 };
 
-use super::{Kinds, PanelCx, faint, label, name_channel, pixel_at, pixels, tag};
+use super::{Kinds, PanelCx, Readout, faint, label, name_channel, pixel_at, pixels, tag};
 use crate::{
     axis::round_values,
     command::Command,
@@ -329,7 +329,8 @@ pub fn name_parts(
             for (place, mono) in kinds.iter().filter(|it| fits(it)) {
                 if let Some(name) = channel.name(*mono) {
                     let at = place.min + vec2(6.0, 6.0);
-                    tag(ui, &cx.look, at, Align2::LEFT_TOP, name, *place);
+                    let name = Readout::new(name);
+                    tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, *place);
                 }
             }
         } else {
@@ -349,13 +350,6 @@ pub fn name_parts(
     {
         label(ui, &cx.look, area(part), Align2::RIGHT_BOTTOM, part.name);
     }
-}
-
-/// The end of a reading: how long ago a position was, or which source it is from.
-pub fn age_text(cx: &PanelCx<'_>, position: Option<f64>) -> String {
-    let age = position.and_then(|position| Age::new(cx.live, cx.link.linked, position));
-    age.map(|age| format!("   {}", age.text()))
-        .unwrap_or_default()
 }
 
 /// How long ago something was, or which source it is from if nobody knows that.

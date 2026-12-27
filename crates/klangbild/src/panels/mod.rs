@@ -142,6 +142,11 @@ fn end_of_trace(frame: &ScopeFrame) -> Stamp {
     }
 }
 
+/// Whether a view has no history, so that it cannot show the moment of the cursor.
+pub fn shows_only_newest(view: &View) -> bool {
+    matches!(view, View::Scope(_) | View::Stereo(_) | View::Meters(_))
+}
+
 /// Where the reading of a view without a history ends. It is always of the newest source.
 fn end_of_reading(view: &View, signal: &Signal) -> Option<Stamp> {
     match view {
@@ -343,8 +348,7 @@ pub fn is_animated(panel: &Panel, live: &Live) -> bool {
 pub fn follows_edge(view: &View, turned: bool) -> bool {
     match view {
         View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) | View::Waveform(_) => true,
-        View::Scope(_) | View::Stereo(_) | View::Meters(_) => turned,
-        View::Audit => false,
+        _ => turned && shows_only_newest(view),
     }
 }
 
@@ -469,7 +473,8 @@ pub fn held_sources(drawn: &[&Panel], live: &Live, cursor: Option<&Cursor>) -> (
 fn name_channel(ui: &Ui, plot: Rect, name: Option<&str>, cx: &PanelCx<'_>) {
     if let Some(name) = name.filter(|_| !cx.titled) {
         let at = plot.min + vec2(6.0, 6.0);
-        tag(ui, &cx.look, at, Align2::LEFT_TOP, name, plot);
+        let name = Readout::new(name);
+        tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, plot);
     }
 }
 
@@ -593,57 +598,133 @@ fn link(ui: &mut Ui, look: &Look, at: Rect, text: &str) -> bool {
     response.clicked()
 }
 
-/// Label on the picture itself, readable on any colour. It takes as many lines as it needs, so that
-/// nothing of it is cut off: one for each reading, then one for each part of a reading, and in the
-/// end wherever there is a space, but never between a number and its unit.
-///
-/// If that is higher than the picture, it says less: first without what follows a comma, then
-/// without the notes between the readings. The levels and the time, which comes last, always stay.
-fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds: Rect) {
-    let room = bounds.size() - vec2(22.0, 16.0);
-    let mut galley = wrapped(ui, look, text, room.x);
-    if galley.size().y > room.y {
-        let parts = text.split("   ").map(|part| part.split(", ").next());
-        let mut parts: Vec<_> = parts.flatten().collect();
-        galley = wrapped(ui, look, &parts.join("   "), room.x);
-        let is_note =
-            |part: &&str| !part.contains(|it: char| it.is_ascii_digit() || it == '\u{221e}');
-        while galley.size().y > room.y
-            && let Some(note) = parts[..parts.len() - 1].iter().position(is_note)
-        {
-            parts.remove(note);
-            galley = wrapped(ui, look, &parts.join("   "), room.x);
+/// A reading in its parts. A small panel leaves out the right ones, and nobody has to find them in
+/// a text again, where the name of a source can look like anything.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Readout(Vec<Item>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct Item {
+    text: String,
+    /// What says more about it, and goes first if there is too little room.
+    details: Vec<String>,
+    /// Goes next.
+    is_note: bool,
+}
+
+impl Readout {
+    fn new(text: impl Into<String>) -> Self {
+        let mut one = Self::default();
+        one.add(text);
+        one
+    }
+
+    /// Something that always stays, such as a level, a time or a source.
+    fn add(&mut self, text: impl Into<String>) {
+        self.0.push(Item {
+            text: text.into(),
+            details: Vec::new(),
+            is_note: false,
+        });
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        self.add(text);
+        self.0.last_mut().expect("just added").is_note = true;
+    }
+
+    /// Says more about what was added last.
+    fn detail(&mut self, text: impl Into<String>) {
+        if let Some(last) = self.0.last_mut() {
+            last.details.push(text.into());
         }
+    }
+
+    fn channel(&mut self, name: Option<&str>) {
+        if let Some(name) = name {
+            self.note(name);
+        }
+    }
+
+    fn age(&mut self, age: Option<&history::Age>) {
+        if let Some(age) = age {
+            self.add(age.text());
+        }
+    }
+
+    fn join(&self, between: &str, within: &str) -> String {
+        let items = self.0.iter().map(|item| {
+            let details = item.details.iter().map(String::as_str);
+            let texts: Vec<_> = std::iter::once(&item.text[..]).chain(details).collect();
+            texts.join(within)
+        });
+        items.collect::<Vec<_>>().join(between)
+    }
+
+    /// For screen readers, which pause at a comma.
+    fn spoken(&self) -> String {
+        self.join(", ", ", ")
+    }
+
+    /// Leaves out what matters least. Returns `false` if everything that is left has to stay.
+    fn shorten(&mut self) -> bool {
+        if self.0.iter().any(|item| !item.details.is_empty()) {
+            self.0.iter_mut().for_each(|item| item.details.clear());
+            return true;
+        }
+        let note = self.0.iter().position(|item| item.is_note);
+        note.map(|note| self.0.remove(note)).is_some()
+    }
+}
+
+/// Label on the picture itself, readable on any colour. It takes as many lines as it needs, so that
+/// nothing of it is cut off: one for each part, then one for each detail, and in the end wherever
+/// there is a space, but never between a number and its unit.
+///
+/// If that is higher than the picture, it says less. What is still too long after that ends with an
+/// ellipsis, which can only be the name of a source.
+fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, readout: &Readout, bounds: Rect) {
+    let room = bounds.size() - vec2(22.0, 16.0);
+    let mut readout = readout.clone();
+    let mut galley = wrapped(ui, look, &readout, room.x, usize::MAX);
+    while galley.size().y > room.y && readout.shorten() {
+        galley = wrapped(ui, look, &readout, room.x, usize::MAX);
+    }
+    if galley.size().y > room.y {
+        let line = galley.rows.first().map_or(1.0, |row| row.height());
+        let lines = (room.y / line).max(1.0) as usize;
+        galley = wrapped(ui, look, &readout, room.x, lines);
     }
     boxed(ui, look, at, anchor, galley, bounds);
 }
 
-fn wrapped(ui: &Ui, look: &Look, text: &str, room: f32) -> std::sync::Arc<egui::Galley> {
+fn wrapped(
+    ui: &Ui,
+    look: &Look,
+    readout: &Readout,
+    room: f32,
+    lines: usize,
+) -> std::sync::Arc<egui::Galley> {
     let color = look.tokens.text;
-    let room = room.max(1.0);
-    let layout = |text: &str| {
+    let ways = [("   ", ", "), ("\n", ", "), ("\n", "\n")];
+    let texts = ways.map(|(between, within)| readout.join(between, within));
+    for text in &texts {
         let painter = ui.painter();
-        painter.layout_no_wrap(text.to_owned(), font::label(), color)
-    };
-    let mut text = text.to_owned();
-    let mut galley = layout(&text);
-    for separator in ["   ", ", "] {
-        if galley.size().x > room {
-            text = text.replace(separator, "\n");
-            galley = layout(&text);
+        let galley = painter.layout_no_wrap(text.clone(), font::label(), color);
+        if galley.size().x <= room && galley.rows.len() <= lines {
+            return galley;
         }
     }
-    if galley.size().x > room {
-        let mut last = ' ';
-        let joined = text.chars().map(|letter| {
-            let is_unit = letter == ' ' && last.is_ascii_digit();
-            last = letter;
-            if is_unit { '\u{a0}' } else { letter }
-        });
-        let painter = ui.painter();
-        galley = painter.layout(joined.collect(), font::label(), color, room);
-    }
-    galley
+    let mut last = ' ';
+    let joined = texts[2].chars().map(|letter| {
+        let is_unit = letter == ' ' && last.is_ascii_digit();
+        last = letter;
+        if is_unit { '\u{a0}' } else { letter }
+    });
+    let (text, room) = (joined.collect(), room.max(1.0));
+    let mut job = egui::text::LayoutJob::simple(text, font::label(), color, room);
+    job.wrap.max_rows = lines;
+    ui.painter().layout_job(job)
 }
 
 /// Says something in the middle of an area, in several lines if it is narrow.

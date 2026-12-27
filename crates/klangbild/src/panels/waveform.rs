@@ -6,10 +6,9 @@ use eframe::egui::{Align2, Color32, Mesh, Rect, RichText, Sense, Shape, Stroke, 
 use klangbild_core::{Reading, WaveLevel};
 
 use super::{
-    PanelCx, faint, hint,
+    PanelCx, Readout, faint, hint,
     history::{
-        TimeAxis, age_text, layout, longest, name_parts, navigate, ruler, span_setting,
-        tell_forgotten,
+        Age, TimeAxis, layout, longest, name_parts, navigate, ruler, span_setting, tell_forgotten,
     },
     label, notice, pixel_at, pixels, tag,
 };
@@ -349,7 +348,8 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
             let place = Rect::from_x_y_ranges(from..=to, plot.y_range());
             if place.width() >= 56.0 {
                 let at = place.min + vec2(6.0, 6.0);
-                tag(ui, &cx.look, at, Align2::LEFT_TOP, "Mono", place);
+                let name = Readout::new("Mono");
+                tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, place);
             }
         }
     }
@@ -401,8 +401,10 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
     ui.painter().vline(centre(x), plot.y_range(), line);
     let timeline = &cx.live.seen(cx.link.linked).timeline;
     let mono = position.and_then(|at| timeline.is_mono_at(at));
-    let text = read(&columns[x], &lanes, mono) + &age_text(cx, position);
-    cx.link.reading = Some(text.clone());
+    let mut readout = read(&columns[x], &lanes, mono);
+    let age = position.and_then(|at| Age::new(cx.live, cx.link.linked, at));
+    readout.age(age.as_ref());
+    cx.link.reading = Some(readout.spoken());
     let left = centre(x) > plot.center().x;
     let (anchor, offset) = if left {
         (Align2::RIGHT_BOTTOM, -8.0)
@@ -410,21 +412,21 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
         (Align2::LEFT_BOTTOM, 8.0)
     };
     let at = pos2(centre(x) + offset, y - 8.0);
-    tag(ui, &cx.look, at, anchor, &text, plot);
+    tag(ui, &cx.look, at, anchor, &readout, plot);
 }
 
 /// What a column shows, in words. `mono` is about the source there.
-fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>) -> String {
+fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>) -> Readout {
     let Some(levels) = &column.levels else {
         let gap = column.time.gap();
-        return gap.map_or("no data", Gap::text).to_owned();
+        return Readout::new(gap.map_or("no data", Gap::text));
     };
     let one = [Lane {
         name: "Mono",
         ..lanes[0]
     }];
     let lanes = if mono == Some(true) { &one[..] } else { lanes };
-    let mut texts = Vec::new();
+    let mut readout = Readout::default();
     for lane in lanes {
         let shown = &levels[lane.level];
         let peak = number(level(shown.max.max(-shown.min)), 1);
@@ -434,15 +436,18 @@ fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>) -> String {
             }
             _ => "RMS not ready".to_owned(),
         };
-        texts.push(format!("{} peak {peak} dBFS, {rms}", lane.name));
+        readout.add(format!("{} peak {peak} dBFS", lane.name));
+        readout.detail(rms);
     }
-    texts.extend(inputs_at_full_scale(levels, lanes, mono == Some(true)));
+    for text in inputs_at_full_scale(levels, lanes, mono == Some(true)) {
+        readout.note(text);
+    }
     if column.time.has(Gap::Lost) {
-        texts.push("beside a gap with input loss".to_owned());
+        readout.note("beside a gap with input loss");
     } else if column.time.has(Gap::Unanalysed) {
-        texts.push("some not analysed".to_owned());
+        readout.note("some not analysed");
     }
-    texts.join("   ")
+    readout
 }
 
 /// Lines behind a trace: silence and full scale, and the labelled values if there is a grid.

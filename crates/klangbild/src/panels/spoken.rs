@@ -42,8 +42,7 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
         node.set_role(Role::Figure);
         node.set_label(name);
         if let Some(reading) = reading {
-            // They pause at a comma.
-            node.set_value(reading.replace("   ", ", ").replace('\n', ", "));
+            node.set_value(reading.as_str());
         }
     });
 }

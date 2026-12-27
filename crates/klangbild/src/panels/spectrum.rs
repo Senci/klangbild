@@ -6,10 +6,9 @@ use eframe::egui::{Align2, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use klangbild_core::MEL_BANDS;
 
 use super::{
-    PanelCx, hint,
+    PanelCx, Readout, hint,
     history::{
-        TimeAxis, age_text, layout, longest, name_parts, navigate, ruler, span_setting,
-        tell_forgotten,
+        Age, TimeAxis, layout, longest, name_parts, navigate, ruler, span_setting, tell_forgotten,
     },
     notice, pixel_at, pixels, tag,
 };
@@ -320,19 +319,22 @@ pub fn show(
     let timeline = &signal.timeline;
     // On a border the level is of neither source, so there is no time to go with it either.
     let position = position.filter(|_| !columns[pixel[0]].is_border());
-    let when = age_text(cx, position);
     let ring = signal.ring(shown, mel).lock().expect("never poisoned");
     let peak = uniforms.read(&ring, &columns, pixel);
     drop(ring);
-    let level = peak.text(if mel { "dB in band" } else { "dBFS" });
     // The channel at that moment, which can be of another source than the newest one. A border is
     // of none.
     let mono = position.and_then(|at| timeline.is_mono_at(at));
-    let channel = mono.and_then(|mono| view.channel.name(mono));
-    let channel = channel.map(|name| format!("{name}   "));
-    let channel = channel.unwrap_or_default();
-    let text = format!("{channel}{}   {level}{when}", hertz(hz));
-    cx.link.reading = Some(text.clone());
+    let mut readout = Readout::default();
+    readout.channel(mono.and_then(|mono| view.channel.name(mono)));
+    readout.add(hertz(hz));
+    readout.add(peak.text(if mel { "dB in band" } else { "dBFS" }));
+    if let Some(note) = peak.note() {
+        readout.detail(note);
+    }
+    let age = position.and_then(|at| Age::new(cx.live, cx.link.linked, at));
+    readout.age(age.as_ref());
+    cx.link.reading = Some(readout.spoken());
     let left = at.x > plot.center().x;
     let anchor = if left {
         Align2::RIGHT_BOTTOM
@@ -340,7 +342,7 @@ pub fn show(
         Align2::LEFT_BOTTOM
     };
     let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
-    tag(ui, &cx.look, at + offset, anchor, &text, plot);
+    tag(ui, &cx.look, at + offset, anchor, &readout, plot);
 }
 
 /// Range of an axis for the shader, and the factor and offset from its values to bins.

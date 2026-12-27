@@ -259,6 +259,7 @@ impl Viewer<'_> {
         let link = &mut self.cx.link;
         link.linked = panel.linked;
         link.clear = body.top();
+        link.only_newest = panels::shows_only_newest(&panel.view);
         link.mark = scene.mark;
         link.note = panels::note(panel, self.cx.live, &scene, told);
         link.scene = scene;

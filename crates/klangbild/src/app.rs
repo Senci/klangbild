@@ -41,7 +41,7 @@ use crate::{
     wheel::Wheel,
     widgets::Look,
     window::Viewer,
-    workspace::{Refused, Window, Workspace},
+    workspace::{Refused, Workspace},
 };
 
 pub type Shared = Arc<Mutex<App>>;
@@ -699,18 +699,7 @@ impl App {
     fn move_cursor(&mut self, ctx: &Context, hovered: Option<Cursor>, drawn: Drawn, live: &Live) {
         // The pointer has left the view if this window set the cursor and no longer does.
         let stays = |cursor: &Cursor| cursor.by_key || cursor.window != drawn.window;
-        let before = self.cursor;
         self.cursor = hovered.or(self.cursor.filter(stays));
-        // The toolbar was drawn before the panels, and names what they show.
-        if drawn.window == MAIN && live.is_frozen() && before != self.cursor {
-            let window = self.workspace.window(MAIN);
-            let panels = window.map(Window::drawn).unwrap_or_default();
-            let told =
-                |cursor: &Option<Cursor>| panels::held_sources(&panels, live, cursor.as_ref());
-            if told(&before) != told(&self.cursor) {
-                ctx.request_repaint();
-            }
-        }
         self.cursor_hidden &= hovered.is_none();
         self.drawn
             .retain(|other| other.window != drawn.window && self.shown.contains(&other.window));

@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use super::{
-    OLD, PanelCx, hint,
+    OLD, PanelCx, Readout, hint,
     history::{Age, layout},
     name_channel, notice, pixel_at, pixels, spectrum, tag,
 };
@@ -21,7 +21,7 @@ use crate::{
     slice::{Edges, Partition, Strongest},
     theme::font,
     time::{Gap, Moment, Part, Place, Strip},
-    widgets::{Look, hertz, hertz_short, number, section, segmented, setting, toggle},
+    widgets::{Look, hertz_short, number, section, segmented, setting, toggle},
 };
 
 /// Seconds of the mean and of the maximum.
@@ -497,12 +497,11 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
             painter.circle_filled(at, 3.0, tokens.text);
         }
     }
-    let channel = shown.mono.and_then(|mono| view.channel.name(mono));
-    let channel = channel.map(|name| format!("{name}   "));
-    let age = shown.age.as_ref().filter(|_| !shown.is_now());
-    let age = age.map(|age| format!("   {}", age.text()));
-    let text = channel.unwrap_or_default() + &found.text + &age.unwrap_or_default();
-    cx.link.reading = Some(text.clone());
+    let mut readout = Readout::default();
+    readout.channel(shown.mono.and_then(|mono| view.channel.name(mono)));
+    readout.0.extend(found.readout.0);
+    readout.age(shown.age.as_ref().filter(|_| !shown.is_now()));
+    cx.link.reading = Some(readout.spoken());
     let left = centre(pixel) > plot.center().x;
     let (anchor, offset) = if left {
         (Align2::RIGHT_BOTTOM, -8.0)
@@ -511,7 +510,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     };
     let height = pointer.map_or(plot.center().y, |(at, _)| at.y);
     let at = pos2(centre(pixel) + offset, height - 8.0);
-    tag(ui, &cx.look, at, anchor, &text, plot);
+    tag(ui, &cx.look, at, anchor, &readout, plot);
 }
 
 fn explain(missing: Missing, channel: ChannelMode, mono: Option<bool>) -> String {
@@ -530,7 +529,7 @@ fn explain(missing: Missing, channel: ChannelMode, mono: Option<bool>) -> String
 
 /// What a column shows, in words, and the bin that the first curve has there.
 struct Reading {
-    text: String,
+    readout: Readout,
     at: Option<Strongest>,
 }
 
@@ -544,8 +543,8 @@ fn reading(partition: &Partition, traces: &[Trace], column: usize) -> Reading {
         Some(bin) => bin.map(|bin| (bin, levels[bin - start])),
         None => partition.strongest(levels, column),
     };
-    // The other curves are details of the first one, which a small panel can leave out.
-    let (mut hz, mut texts) = (None, Vec::new());
+    let mut readout = Readout::default();
+    let mut texts = Vec::new();
     let mut at: Option<Strongest> = None;
     for trace in traces {
         let found = trace.levels.as_ref().map(|levels| find(levels));
@@ -569,25 +568,25 @@ fn reading(partition: &Partition, traces: &[Trace], column: usize) -> Reading {
         let mut text = format!("{name}{}", peak.text(unit));
         match at {
             None => {
-                let name = hertz(partition.hz(bin));
-                hz = Some(match nearest {
-                    Some(_) => format!("nearest bin {name}   "),
-                    None => format!("{name}   "),
-                });
+                let nearest = nearest.map_or("", |_| "nearest bin ");
+                readout.add(format!("{nearest}{}", partition.name(bin)));
                 at = Some((bin, level));
             }
             // The strongest one can be another in each curve.
             Some((first, _)) if first != bin => {
-                text += &format!(" at {}", hertz(partition.hz(bin)));
+                text += &format!(" at {}", partition.name(bin));
             }
             _ => {}
         }
         texts.push(text);
     }
-    Reading {
-        text: hz.unwrap_or_default() + &texts.join(", "),
-        at,
+    // The other curves are details of the first one.
+    let mut texts = texts.into_iter();
+    if let Some(first) = texts.next() {
+        readout.add(first);
+        texts.for_each(|text| readout.detail(text));
     }
+    Reading { readout, at }
 }
 
 fn grid(ui: &Ui, plot: Rect, axis: FrequencyAxis, view: &Graph, labels: bool, cx: &PanelCx<'_>) {
@@ -644,19 +643,18 @@ fn show_legend(
         let painter = ui.painter();
         painter.layout_no_wrap(text, font::small(), Color32::PLACEHOLDER)
     };
-    let all = [false, true].map(|short| {
-        Curve::ALL.map(|curve| {
-            let name = if short { curve.short() } else { curve.name() };
-            let name = match curve {
-                Curve::Live if !is_now => "Moment",
-                _ => name,
-            };
-            layout(match ready(curve) {
-                true => name.to_owned(),
-                false => format!("{name}, not ready"),
-            })
-        })
-    });
+    let name = |curve: Curve, short: bool| {
+        let name = match curve {
+            Curve::Live if !is_now => "Moment",
+            _ if short => curve.short(),
+            _ => curve.name(),
+        };
+        match ready(curve) {
+            true => name.to_owned(),
+            false => format!("{name}, not ready"),
+        }
+    };
+    let all = [false, true].map(|short| Curve::ALL.map(|curve| layout(name(curve, short))));
     // The others keep their place when the name of the first one changes.
     let first = layout("Moment".to_owned()).size().x;
     let width = |names: &[std::sync::Arc<eframe::egui::Galley>; 3]| {
@@ -664,12 +662,12 @@ fn show_legend(
         names + 3.0 * (SAMPLE + 5.0) + 2.0 * SPACE
     };
     // The options have them too, for panels without enough room.
-    let Some(names) = all.into_iter().find(|names| width(names) <= line.width()) else {
+    let Some(galleys) = all.into_iter().find(|names| width(names) <= line.width()) else {
         return;
     };
     let mut left = line.left();
-    for (curve, name) in Curve::ALL.into_iter().zip(names) {
-        let size = vec2(SAMPLE + 5.0 + name.size().x, line.height());
+    for (curve, galley) in Curve::ALL.into_iter().zip(galleys) {
+        let size = vec2(SAMPLE + 5.0 + galley.size().x, line.height());
         let place = Rect::from_min_size(pos2(left, line.top()), size);
         left = place.right().max(place.left() + SAMPLE + 5.0 + first) + SPACE;
         let id = ui.scope_id().with(curve.name());
@@ -679,7 +677,9 @@ fn show_legend(
             *on = !*on;
         }
         let on = curve.is_on(view);
-        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, curve.name()));
+        // What it says, and never the short form.
+        let spoken = name(curve, false);
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, &spoken));
         let color = match (on, response.hovered() || response.has_focus()) {
             (_, true) => tokens.text,
             (true, false) => tokens.text_muted,
@@ -693,14 +693,14 @@ fn show_legend(
         if on {
             ui.painter().add(curve.draw(&sample, &cx.look));
         }
-        let at = pos2(place.left() + SAMPLE + 5.0, y - name.size().y / 2.0);
+        let at = pos2(place.left() + SAMPLE + 5.0, y - galley.size().y / 2.0);
         if !on {
             let line = Stroke::new(1.0, color);
-            let across = at.x..=at.x + name.size().x;
+            let across = at.x..=at.x + galley.size().x;
             ui.painter().hline(across, y + 0.5, line);
         }
         ui.painter()
-            .galley_with_override_text_color(at, name, color);
+            .galley_with_override_text_color(at, galley, color);
         if response.has_focus() {
             let line = Stroke::new(1.0, tokens.accent);
             ui.painter().hline(place.x_range(), place.bottom(), line);
@@ -789,7 +789,7 @@ mod tests {
         lenient,
         live::tests::{row, running},
         settings::Headers,
-        widgets::tests::look,
+        widgets::{hertz_apart, tests::look},
     };
 
     /// A panel with these settings.
@@ -1077,7 +1077,7 @@ mod tests {
                             let mut best = (1..bins).filter(|bin| far(*bin) < least + 0.05);
                             let right = best.any(|bin| {
                                 let level = |live: bool| if live { now(bin) } else { highest(bin) };
-                                name == hertz(hz(bin) as f32)
+                                name == hertz_apart(hz(bin) as f32, hz(1) as f32)
                                     && values.iter().all(|(part, live)| {
                                         (level_in(parts[*part]) - level(*live)).abs() < 0.06
                                     })
@@ -1098,7 +1098,8 @@ mod tests {
                         }
                         let shown = level_in(parts[1]);
                         let named = maybe.iter().any(|bin| {
-                            parts[0] == hertz(hz(*bin) as f32) && (now(*bin) - shown).abs() < 0.06
+                            parts[0] == hertz_apart(hz(*bin) as f32, hz(1) as f32)
+                                && (now(*bin) - shown).abs() < 0.06
                         });
                         assert!(named, "{case}");
                         read += 1;
@@ -1343,9 +1344,15 @@ mod tests {
         assert_eq!(moment, None);
         let bin = |hz: f32| hz / 23.4375;
         assert!((bin(first) - bin(first).round()).abs() < 1e-3);
-        assert!(text.starts_with(&hertz(first)), "{text} {first}");
+        assert!(
+            text.starts_with(&hertz_apart(first, 23.4375)),
+            "{text} {first}"
+        );
         let (_, higher, text) = step(Key::ArrowUp);
-        assert!(higher > first && text.starts_with(&hertz(higher)), "{text}");
+        assert!(
+            higher > first && text.starts_with(&hertz_apart(higher, 23.4375)),
+            "{text}"
+        );
         assert_eq!(step(Key::ArrowDown).1, first);
         // Then one row for each step, from the newest one on.
         let last = 1024 + 939 * 512;
@@ -2355,5 +2362,152 @@ mod tests {
         let (shapes, _) = bench.pass(3, Vec::new());
         let title = place(&shapes, "Audit an audio file").unwrap();
         assert!(title.top() > header, "{title:?}");
+    }
+
+    #[test]
+    fn a_small_reading_keeps_the_whole_name_of_its_source() {
+        for name in ["Output, USB", "Studio   A, 1, 2", "Left, over, right"] {
+            for (kind, channel) in [
+                ("spectrum", "side"),
+                ("spectrogram", "side"),
+                ("mel", "stereo"),
+                ("waveform", "stereo"),
+                ("waveform", "side"),
+            ] {
+                let mut bench = Bench::new("compact-name");
+                bench.ctx.enable_accesskit();
+                bench.app.document.settings.appearance.headers = Headers::Hidden;
+                let mut root = tabs(kind);
+                root["tabs"][0]["settings"] = json!({ "channel": channel });
+                bench.arrange(json!({ "windows": [
+                    { "number": 1, "root": tabs("audit") },
+                    { "number": 2, "root": root },
+                ] }));
+                let id = panel(&bench, 2, 0);
+                for (epoch, name) in [(1, name), (2, "Output, HDMI")] {
+                    bench.feed(vec![named(name, epoch, Channels::Stereo)]);
+                    let all = [Projection::Side, Projection::Stereo].map(|it| (it, -4.0));
+                    bench.feed(rows(epoch, 0..150, &all));
+                    let peaks = levels([1.06, 0.86, 0.3, 0.2], -18.8);
+                    bench.feed(steady(epoch, 0..76_800, peaks));
+                }
+                bench.act(Action::Freeze);
+                for (w, h) in [
+                    (180.0, 145.0),
+                    (180.0, 125.0),
+                    (220.0, 160.0),
+                    (330.0, 130.0),
+                ] {
+                    bench.size = Some(vec2(w, h));
+                    let moment = at(&bench, 1, 1024 + 120 * 512);
+                    put(&mut bench, id, moment, Some(1500.0));
+                    bench.app.cursor.as_mut().unwrap().window = 2;
+                    bench.pass(2, Vec::new());
+                    let (shapes, _) = bench.pass(2, Vec::new());
+                    let from = format!("from {name}");
+                    let has = |text: &str| {
+                        let words = |text: &str| {
+                            let words = text.split_whitespace().map(str::to_owned);
+                            words.collect::<Vec<_>>().join(" ")
+                        };
+                        words(&text.replace('\u{a0}', " ")).ends_with(&words(&from))
+                    };
+                    let shown = texts(&shapes);
+                    let found = shown.iter().any(|text| text.contains("dB") && has(text));
+                    assert!(found, "{kind} {channel} {w}x{h}: {shown:?}");
+                    let value = bench.spoken.iter().find(|it| it.1.contains("dB"));
+                    assert!(value.is_some_and(|it| it.1.ends_with(&from)), "{value:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_legend_entry_is_called_what_it_says() {
+        let mut bench = Bench::new("legend-names");
+        bench.ctx.enable_accesskit();
+        bench.arrange(alone(graph(json!({}))));
+        let id = panel(&bench, MAIN, 0);
+        bench.feed(vec![named("Deck", 1, Channels::Stereo), audible()]);
+        bench.feed(rows(1, 0..60, &[(Projection::Stereo, -20.0)]));
+        let entries = |bench: &mut Bench| {
+            let shown = names(bench).3;
+            let is_entry = |text: &&String| {
+                let starts = ["Live", "Moment", "Mean 500 ms", "Max 1 s"];
+                starts.iter().any(|it| text.starts_with(it))
+            };
+            let shown: Vec<_> = shown.iter().filter(is_entry).cloned().collect();
+            for name in &shown {
+                let same = |it: &(String, String)| it.0 == *name;
+                assert!(bench.spoken.iter().any(same), "{name}: {:?}", bench.spoken);
+            }
+            shown
+        };
+        let now = entries(&mut bench);
+        assert_eq!(now, ["Live", "Mean 500 ms", "Max 1 s, not ready"]);
+        let moment = at(&bench, 1, 1024 + 20 * 512);
+        put(&mut bench, id, moment, None);
+        let then = entries(&mut bench);
+        assert_eq!(
+            then,
+            ["Moment", "Mean 500 ms, not ready", "Max 1 s, not ready"]
+        );
+    }
+
+    #[test]
+    fn only_a_view_without_a_history_says_that_it_shows_the_newest_reading() {
+        for (kind, expected) in [("stereo", true), ("spectrum", false)] {
+            let mut bench = Bench::new("note-help");
+            let mut own = tabs(kind);
+            if kind == "spectrum" {
+                // Otherwise the reading at the pointer takes the place of the note.
+                own = graph(json!({ "readout": false }));
+            }
+            bench.arrange(alone(split("row", own, tabs("spectrogram"))));
+            bench.feed(crate::cursor::tests::signal());
+            bench.act(Action::Freeze);
+            bench.feed_lock().live.look_at(200_000.0, 48_000.0);
+            bench.rest();
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let shown = texts(&shapes);
+            let note = shown.into_iter().find(|text| {
+                text.starts_with("held at") || text.starts_with('\u{2212}') && text.ends_with(" s")
+            });
+            let note = place(&shapes, note.unwrap()).unwrap().center();
+            let mut said = false;
+            // It takes a while until something explains itself.
+            bench.pass(MAIN, vec![Event::PointerMoved(note - vec2(0.0, 1.0))]);
+            bench.pass(MAIN, vec![Event::PointerMoved(note)]);
+            for _ in 0..120 {
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                said |= texts(&shapes).contains(&crate::cursor::ONLY_NEWEST);
+            }
+            assert_eq!(said, expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn two_bins_in_a_reading_never_have_the_same_name() {
+        let mut bench = Bench::new("graph-bins");
+        let settings = json!({ "columns": 24, "scale": "linear", "min_hz": 9_000.0 });
+        bench.arrange(alone(graph(settings)));
+        bench.feed(vec![named("Deck", 1, Channels::Stereo), audible()]);
+        // The strongest one moves by a single bin at the end.
+        let bin = 1748;
+        for index in 0..100 {
+            let level = |at: usize| match at {
+                _ if at == bin + usize::from(index == 99) => -10.0,
+                _ if at == bin => -11.0,
+                _ => -80.0,
+            };
+            let row = row_with(1, 4096 + index * 512, 4097, &[Projection::Stereo], level);
+            bench.feed(vec![EngineEvent::Spectrum(row)]);
+        }
+        let area = area(&bench.pass(MAIN, Vec::new()).0);
+        let unit = (bin as f32 * 5.859_375 - 9_000.0) / 11_000.0;
+        let to = pos2(area.left() + unit * area.width(), area.center().y);
+        bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+        let text = said(&bench.pass(MAIN, Vec::new()).0);
+        assert!(text.starts_with("10.248 kHz | "), "{text}");
+        assert!(text.contains("at 10.242 kHz"), "{text}");
     }
 }
