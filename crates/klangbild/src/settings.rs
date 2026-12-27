@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use klangbild_core::{AnalysisConfig, Edge, FLOOR_DB, Projection, TriggerMode};
+use klangbild_core::{AnalysisConfig, BASS_TOP_HZ, Edge, FLOOR_DB, Projection, TriggerMode};
 use serde::{Deserialize, Serialize};
 
 use crate::{action::Chord, lenient::Checked};
@@ -323,25 +323,77 @@ impl Default for Graph {
     }
 }
 
-impl Serialize for Graph {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+/// Writes only the fields that differ from the default. Fails to compile if one is forgotten.
+macro_rules! changed_fields {
+    ($settings:expr, $usual:expr, $serializer:expr, $type:ident { $($name:ident),+ $(,)? }) => {{
         use serde::ser::SerializeMap as _;
-        let usual = Self::default();
-        let mut map = serializer.serialize_map(None)?;
-        macro_rules! fields {
-            ($($name:ident),+) => {
-                // Fails to compile if one is forgotten.
-                let Self { $($name),+ } = self;
-                $(if *$name != usual.$name {
-                    map.serialize_entry(stringify!($name), $name)?;
-                })+
-            };
-        }
-        fields!(
-            channel, scale, min_hz, max_hz, min_db, max_db, live, mean, max, columns, grid, labels,
-            readout
-        );
+        let usual = $usual;
+        let mut map = $serializer.serialize_map(None)?;
+        let $type { $($name),+ } = $settings;
+        $(if *$name != usual.$name {
+            map.serialize_entry(stringify!($name), $name)?;
+        })+
         map.end()
+    }};
+}
+
+impl Serialize for Graph {
+    #[rustfmt::skip]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        changed_fields!(self, Self::default(), serializer, Self {
+            channel, scale, min_hz, max_hz, min_db, max_db, live, mean, max, columns, grid, labels,
+            readout,
+        })
+    }
+}
+
+/// Display settings of a bass panel: those of a spectrogram with other defaults. Only what differs
+/// from them is saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bass(pub Spectrum);
+
+impl Bass {
+    /// Lowest and highest frequency that it can show.
+    pub const RANGE: [f32; 2] = [10.0, BASS_TOP_HZ as f32];
+}
+
+impl Default for Bass {
+    fn default() -> Self {
+        Self(Spectrum {
+            min_hz: 20.0,
+            max_hz: Self::RANGE[1],
+            ..Spectrum::default()
+        })
+    }
+}
+
+impl Serialize for Bass {
+    #[rustfmt::skip]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        changed_fields!(&self.0, Self::default().0, serializer, Spectrum {
+            channel, scale, min_hz, max_hz, min_db, max_db, seconds, palette, grid, labels, readout,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for Bass {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut all = serde_json::to_value(Self::default().0).map_err(D::Error::custom)?;
+        let changed = serde_json::Map::deserialize(deserializer)?;
+        all.as_object_mut()
+            .expect("settings are an object")
+            .extend(changed);
+        Spectrum::deserialize(all)
+            .map(Self)
+            .map_err(D::Error::custom)
+    }
+}
+
+impl Checked for Bass {
+    fn check(&self) -> bool {
+        let [lowest, highest] = Self::RANGE;
+        self.0.check() && self.0.min_hz >= lowest && self.0.max_hz <= highest
     }
 }
 

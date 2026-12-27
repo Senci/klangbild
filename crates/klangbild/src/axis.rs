@@ -136,8 +136,8 @@ fn nice_step(minimum: f32) -> f32 {
 }
 
 /// Texture column of a frequency in an STFT row, as a fractional bin.
-pub fn stft_bin(hz: f32, bins: usize, sample_rate: u32) -> f32 {
-    hz * 2.0 * (bins - 1) as f32 / sample_rate as f32
+pub fn stft_bin(hz: f32, fft_size: usize, sample_rate: u32) -> f32 {
+    hz * fft_size as f32 / sample_rate as f32
 }
 
 #[cfg(test)]
@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn bins_match_the_signal_definition() {
         // 1500 Hz at 48 kHz: STFT bin 64, and Mel band 26 centred at 1505.69 Hz.
-        assert_eq!(stft_bin(1500.0, 1025, 48_000), 64.0);
+        assert_eq!(stft_bin(1500.0, 2048, 48_000), 64.0);
     }
 
     #[test]

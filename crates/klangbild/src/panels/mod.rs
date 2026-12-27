@@ -1,6 +1,8 @@
 //! What the panels show, and the options each of them has.
 
 mod audit;
+#[cfg(test)]
+pub mod bass;
 mod graph;
 mod history;
 mod meters;
@@ -20,7 +22,7 @@ use crate::{
     command::Command,
     cursor::{Cursor, Link, Mark, When},
     layout::{Panel, Side, View},
-    live::{Live, Parts, Signal},
+    live::{Layer, Live, Parts, Signal},
     settings::{ChannelMode, Choice as _, Scale, Settings, Trigger},
     theme::font,
     time::{Moment, Part},
@@ -85,6 +87,7 @@ impl Scene {
 pub fn title(panel: &Panel, scene: &Scene) -> String {
     let title = match &panel.view {
         View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => "Spectrogram (linear)",
+        View::Bass(bass) if bass.0.scale == Scale::Linear => "Bass (linear)",
         view => view.kind().label(),
     };
     let channel = scene.channel.as_ref();
@@ -100,8 +103,9 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     }
     cx.link.reading = None;
     match &mut panel.view {
-        View::Spectrogram(view) => spectrum::show(ui, rect, id, view, false, cx),
-        View::Mel(view) => spectrum::show(ui, rect, id, view, true, cx),
+        View::Spectrogram(view) => spectrum::show(ui, rect, id, view, Layer::Stft, cx),
+        View::Mel(view) => spectrum::show(ui, rect, id, view, Layer::Mel, cx),
+        View::Bass(view) => spectrum::show(ui, rect, id, &mut view.0, Layer::Bass, cx),
         View::Spectrum(_) => graph::show(ui, rect, panel, cx),
         View::Waveform(view) => waveform::show(ui, rect, id, view, cx),
         View::Scope(view) => scope::show(ui, rect, id, view, cx),
@@ -119,8 +123,9 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
         return Mark::default();
     };
     match &panel.view {
-        View::Spectrogram(view) => spectrum::mark(view, false, signal, cursor),
-        View::Mel(view) => spectrum::mark(view, true, signal, cursor),
+        View::Spectrogram(view) => spectrum::mark(view, Layer::Stft, signal, cursor),
+        View::Mel(view) => spectrum::mark(view, Layer::Mel, signal, cursor),
+        View::Bass(view) => spectrum::mark(&view.0, Layer::Bass, signal, cursor),
         View::Spectrum(view) => graph::mark(view, signal, cursor),
         View::Waveform(view) => waveform::mark(view, signal, cursor),
         View::Scope(_) => scope::mark(live.scope_ms, signal, cursor),
@@ -233,7 +238,7 @@ pub fn gestures(view: &View, keymap: &Keymap) -> Vec<(String, &'static str)> {
     }
     if matches!(
         view,
-        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_)
+        View::Spectrogram(_) | View::Mel(_) | View::Bass(_) | View::Spectrum(_)
     ) {
         let frequency = [Side::Above, Side::Below].map(Action::Cursor);
         all.push((keys(&frequency), "Move the cursor in frequency."));
@@ -263,8 +268,9 @@ pub fn step(
     let from = mark(panel, live, cursor);
     let signal = live.seen(panel.linked);
     match &panel.view {
-        View::Spectrogram(view) => Some(spectrum::step(view, false, signal, from, side)),
-        View::Mel(view) => Some(spectrum::step(view, true, signal, from, side)),
+        View::Spectrogram(view) => Some(spectrum::step(view, Layer::Stft, signal, from, side)),
+        View::Mel(view) => Some(spectrum::step(view, Layer::Mel, signal, from, side)),
+        View::Bass(view) => Some(spectrum::step(&view.0, Layer::Bass, signal, from, side)),
         View::Spectrum(view) => {
             let own = cursor.filter(|it| it.reaches(panel.id, panel.linked));
             let set = own.and_then(|it| it.moment);
@@ -281,6 +287,7 @@ pub fn has_cursor(view: &View) -> bool {
     match view {
         View::Spectrogram(_)
         | View::Mel(_)
+        | View::Bass(_)
         | View::Spectrum(_)
         | View::Waveform(_)
         | View::Scope(_) => true,
@@ -297,8 +304,9 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         channel_setting(ui, &look, channel, mono);
     }
     match &mut panel.view {
-        View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
-        View::Mel(view) => spectrum::options(ui, id, view, true, cx),
+        View::Spectrogram(view) => spectrum::options(ui, id, view, Layer::Stft, cx),
+        View::Mel(view) => spectrum::options(ui, id, view, Layer::Mel, cx),
+        View::Bass(view) => spectrum::options(ui, id, &mut view.0, Layer::Bass, cx),
         View::Spectrum(view) => graph::options(ui, id, view, cx),
         View::Waveform(view) => waveform::options(ui, id, view, cx),
         View::Scope(view) => scope::options(ui, view, cx),
@@ -336,7 +344,7 @@ pub fn has_options(view: &View) -> bool {
 pub fn is_animated(panel: &Panel, live: &Live) -> bool {
     let scrolling = live.is_scrolling(panel.linked);
     match panel.view {
-        View::Spectrogram(_) | View::Mel(_) | View::Waveform(_) => scrolling,
+        View::Spectrogram(_) | View::Mel(_) | View::Bass(_) | View::Waveform(_) => scrolling,
         // The light also has to fade.
         View::Stereo(_) => scrolling && live.seen(panel.linked).stereo_reading().is_some(),
         _ => false,
@@ -346,16 +354,15 @@ pub fn is_animated(panel: &Panel, live: &Live) -> bool {
 /// Whether a panel looks different if the right edge of the held picture moves. `turned` says that
 /// it begins or ends to look back, which even a view without a history tells.
 pub fn follows_edge(view: &View, turned: bool) -> bool {
-    match view {
-        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) | View::Waveform(_) => true,
-        _ => turned && shows_only_newest(view),
-    }
+    let has_history = view.span().is_some() || matches!(view, View::Spectrum(_));
+    has_history || (turned && shows_only_newest(view))
 }
 
 /// The data that a panel draws.
 pub fn parts(view: &View, trigger: Trigger) -> Parts {
     match view {
         View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) => Parts::SPECTRA,
+        View::Bass(_) => Parts::BASS,
         View::Waveform(_) => Parts::WAVE,
         // A trace that waits for its trigger gets older with everything else that arrives.
         View::Scope(_) if trigger == Trigger::Normal => {
@@ -374,6 +381,7 @@ pub fn parts(view: &View, trigger: Trigger) -> Parts {
 pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
     let mut demand = Demand {
         spectra: Vec::new(),
+        bass: Vec::new(),
         wave: false,
     };
     for panel in panels {
@@ -381,6 +389,7 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
             View::Spectrogram(view) | View::Mel(view) => {
                 demand.spectra.push(view.channel.projection());
             }
+            View::Bass(view) => demand.bass.push(view.0.channel.projection()),
             View::Spectrum(view) => demand.spectra.push(view.channel.projection()),
             // It has all channels, so another choice shows no gap.
             View::Waveform(_) => demand.wave = true,
@@ -388,9 +397,11 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
             _ => {}
         }
     }
-    let asked = std::mem::take(&mut demand.spectra);
-    let all = Projection::ALL.into_iter();
-    demand.spectra = all.filter(|it| asked.contains(it)).collect();
+    for spectra in [&mut demand.spectra, &mut demand.bass] {
+        let asked = std::mem::take(spectra);
+        let all = Projection::ALL.into_iter();
+        *spectra = all.filter(|it| asked.contains(it)).collect();
+    }
     demand
 }
 
@@ -430,8 +441,9 @@ impl Kinds {
 /// The sources in a view with a history, oldest first.
 fn sources<'a>(view: &View, signal: &'a Signal, spectrum: Option<&graph::Shown>) -> Vec<Part<'a>> {
     match view {
-        View::Spectrogram(view) => spectrum::parts(view, false, signal),
-        View::Mel(view) => spectrum::parts(view, true, signal),
+        View::Spectrogram(view) => spectrum::parts(view, Layer::Stft, signal),
+        View::Mel(view) => spectrum::parts(view, Layer::Mel, signal),
+        View::Bass(view) => spectrum::parts(&view.0, Layer::Bass, signal),
         View::Spectrum(_) => spectrum.map_or_else(Vec::new, |it| it.parts(signal)),
         View::Waveform(view) => waveform::parts(view, signal),
         _ => Vec::new(),

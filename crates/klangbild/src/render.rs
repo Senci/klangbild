@@ -1038,6 +1038,9 @@ mod tests {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 
     use super::*;
+    use klangbild_core::Series;
+
+    use crate::live::{Layer, tests::asked};
     use crate::time::{Era, Gap, Moment, Strip, Timeline};
 
     const WIDTH: usize = 16;
@@ -1194,7 +1197,8 @@ mod tests {
                 era: Default::default(),
                 frame: self.next + HOP / 2,
             };
-            self.timeline.push(centre, std::mem::take(&mut self.lost));
+            self.timeline
+                .push(Series::Main, centre, std::mem::take(&mut self.lost));
             self.ring.lock().unwrap().push_supported(levels, supported);
             self.next += HOP;
         }
@@ -1223,7 +1227,7 @@ mod tests {
                 total: self.ring.lock().unwrap().total(),
                 columns: self
                     .timeline
-                    .columns(&Strip::new(edge, step * WIDTH as f64, WIDTH)),
+                    .columns(Series::Main, &Strip::new(edge, step * WIDTH as f64, WIDTH)),
                 view,
                 refused: false,
                 window: (Context::default(), ViewportId::ROOT),
@@ -1388,7 +1392,7 @@ mod tests {
             return;
         };
         let mut live = Live::new();
-        live.want(&Projection::ALL);
+        live.want(&asked(&Projection::ALL));
         live.drain(&mut Script(
             [running("output:1.5", 1, Channels::Stereo)].into(),
         ));
@@ -1412,7 +1416,7 @@ mod tests {
                 }
                 _ => shown[random(3) as usize] = Projection::ALL[random(5) as usize],
             }
-            live.want(&shown);
+            live.want(&asked(&shown));
             for _ in 0..random(60) + 1 {
                 let mut levels = shown
                     .map(|it| (it, -80.0 + 15.0 * it as u8 as f32))
@@ -1433,13 +1437,13 @@ mod tests {
             for (panel, projection) in shown.into_iter().enumerate() {
                 let signal = live.seen(panel < 2);
                 let strip = Strip::new(signal.timeline.end(), 48_000.0, WIDTH);
-                let ring = Arc::clone(signal.ring(projection, false));
+                let ring = Arc::clone(signal.ring(projection, Layer::Stft));
                 let total = ring.lock().unwrap().total();
                 let paint = HistoryPaint {
                     panel: panel as PanelId + 1,
                     ring,
                     total,
-                    columns: signal.columns(projection, &strip).0,
+                    columns: signal.columns(projection, Layer::Stft, &strip).0,
                     view: view(),
                     refused: false,
                     window: (Context::default(), ViewportId::ROOT),
@@ -1563,7 +1567,7 @@ mod tests {
         };
         for (fft_size, seconds) in [(2048, 12.0), (8192, 12.0), (8192, 40.0)] {
             let mut live = Live::new();
-            live.want(&Projection::ALL);
+            live.want(&asked(&Projection::ALL));
             let mut frame = 100_000;
             let mut play = |live: &mut Live, rows: usize| {
                 let rows = (0..rows).map(|_| {
@@ -1595,13 +1599,13 @@ mod tests {
                 };
                 let start = Instant::now();
                 for (panel, projection) in (1..).zip(Projection::ALL) {
-                    let ring = Arc::clone(signal.ring(projection, false));
+                    let ring = Arc::clone(signal.ring(projection, Layer::Stft));
                     let total = ring.lock().unwrap().total();
                     let paint = HistoryPaint {
                         panel,
                         total,
                         ring,
-                        columns: signal.columns(projection, &strip).0,
+                        columns: signal.columns(projection, Layer::Stft, &strip).0,
                         view: view(),
                         refused: false,
                         window: (Context::default(), ViewportId::ROOT),
@@ -1717,7 +1721,9 @@ mod tests {
                 let epoch = row.epoch;
                 let era = Era { engine: 0, epoch };
                 let frame = row.frame;
-                history.timeline.push(Moment { era, frame }, row.lost);
+                history
+                    .timeline
+                    .push(Series::Main, Moment { era, frame }, row.lost);
                 let level = if row.loud { level } else { -80.0 };
                 history.ring.lock().unwrap().push(&[level; BINS]);
             }
@@ -1736,7 +1742,8 @@ mod tests {
                 let first = x.min(width - WIDTH);
                 drawn = first + WIDTH;
                 let [loud, quiet] = [&loud, &quiet].map(|history| {
-                    let columns = history.timeline.columns(&strip)[first..drawn].to_vec();
+                    let columns =
+                        history.timeline.columns(Series::Main, &strip)[first..drawn].to_vec();
                     let paint = HistoryPaint {
                         columns,
                         ..history.picture(1.0, 0.0, view())

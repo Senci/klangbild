@@ -3,6 +3,7 @@
 //! There is one axis for everything: samples, counted along the picture. Every source keeps the
 //! distances between its own samples on it, so rows, rulers, cursors and navigation agree by
 //! construction. Rows are only storage: how many there are says nothing about how much time passed.
+//! Each series of spectra has rows of its own on it, which are numbered and forgotten for themselves.
 //!
 //! Views exchange moments, never positions. Between two sources there is a border instead of time,
 //! because nobody knows how long that took.
@@ -10,6 +11,7 @@
 use std::{collections::VecDeque, ops::Range};
 
 use bytemuck::{Pod, Zeroable};
+use klangbild_core::{BASS_FFT_SIZE, BASS_HOP, Series};
 
 use crate::live::HISTORY;
 
@@ -81,6 +83,76 @@ struct Run {
     start: i64,
     /// Whether samples were lost right before it.
     lost: bool,
+}
+
+/// The rows of one series.
+#[derive(Clone, Debug)]
+struct Track {
+    hop: i64,
+    /// Samples behind one row.
+    window: i64,
+    /// Rows ever written, as in the rings.
+    total: u64,
+    /// Oldest first. There are never more of them than rows.
+    runs: VecDeque<Run>,
+    /// Where it begins, if what was before was dropped only here.
+    from: Option<i64>,
+    /// Whether anybody asks for it, so that more is to come.
+    is_wanted: bool,
+}
+
+impl Track {
+    fn new(hop: usize, window: usize, is_wanted: bool) -> Self {
+        Self {
+            hop: hop.max(1) as i64,
+            window: window.max(hop).max(1) as i64,
+            total: 0,
+            runs: VecDeque::new(),
+            from: None,
+            is_wanted,
+        }
+    }
+
+    fn last_centre(&self, run: &Run) -> i64 {
+        run.start + (run.rows as i64 - 1) * self.hop
+    }
+
+    /// The part of the axis that some rows stand for.
+    fn cover(&self, run: &Run) -> Covered {
+        Covered {
+            from: run.start - self.hop / 2,
+            to: self.last_centre(run) + self.hop - self.hop / 2,
+            lost: run.lost,
+        }
+    }
+
+    /// Drops the first rows for which this is so. Returns where the others begin if there were any.
+    fn drop_rows(&mut self, gone: impl Fn(&Run) -> u64) -> Option<i64> {
+        let mut dropped = false;
+        while let Some(run) = self.runs.front_mut() {
+            let gone = gone(run).min(run.rows);
+            if gone == 0 {
+                break;
+            }
+            dropped = true;
+            run.row += gone;
+            run.start += gone as i64 * self.hop;
+            run.rows -= gone;
+            run.lost = false;
+            if run.rows == 0 {
+                self.runs.pop_front();
+            }
+        }
+        let first = self.runs.front().filter(|_| dropped)?;
+        Some(first.start - self.hop / 2)
+    }
+
+    /// How many runs start at or before a position.
+    fn runs_before(&self, position: f64) -> usize {
+        let half = self.hop as f64 / 2.0;
+        self.runs
+            .partition_point(|run| run.start as f64 - half <= position)
+    }
 }
 
 /// A part of the axis that there is data for without a hole.
@@ -229,30 +301,53 @@ pub enum Place {
 
 #[derive(Clone, Debug)]
 pub struct Timeline {
-    hop: i64,
-    /// Samples behind one row.
-    window: i64,
     sample_rate: u32,
-    /// Rows ever written, as in the rings.
-    total: u64,
-    /// Oldest first. There are never more of them than rows.
-    runs: VecDeque<Run>,
+    main: Track,
+    bass: Track,
     pieces: VecDeque<Piece>,
     /// Where the kept history begins, once something before it was dropped.
     kept_from: Option<i64>,
 }
 
 impl Timeline {
+    /// `hop` and `window` are those of the main series.
     pub fn new(hop: usize, window: usize, sample_rate: u32) -> Self {
         Self {
-            hop: hop.max(1) as i64,
-            window: window.max(hop).max(1) as i64,
             sample_rate: sample_rate.max(1),
-            total: 0,
-            runs: VecDeque::new(),
+            main: Track::new(hop, window, true),
+            bass: Track::new(BASS_HOP, BASS_FFT_SIZE, false),
             pieces: VecDeque::new(),
             kept_from: None,
         }
+    }
+
+    fn track(&self, series: Series) -> &Track {
+        match series {
+            Series::Main => &self.main,
+            Series::Bass => &self.bass,
+        }
+    }
+
+    fn track_mut(&mut self, series: Series) -> &mut Track {
+        match series {
+            Series::Main => &mut self.main,
+            Series::Bass => &mut self.bass,
+        }
+    }
+
+    /// Notes whether anybody asks for the bass.
+    pub fn want_bass(&mut self, is_wanted: bool) {
+        self.bass.is_wanted = is_wanted;
+    }
+
+    /// From now on, rows of the main series have so many samples behind them. Those that are there
+    /// cannot be compared with them and count as dropped. The time itself and everything else on
+    /// it stay.
+    pub fn resize(&mut self, window: usize) {
+        let main = &mut self.main;
+        main.window = main.hop.max(window as i64);
+        let last = main.runs.back().map(|run| main.cover(run).to);
+        main.from = last.max(main.from);
     }
 
     /// Another source starts. Nothing of it has arrived yet.
@@ -287,15 +382,21 @@ impl Timeline {
             self.pieces.pop_front();
             // Rows without a source would have no time.
             let from = self.pieces[0].from;
-            while self.runs.pop_front_if(|run| run.start < from).is_some() {}
+            for track in [&mut self.main, &mut self.bass] {
+                while track.runs.pop_front_if(|run| run.start < from).is_some() {}
+            }
             self.kept_from = Some(from);
         }
     }
 
     /// Notes that the input is known up to this moment, whether it is analysed or not.
     pub fn heard(&mut self, end: Moment) {
+        self.hear(end, self.main.window);
+    }
+
+    /// `window` is how many samples before that are behind the news.
+    fn hear(&mut self, end: Moment, window: i64) {
         self.begin(end.era, "");
-        let window = self.window;
         let piece = self.pieces.back_mut().expect("just begun");
         let frame = end.frame as i64;
         let from = piece.from;
@@ -308,54 +409,56 @@ impl Timeline {
 
     /// Adds a row. `lost` says that samples are missing since the one before it. Returns `false`
     /// for one that is not after the last one. It would give the same moment a second place.
-    pub fn push(&mut self, centre: Moment, lost: bool) -> bool {
+    pub fn push(&mut self, series: Series, centre: Moment, lost: bool) -> bool {
+        let Track { hop, window, .. } = *self.track(series);
         let frame = centre.frame as i64;
         let mut next = None;
         if let Some(piece) = self.pieces.back()
             && let Some(offset) = piece.offset
             && piece.era >= centre.era
         {
-            let last = self.runs.back().filter(|run| run.start >= piece.from);
-            next = last.map(|run| run.start + run.rows as i64 * self.hop);
+            let last = self.track(series).runs.back();
+            let last = last.filter(|run| run.start >= piece.from);
+            next = last.map(|run| run.start + run.rows as i64 * hop);
             if piece.era > centre.era || frame + offset < next.unwrap_or(piece.from) {
                 return false;
             }
         }
-        self.heard(Moment {
-            frame: centre.frame + (self.window / 2) as u64,
+        let end = Moment {
+            frame: centre.frame + (window / 2) as u64,
             ..centre
-        });
+        };
+        self.hear(end, window);
         let piece = self.pieces.back().expect("just heard");
         let start = frame + piece.offset.expect("just heard");
-        match self.runs.back_mut() {
+        let track = self.track_mut(series);
+        match track.runs.back_mut() {
             Some(run) if next == Some(start) && !lost => run.rows += 1,
-            _ => self.runs.push_back(Run {
-                row: self.total,
+            _ => track.runs.push_back(Run {
+                row: track.total,
                 rows: 1,
                 start,
                 lost,
             }),
         }
-        self.total += 1;
+        track.total += 1;
         self.forget();
         true
     }
 
     fn forget(&mut self) {
-        let oldest = self.total.saturating_sub(KEPT);
-        while let Some(run) = self.runs.front_mut()
-            && run.row < oldest
-        {
-            let gone = (oldest - run.row).min(run.rows);
-            run.row += gone;
-            run.start += gone as i64 * self.hop;
-            run.rows -= gone;
-            run.lost = false;
-            if run.rows == 0 {
-                self.runs.pop_front();
+        for track in [&mut self.main, &mut self.bass] {
+            let oldest = track.total.saturating_sub(KEPT);
+            let from = track.drop_rows(|run| oldest.saturating_sub(run.row));
+            self.kept_from = from.max(self.kept_from);
+        }
+        // All of them end at the same place. A row that is partly after it stays.
+        if let Some(kept) = self.kept_from {
+            for track in [&mut self.main, &mut self.bass] {
+                let (hop, after) = (track.hop, track.hop - track.hop / 2);
+                let gone = |at: i64| (kept - after - at).div_euclid(hop) + 1;
+                track.drop_rows(|run| gone(run.start).max(0) as u64);
             }
-            let first = self.runs.front().map(|run| run.start - self.hop / 2);
-            self.kept_from = first.max(self.kept_from);
         }
         let oldest = self.oldest();
         while self.pieces.len() > 1 && self.pieces[0].to < oldest {
@@ -390,21 +493,26 @@ impl Timeline {
     }
 
     /// Rows ever written.
-    pub fn total(&self) -> u64 {
-        self.total
+    pub fn total(&self, series: Series) -> u64 {
+        self.track(series).total
     }
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
-    pub fn hop(&self) -> f64 {
-        self.hop as f64
+    pub fn hop(&self, series: Series) -> f64 {
+        self.track(series).hop as f64
+    }
+
+    /// Samples behind each row.
+    pub fn window(&self, series: Series) -> usize {
+        self.track(series).window as usize
     }
 
     /// Seconds from the centre of a row to the end of the samples behind it.
-    pub fn support(&self) -> f64 {
-        self.window as f64 / 2.0 / f64::from(self.sample_rate)
+    pub fn support(&self, series: Series) -> f64 {
+        self.track(series).window as f64 / 2.0 / f64::from(self.sample_rate)
     }
 
     /// The source that is on the axis last, if anything of it has arrived.
@@ -421,7 +529,7 @@ impl Timeline {
 
     /// Seconds of history that are kept if nothing is missing.
     pub fn horizon(&self) -> f64 {
-        KEPT as f64 * self.hop() / f64::from(self.sample_rate)
+        KEPT as f64 * self.hop(Series::Main) / f64::from(self.sample_rate)
     }
 
     /// Where older history was dropped, if it was.
@@ -438,6 +546,11 @@ impl Timeline {
     pub fn oldest(&self) -> i64 {
         let first = self.pieces.front().map_or(0, |piece| piece.from);
         self.kept_from.unwrap_or(first)
+    }
+
+    /// The same for the rows of one series.
+    fn oldest_of(&self, track: &Track) -> i64 {
+        track.from.unwrap_or(i64::MIN).max(self.oldest())
     }
 
     /// Where the newest source starts. Time is not known to reach further back.
@@ -527,55 +640,69 @@ impl Timeline {
             .map(|(old, new)| (old.to as f64, new.from as f64, &old.name[..]))
     }
 
-    /// Centre of the last row before a position, of the source that is there. On a border that is
-    /// the one before it.
+    /// Centre of the last row of the main series before a position, of the source that is there. On
+    /// a border that is the one before it.
     pub fn last_row(&self, position: f64) -> Option<f64> {
-        let row = self.row_from(position - 1.0, false)?;
+        let main = Series::Main;
+        let row = self.row_from(main, position - 1.0, false)?;
         let row = if row < position {
             row
         } else {
-            self.row_from(row - self.hop(), false)?
+            self.row_from(main, row - self.hop(main), false)?
         };
         let from = self.piece_at(position - 1.0).map(|piece| piece.from);
-        (from.is_none_or(|from| row >= from as f64) && row >= self.oldest() as f64).then_some(row)
+        from.is_none_or(|from| row >= from as f64).then_some(row)
     }
 
-    /// Centre of the row at a position, or else of the next one in a direction.
-    pub fn row_from(&self, position: f64, forward: bool) -> Option<f64> {
-        let split = self.runs_before(position);
-        if let Some(run) = split.checked_sub(1).map(|at| &self.runs[at]) {
-            let row = ((position - run.start as f64) / self.hop()).round();
-            if row < run.rows as f64 {
-                return Some(run.start as f64 + row.max(0.0) * self.hop());
+    /// Centre of the row of a series at a position, or else of the next one in a direction.
+    pub fn row_from(&self, series: Series, position: f64, forward: bool) -> Option<f64> {
+        let track = self.track(series);
+        let hop = track.hop as f64;
+        let oldest = self.oldest_of(track) as f64;
+        let position = if forward {
+            position.max(oldest)
+        } else {
+            position
+        };
+        let split = track.runs_before(position);
+        let found = 'found: {
+            if let Some(run) = split.checked_sub(1).map(|at| &track.runs[at]) {
+                let row = ((position - run.start as f64) / hop).round();
+                if row < run.rows as f64 {
+                    break 'found Some(run.start as f64 + row.max(0.0) * hop);
+                }
+                if !forward {
+                    break 'found Some(track.last_centre(run) as f64);
+                }
             }
-            if !forward {
-                return Some(self.last_centre(run) as f64);
-            }
-        }
-        let next = self.runs.get(split).filter(|_| forward);
-        next.map(|run| run.start as f64)
-    }
-
-    /// How many runs start at or before a position.
-    fn runs_before(&self, position: f64) -> usize {
-        let half = self.hop() / 2.0;
-        self.runs
-            .partition_point(|run| run.start as f64 - half <= position)
-    }
-
-    fn last_centre(&self, run: &Run) -> i64 {
-        run.start + (run.rows as i64 - 1) * self.hop
+            let next = track.runs.get(split).filter(|_| forward);
+            next.map(|run| run.start as f64)
+        };
+        // One that is only partly kept has its middle before that.
+        found
+            .map(|row| {
+                if row < oldest && forward {
+                    row + hop
+                } else {
+                    row
+                }
+            })
+            .filter(|row| *row >= oldest)
     }
 
     /// Every stretch without data, in order. A loss that is too short to leave one is still listed.
-    /// `tail` says what is missing at the end of the newest source.
-    fn gaps(&self, covered: impl Iterator<Item = Covered>, tail: Gap) -> Vec<(i64, i64, Gap)> {
+    /// What is missing at the end of the newest source is still to come from `pending` on.
+    fn gaps(
+        &self,
+        covered: impl Iterator<Item = Covered>,
+        oldest: i64,
+        pending: i64,
+    ) -> Vec<(i64, i64, Gap)> {
         let mut gaps = Vec::new();
-        let oldest = self.oldest();
-        if self.kept_from.is_some() {
+        if self.kept_from.is_some() || oldest > self.oldest() {
             gaps.push((i64::MIN, oldest, Gap::Forgotten));
         }
-        let mut covered = covered.peekable();
+        let mut covered = covered.filter(|part| part.to > oldest).peekable();
         let mut before: Option<&Piece> = None;
         for piece in &self.pieces {
             if let Some(before) = before {
@@ -585,34 +712,49 @@ impl Timeline {
             let mut at = piece.from.max(oldest);
             while let Some(part) = covered.next_if(|part| part.from <= piece.to) {
                 let from = part.from.max(at);
-                if from > at || part.lost {
-                    let kind = if part.lost {
-                        Gap::Lost
-                    } else {
-                        Gap::Unanalysed
-                    };
+                // What was lost before the oldest one is of no interest.
+                let lost = part.lost && part.from >= oldest;
+                if from > at || lost {
+                    let kind = if lost { Gap::Lost } else { Gap::Unanalysed };
                     gaps.push((at, from, kind));
                 }
                 at = part.to;
             }
             if at < piece.to {
                 let newest = self.pieces.back() == Some(piece);
-                let kind = if newest { tail } else { Gap::Unanalysed };
-                gaps.push((at, piece.to, kind));
+                let pending = if newest { pending } else { i64::MAX };
+                let split = pending.clamp(at, piece.to);
+                if at < split {
+                    gaps.push((at, split, Gap::Unanalysed));
+                }
+                if split < piece.to {
+                    gaps.push((split, piece.to, Gap::Pending));
+                }
             }
         }
         gaps
     }
 
     /// The gaps that each column of a picture touches, for data that covers these parts of the
-    /// axis. They are in order. Nothing but a border counts in a column that has one.
+    /// axis. They are in order. Nothing but a border counts in a column that has one. What is
+    /// missing at the end is still to come from `pending` on.
     pub fn gaps_in(
         &self,
         strip: &Strip,
         covered: impl Iterator<Item = Covered>,
-        tail: Gap,
+        pending: i64,
     ) -> Vec<Column> {
-        let gaps = self.gaps(covered, tail);
+        self.gaps_after(strip, covered, self.oldest(), pending)
+    }
+
+    fn gaps_after(
+        &self,
+        strip: &Strip,
+        covered: impl Iterator<Item = Covered>,
+        oldest: i64,
+        pending: i64,
+    ) -> Vec<Column> {
+        let gaps = self.gaps(covered, oldest, pending);
         let mut open = 0;
         let columns = (0..strip.width as usize).map(|x| {
             let samples = strip.samples(x);
@@ -637,25 +779,35 @@ impl Timeline {
         columns.collect()
     }
 
-    /// The parts of the axis that rows stand for.
-    fn rows(&self) -> impl Iterator<Item = Covered> {
-        self.runs.iter().map(|run| Covered {
-            from: run.start - self.hop / 2,
-            to: self.last_centre(run) + self.hop - self.hop / 2,
-            lost: run.lost,
-        })
+    /// From where on rows of a series can still come, if there are none.
+    fn pending(&self, series: Series) -> i64 {
+        let track = self.track(series);
+        match series {
+            _ if !track.is_wanted => i64::MAX,
+            // It always runs and needs samples around a row, so there is always something to come.
+            Series::Main => i64::MIN,
+            // It may have been asked for only now. Nothing comes for what is further back than half
+            // a window and half a row. Readings can be a little ahead of the rows.
+            Series::Bass => {
+                let late = 2 * self.main.hop;
+                self.end() as i64 - track.window / 2 - track.hop / 2 - late
+            }
+        }
     }
 
-    /// What the columns show. Every row is in the one that its centre is in, whatever else is in
-    /// there, except where another source begins.
-    pub fn columns(&self, strip: &Strip) -> Vec<Column> {
-        // The analysis needs samples around a row, so there is always something to come.
-        let mut columns = self.gaps_in(strip, self.rows(), Gap::Pending);
+    /// What the columns show of a series. Every row is in the one that its centre is in, whatever
+    /// else is in there, except where another source begins. Around that it is as wide as its hop.
+    pub fn columns(&self, series: Series, strip: &Strip) -> Vec<Column> {
+        let track = self.track(series);
+        let oldest = self.oldest_of(track);
+        let covered = track.runs.iter().map(|run| track.cover(run));
+        let mut columns = self.gaps_after(strip, covered, oldest, self.pending(series));
         for (x, column) in columns.iter_mut().enumerate() {
             if !column.is_border() {
-                self.gather(column, strip.samples(x));
-                if column.count == 0 {
-                    self.magnify(column, strip.centre(x));
+                let samples = strip.samples(x);
+                gather(track, column, samples.start.max(oldest)..samples.end);
+                if column.count == 0 && strip.centre(x) >= oldest as f64 {
+                    magnify(track, column, strip.centre(x));
                 }
             }
         }
@@ -664,9 +816,9 @@ impl Timeline {
 
     /// Leaves only the rows whose numbers are in one of these ranges, which are in order. For the
     /// others there was no analysis of what the picture is about.
-    pub fn restrict(&self, columns: &mut [Column], known: &[Range<u64>]) {
+    pub fn restrict(&self, series: Series, columns: &mut [Column], known: &[Range<u64>]) {
         let slots = HISTORY as u64;
-        let last = self.total.saturating_sub(1);
+        let last = self.track(series).total.saturating_sub(1);
         for column in columns.iter_mut().filter(|column| column.count > 0) {
             let back = (last % slots + slots - u64::from(column.first)) % slots;
             let first = last.saturating_sub(back);
@@ -702,60 +854,63 @@ impl Timeline {
         (samples.contains(&at) && !column.is_border()).then_some(at as f64)
     }
 
-    /// All rows whose centre is in a column.
-    fn gather(&self, column: &mut Column, samples: Range<i64>) {
-        let gone = |run: &Run| self.last_centre(run) < samples.start;
-        for run in self.runs.range(self.runs.partition_point(gone)..) {
-            // The first row at or after a sample.
-            let row = |at: i64| ((at - run.start).max(0) + self.hop - 1) / self.hop;
-            let (begin, end) = (row(samples.start), row(samples.end).min(run.rows as i64));
-            if begin >= end {
-                break;
-            }
-            if column.count == 0 {
-                column.first = slot(run.row + begin as u64);
-            }
-            column.count += (end - begin) as u32;
-        }
-    }
-
-    /// The run and the row in it that a position belongs to, and its distance from the centre of
-    /// that in rows.
-    fn place(&self, position: f64) -> Option<(&Run, u64, f64)> {
-        let run = &self.runs[self.runs_before(position).checked_sub(1)?];
-        let place = (position - run.start as f64) / self.hop();
-        let row = place.round().max(0.0);
-        (row < run.rows as f64).then_some((run, row as u64, place - row))
-    }
-
-    /// The row that stands for a position, or `None` in a gap. The next one would be of another
-    /// moment.
+    /// The row of the main series that stands for a position, or `None` in a gap. The next one would
+    /// be of another moment.
     pub fn row_at(&self, position: f64) -> Option<Row> {
-        let (run, row, _) = self.place(position)?;
+        if position < self.oldest_of(&self.main) as f64 {
+            return None;
+        }
+        let (run, row, _) = row_in(&self.main, position)?;
         Some(Row {
             number: run.row + row,
-            centre: (run.start + row as i64 * self.hop) as f64,
+            centre: (run.start + row as i64 * self.main.hop) as f64,
             before: row,
         })
     }
 
-    /// Why there is nothing at a position.
+    /// Why the main series has nothing at a position.
     pub fn gap_at(&self, position: f64) -> Option<Gap> {
         let strip = Strip::new(position.floor() + 1.0, 1.0, 1);
-        self.columns(&strip)[0].gap()
+        self.columns(Series::Main, &strip)[0].gap()
     }
+}
 
-    /// The row at a position, blended with its neighbour. Never across a gap.
-    fn magnify(&self, column: &mut Column, position: f64) {
-        let Some((run, row, toward)) = self.place(position) else {
-            return;
-        };
-        let other = row as f64 + toward.signum();
-        column.first = slot(run.row + row);
-        column.count = 1;
-        if other >= 0.0 && other < run.rows as f64 {
-            column.toward = toward as f32;
+/// All rows whose centre is in a column.
+fn gather(track: &Track, column: &mut Column, samples: Range<i64>) {
+    let gone = |run: &Run| track.last_centre(run) < samples.start;
+    for run in track.runs.range(track.runs.partition_point(gone)..) {
+        // The first row at or after a sample.
+        let row = |at: i64| ((at - run.start).max(0) + track.hop - 1) / track.hop;
+        let (begin, end) = (row(samples.start), row(samples.end).min(run.rows as i64));
+        if begin >= end {
+            break;
         }
+        if column.count == 0 {
+            column.first = slot(run.row + begin as u64);
+        }
+        column.count += (end - begin) as u32;
+    }
+}
+
+/// The run and the row in it that a position belongs to, and its distance from the centre of that
+/// in rows.
+fn row_in(track: &Track, position: f64) -> Option<(&Run, u64, f64)> {
+    let run = &track.runs[track.runs_before(position).checked_sub(1)?];
+    let place = (position - run.start as f64) / track.hop as f64;
+    let row = place.round().max(0.0);
+    (row < run.rows as f64).then_some((run, row as u64, place - row))
+}
+
+/// The row at a position, blended with its neighbour. Never across a gap.
+fn magnify(track: &Track, column: &mut Column, position: f64) {
+    let Some((run, row, toward)) = row_in(track, position) else {
+        return;
+    };
+    let other = row as f64 + toward.signum();
+    column.first = slot(run.row + row);
+    column.count = 1;
+    if other >= 0.0 && other < run.rows as f64 {
+        column.toward = toward as f32;
     }
 }
 
@@ -871,14 +1026,14 @@ pub mod tests {
         let scene = Scene::new();
         let mut timeline = timeline(&[]);
         for row in &scene.rows {
-            timeline.push(at(row.epoch, row.frame), row.lost);
+            timeline.push(Series::Main, at(row.epoch, row.frame), row.lost);
         }
         assert_eq!(timeline.end(), scene.end);
         let mut faults = std::collections::BTreeMap::new();
         for width in (20..400).step_by(19).chain([1000, 1777, 3001]) {
             for span in [0.3, 1.0, 1.9, 4.0, 12.0, 40.0].map(|seconds| seconds * 48_000.0) {
                 let strip = Strip::new(scene.end, span, width);
-                let columns = timeline.columns(&strip);
+                let columns = timeline.columns(Series::Main, &strip);
                 for (x, column) in columns.iter().enumerate() {
                     let range = scene.column(span, width, x);
                     let rows = column.first..column.first + column.count;
@@ -923,10 +1078,10 @@ pub mod tests {
             let mut timeline = timeline(&[(1, 1024), (1, 1536)]);
             let rows = (span - WINDOW) / HOP + 1;
             for row in 0..rows {
-                timeline.push(at(2, 1024 + row * HOP), false);
+                timeline.push(Series::Main, at(2, 1024 + row * HOP), false);
             }
             timeline.heard(at(2, span));
-            timeline.push(at(3, 1024), false);
+            timeline.push(Series::Main, at(3, 1024), false);
             let start = place(&timeline, at(2, 0));
             let end = place(&timeline, at(2, span));
             assert_eq!(end - start, span as f64);
@@ -938,7 +1093,7 @@ pub mod tests {
                 "right at both edges"
             );
             for width in 1..=4000 {
-                let columns = timeline.columns(&Strip::new(end, span as f64, width));
+                let columns = timeline.columns(Series::Main, &Strip::new(end, span as f64, width));
                 let mut fault = |what| *faults.entry((what, span)).or_insert(0) += 1;
                 if columns[0].is_border() {
                     fault("a border at the left edge");
@@ -958,7 +1113,7 @@ pub mod tests {
                 // One sample more at each side does touch the borders, but in one column only.
                 if width % 97 == 2 {
                     let strip = Strip::new(end + 1.0, span as f64 + 2.0, width);
-                    let columns = timeline.columns(&strip);
+                    let columns = timeline.columns(Series::Main, &strip);
                     let borders = columns.iter().filter(|column| column.is_border());
                     let ends = [columns[0], columns[width - 1]];
                     if borders.count() != 2 || !ends.iter().all(|column| column.is_border()) {
@@ -980,7 +1135,7 @@ pub mod tests {
     fn timeline(centres: &[(u64, u64)]) -> Timeline {
         let mut timeline = Timeline::new(HOP as usize, WINDOW as usize, 48_000);
         for (epoch, frame) in centres {
-            timeline.push(at(*epoch, *frame), false);
+            timeline.push(Series::Main, at(*epoch, *frame), false);
         }
         timeline
     }
@@ -995,7 +1150,7 @@ pub mod tests {
     /// The gap at a moment, as a picture of this one sample shows it.
     fn gap(timeline: &Timeline, moment: Moment) -> Option<Gap> {
         let position = place(timeline, moment);
-        timeline.columns(&Strip::new(position + 1.0, 1.0, 1))[0].gap()
+        timeline.columns(Series::Main, &Strip::new(position + 1.0, 1.0, 1))[0].gap()
     }
 
     #[test]
@@ -1005,7 +1160,7 @@ pub mod tests {
         for _ in 0..10 {
             // A complete window, then 511 lost samples, then another complete window.
             frame += WINDOW + 511;
-            timeline.push(at(1, frame), true);
+            timeline.push(Series::Main, at(1, frame), true);
         }
         let first = place(&timeline, at(1, 1024));
         let last = place(&timeline, at(1, frame));
@@ -1015,7 +1170,7 @@ pub mod tests {
         // The picture has every row where its time is, at any magnification.
         for width in [40, 333, 5000] {
             let (edge, span) = (last + 2048.0, 30_000.0);
-            let columns = timeline.columns(&Strip::new(edge, span, width));
+            let columns = timeline.columns(Series::Main, &Strip::new(edge, span, width));
             for row in 0..11 {
                 let centre = place(&timeline, at(1, 1024 + row * (WINDOW + 511)));
                 let x = (centre - (edge - span)) / span * width as f64;
@@ -1033,10 +1188,10 @@ pub mod tests {
     fn lost_input_and_missing_rows_are_told_apart() {
         let mut timeline = timeline(&[(1, 1024), (1, 1536)]);
         // Three rows were never delivered.
-        timeline.push(at(1, 1536 + 4 * HOP), false);
+        timeline.push(Series::Main, at(1, 1536 + 4 * HOP), false);
         // One sample was lost, so the analysis had to start over.
         let after = 1536 + 4 * HOP + WINDOW + 1;
-        timeline.push(at(1, after), true);
+        timeline.push(Series::Main, at(1, after), true);
         assert_eq!(gap(&timeline, at(1, 1536)), None);
         assert_eq!(gap(&timeline, at(1, 1536 + 2 * HOP)), Some(Gap::Unanalysed));
         assert_eq!(gap(&timeline, at(1, 1536 + 5 * HOP)), Some(Gap::Lost));
@@ -1051,9 +1206,10 @@ pub mod tests {
         assert_eq!(timeline.moment(place(&timeline, inside)), Some(inside));
 
         // A loss that leaves no space at all is still marked, in one column.
-        timeline.push(at(1, after + HOP), true);
+        timeline.push(Series::Main, at(1, after + HOP), true);
         for width in [16, 700] {
-            let columns = timeline.columns(&Strip::new(timeline.end(), 1700.0, width));
+            let columns =
+                timeline.columns(Series::Main, &Strip::new(timeline.end(), 1700.0, width));
             let lost = columns.iter().filter(|it| it.gap() == Some(Gap::Lost));
             assert_eq!(lost.count(), 1, "{width}");
         }
@@ -1073,14 +1229,17 @@ pub mod tests {
         assert_eq!(timeline.moment((end + timeline.end()) / 2.0), None);
 
         // The numbers continue, but it is another source.
-        timeline.push(at(2, 2048), false);
+        timeline.push(Series::Main, at(2, 2048), false);
         assert_eq!(timeline.era(), Some(at(2, 0).era));
         assert_eq!(timeline.moment(old), Some(at(1, 1536)));
         let new = place(&timeline, at(2, 2048));
         assert_eq!(timeline.moment(new), Some(at(2, 2048)));
         assert!(timeline.age(new, timeline.end()).is_some());
         assert_eq!(timeline.earlier_source(new), None);
-        let columns = timeline.columns(&Strip::new(timeline.end(), timeline.end(), 500));
+        let columns = timeline.columns(
+            Series::Main,
+            &Strip::new(timeline.end(), timeline.end(), 500),
+        );
         assert!(columns.iter().any(|it| it.gap() == Some(Gap::Border)));
         // No row is blended with one of the other source.
         for column in columns.iter().filter(|column| column.toward != 0.0) {
@@ -1096,12 +1255,12 @@ pub mod tests {
             },
             frame,
         };
-        timeline.push(restarted(1024), false);
+        timeline.push(Series::Main, restarted(1024), false);
         let again = place(&timeline, restarted(1024));
         assert_ne!(again, place(&timeline, at(1, 1024)));
         assert_eq!(timeline.moment(again), Some(restarted(1024)));
         // A late row of an earlier source has no place any longer.
-        assert!(!timeline.push(at(2, 5000), false));
+        assert!(!timeline.push(Series::Main, at(2, 5000), false));
         assert_eq!(timeline.era(), Some(restarted(0).era));
     }
 
@@ -1111,17 +1270,17 @@ pub mod tests {
         let end = timeline.end();
         let known = [1024, 1536, 2048].map(|frame| place(&timeline, at(1, frame)));
         for frame in [1536, 2048, 1024, 2559, 0] {
-            timeline.push(at(1, frame), false);
+            timeline.push(Series::Main, at(1, frame), false);
             assert_eq!(timeline.end(), end, "{frame}");
             assert_eq!(timeline.borders().count(), 0, "{frame}");
             let now = [1024, 1536, 2048].map(|frame| place(&timeline, at(1, frame)));
             assert_eq!(now, known, "{frame}");
         }
         // It took no slot either.
-        timeline.push(at(1, 2560), false);
+        timeline.push(Series::Main, at(1, 2560), false);
         let position = place(&timeline, at(1, 2560));
         assert_eq!(
-            timeline.columns(&Strip::new(position + 1.0, 2.0, 1))[0].first,
+            timeline.columns(Series::Main, &Strip::new(position + 1.0, 2.0, 1))[0].first,
             3
         );
     }
@@ -1129,7 +1288,7 @@ pub mod tests {
     #[test]
     fn moments_are_found_where_they_came_from() {
         let mut timeline = timeline(&[(1, 1024), (1, 1536), (1, 5000)]);
-        timeline.push(at(3, 1024), false);
+        timeline.push(Series::Main, at(3, 1024), false);
         timeline.heard(at(3, 4000));
         let mut found = 0;
         for position in 0..timeline.end() as i64 {
@@ -1147,7 +1306,7 @@ pub mod tests {
         assert_eq!((empty.moment(0.0), empty.end()), (None, 0.0));
         assert!(
             empty
-                .columns(&Strip::new(0.0, 100.0, 4))
+                .columns(Series::Main, &Strip::new(0.0, 100.0, 4))
                 .iter()
                 .all(|it| it.count == 0)
         );
@@ -1158,7 +1317,7 @@ pub mod tests {
         let mut timeline = timeline(&[]);
         timeline.heard(at(1, 1_000_000));
         // The first row is about samples before the first news.
-        timeline.push(at(1, 999_500), false);
+        timeline.push(Series::Main, at(1, 999_500), false);
         assert!(timeline.end() < 10_000.0);
         assert!(place(&timeline, at(1, 999_500)) >= 0.0);
         assert_eq!(timeline.find(at(1, 500_000)), Place::Earlier);
@@ -1169,14 +1328,14 @@ pub mod tests {
         // Every second row is missing, so that every row is a run of its own.
         let mut timeline = timeline(&[]);
         for row in 0..3 * KEPT {
-            timeline.push(at(1, 1024 + 2 * row * HOP), false);
+            timeline.push(Series::Main, at(1, 1024 + 2 * row * HOP), false);
         }
-        assert!(timeline.runs.len() as u64 <= KEPT);
+        assert!(timeline.main.runs.len() as u64 <= KEPT);
         assert_eq!(timeline.find(at(1, 1024)), Place::Earlier);
         let oldest = timeline.oldest() as f64;
         assert_eq!(timeline.moment(oldest - 1.0), None);
         assert!(timeline.moment(oldest).is_some());
-        let columns = timeline.columns(&Strip::new(oldest + 100.0, 200.0, 2));
+        let columns = timeline.columns(Series::Main, &Strip::new(oldest + 100.0, 200.0, 2));
         assert_eq!(columns[0].gap(), Some(Gap::Forgotten));
         assert_eq!((columns[0].count, columns[1].count), (0, 1));
 
@@ -1186,7 +1345,7 @@ pub mod tests {
             timeline.heard(at(epoch, 100));
         }
         assert!(timeline.pieces.len() <= MAX_PIECES);
-        assert!(!timeline.gaps(timeline.rows(), Gap::Pending).is_empty());
+        assert!(!timeline.gaps([].into_iter(), 0, 0).is_empty());
     }
 
     #[test]
@@ -1197,14 +1356,14 @@ pub mod tests {
             timeline.heard(at(epoch, 1600));
         }
         assert_eq!(timeline.moment(old), None);
-        let column = timeline.columns(&Strip::new(old + 1.0, 2.0, 1))[0];
+        let column = timeline.columns(Series::Main, &Strip::new(old + 1.0, 2.0, 1))[0];
         assert_eq!((column.count, column.gap()), (0, Some(Gap::Forgotten)));
         assert_eq!(timeline.forgotten(), Some(timeline.oldest() as f64));
         // What comes afterwards is where it belongs.
         let next = at(2 + MAX_PIECES as u64, 1024);
-        timeline.push(next, false);
+        timeline.push(Series::Main, next, false);
         let position = place(&timeline, next);
-        let column = timeline.columns(&Strip::new(position + 1.0, 2.0, 1))[0];
+        let column = timeline.columns(Series::Main, &Strip::new(position + 1.0, 2.0, 1))[0];
         assert_eq!((column.first, column.count), (2, 1));
     }
 
@@ -1213,13 +1372,13 @@ pub mod tests {
         let mut timeline = timeline(&[]);
         let mut frame = 1024;
         for row in 0..500 {
-            timeline.push(at(1, frame), false);
+            timeline.push(Series::Main, at(1, frame), false);
             frame += if row % 37 == 0 { 2300 } else { HOP };
         }
         let end = timeline.end();
         for width in [7, 60, 211] {
             let mut rows = Vec::new();
-            for column in timeline.columns(&Strip::new(end, end, width)) {
+            for column in timeline.columns(Series::Main, &Strip::new(end, end, width)) {
                 rows.extend(column.first..column.first + column.count);
             }
             assert!(rows.is_sorted_by(|a, b| a < b), "{width}");
@@ -1231,12 +1390,12 @@ pub mod tests {
     fn steps_go_from_row_to_row_and_over_gaps() {
         let timeline = timeline(&[(1, 1024), (1, 1536), (1, 9000)]);
         let [a, b, c] = [1024, 1536, 9000].map(|frame| place(&timeline, at(1, frame)));
-        assert_eq!(timeline.row_from(a + 100.0, true), Some(a));
-        assert_eq!(timeline.row_from(b - 100.0, false), Some(b));
-        assert_eq!(timeline.row_from(b + 2000.0, true), Some(c));
-        assert_eq!(timeline.row_from(b + 2000.0, false), Some(b));
-        assert_eq!(timeline.row_from(c + 2000.0, true), None);
-        assert_eq!(timeline.row_from(a - 2000.0, false), None);
-        assert_eq!(timeline.row_from(a - 2000.0, true), Some(a));
+        assert_eq!(timeline.row_from(Series::Main, a + 100.0, true), Some(a));
+        assert_eq!(timeline.row_from(Series::Main, b - 100.0, false), Some(b));
+        assert_eq!(timeline.row_from(Series::Main, b + 2000.0, true), Some(c));
+        assert_eq!(timeline.row_from(Series::Main, b + 2000.0, false), Some(b));
+        assert_eq!(timeline.row_from(Series::Main, c + 2000.0, true), None);
+        assert_eq!(timeline.row_from(Series::Main, a - 2000.0, false), None);
+        assert_eq!(timeline.row_from(Series::Main, a - 2000.0, true), Some(a));
     }
 }

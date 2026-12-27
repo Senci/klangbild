@@ -7,6 +7,8 @@ use eframe::egui::{
     vec2,
 };
 
+use klangbild_core::Series;
+
 use super::{
     OLD, PanelCx, Readout, hint,
     history::{Age, layout},
@@ -16,7 +18,7 @@ use crate::{
     axis::{FrequencyAxis, round_values, stft_bin},
     cursor::{Cursor, Mark, When},
     layout::{Panel, PanelId, Side},
-    live::{Live, Missing, Peak, Signal},
+    live::{Layer, Live, Missing, Peak, Signal},
     settings::{ChannelMode, Choice as _, Graph},
     slice::{Edges, Partition, Strongest},
     theme::font,
@@ -265,7 +267,11 @@ pub fn step(
     let row = |towards: f64| match set {
         Some(at) => {
             let known = timeline.row_at(at).map_or(at, |row| row.centre);
-            let next = timeline.row_from(known + towards * timeline.hop(), towards > 0.0);
+            let next = timeline.row_from(
+                Series::Main,
+                known + towards * timeline.hop(Series::Main),
+                towards > 0.0,
+            );
             next.or(Some(at))
         }
         None => signal.row_now(),
@@ -278,9 +284,9 @@ pub fn step(
         Side::Below => (chosen, -1.0),
     };
     let axis = axis(view, signal);
-    let bins = signal.bins();
-    let bin = |hz: f32| stft_bin(hz, bins, signal.sample_rate());
-    let hz = |bin: f32| bin / stft_bin(1.0, bins, signal.sample_rate());
+    let size = signal.fft_size(Layer::Stft);
+    let bin = |hz: f32| stft_bin(hz, size, signal.sample_rate());
+    let hz = |bin: f32| bin / stft_bin(1.0, size, signal.sample_rate());
     let (lowest, highest) = (bin(axis.hz(0.0)).ceil(), bin(axis.hz(1.0)).floor());
     let to = match from.hz {
         Some([low, high]) => {
@@ -306,7 +312,7 @@ pub fn step(
 fn is_old(signal: &Signal, position: f64) -> bool {
     // The newest row is always as old as half of the samples behind it.
     let age = signal.timeline.age(position, signal.timeline.end());
-    age.is_none_or(|age| age > OLD + signal.timeline.support())
+    age.is_none_or(|age| age > OLD + signal.timeline.support(Series::Main))
 }
 
 /// What there is to draw of one curve.
@@ -735,7 +741,8 @@ pub fn options(ui: &mut Ui, _: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>) 
     let default = Graph::default();
     spectrum::scale_setting(ui, &look, &mut view.scale, &default.scale);
     let range = [&mut view.min_hz, &mut view.max_hz];
-    spectrum::frequency_settings(ui, &look, range, [default.min_hz, default.max_hz]);
+    let usual = [default.min_hz, default.max_hz];
+    spectrum::frequency_settings(ui, &look, range, usual, 48_000.0);
     let names = ["Lowest level", "Highest level"];
     let range = [&mut view.min_db, &mut view.max_db];
     spectrum::level_settings(ui, &look, names, range, [default.min_db, default.max_db]);
@@ -1962,6 +1969,7 @@ mod tests {
         for kind in [
             "spectrogram",
             "mel",
+            "bass",
             "spectrum",
             "waveform",
             "scope",
@@ -2219,6 +2227,7 @@ mod tests {
         for (kind, hidden) in [
             ("spectrum", false),
             ("spectrogram", false),
+            ("bass", false),
             ("waveform", false),
             ("scope", false),
             ("stereo", false),
@@ -2371,6 +2380,7 @@ mod tests {
                 ("spectrum", "side"),
                 ("spectrogram", "side"),
                 ("mel", "stereo"),
+                ("bass", "side"),
                 ("waveform", "stereo"),
                 ("waveform", "side"),
             ] {
@@ -2388,6 +2398,7 @@ mod tests {
                     bench.feed(vec![named(name, epoch, Channels::Stereo)]);
                     let all = [Projection::Side, Projection::Stereo].map(|it| (it, -4.0));
                     bench.feed(rows(epoch, 0..150, &all));
+                    bench.feed(crate::panels::bass::bass(epoch, 0..30, &all));
                     let peaks = levels([1.06, 0.86, 0.3, 0.2], -18.8);
                     bench.feed(steady(epoch, 0..76_800, peaks));
                 }
@@ -2401,7 +2412,8 @@ mod tests {
                 ] {
                     bench.size = Some(vec2(w, h));
                     let moment = at(&bench, 1, 1024 + 120 * 512);
-                    put(&mut bench, id, moment, Some(1500.0));
+                    let hz = if kind == "bass" { 150.0 } else { 1500.0 };
+                    put(&mut bench, id, moment, Some(hz));
                     bench.app.cursor.as_mut().unwrap().window = 2;
                     bench.pass(2, Vec::new());
                     let (shapes, _) = bench.pass(2, Vec::new());

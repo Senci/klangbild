@@ -141,7 +141,13 @@ pub type Strongest = (usize, f32);
 
 impl Partition {
     pub fn new(axis: FrequencyAxis, columns: usize, bins: usize, sample_rate: u32) -> Self {
-        let bin = |x: usize| stft_bin(axis.hz(x as f32 / columns as f32), bins, sample_rate);
+        let bin = |x: usize| {
+            stft_bin(
+                axis.hz(x as f32 / columns as f32),
+                2 * (bins - 1),
+                sample_rate,
+            )
+        };
         let mut first: Vec<_> = (0..columns)
             .map(|x| (bin(x).ceil() as usize).min(bins))
             .collect();
@@ -187,7 +193,7 @@ impl Partition {
     /// picture.
     pub fn find(&self, hz: f32) -> Option<(usize, usize)> {
         let (first, end) = (self.first[0], self.first[self.columns()]);
-        let bin = stft_bin(hz, self.bins, self.sample_rate).round() as usize;
+        let bin = stft_bin(hz, 2 * (self.bins - 1), self.sample_rate).round() as usize;
         let bin = bin.max(first).min(end.checked_sub(1)?);
         // The last column that begins there or before. Those without any bin begin there as well.
         let column = self.first.partition_point(|it| *it <= bin).checked_sub(1)?;

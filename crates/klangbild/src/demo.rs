@@ -15,10 +15,10 @@ use std::{
 
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{
-    AnalysisConfig, ChannelMeter, Channels, Command, Demand, Edge, Engine, Event, FLOOR_DB, Format,
-    Loudness, MEL_BANDS, Meters, Projection, Reading, ScopeFrame, SourceId, SourceInfo, SourceKind,
-    Spectrum, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WAVE_BLOCK, WIDTH_BAND_EDGES,
-    Waker, WaveBlock, WaveLevel,
+    AnalysisConfig, BASS_FFT_SIZE, BASS_HOP, ChannelMeter, Channels, Command, Demand, Edge, Engine,
+    Event, FLOOR_DB, Format, Loudness, MEL_BANDS, Meters, Projection, Reading, ScopeFrame, Series,
+    SourceId, SourceInfo, SourceKind, Spectrum, SpectrumRow, Stamp, Status, StereoFrame,
+    TriggerMode, WAVE_BLOCK, WIDTH_BAND_EDGES, Waker, WaveBlock, WaveLevel, bass_bins,
 };
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
@@ -425,10 +425,66 @@ struct WaveState {
     lost: bool,
 }
 
+/// The slow analysis of low frequencies.
+struct Bass {
+    wanted: Vec<Projection>,
+    /// How many there are since it was asked for, or since the last gap.
+    samples: usize,
+    gap_before: bool,
+    fft: Arc<dyn RealToComplex<f32>>,
+    window: Vec<f32>,
+}
+
+impl Bass {
+    fn new() -> Self {
+        Self {
+            wanted: Vec::new(),
+            samples: 0,
+            gap_before: false,
+            fft: RealFftPlanner::new().plan_fft_forward(BASS_FFT_SIZE),
+            window: hann(BASS_FFT_SIZE),
+        }
+    }
+}
+
+fn hann(size: usize) -> Vec<f32> {
+    let window = |index: usize| 0.5 - 0.5 * (TAU * index as f32 / size as f32).cos();
+    (0..size).map(window).collect()
+}
+
+/// Both channels of some frames, which are as many as the window has.
+fn transform(
+    frames: &[[f32; 2]],
+    window: &[f32],
+    fft: &dyn RealToComplex<f32>,
+) -> [Vec<Complex<f32>>; 2] {
+    std::array::from_fn(|channel| {
+        let input = frames.iter().zip(window);
+        let mut input: Vec<f32> = input.map(|(it, window)| it[channel] * window).collect();
+        let mut output = fft.make_output_vec();
+        fft.process(&mut input, &mut output)
+            .expect("the sizes match");
+        output
+    })
+}
+
+/// The squared magnitude of a bin.
+fn square(projection: Projection, left: Complex<f32>, right: Complex<f32>) -> f32 {
+    match projection {
+        Projection::Stereo => (left.norm_sqr() + right.norm_sqr()) / 2.0,
+        Projection::Left => left.norm_sqr(),
+        Projection::Right => right.norm_sqr(),
+        Projection::Mid => (left + right).norm_sqr() / 2.0,
+        Projection::Side => (left - right).norm_sqr() / 2.0,
+    }
+}
+
 struct Analyzer {
     epoch: u64,
     config: AnalysisConfig,
     wanted: Vec<Projection>,
+    /// Only while somebody needs it.
+    bass: Option<Bass>,
     /// Only while somebody needs it.
     wave: Option<WaveState>,
     mono: bool,
@@ -456,6 +512,7 @@ impl Analyzer {
             epoch,
             config,
             wanted: vec![Projection::Stereo],
+            bass: None,
             wave: None,
             mono,
             frame: 0,
@@ -485,9 +542,7 @@ impl Analyzer {
         self.config = config;
         let size = config.fft_size;
         self.fft = RealFftPlanner::new().plan_fft_forward(size);
-        self.window = (0..size)
-            .map(|index| 0.5 - 0.5 * (TAU * index as f32 / size as f32).cos())
-            .collect();
+        self.window = hann(size);
         let (low, high) = mel_range(RATE as u32);
         let step = (high - low) / (MEL_BANDS + 1) as f32;
         let bin_hz = RATE as f32 / size as f32;
@@ -510,13 +565,21 @@ impl Analyzer {
 
     /// The same rules as in the engine.
     fn observe(&mut self, demand: &Demand) {
-        let spectra = &demand.spectra;
         self.wave = demand.wave.then(|| self.wave.unwrap_or_default());
-        let has = |projection: &Projection| match self.mono {
-            true => *projection == Projection::Stereo && !spectra.is_empty(),
-            false => spectra.contains(projection),
+        let mono = self.mono;
+        let asked = |spectra: &[Projection]| -> Vec<_> {
+            let has = |projection: &Projection| match mono {
+                true => *projection == Projection::Stereo && !spectra.is_empty(),
+                false => spectra.contains(projection),
+            };
+            Projection::ALL.into_iter().filter(has).collect()
         };
-        self.wanted = Projection::ALL.into_iter().filter(has).collect();
+        self.wanted = asked(&demand.spectra);
+        let wanted = asked(&demand.bass);
+        self.bass = (!wanted.is_empty()).then(|| Bass {
+            wanted,
+            ..self.bass.take().unwrap_or_else(Bass::new)
+        });
     }
 
     fn reset_meters(&mut self) {
@@ -529,6 +592,9 @@ impl Analyzer {
         self.frame += frames as u64;
         self.recent.clear();
         self.gap_before = true;
+        if let Some(bass) = &mut self.bass {
+            (bass.samples, bass.gap_before) = (0, true);
+        }
         self.wave = self.wave.map(|_| WaveState {
             lost: true,
             ..WaveState::default()
@@ -557,6 +623,7 @@ impl Analyzer {
             self.since_hop = 0;
             events.push(Event::Spectrum(self.spectrum()));
         }
+        events.extend(self.bass(samples.len()).map(Event::Spectrum));
         self.since_publish += samples.len();
         if self.since_publish >= RATE / 30 {
             self.since_publish = 0;
@@ -679,34 +746,14 @@ impl Analyzer {
     fn spectrum(&mut self) -> SpectrumRow {
         let size = self.config.fft_size;
         let frames = &self.recent[self.recent.len() - size..];
-        let spectra: [Vec<Complex<f32>>; 2] = std::array::from_fn(|channel| {
-            let mut input: Vec<f32> = frames
-                .iter()
-                .zip(&self.window)
-                .map(|(frame, window)| frame[channel] * window)
-                .collect();
-            let mut output = self.fft.make_output_vec();
-            self.fft
-                .process(&mut input, &mut output)
-                .expect("the sizes match");
-            output
-        });
+        let spectra = transform(frames, &self.window, self.fft.as_ref());
         let sum: f32 = self.window.iter().sum();
         let square_sum: f32 = self.window.iter().map(|window| window * window).sum();
         let last = size / 2;
         let sides = |bin: usize| if bin == 0 || bin == last { 1.0f32 } else { 2.0 };
         let power = |square: f32, bin: usize| sides(bin) * square / (size as f32 * square_sum);
         let measure = |projection: &Projection| {
-            let square = |bin: usize| {
-                let (left, right) = (spectra[0][bin], spectra[1][bin]);
-                match projection {
-                    Projection::Stereo => (left.norm_sqr() + right.norm_sqr()) / 2.0,
-                    Projection::Left => left.norm_sqr(),
-                    Projection::Right => right.norm_sqr(),
-                    Projection::Mid => (left + right).norm_sqr() / 2.0,
-                    Projection::Side => (left - right).norm_sqr() / 2.0,
-                }
-            };
+            let square = |bin: usize| square(*projection, spectra[0][bin], spectra[1][bin]);
             let tone = |bin: usize| {
                 let amplitude = sides(bin) / sum;
                 (10.0 * (square(bin) * amplitude * amplitude).log10()).max(FLOOR_DB)
@@ -745,8 +792,10 @@ impl Analyzer {
         }
 
         SpectrumRow {
+            series: Series::Main,
             centre: self.stamp(size / 2),
             sample_rate: RATE as u32,
+            fft_size: size,
             hop: self.config.hop,
             gap_before: std::mem::take(&mut self.gap_before),
             spectra: measured,
@@ -756,6 +805,43 @@ impl Analyzer {
                 .map(|(_, weights)| weights.iter().any(|&weight| weight > 0.0))
                 .collect(),
         }
+    }
+
+    /// The next row of the bass if these newest samples complete one. The first one takes
+    /// [`BASS_FFT_SIZE`] of them.
+    fn bass(&mut self, count: usize) -> Option<SpectrumRow> {
+        let centre = self.stamp(BASS_FFT_SIZE / 2);
+        let bass = self.bass.as_mut()?;
+        bass.samples += count;
+        let after = bass.samples.checked_sub(BASS_FFT_SIZE)?;
+        if after % BASS_HOP >= count {
+            return None;
+        }
+        let frames = &self.recent[self.recent.len() - BASS_FFT_SIZE..];
+        let [left, right] = transform(frames, &bass.window, bass.fft.as_ref());
+        let sum: f32 = bass.window.iter().sum();
+        let level = |projection, bin: usize| {
+            let amplitude = if bin == 0 { 1.0 } else { 2.0 } / sum;
+            let square = square(projection, left[bin], right[bin]);
+            (10.0 * (square * amplitude * amplitude).log10()).max(FLOOR_DB)
+        };
+        let spectra = bass.wanted.iter().map(|projection| Spectrum {
+            projection: *projection,
+            stft_db: (0..bass_bins(RATE as u32))
+                .map(|bin| level(*projection, bin))
+                .collect(),
+            mel_db: [].into(),
+        });
+        Some(SpectrumRow {
+            series: Series::Bass,
+            centre,
+            sample_rate: RATE as u32,
+            fft_size: BASS_FFT_SIZE,
+            hop: BASS_HOP,
+            spectra: spectra.collect(),
+            gap_before: std::mem::take(&mut bass.gap_before),
+            mel_supported: [].into(),
+        })
     }
 
     fn scope(&self) -> Option<ScopeFrame> {
@@ -949,7 +1035,7 @@ mod tests {
             analyzer.mono = mono;
             analyzer.observe(&Demand {
                 spectra: asked,
-                wave: false,
+                ..Demand::default()
             });
             let row = analyzer.spectrum();
             assert_eq!(row.spectra.len(), expected.len());
@@ -971,6 +1057,7 @@ mod tests {
             let mut play = |from: usize, to: usize, wave: bool| {
                 analyzer.observe(&Demand {
                     spectra: Vec::new(),
+                    bass: Vec::new(),
                     wave,
                 });
                 let mut blocks = Vec::new();
@@ -1111,5 +1198,75 @@ mod tests {
         };
         assert!(answer.contains("does not read files"));
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn the_demo_has_a_bass_like_the_engine() {
+        // The two notes that only this one splits.
+        let note =
+            |hz: f32, frame: usize| 0.25 * (TAU * hz * (frame % 48_000) as f32 / 48_000.0).sin();
+        let tone = |frame: usize| note(46.875, frame % 4096) + note(58.593_75, frame % 4096);
+        for mono in [false, true] {
+            let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), mono);
+            let play = |analyzer: &mut Analyzer, from: usize, to: usize| {
+                let mut rows = Vec::new();
+                for start in (from..to).step_by(BLOCK) {
+                    let samples: Vec<_> = (start..start + BLOCK).map(|it| [tone(it); 2]).collect();
+                    for event in analyzer.process(&samples, 0) {
+                        match event {
+                            Event::Spectrum(row) if row.series == Series::Bass => rows.push(row),
+                            _ => {}
+                        }
+                    }
+                }
+                rows
+            };
+            assert!(play(&mut analyzer, 0, 40_960).is_empty(), "nobody asked");
+            let bass = |bass: &[Projection]| Demand {
+                bass: bass.to_vec(),
+                ..Demand::default()
+            };
+            analyzer.observe(&bass(&[Projection::Side, Projection::Left]));
+            let rows = play(&mut analyzer, 40_960, 40_960 + 24_576);
+            let centres: Vec<_> = rows.iter().map(|row| row.centre.frame).collect();
+            assert_eq!(centres, [0, 1, 2, 3, 4].map(|it| 40_960 + 8192 + it * 2048));
+            for row in &rows {
+                assert_eq!(
+                    (row.hop, row.fft_size, row.gap_before),
+                    (2048, 16_384, false)
+                );
+                let expected = if mono {
+                    vec![Projection::Stereo]
+                } else {
+                    vec![Projection::Left, Projection::Side]
+                };
+                assert_eq!(
+                    row.spectra
+                        .iter()
+                        .map(|it| it.projection)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                let levels = &row.spectra[0].stft_db;
+                assert_eq!(levels.len(), 103);
+                assert!((levels[16] + 12.04).abs() < 0.05 && (levels[20] + 12.04).abs() < 0.05);
+                assert!(levels[18] < -80.0, "{}", levels[18]);
+                if !mono {
+                    assert_eq!(row.spectra[1].stft_db[16], FLOOR_DB);
+                }
+            }
+            // A gap starts it over. Another channel does not.
+            analyzer.gap(BLOCK);
+            let from = 40_960 + 24_576 + BLOCK;
+            assert!(play(&mut analyzer, from, from + 10_240).is_empty());
+            analyzer.observe(&bass(&[Projection::Stereo]));
+            let rows = play(&mut analyzer, from + 10_240, from + 18_432);
+            let found: Vec<_> = rows
+                .iter()
+                .map(|it| (it.centre.frame, it.gap_before))
+                .collect();
+            let from = from as u64 + 8192;
+            assert_eq!(found, [(from, true), (from + 2048, false)]);
+        }
     }
 }

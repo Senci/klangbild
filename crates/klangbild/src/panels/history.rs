@@ -64,25 +64,27 @@ impl TimeAxis {
     /// place to start from it is the middle.
     ///
     /// `held` returns a position if the view has something there, or else the next one in a
-    /// direction (forward if that is set). What it does not have is stepped over.
+    /// direction (forward if that is set). What it does not have is stepped over. `hop` is how far
+    /// apart its rows are.
     pub fn step(
         &self,
         timeline: &Timeline,
+        hop: f64,
         held: impl Fn(f64, bool) -> Option<f64>,
         known: Option<f64>,
         towards: f64,
     ) -> Option<Moment> {
         let first = (self.edge - self.span).max(timeline.oldest() as f64);
         let start = known.unwrap_or((first + self.edge) / 2.0);
-        let far = (self.span / 100.0).max(timeline.hop());
+        let far = (self.span / 100.0).max(hop);
         let shown = |place: &f64| *place >= first && self.holds(*place);
         let next = |forward| held(start + towards * far, forward).filter(shown);
         // The last place on screen in a direction, for a step that is too long for what is left.
         let last = |forward: bool| {
             let (edge, back) = if forward {
-                (self.edge - 1.0, -timeline.hop())
+                (self.edge - 1.0, -hop)
             } else {
-                (first, timeline.hop())
+                (first, hop)
             };
             let nearest = held(edge, !forward)?;
             // The nearest one can be just outside.

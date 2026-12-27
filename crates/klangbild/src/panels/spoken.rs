@@ -5,7 +5,10 @@
 
 use eframe::egui::{Role, Ui};
 
-use super::{OLD, PanelCx, age_of_reading, graph::Shown, history, scope, title, waiting_text};
+use super::{
+    OLD, PanelCx, age_of_reading, graph::Shown, history, scope, spectrum::Price, title,
+    waiting_text,
+};
 use crate::{
     layout::{Panel, View},
     widgets::number,
@@ -37,7 +40,11 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
             (time, link.reading.as_ref())
         }
     };
-    let name = format!("{}: {time}", title(panel, &link.scene));
+    let mut name = format!("{}: {time}", title(panel, &link.scene));
+    if let View::Bass(_) = panel.view {
+        let [late, blur] = Price::of(cx.live.seen(panel.linked)).texts();
+        name += &format!(", {late} later than the others, {blur} blur");
+    }
     ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
         node.set_role(Role::Figure);
         node.set_label(name);

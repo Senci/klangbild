@@ -57,7 +57,9 @@ pub fn step(view: &Wave, signal: &Signal, from: Mark, side: Side) -> Option<Mome
         _ => 0.0,
     };
     let held = |position, forward| signal.wave.held_from(position, forward);
-    TimeAxis::new(view.seconds, signal).step(&signal.timeline, held, known, towards)
+    let timeline = &signal.timeline;
+    let hop = timeline.hop(klangbild_core::Series::Main);
+    TimeAxis::new(view.seconds, signal).step(timeline, hop, held, known, towards)
 }
 
 /// One trace with a place of its own.

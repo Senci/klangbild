@@ -158,6 +158,7 @@ pub mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::live::Layer;
     use crate::{
         action::Action,
         app::tests::Bench,
@@ -1127,7 +1128,7 @@ pub mod tests {
             (
                 signal.edge,
                 signal
-                    .ring(Default::default(), false)
+                    .ring(Default::default(), Layer::Stft)
                     .lock()
                     .unwrap()
                     .total(),
@@ -2431,7 +2432,7 @@ pub mod tests {
         let signal = feed.live.now();
         for projection in [Stereo, Left, Right] {
             let strip = Strip::new(signal.timeline.end() - 768.0, 690.0 * 512.0, 690);
-            let (columns, missing) = signal.columns(projection, &strip);
+            let (columns, missing) = signal.columns(projection, Layer::Stft, &strip);
             let gaps = columns.iter().filter(|column| column.gap().is_some());
             assert_eq!(gaps.count(), 0, "{projection:?}");
             assert!(!missing.contains(&true), "{projection:?}");
@@ -2488,9 +2489,12 @@ pub mod tests {
                     );
                     let feed = bench.feed_lock();
                     let signal = feed.live.view();
-                    let ring = signal.ring(Projection::ALL[index], false).lock().unwrap();
+                    let ring = signal
+                        .ring(Projection::ALL[index], Layer::Stft)
+                        .lock()
+                        .unwrap();
                     assert_eq!(ring.bins(), fft_size / 2 + 1);
-                    assert!(ring.stored(49, 7) > 1);
+                    assert!(ring.stored(at as u32 - 1, 7) > 1);
                 }
             }
             bench.act(Action::Freeze);
@@ -2626,7 +2630,9 @@ pub mod tests {
             let feed = bench.feed_lock();
             // At most every channel once for the running and once for the held picture.
             let one = (sizes.iter().max().unwrap() / 2 + 1 + klangbild_core::MEL_BANDS) * 2 * 4096;
-            assert!(crate::live::tests::memory(&feed.live) <= 10 * one);
+            assert!(
+                crate::live::tests::memory(&feed.live, klangbild_core::Series::Main) <= 10 * one
+            );
         }
         assert!(read > 250, "{read}");
     }
@@ -2983,6 +2989,7 @@ pub mod tests {
             ("spectrogram", "side"),
             ("spectrum", "side"),
             ("mel", "stereo"),
+            ("bass", "side"),
             ("scope", "mid"),
         ] {
             let mut bench = Bench::new("narrow-reading");
@@ -2994,6 +3001,11 @@ pub mod tests {
             ] }));
             let mut events = signal();
             events.retain(|event| !matches!(event, EngineEvent::Spectrum(_)));
+            if kind == "bass" {
+                // In the order in which it would arrive.
+                let low = [(Projection::Side, -18.8)];
+                events.splice(1..1, crate::panels::bass::bass(1, 0..290, &low));
+            }
             bench.feed(events);
             let peaks = levels([1.06, 0.86, 0.3, 0.2], -18.8);
             bench.feed(steady(1, 0..614_400, peaks));
@@ -4174,7 +4186,7 @@ pub mod tests {
     #[test]
     fn a_header_has_room_for_its_state() {
         let mut bench = bench("header-room");
-        for kind in ["spectrogram", "mel", "scope", "stereo", "meters"] {
+        for kind in ["spectrogram", "mel", "bass", "scope", "stereo", "meters"] {
             bench.arrange(json!({ "windows": [
                 { "number": 1, "root": tabs("audit") },
                 { "number": 2, "root": tabs(kind) },
@@ -4208,6 +4220,7 @@ pub mod tests {
         for (kind, title) in [
             ("spectrogram", "Spectrogram"),
             ("mel", "Mel"),
+            ("bass", "Bass"),
             ("scope", "Oscilloscope"),
             ("stereo", "Stereo field"),
             ("meters", "Meters"),
