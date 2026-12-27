@@ -169,10 +169,12 @@ impl Strip {
         self.start as f64 + (x as f64 + 0.5) * self.span as f64 / self.width as f64
     }
 
-    /// The column that a position is in, or else the nearest one.
-    pub fn column(&self, position: f64) -> usize {
-        let sample = (position.floor() as i64 - self.start).clamp(0, self.span - 1);
-        (sample * self.width / self.span) as usize
+    /// The column that a position is in, or `None` if it is not in the picture. The nearest one
+    /// would show something else.
+    pub fn column(&self, position: f64) -> Option<usize> {
+        let sample = position.floor() as i64 - self.start;
+        let inside = (0..self.span).contains(&sample);
+        inside.then(|| (sample * self.width / self.span) as usize)
     }
 }
 
@@ -715,10 +717,10 @@ pub mod tests {
                 }
                 // Every row is where its stamp says.
                 for (slot, row) in scene.rows.iter().enumerate() {
-                    if row.at < scene.end - span {
+                    let Some(x) = strip.column(row.at) else {
+                        assert!(row.at < scene.end - span.round());
                         continue;
-                    }
-                    let x = strip.column(row.at);
+                    };
                     let [from, to] = scene.column(span, width, x);
                     assert!((from..to).contains(&row.at));
                     let column = columns[x];

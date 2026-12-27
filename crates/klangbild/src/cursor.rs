@@ -529,38 +529,101 @@ mod tests {
         bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
         let picture = panel(&bench, MAIN, 0);
         let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
-        // Every row has its own level.
-        let level = |index: u64| -80.0 + index as f32 / 4.0;
+        // Neighbours are far apart.
+        let level = |index: u64| -20.0 - (index * 37 % 60) as f32;
         let row = |index| row(1, 1024 + index * 512, level(index));
-        events.extend((0..200).map(|index| EngineEvent::Spectrum(row(index))));
+        events.extend((0..1200).map(|index| EngineEvent::Spectrum(row(index))));
         bench.feed(events);
         bench.act(Action::Freeze);
         bench.app.workspace.focus(MAIN, picture);
-        for (points, seconds) in [(300.0, 1.0), (977.0, 1.7), (1280.0, 1.0)] {
+        let mut faults = Vec::new();
+        for (points, scale, seconds, pans) in [
+            (836.0, 1.0, 12.0, 2),
+            (444.0, 1.0, 8.0, 1),
+            (444.0, 1.25, 8.0, 1),
+            (1500.0, 2.0, 8.0, 1),
+            (300.0, 1.5, 1.0, 0),
+            (977.0, 1.0, 1.7, 3),
+            (1280.0, 1.0, 1.0, 5),
+        ] {
             bench.size = Some(vec2(points, 300.0));
+            bench.scale = scale;
             bench.app.workspace.set_span(picture, seconds);
-            bench.pass(MAIN, press(Key::Escape));
+            let newest = bench.feed_lock().live.view().timeline.end();
+            bench.run(Command::Pan(newest));
+            (0..pans).for_each(|_| bench.act(Action::Pan(Side::Left)));
             bench.rest();
-            for _ in 0..40 {
-                bench.pass(MAIN, press(Key::ArrowLeft));
-                let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
-                let expected = level((frame - 1024) / 512);
-                let (main, _) = bench.pass(MAIN, Vec::new());
-                let texts = texts(&main);
-                let reading = texts.iter().find(|text| text.contains("dBFS")).unwrap();
-                let read = reading.split("dBFS").next().unwrap().trim();
-                let read = read
-                    .rsplit(['\n', ' '])
-                    .next()
-                    .unwrap()
-                    .replace('\u{2212}', "-");
-                let read: f32 = read.parse().unwrap();
-                // Where several rows share a pixel, the loudest of them is drawn.
-                let near = f64::from(seconds) * 93.75 / f64::from(points - 100.0);
-                let near = near.ceil() as f32 / 4.0;
+            let edge = bench.feed_lock().live.view().edge as u64;
+            let span = (f64::from(seconds) * 48_000.0).round() as u64;
+            let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            let width = ((area.right() * scale).round() - (area.left() * scale).round()) as u64;
+            // From close to the right edge to the edge itself, and back over a part of the picture.
+            for start in 1..12 {
+                let pointer = pos2(area.right() - start as f32, area.center().y);
+                bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+                for key in [vec![Key::ArrowRight; 3], vec![Key::ArrowLeft; 9]].concat() {
+                    bench.pass(MAIN, press(key));
+                    let (main, _) = bench.pass(MAIN, Vec::new());
+                    let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
+                    if !frame.is_multiple_of(512) {
+                        // Still where the pointer was, because no row follows.
+                        continue;
+                    }
+                    let column = |frame: u64| {
+                        let sample = (frame + span).checked_sub(edge)?;
+                        (sample < span).then_some(sample * width / span)
+                    };
+                    // The loudest of the rows that share its column is drawn there.
+                    let own = column(frame);
+                    let rows = (0..1200).filter(|index| column(1024 + index * 512) == own);
+                    let loudest = rows.map(level).fold(f32::MIN, f32::max);
+                    let texts = texts(&main);
+                    let read = texts.iter().find_map(|text| text.split_once(" dBFS"));
+                    let read = read.map(|(read, _)| read.replace('\u{2212}', "-"));
+                    let read = read.and_then(|read| read.rsplit(' ').next()?.parse::<f32>().ok());
+                    let fits = read.is_some_and(|read| (read - loudest).abs() < 0.06);
+                    if own.is_none() || !fits {
+                        faults.push((points, scale, frame, read, loudest));
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{} {faults:?}", faults.len());
+    }
+
+    #[test]
+    fn a_moment_right_after_a_picture_is_not_in_it() {
+        let mut bench = bench("cursor-edge");
+        let own = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, own);
+        bench.app.workspace.set_span(own, 2.0);
+        bench.rest();
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.9, 0.5))]);
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        let marked = bench.app.cursor.unwrap().moment.unwrap();
+        let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+        for (after, seen) in [(0.0, false), (1.0, true)] {
+            let place = bench.feed_lock().live.view().timeline.find(marked);
+            let crate::time::Place::At(position) = place else {
+                panic!("{place:?}");
+            };
+            let wanted = position + after;
+            let now = edge(&bench);
+            bench.run(Command::Pan(wanted - now));
+            assert_eq!(edge(&bench), wanted);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let area = plot(&main, 0);
+            assert_eq!(lines(&main, area).0.len(), usize::from(seen), "{after}");
+            assert_eq!(texts(&main).contains(&"Cursor is later"), !seen, "{after}");
+            let reads = texts(&main).iter().any(|text| text.contains("dBFS"));
+            assert_eq!(reads, seen, "{after}");
+            if seen {
+                // On the last pixel, and not beyond it.
+                let x = lines(&main, area).0[0];
                 assert!(
-                    (read - expected).abs() <= near.max(0.06),
-                    "{reading} for {expected}"
+                    (area.right() - 1.0..area.right()).contains(&x),
+                    "{x} {area:?}"
                 );
             }
         }

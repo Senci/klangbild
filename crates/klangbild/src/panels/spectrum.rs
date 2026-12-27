@@ -75,6 +75,11 @@ impl Projection {
         }
     }
 
+    /// Whether a picture of this shows a position, however wide it is.
+    fn holds(&self, position: f64) -> bool {
+        self.strip(1.0).column(position).is_some()
+    }
+
     fn x(&self, plot: Rect, position: f64) -> f32 {
         plot.right() - ((self.edge - position) / self.span) as f32 * plot.width()
     }
@@ -99,8 +104,8 @@ pub fn mark(view: &Spectrum, mel: bool, signal: &Signal, cursor: &Cursor) -> Mar
     let time = cursor
         .moment
         .map(|moment| match signal.timeline.find(moment) {
+            Place::At(position) if projection.holds(position) => When::At(position),
             Place::At(position) if position < start => When::Absent("Cursor is earlier"),
-            Place::At(position) if position <= projection.edge => When::At(position),
             Place::At(_) | Place::Later => When::Absent("Cursor is later"),
             Place::Earlier => When::Absent("Cursor is earlier"),
         });
@@ -145,7 +150,7 @@ pub fn step(
     let far = (projection.span / 100.0).max(timeline.hop());
     let row = |forward| {
         let row = timeline.row_from(start + towards * far, forward);
-        row.filter(|row| (first..=projection.edge).contains(row))
+        row.filter(|row| *row >= first && projection.holds(*row))
     };
     let found = if known.is_some() && towards == 0.0 {
         None
@@ -335,13 +340,16 @@ pub fn show(
         cx.link.point(panel, moment, Some([hz, hz]));
     }
     let mark = cx.link.mark;
-    let steered = cx.link.is_steered(panel);
-    let steered = match (mark.time, mark.hz) {
-        (When::At(row), Some([hz, _])) if steered && pointer.is_none() => {
-            position = Some(row);
-            let at = pos2(projection.x(plot, row), y(hz));
-            // The column comes from the row itself. On screen it could look like the next one.
-            Some((at, [strip.column(row), pixel_at(ui, plot, at)[1]]))
+    // The column comes from the moment itself. On screen it could look like the next one.
+    let marked = match mark.time {
+        When::At(position) => strip.column(position).map(|x| (position, x)),
+        _ => None,
+    };
+    let steered = match (marked, mark.hz) {
+        (Some((moment, x)), Some([hz, _])) if cx.link.is_steered(panel) && pointer.is_none() => {
+            position = Some(moment);
+            let pixel = [x, pixel_at(ui, plot, pos2(plot.left(), y(hz)))[1]];
+            Some((pos2(centre(pixel).x, y(hz)), pixel))
         }
         _ => None,
     };
@@ -349,9 +357,8 @@ pub fn show(
     let hovered = pointer.map(|pixel| (centre(pixel), pixel));
     let Some((at, pixel)) = hovered.or(steered) else {
         // The cursor is somewhere else.
-        if let When::At(position) = mark.time {
-            let x = projection.x(plot, position);
-            ui.painter().vline(x, plot.y_range(), line);
+        if let Some((_, x)) = marked {
+            ui.painter().vline(centre([x, 0]).x, plot.y_range(), line);
         }
         if let Some([low, high]) = mark.hz {
             ui.painter().hline(plot.x_range(), y(low), line);
@@ -710,7 +717,7 @@ mod tests {
                     let picture = projection.picture(&view, size, ring.bins(), 48_000);
                     let strip = projection.strip(width);
                     let columns = signal.timeline.columns(&strip);
-                    let column = strip.column(position);
+                    let column = strip.column(position).unwrap();
                     let level = picture.read(&ring, &columns, [column, 100]).level;
                     assert!(level.unwrap() > -11.0, "{width} px, {seconds} s: {level:?}");
                     // The line that marks it is there as well.
