@@ -2087,6 +2087,48 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_that_stayed_behind_is_not_of_now() {
+        let mut bench = Bench::new("spoken-behind");
+        bench.ctx.enable_accesskit();
+        let root = split("column", tabs("meters"), tabs("stereo"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        bench.feed(signal());
+        for name in ["Meters", "Stereo field"] {
+            let (label, ..) = heard(&mut bench, MAIN, name);
+            assert_eq!(label, format!("{name}: now"));
+        }
+        // Only the spectrum goes on.
+        bench.feed(rows(1, 602..1100, &[(Projection::Stereo, -20.0)]));
+        // Somebody asks for another moment, so both have to say which one they show.
+        bench.app.cursor = Some(Cursor {
+            moment: Some(Moment {
+                era: Era {
+                    engine: 0,
+                    epoch: 1,
+                },
+                frame: 48_000,
+            }),
+            hz: None,
+            panel: panel(&bench, MAIN, 0),
+            window: MAIN,
+            linked: true,
+            by_key: true,
+        });
+        bench.pass(MAIN, Vec::new());
+        for name in ["Meters", "Stereo field"] {
+            let (label, _, shown) = heard(&mut bench, MAIN, name);
+            assert_eq!(label, format!("{name}: 5.37 s before the end"));
+            assert!(!shown.contains(&"live".to_owned()), "{shown:?}");
+            let age = "\u{2212}5.4 s".to_owned();
+            assert_eq!(
+                shown.iter().filter(|text| **text == age).count(),
+                2,
+                "{shown:?}"
+            );
+        }
+    }
+
+    #[test]
     fn screen_readers_hear_no_time_across_two_sources() {
         for kind in ["Waveform", "Spectrogram", "Mel"] {
             let mut bench = Bench::new("spoken-sources");

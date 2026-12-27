@@ -5,7 +5,7 @@
 
 use eframe::egui::{Role, Ui};
 
-use super::{PanelCx, age_of_reading, history, scope, title, waiting_text};
+use super::{OLD, PanelCx, age_of_reading, history, scope, title, waiting_text};
 use crate::{
     layout::{Panel, View},
     widgets::number,
@@ -54,7 +54,8 @@ fn time_of_reading(panel: &Panel, cx: &PanelCx<'_>) -> String {
             Some(format!("frozen {}", history::before_the_end(age as f32)))
         }
         (Some(age), true) => Some(waiting_text(age)),
-        (Some(_), _) if signal.is_running() => Some("now".to_owned()),
+        (Some(..=OLD), _) if signal.is_running() => Some("now".to_owned()),
+        (Some(age), _) if signal.is_running() => Some(history::before_the_end(age as f32)),
         (Some(_), _) => Some("last reading".to_owned()),
     };
     if !matches!(panel.view, View::Scope(_)) {

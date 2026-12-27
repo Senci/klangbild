@@ -96,9 +96,9 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
     }
 }
 
-/// Seconds without a new trace after which the oscilloscope is said to wait for its trigger. Traces
-/// come about 30 times a second otherwise.
-const WAITING: f64 = 0.25;
+/// Seconds after which a reading is an old one, and the oscilloscope is said to wait for its trigger.
+/// Readings come about 30 times a second otherwise.
+const OLD: f64 = 0.25;
 
 fn end_of_trace(frame: &ScopeFrame) -> Stamp {
     Stamp {
@@ -124,7 +124,7 @@ fn age_of_reading(panel: &Panel, live: &Live) -> (Option<f64>, bool) {
     let end = end_of_reading(&panel.view, signal);
     let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
     // An old trace looks like the present, so it says what it is without being asked.
-    let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
+    let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > OLD);
     (age, waits)
 }
 
@@ -162,9 +162,10 @@ pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String
         _ if waits => age.map(waiting_text),
         // Without a reading there is nothing that could be of any moment, and without a source the
         // last one is not of this one.
-        _ => age
-            .filter(|_| signal.is_running())
-            .map(|_| "live".to_owned()),
+        _ => age.filter(|_| signal.is_running()).map(|age| match age {
+            ..=OLD => "live".to_owned(),
+            _ => format!("{} s", number(-age as f32, 1)),
+        }),
     }
 }
 
