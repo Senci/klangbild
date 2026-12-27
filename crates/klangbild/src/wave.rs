@@ -1,8 +1,13 @@
 //! The waveform as far as it is kept, and what a picture of it shows in every column.
 //!
 //! It lies on the axis of the [`Timeline`] and has no time of its own. A column holds every block
-//! that has a sample in it, so a peak is always in the column of its sample. Where blocks are wider
-//! than columns, or end between two of them, it can be in the next one as well.
+//! that has a sample in it, so a peak is always in the column of its sample.
+//!
+//! The resolution is one block of [`WAVE_BLOCK`](klangbild_core::WAVE_BLOCK) samples, which is less
+//! than a millisecond. Where in it a peak was is not known. So a peak can be in the next column as
+//! well if a block ends between two of them, and in all columns of its block if these are narrower:
+//! at 48 kHz and one second, the shortest time, in up to three on 1920 pixels and four on 3840. From
+//! 2.6 s on no column of these is narrower than a block. Nothing finer is kept for less.
 
 use std::{collections::VecDeque, sync::Arc};
 

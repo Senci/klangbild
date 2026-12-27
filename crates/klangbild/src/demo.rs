@@ -415,15 +415,22 @@ struct ChannelState {
     overs: u64,
 }
 
+/// What the waveform remembers since it was asked for, or since the last gap.
+#[derive(Clone, Copy, Default)]
+struct WaveState {
+    /// Sums of squares behind the running RMS.
+    powers: [i64; 4],
+    samples: usize,
+    /// Samples are missing before the next block.
+    lost: bool,
+}
+
 struct Analyzer {
     epoch: u64,
     config: AnalysisConfig,
     wanted: Vec<Projection>,
-    wants_wave: bool,
-    /// Sums of squares behind the running RMS.
-    powers: [i64; 4],
-    /// Samples are missing before the next wave block.
-    lost: bool,
+    /// Only while somebody needs it.
+    wave: Option<WaveState>,
     mono: bool,
     frame: u64,
     /// Most recent samples; long enough for every window.
@@ -449,9 +456,7 @@ impl Analyzer {
             epoch,
             config,
             wanted: vec![Projection::Stereo],
-            wants_wave: false,
-            powers: [0; 4],
-            lost: false,
+            wave: None,
             mono,
             frame: 0,
             recent: Vec::new(),
@@ -506,7 +511,7 @@ impl Analyzer {
     /// The same rules as in the engine.
     fn observe(&mut self, demand: &Demand) {
         let spectra = &demand.spectra;
-        self.wants_wave = demand.wave;
+        self.wave = demand.wave.then(|| self.wave.unwrap_or_default());
         let has = |projection: &Projection| match self.mono {
             true => *projection == Projection::Stereo && !spectra.is_empty(),
             false => spectra.contains(projection),
@@ -524,7 +529,10 @@ impl Analyzer {
         self.frame += frames as u64;
         self.recent.clear();
         self.gap_before = true;
-        (self.powers, self.lost) = ([0; 4], true);
+        self.wave = self.wave.map(|_| WaveState {
+            lost: true,
+            ..WaveState::default()
+        });
         self.since_hop = 0;
     }
 
@@ -543,8 +551,7 @@ impl Analyzer {
     fn process(&mut self, samples: &[[f32; 2]], skipped: u64) -> Vec<Event> {
         self.measure(samples);
         let mut events = Vec::new();
-        let wave = self.wave(samples.len());
-        events.extend(self.wants_wave.then_some(wave));
+        events.extend(self.wave(samples.len()));
         self.since_hop += samples.len();
         if self.since_hop >= self.config.hop && self.recent.len() >= self.config.fft_size {
             self.since_hop = 0;
@@ -562,9 +569,10 @@ impl Analyzer {
 
     /// Blocks of the newest samples, by the same rules as in the engine. The power of the last
     /// 300 ms is kept as whole numbers, so that nothing is left of it in silence.
-    fn wave(&mut self, count: usize) -> Event {
+    fn wave(&mut self, count: usize) -> Option<Event> {
         const ONE: f64 = (1u64 << 45) as f64;
         const WINDOW: usize = RATE * 3 / 10;
+        let mut state = self.wave?;
         let mono = self.mono;
         let lanes = |[left, right]: [f32; 2]| match mono {
             true => [left; 4],
@@ -584,15 +592,17 @@ impl Analyzer {
                 rms_dbfs: Reading::Pending,
             });
             for at in from..to {
-                let old = at.checked_sub(WINDOW).map(|at| lanes(self.recent[at]));
+                let is_full = state.samples >= WINDOW;
+                let old = is_full.then(|| lanes(self.recent[at - WINDOW]));
+                state.samples += 1;
                 for (lane, value) in lanes(self.recent[at]).into_iter().enumerate() {
                     levels[lane].min = levels[lane].min.min(value);
                     levels[lane].max = levels[lane].max.max(value);
-                    self.powers[lane] += square(value) - old.map_or(0, |old| square(old[lane]));
+                    state.powers[lane] += square(value) - old.map_or(0, |old| square(old[lane]));
                 }
             }
-            if to >= WINDOW {
-                for (level, power) in levels.iter_mut().zip(self.powers) {
+            if state.samples >= WINDOW {
+                for (level, power) in levels.iter_mut().zip(state.powers) {
                     let mean = power as f64 / ONE / WINDOW as f64;
                     level.rms_dbfs = Reading::Valid((10.0 * mean.log10()) as f32);
                 }
@@ -600,14 +610,15 @@ impl Analyzer {
             blocks.push(WaveBlock {
                 start: self.stamp(self.recent.len() - from),
                 frames: (to - from) as u32,
-                gap_before: std::mem::take(&mut self.lost),
+                gap_before: std::mem::take(&mut state.lost),
                 levels,
             });
         }
-        Event::Wave {
+        self.wave = Some(state);
+        Some(Event::Wave {
             sample_rate: RATE as u32,
             blocks: blocks.into(),
-        }
+        })
     }
 
     /// Feeds the running measurements.
@@ -978,17 +989,19 @@ mod tests {
                 }
                 blocks
             };
-            assert!(play(0, 2 * BLOCK, false).is_empty());
+            // Nothing is computed until somebody asks, so the RMS begins there as well.
+            let begin = RATE / 2 / BLOCK * BLOCK;
+            assert!(play(0, begin, false).is_empty());
             let end = 3 * RATE / BLOCK * BLOCK;
-            let blocks = play(2 * BLOCK, end, true);
-            assert_eq!(blocks.len(), (end - 2 * BLOCK) / WAVE_BLOCK);
+            let blocks = play(begin, end, true);
+            assert_eq!(blocks.len(), (end - begin) / WAVE_BLOCK);
             assert!(blocks.iter().all(|block| !block.gap_before));
             for (index, block) in blocks.iter().enumerate() {
-                let start = 2 * BLOCK + index * WAVE_BLOCK;
+                let start = begin + index * WAVE_BLOCK;
                 assert_eq!(block.start.frame, start as u64);
                 let to = start + WAVE_BLOCK;
                 let rms = block.levels.map(|level| level.rms_dbfs);
-                if to < RATE * 3 / 10 {
+                if to < begin + RATE * 3 / 10 {
                     assert_eq!(rms, [Reading::Pending; 4]);
                 } else if to <= 2 * RATE || to >= 2 * RATE + RATE * 3 / 10 {
                     let tone = if to <= 2 * RATE {
