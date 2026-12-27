@@ -78,12 +78,14 @@ impl Events {
                     && let Some(Event::Spectrum(old)) = queue.remove(at)
                     && old.gap_before
                 {
-                    // The loss mark must survive the row that carried it.
+                    // The loss mark must survive the row that carried it, but it says nothing
+                    // about another session.
                     let next = queue.iter_mut().find_map(|e| match e {
                         Event::Spectrum(next) => Some(next),
                         _ => None,
                     });
-                    next.unwrap_or(row).gap_before = true;
+                    let next = next.unwrap_or(row);
+                    next.gap_before |= next.centre.epoch == old.centre.epoch;
                 }
             }
             // Only the newest of these matters.
@@ -216,6 +218,25 @@ mod tests {
 
         events.push(Event::Status(Status::Idle));
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_loss_is_never_carried_into_another_session() {
+        let events = Events::new(Arc::new(|| {}));
+        let session = |epoch, frame, gap_before| {
+            let Event::Spectrum(mut row) = row(frame, gap_before) else {
+                unreachable!()
+            };
+            row.centre.epoch = epoch;
+            Event::Spectrum(row)
+        };
+        events.push(session(1, 0, true));
+        for frame in 0..MAX_ROWS as u64 {
+            events.push(session(2, frame, false));
+        }
+        let marked = std::iter::from_fn(|| events.pop())
+            .filter(|event| matches!(event, Event::Spectrum(row) if row.gap_before));
+        assert_eq!(marked.count(), 0, "nothing was lost in the second session");
     }
 
     #[test]
