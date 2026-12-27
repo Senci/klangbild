@@ -9,12 +9,16 @@ use egui_dock::{TabViewer, tab_viewer::OnCloseResponse};
 use crate::{
     action::{Action, Keymap},
     command::Command,
+    cursor::Mark,
     layout::{Axis, MAIN, Panel, PanelId, View},
-    live::Parts,
+    live::Shown,
     panels::{self, PanelCx},
     settings::{Choice as _, Headers, Scale},
     theme::font,
-    widgets::{Icon, hairline, icon_button, menu_body, menu_item, number, setting, slider},
+    widgets::{
+        Icon, hairline, icon_button, keycap, link_button, link_word, menu_body, menu_item, number,
+        section, setting, slider,
+    },
 };
 
 /// Shares of a panel along the width and height, if a divider bounds it.
@@ -39,11 +43,23 @@ pub struct Viewer<'a> {
     /// Whether anything on screen needs a frame on every refresh.
     pub animated: bool,
     /// The data behind the panels on screen.
-    pub shown: Parts,
+    pub shown: Shown,
+    /// What the panels on screen show of the cursor.
+    pub marks: Vec<(PanelId, Mark)>,
+    /// Where the titles in the tab bars begin.
+    pub titles: Vec<(PanelId, f32)>,
 }
 
-fn title(view: &View) -> String {
-    match view {
+/// How much of the link button fits next to a title. The title comes first.
+#[derive(Clone, Copy, PartialEq)]
+enum Room {
+    None,
+    Icon,
+    Word,
+}
+
+fn title(panel: &Panel) -> String {
+    match &panel.view {
         View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => {
             "Spectrogram (linear)".to_owned()
         }
@@ -59,9 +75,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn title(&mut self, panel: &mut Panel) -> WidgetText {
-        RichText::new(title(&panel.view))
-            .font(font::strong())
-            .into()
+        RichText::new(title(panel)).font(font::strong()).into()
     }
 
     fn ui(&mut self, ui: &mut Ui, panel: &mut Panel) {
@@ -72,7 +86,12 @@ impl TabViewer for Viewer<'_> {
             self.cx.look.metrics.header
         };
         let whole = body.with_min_y(body.top() - header);
-        self.panel(ui, whole, body, panel);
+        let left = self.titles.iter().find(|(id, _)| *id == panel.id);
+        let left = left.map_or(whole.left() + 8.0, |(_, left)| *left);
+        let end = left + title_width(ui, panel) + 4.0;
+        let room = self.room(ui, panel, whole.right() - 4.0 - end).0;
+        let told = self.headers == Headers::Shown && room == Room::Word;
+        self.panel(ui, whole, body, panel, room, told);
     }
 
     fn on_tab_button(&mut self, panel: &mut Panel, response: &Response) {
@@ -82,6 +101,8 @@ impl TabViewer for Viewer<'_> {
             .layer_painter(response.layer_id)
             .with_clip_rect(response.interact_rect);
         let rect = response.rect;
+        // The dock leaves this much at both sides.
+        self.titles.push((panel.id, rect.left() + 8.0));
         let covered = self.headers == Headers::Hover && !header_revealed(response, rect);
         if response.hovered() && !self.locked && !covered {
             let at = Rect::from_center_size(
@@ -127,6 +148,17 @@ impl TabViewer for Viewer<'_> {
     }
 }
 
+fn title_width(ui: &Ui, panel: &Panel) -> f32 {
+    text_width(ui, title(panel), font::strong())
+}
+
+fn text_width(ui: &Ui, text: String, font: egui::FontId) -> f32 {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, font, egui::Color32::PLACEHOLDER);
+    galley.size().x
+}
+
 /// With headers on hover, whether the pointer is close enough to the header to show it.
 fn header_revealed(response: &Response, header: Rect) -> bool {
     let near = header.y_range().expand(14.0);
@@ -139,11 +171,45 @@ impl Viewer<'_> {
         self.cx.commands.push(Command::On(id, action));
     }
 
-    /// Draws a panel that fills `whole`, of which `body` is what the header leaves free.
-    pub fn panel(&mut self, ui: &mut Ui, whole: Rect, body: Rect, panel: &mut Panel) {
+    /// Whether there is a held picture that a panel is part of, or goes on in spite of. Without a
+    /// source nothing goes on.
+    fn differs(&self, panel: &Panel) -> bool {
+        let live = &self.cx.live;
+        live.is_frozen() && (panel.linked || live.now().is_running())
+    }
+
+    /// What fits of the link button, and the width that it takes.
+    fn room(&self, ui: &Ui, panel: &Panel, width: f32) -> (Room, f32) {
+        let icon = 20.0f32.min(self.cx.look.metrics.control) + 2.0;
+        let word = link_word(panel.linked, self.differs(panel));
+        let word = text_width(ui, word.to_owned(), font::small()) + 5.0;
+        // A file has a time of its own, which has nothing to do with this.
+        if panel.view == View::Audit || width < icon {
+            (Room::None, 0.0)
+        } else if width < icon + word {
+            (Room::Icon, icon)
+        } else {
+            (Room::Word, icon + word)
+        }
+    }
+
+    /// Draws a panel that fills `whole`, of which `body` is what the header leaves free. `told`
+    /// says that the header always shows whether it is held.
+    fn panel(
+        &mut self,
+        ui: &mut Ui,
+        whole: Rect,
+        body: Rect,
+        panel: &mut Panel,
+        room: Room,
+        told: bool,
+    ) {
         let id = panel.id;
-        self.animated |= panels::is_animated(&panel.view, self.cx.live);
-        self.shown |= panels::parts(&panel.view);
+        self.animated |= panels::is_animated(panel, self.cx.live);
+        let trigger = self.cx.settings.analysis.trigger;
+        self.shown
+            .add(panels::parts(&panel.view, trigger), panel.linked);
+        self.cx.clock = self.cx.live.clock(panel.linked);
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let on_top = |at: egui::Pos2| ui.ctx().layer_id_at(at) == Some(ui.layer_id());
         let inside = pointer.is_some_and(|at| whole.contains(at) && on_top(at));
@@ -174,7 +240,18 @@ impl Viewer<'_> {
             .rect_filled(clip, 0.0, self.cx.look.tokens.panel);
         let background = content.interact(clip, content.scope_id().with("menu"), Sense::click());
         self.cx.in_use = self.focused == Some(id);
+        let link = &mut self.cx.link;
+        link.linked = panel.linked;
+        link.mark = panels::mark(panel, self.cx.live, link.cursor.as_ref());
+        link.note = panels::note(panel, self.cx.live, link.mark, told);
         panels::show(&mut content, rect, panel, &mut self.cx);
+        // The panel under the pointer has just moved the cursor.
+        let link = &self.cx.link;
+        let mark = match &link.hovered {
+            Some(cursor) if cursor.panel == id => panels::mark(panel, self.cx.live, Some(cursor)),
+            _ => link.mark,
+        };
+        self.marks.push((id, mark));
         background.context_menu(|ui| self.menu(ui, panel));
 
         if self.headers == Headers::Hidden {
@@ -194,7 +271,65 @@ impl Viewer<'_> {
                 .id_salt("tools"),
         );
         tools.set_clip_rect(strip);
-        self.tools(&mut tools, panel, strip, inside && revealed);
+        let left = if revealed && room != Room::None {
+            tools.spacing_mut().item_spacing.x = 0.0;
+            self.link(&mut tools, panel, strip, room)
+        } else {
+            strip.right()
+        };
+        self.tools(
+            &mut tools,
+            panel,
+            strip.with_max_x(left),
+            inside && revealed,
+        );
+    }
+
+    /// The part of the header that always tells about time. Returns its left edge.
+    fn link(&mut self, ui: &mut Ui, panel: &Panel, strip: Rect, room: Room) -> f32 {
+        let look = self.cx.look;
+        // Drawn over the other tabs of a full tab bar.
+        let back = ui.painter().add(egui::Shape::Noop);
+        let button = link_button(
+            ui,
+            &look,
+            panel.linked,
+            self.differs(panel),
+            room == Room::Word,
+            &self.keymap.text(Action::LinkPanel),
+        );
+        let covered = strip.with_min_x(button.rect.left() - 2.0);
+        let fill = egui::Shape::rect_filled(covered, 0.0, look.tokens.panel);
+        ui.painter().set(back, fill);
+        if button.clicked() {
+            self.run(panel.id, Action::LinkPanel);
+        }
+        covered.left()
+    }
+
+    /// What can be done with the picture by hand and with keys.
+    fn gestures(&self, ui: &mut Ui, view: &View) {
+        let look = self.cx.look;
+        for (keys, text) in panels::gestures(view, self.keymap) {
+            ui.horizontal_wrapped(|ui| {
+                keycap(ui, &look, &keys);
+                let text = RichText::new(text).font(font::label());
+                ui.label(text.color(look.tokens.text_muted));
+            });
+            ui.add_space(4.0);
+        }
+    }
+
+    fn help(&self, ui: &mut Ui, view: &View) -> Response {
+        let help = icon_button(ui, &self.cx.look, Icon::Help, "Gestures and keys", false);
+        Popup::menu(&help).show(|ui| {
+            menu_body(ui, 300.0, |ui| {
+                egui::Frame::new()
+                    .inner_margin(8.0)
+                    .show(ui, |ui| self.gestures(ui, view));
+            });
+        });
+        help
     }
 
     fn tools(&mut self, ui: &mut Ui, panel: &mut Panel, strip: Rect, hovered: bool) {
@@ -208,7 +343,12 @@ impl Viewer<'_> {
         ui.set_opacity(opacity);
         ui.spacing_mut().item_spacing.x = 0.0;
 
-        let count = if strip.width() > 210.0 { 3 } else { 1 };
+        let has_help = panels::has_cursor(&panel.view) && strip.width() > 240.0;
+        let count = match strip.width() {
+            width if width <= 190.0 => 1,
+            _ if has_help => 4,
+            _ => 3,
+        };
         let width = count as f32 * look.metrics.control + 8.0;
         let back = strip.with_min_x(strip.right() - width);
         if shown {
@@ -230,6 +370,9 @@ impl Viewer<'_> {
                 }
                 any |= options.has_focus();
                 self.options_menu(&options, panel);
+            }
+            if has_help {
+                any |= self.help(ui, &panel.view).has_focus();
             }
         } else {
             self.options_menu(&more, panel);
@@ -256,15 +399,14 @@ impl Viewer<'_> {
                 let width = 372.0f32.min(available.width() - 40.0);
                 ui.set_width(width);
                 egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
-                    let heading = RichText::new(title(&panel.view)).font(font::title());
+                    let heading = RichText::new(title(panel)).font(font::title());
                     let heading = heading.color(look.tokens.text);
                     let mut reset = |ui: &mut Ui| {
-                        let kind = panel.view.kind();
-                        let changed = panel.view != View::new(kind);
-                        ui.add_enabled_ui(changed, |ui| {
+                        ui.add_enabled_ui(!panel.is_default(), |ui| {
                             let text = "Reset panel";
                             if crate::widgets::text_button(ui, &look, text, false).clicked() {
-                                panel.view = View::new(kind);
+                                let reset = Command::On(panel.id, Action::ResetPanel);
+                                self.cx.commands.push(reset);
                             }
                         });
                     };
@@ -286,6 +428,8 @@ impl Viewer<'_> {
                             // Keeps controls clear of the scroll bar.
                             ui.set_max_width(ui.available_width() - 10.0);
                             panels::options(ui, panel, &mut self.cx);
+                            section(ui, &look, "Gestures and keys", "");
+                            self.gestures(ui, &panel.view);
                         });
                 });
             });
@@ -316,6 +460,14 @@ impl Viewer<'_> {
         if panels::has_options(&panel.view) {
             let icon = Some(Icon::Sliders);
             item(ui, icon, "Options", Action::PanelOptions, true);
+        }
+        if panel.view != View::Audit {
+            let label = if panel.linked {
+                "Unlink: keep its own time"
+            } else {
+                "Link to the other panels"
+            };
+            item(ui, None, label, Action::LinkPanel, true);
         }
         let icon = Some(Icon::Expand);
         item(ui, icon, "Maximize or restore", Action::Maximize, true);
@@ -412,35 +564,53 @@ impl Viewer<'_> {
             look.metrics.header
         };
         let (strip, body) = whole.split_top_bottom_at_y(whole.top() + header);
+        // What fits next to the title, the most important first.
+        let control = look.metrics.control;
+        let mut free = strip.width() - 16.0 - title_width(ui, panel) - 4.0 - control;
+        let has_options = panels::has_options(&panel.view) && free >= control;
+        if has_options {
+            free -= control;
+        }
+        let (room, used) = self.room(ui, panel, free);
+        let has_help = panels::has_cursor(&panel.view) && free - used >= control;
+        let told = header > 0.0 && room == Room::Word;
         let headers = std::mem::replace(&mut self.headers, Headers::Hidden);
-        self.panel(ui, body, body, panel);
+        self.panel(ui, body, body, panel, Room::None, told);
         self.headers = headers;
         if header == 0.0 {
             return;
         }
         ui.painter()
             .rect_filled(strip, CornerRadius::ZERO, look.tokens.panel);
-        let mut bar = ui.new_child(
+        let inner = strip.shrink2(vec2(8.0, 0.0));
+        let text = RichText::new(title(panel)).font(font::strong());
+        let text = text.color(look.tokens.text);
+        // The way back always has its place, so a title that is too long ends before it.
+        let place = inner.with_max_x((inner.right() - control - 4.0).max(inner.left()));
+        ui.new_child(
             UiBuilder::new()
-                .max_rect(strip.shrink2(vec2(8.0, 0.0)))
+                .max_rect(place)
                 .layout(UiLayout::left_to_right(Align::Center)),
-        );
-        bar.label(
-            RichText::new(title(&panel.view))
-                .font(font::strong())
-                .color(look.tokens.text),
-        );
+        )
+        .add(egui::Label::new(text).truncate());
+        let mut bar = ui.new_child(UiBuilder::new().max_rect(inner));
         bar.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            if room != Room::None {
+                self.link(ui, panel, strip.with_max_x(ui.max_rect().right()), room);
+            }
             if icon_button(ui, &look, Icon::Restore, "Restore", true).clicked() {
                 self.run(panel.id, Action::Maximize);
             }
-            if panels::has_options(&panel.view) {
+            if has_options {
                 let open = *self.options == Some(panel.id);
                 let options = icon_button(ui, &look, Icon::Sliders, "Panel options", open);
                 if options.clicked() {
                     *self.options = if open { None } else { Some(panel.id) };
                 }
+            }
+            if has_help {
+                self.help(ui, &panel.view);
             }
         });
     }

@@ -9,16 +9,18 @@ mod stereo;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Theme, Ui, pos2, vec2};
-use klangbild_core::Status;
+use klangbild_core::{ScopeFrame, Stamp, Status};
 
 use crate::{
-    action::Action,
+    action::{Action, Keymap},
     command::Command,
-    layout::{Panel, View},
+    cursor::{Cursor, Link, Mark, When},
+    layout::{Panel, Side, View},
     live::{Live, Parts},
-    settings::Settings,
+    settings::{Settings, Trigger},
     theme::font,
-    widgets::{Look, elided},
+    time::Moment,
+    widgets::{Look, elided, number, section, setting, toggle},
 };
 
 /// What a panel may read and change while it draws.
@@ -34,10 +36,11 @@ pub struct PanelCx<'a> {
     /// Whether the panel being drawn is the one in use. Only that one offers a way out when the
     /// source is missing; the others just say so.
     pub in_use: bool,
-    /// Seconds, standing still while frozen.
+    /// Seconds of display time, standing still while the panel does.
     pub clock: f64,
     /// Text of the path field in the file audit.
     pub audit_path: &'a mut String,
+    pub link: Link,
 }
 
 /// Draws a panel into `rect`. The ui may be clipped to less when a header covers the top.
@@ -57,16 +60,155 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     }
 }
 
+/// What a panel shows of the cursor.
+pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
+    let signal = live.seen(panel.linked);
+    let Some(cursor) = cursor.filter(|cursor| cursor.reaches(panel)) else {
+        return Mark::default();
+    };
+    match &panel.view {
+        View::Spectrogram(view) => spectrum::mark(view, false, signal, cursor),
+        View::Mel(view) => spectrum::mark(view, true, signal, cursor),
+        View::Scope(_) => scope::mark(live.scope_ms, signal, cursor),
+        View::Stereo(_) => stereo::mark(signal, cursor),
+        View::Meters(_) => meters::mark(signal, cursor),
+        // A file has nothing to do with the signal.
+        View::Audit => Mark::default(),
+    }
+}
+
+/// Seconds without a new trace after which the oscilloscope is said to wait for its trigger. Traces
+/// come about 30 times a second otherwise.
+const WAITING: f64 = 0.25;
+
+fn end_of_trace(frame: &ScopeFrame) -> Stamp {
+    Stamp {
+        frame: frame.start.frame + frame.samples.len() as u64,
+        ..frame.start
+    }
+}
+
+/// What a panel says about its reading, or about the moment of the cursor if it does not show that.
+/// A view without a history tells which moment its reading is from. `told` says that the header
+/// calls it held already.
+pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String> {
+    let signal = live.seen(panel.linked);
+    let held = live.holds(panel.linked);
+    let end = match &panel.view {
+        View::Scope(_) => signal.scope.as_ref().map(end_of_trace),
+        View::Stereo(_) => signal.stereo_reading().map(|frame| frame.end),
+        View::Meters(_) => signal.meters.as_ref().map(|meters| meters.end),
+        _ => None,
+    };
+    let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
+    // An old trace looks like the present, so it says what it is without being asked.
+    let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
+    match mark.time {
+        When::Absent(text) => Some(text.to_owned()),
+        // Pointing at an old trace does not make it any younger.
+        When::At(_) | When::Unmarked if !waits => None,
+        _ if held => {
+            let age = age?;
+            let at = match number(-age as f32, 2) {
+                _ if age < 0.005 => "end".to_owned(),
+                age => format!("{age} s"),
+            };
+            Some(match told {
+                false => format!("held at {at}"),
+                true if at == "end" => "at end".to_owned(),
+                true => at,
+            })
+        }
+        _ if waits => Some(format!(
+            "waiting for trigger, {} s",
+            number(-age? as f32, 1)
+        )),
+        // Without a reading there is nothing that could be of any moment, and without a source the
+        // last one is not of this one.
+        _ => end
+            .filter(|_| signal.is_running())
+            .map(|_| "live".to_owned()),
+    }
+}
+
+/// What can be done with a view, by hand or with these keys.
+pub fn gestures(view: &View, keymap: &Keymap) -> Vec<(String, &'static str)> {
+    let keys = |actions: &[Action]| {
+        let texts = actions.iter().map(|action| keymap.text(*action));
+        let texts: Vec<_> = texts.filter(|text| !text.is_empty()).collect();
+        texts.join("  ")
+    };
+    let sides = |of: fn(Side) -> Action| keys(&[of(Side::Left), of(Side::Right)]);
+    let mut all = Vec::new();
+    if view.span().is_some() {
+        let wheel = "Less or more time, up to now. In a frozen picture, around the pointer.";
+        all.push(("Wheel".to_owned(), wheel));
+        let pan = "Look back and forth in a frozen picture, as with a wheel to the side.";
+        all.push((sides(Action::Pan), pan));
+        all.push((sides(Action::Cursor), "Move the cursor in time."));
+        let frequency = [Side::Above, Side::Below].map(Action::Cursor);
+        all.push((keys(&frequency), "Move the cursor in frequency."));
+    } else if has_cursor(view) {
+        all.push((sides(Action::Cursor), "Move the cursor in time."));
+    }
+    let freeze = "Freeze or resume all linked panels. Measuring goes on.";
+    all.push((keys(&[Action::Freeze]), freeze));
+    all.push((
+        keys(&[Action::LinkPanel]),
+        "Link this panel to the others, or not.",
+    ));
+    if has_cursor(view) {
+        all.push(("Esc".to_owned(), "Hide the cursor until the pointer moves."));
+    }
+    // Without a key there is still the menu, but nothing to show here.
+    all.retain(|(keys, _)| !keys.is_empty());
+    all
+}
+
+/// Moves the cursor by one step inside a panel, or sets it if it is not there yet. Returns what it
+/// points at.
+pub fn step(
+    panel: &Panel,
+    live: &Live,
+    cursor: Option<&Cursor>,
+    side: Side,
+) -> Option<(Option<Moment>, Option<[f32; 2]>)> {
+    let from = mark(panel, live, cursor);
+    let signal = live.seen(panel.linked);
+    match &panel.view {
+        View::Spectrogram(view) => Some(spectrum::step(view, false, signal, from, side)),
+        View::Mel(view) => Some(spectrum::step(view, true, signal, from, side)),
+        View::Scope(_) => scope::step(live.scope_ms, signal, from, side),
+        _ => None,
+    }
+}
+
+/// Whether the keyboard can move the cursor in this view.
+pub fn has_cursor(view: &View) -> bool {
+    matches!(view, View::Spectrogram(_) | View::Mel(_) | View::Scope(_))
+}
+
 /// Settings of one panel, for its options menu.
 pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let look = cx.look;
+    let id = panel.id;
     match &mut panel.view {
-        View::Spectrogram(view) => spectrum::options(ui, view, false, cx),
-        View::Mel(view) => spectrum::options(ui, view, true, cx),
+        View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
+        View::Mel(view) => spectrum::options(ui, id, view, true, cx),
         View::Scope(view) => scope::options(ui, view, cx),
         View::Stereo(view) => stereo::options(ui, &look, view),
         View::Meters(view) => meters::options(ui, &look, view),
-        View::Audit => {}
+        View::Audit => return,
+    }
+    let note = "Linked panels share cursor, freeze and time span. An unlinked one keeps running \
+                while the others are frozen.";
+    section(ui, &look, "Shared time", note);
+    let mut linked = panel.linked;
+    setting(ui, &look, "Linked", &mut linked, &true, |ui, value| {
+        toggle(ui, &look, value, "Linked");
+    });
+    if linked != panel.linked {
+        cx.commands.push(Command::On(id, Action::LinkPanel));
     }
 }
 
@@ -75,19 +217,26 @@ pub fn has_options(view: &View) -> bool {
 }
 
 /// Whether the panel moves by itself and needs a frame on every refresh.
-pub fn is_animated(view: &View, live: &Live) -> bool {
-    match view {
-        View::Spectrogram(_) | View::Mel(_) => live.is_scrolling(),
+pub fn is_animated(panel: &Panel, live: &Live) -> bool {
+    let scrolling = live.is_scrolling(panel.linked);
+    match panel.view {
+        View::Spectrogram(_) | View::Mel(_) => scrolling,
         // The light also has to fade.
-        View::Stereo(_) => live.is_scrolling() && live.view().stereo_reading().is_some(),
+        View::Stereo(_) => scrolling && live.seen(panel.linked).stereo_reading().is_some(),
         _ => false,
     }
 }
 
 /// The data that a panel draws.
-pub fn parts(view: &View) -> Parts {
+pub fn parts(view: &View, trigger: Trigger) -> Parts {
     match view {
         View::Spectrogram(_) | View::Mel(_) => Parts::SPECTRA,
+        // A trace that waits for its trigger gets older with everything else that arrives.
+        View::Scope(_) if trigger == Trigger::Normal => {
+            let mut parts = Parts::SCOPE;
+            parts |= Parts::METERS;
+            parts
+        }
         View::Scope(_) => Parts::SCOPE,
         View::Stereo(_) => Parts::STEREO,
         View::Meters(_) => Parts::METERS,
@@ -97,7 +246,7 @@ pub fn parts(view: &View) -> Parts {
 
 /// Explains why nothing moves and offers a way on. Returns whether it covers the picture.
 fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
-    let signal = cx.live.view();
+    let signal = cx.live.seen(cx.link.linked);
     let choose = ("Choose a source", Command::Search("source ".to_owned()));
     let output = ("Default output", Command::Action(Action::FollowDefault));
     let demo = ("Demo signal", Command::Action(Action::PlayDemo));
@@ -106,7 +255,7 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
     let (title, links) = match &signal.status {
         // Only the panel in use speaks up, and only if there was no sound at all.
         Status::Running { label, .. } => {
-            let silent = !cx.live.is_frozen() && signal.is_silent(Instant::now());
+            let silent = !cx.live.holds(cx.link.linked) && signal.is_silent(Instant::now());
             if !silent || signal.was_heard() || !cx.in_use {
                 return false;
             }
@@ -197,9 +346,15 @@ fn link(ui: &mut Ui, look: &Look, at: Rect, text: &str) -> bool {
 /// Label on the picture itself, readable on any colour.
 fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds: Rect) {
     let tokens = look.tokens;
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font::label(), tokens.text);
+    let layout = |text: String| {
+        ui.painter()
+            .layout_no_wrap(text, font::label(), tokens.text)
+    };
+    let mut galley = layout(text.to_owned());
+    if galley.size().x + 22.0 > bounds.width() {
+        // One reading below the other.
+        galley = layout(text.replace("   ", "\n"));
+    }
     let size = galley.size() + vec2(14.0, 8.0);
     let mut rect = anchor.anchor_size(at, size);
     // Keep it inside the panel.
@@ -237,6 +392,22 @@ fn pixels(ui: &Ui, rect: Rect) -> [f32; 2] {
     [
         (edge(rect.right()) - edge(rect.left())).max(1.0),
         (edge(rect.bottom()) - edge(rect.top())).max(1.0),
+    ]
+}
+
+/// The physical pixel under a point, counted from the top left of a rectangle as it is drawn. Next
+/// to the rectangle it is the nearest one inside.
+fn pixel_at(ui: &Ui, rect: Rect, at: egui::Pos2) -> [usize; 2] {
+    let scale = ui.ctx().pixels_per_point();
+    let [width, height] = pixels(ui, rect);
+    let along = |at: f32, from: f32, count: f32| {
+        // The pointer came as pixels. Points are rounded, which can put it just before an edge.
+        let pixel = (at * scale + 1.0 / 256.0).floor() - (from * scale).round();
+        pixel.clamp(0.0, count - 1.0) as usize
+    };
+    [
+        along(at.x, rect.left(), width),
+        along(at.y, rect.top(), height),
     ]
 }
 
@@ -365,6 +536,10 @@ pub mod tests {
                 in_use: true,
                 clock: 0.0,
                 audit_path: &mut String::new(),
+                link: Link {
+                    linked: panel.linked,
+                    ..Link::default()
+                },
             };
             show(ui, rect, &mut panel, &mut cx);
         });
@@ -394,6 +569,7 @@ pub mod tests {
                         in_use: true,
                         clock: 0.0,
                         audit_path: &mut String::new(),
+                        link: Link::default(),
                     };
                     options(ui, &mut panel, &mut cx);
                 });
@@ -426,6 +602,69 @@ pub mod tests {
             let table = texts.iter().position(|text| text == "6");
             assert!(first.is_some() && first < table, "{kind:?}: {texts:?}");
         }
+    }
+
+    #[test]
+    fn readings_never_overlap_at_any_width() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let view = View::new(Kind::Meters);
+        let readings: [fn(f32) -> Reading<f32>; 4] = [
+            |_| Reading::Pending,
+            Reading::Valid,
+            Reading::Provisional,
+            Reading::Partial,
+        ];
+        let mut faults = Vec::new();
+        for reading in readings {
+            let mut live = live(2);
+            let mut meters = Meters {
+                unvalidated: true,
+                ..live.now().meters.clone().unwrap()
+            };
+            meters.loudness.integrated = reading(-23.4);
+            meters.loudness.momentary = reading(-10.6);
+            meters.loudness.short_term = reading(-38.8);
+            for channel in &mut meters.channels {
+                channel.true_peak_dbtp = reading(-10.8);
+                channel.quiet_rms_dbfs = reading(-68.8);
+            }
+            live.drain(&mut Script(VecDeque::from([Event::Meters(meters)])));
+            for width in 112..460 {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width as f32, 900.0));
+                let mut texts: Vec<(String, Rect)> = Vec::new();
+                for shape in draw(&ctx, rect, &view, &mut live, look()) {
+                    let Shape::Text(text) = &shape.shape else {
+                        continue;
+                    };
+                    let name = text.galley.text().to_owned();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    // Where there is ink; lines of text may be closer than their boxes.
+                    let at = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    if at.right() > rect.right() {
+                        faults.push(format!("{width}: {name:?} is cut off"));
+                    }
+                    for (other, place) in &texts {
+                        if at.intersects(*place) {
+                            faults.push(format!("{width}: {name:?} covers {other:?}"));
+                        }
+                    }
+                    texts.push((name, at));
+                }
+                assert!(
+                    texts.iter().any(|(name, _)| name.starts_with('S')),
+                    "{width}"
+                );
+            }
+        }
+        assert!(
+            faults.is_empty(),
+            "{}: {:?}",
+            faults.len(),
+            &faults[..faults.len().min(40)]
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    action::{ACTIONS, Action, Chord, Keymap, bind},
+    action::{ACTIONS, Action, Chord, Keymap, bind, displaced},
     app::{App, app_id, window_title},
     command::Command,
     layout::MAIN,
@@ -211,6 +211,11 @@ impl Preferences {
                     clear = clear_button(ui, look, &key, entry.title);
                 }
             });
+            if let Some((keys, other)) = displaced(overrides, entry) {
+                let text = format!("{} is yours for: {}", keys.label(), other.title);
+                let text = RichText::new(text).font(font::small());
+                ui.label(text.color(look.tokens.text_faint));
+            }
             if changed && value.is_none() {
                 overrides.remove(entry.id);
             }
@@ -495,7 +500,7 @@ fn windows(ui: &mut Ui, look: &Look, app: &mut App) {
 }
 
 fn analysis(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App, live: &mut Live) {
-    let clock = live.clock;
+    let clock = live.clock(true);
     let mut cx = PanelCx {
         live,
         settings: &mut app.document.settings,
@@ -507,6 +512,7 @@ fn analysis(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App, live: &
         target: "",
         clock,
         audit_path: &mut String::new(),
+        link: Default::default(),
     };
     ui.add_space(8.0);
     let text = "One analysis feeds every panel in every window, so these apply everywhere.";

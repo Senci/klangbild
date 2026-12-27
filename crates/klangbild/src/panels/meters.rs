@@ -8,10 +8,12 @@ use klangbild_core::{ChannelMeter, Meters as Values, Reading};
 use super::{PanelCx, notice};
 use crate::{
     axis::round_values,
+    cursor::{Cursor, Mark, ONLY_NEWEST, When},
+    live::Signal,
     settings::{Choice as _, MeterItem, Meters},
     theme::font,
     widgets::{
-        Icon, Look, icon_button, level as as_text, number, section, setting, slider, toggle,
+        Icon, Look, elided, icon_button, level as as_text, number, section, setting, slider, toggle,
     },
 };
 
@@ -23,6 +25,27 @@ pub struct Shown {
     pub text: String,
     pub note: &'static str,
     pub warn: bool,
+}
+
+impl Shown {
+    fn is_doubtful(&self) -> bool {
+        self.text.starts_with('\u{2248}') || self.text.ends_with('*')
+    }
+}
+
+/// The longest text of readings with the same marks of doubt. Room for it keeps a panel still while
+/// the digits change.
+fn longest<'a>(readings: impl IntoIterator<Item = &'a Shown>) -> String {
+    let (mut before, mut after) = ("", "");
+    for reading in readings {
+        if reading.text.starts_with('\u{2248}') {
+            before = "\u{2248} ";
+        }
+        if reading.text.ends_with('*') {
+            after = " *";
+        }
+    }
+    format!("{before}\u{2212}88.8{after}")
 }
 
 pub fn shown(reading: Reading<f32>, format: impl Fn(f32) -> String) -> Shown {
@@ -66,11 +89,39 @@ fn value(reading: Reading<f32>) -> Option<f32> {
     }
 }
 
+/// Longest time that a reading which follows the signal looks back, in seconds.
+const MOMENTARY: f64 = 0.4;
+
+/// Readings are only known for the newest moment.
+pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
+    let shown = signal.meters.as_ref().zip(cursor.moment);
+    let shown = shown.is_some_and(|(meters, moment)| {
+        let end = signal.moment(meters.end);
+        let length = (MOMENTARY * f64::from(signal.sample_rate())) as u64;
+        let range = end.frame.saturating_sub(length)..=end.frame;
+        moment.era == end.era && range.contains(&moment.frame)
+    });
+    Mark {
+        time: match cursor.moment {
+            Some(_) if !shown => When::Newest,
+            _ => When::Unmarked,
+        },
+        hz: None,
+    }
+}
+
 pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let area = rect.shrink2(vec2(14.0, 8.0));
     let empty = Values::default();
-    let values = cx.live.view().meters.as_ref().unwrap_or(&empty);
+    let values = cx
+        .live
+        .seen(cx.link.linked)
+        .meters
+        .as_ref()
+        .unwrap_or(&empty);
+    let note = cx.link.note.as_deref();
+    let is_other = cx.link.mark.time == When::Newest;
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
     egui::ScrollArea::vertical()
         .auto_shrink(false)
@@ -88,7 +139,13 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
             while let [item, others @ ..] = rest {
                 match item {
                     MeterItem::Loudness => {
-                        loudness(ui, &look, values, view.target_lufs);
+                        loudness(
+                            ui,
+                            &look,
+                            values,
+                            view.target_lufs,
+                            note.zip(Some(is_other)),
+                        );
                         rest = others;
                     }
                     MeterItem::Levels => {
@@ -111,7 +168,11 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
                 ui.label(egui::RichText::new("All readings are hidden.").color(color));
             }
         });
-    notice(ui, rect, cx);
+    // The loudness has a line for it, where it covers no reading.
+    let has_line = view.items.contains(&MeterItem::Loudness);
+    if !notice(ui, rect, cx) && !has_line {
+        cx.link.caption(ui, &look, rect, Align2::RIGHT_BOTTOM);
+    }
 }
 
 pub fn remark(ui: &mut Ui, text: &str, color: Color32) {
@@ -189,70 +250,113 @@ pub fn grouped(count: u64) -> String {
     text
 }
 
-fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32) {
+/// `note` replaces the caption. Its flag says whether it is about the moment of the readings.
+fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, note: Option<(&str, bool)>) {
     let values = &meters.loudness;
     let tokens = look.tokens;
-    let wide = ui.available_width() > 250.0;
-    let height = if wide { 62.0 } else { 88.0 };
-    let size = vec2(ui.available_width(), height);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let lufs = |reading| rated(reading, meters.unvalidated);
-
+    let others = [
+        ("Momentary", lufs(values.momentary)),
+        ("Short-term", lufs(values.short_term)),
+    ];
     let main = lufs(values.integrated);
-    let big = ui.painter().text(
-        rect.left_top() + vec2(-1.0, 2.0),
-        Align2::LEFT_TOP,
-        &main.text,
-        if rect.width() < 160.0 {
-            FontId::proportional(25.0)
-        } else {
-            font::display()
-        },
-        tokens.text,
-    );
-    let unit = ui.painter().text(
-        big.right_bottom() + vec2(6.0, -7.0),
-        Align2::LEFT_BOTTOM,
-        "LUFS",
-        font::label(),
-        tokens.text_muted,
-    );
+    let painter = ui.painter().clone();
+    let layout =
+        |text: &str, font: FontId, color| painter.layout_no_wrap(text.to_owned(), font, color);
+    let unit = layout("LUFS", font::label(), tokens.text_muted);
+    let names = layout("Short-term", font::label(), tokens.text_muted)
+        .size()
+        .x;
+    let room = |reading: &Shown, font| layout(&longest([reading]), font, tokens.text).size().x;
+    let values_width = others
+        .iter()
+        .map(|(_, reading)| room(reading, font::strong()))
+        .fold(0.0, f32::max);
+    let width = ui.available_width();
+    let needed = room(&main, font::display()) + unit.size().x + names + values_width + 32.0;
+    let wide = width >= needed;
+    let stacked = !wide && width / 2.0 < values_width + 24.0;
+    let height = match (wide, stacked) {
+        (true, _) => 62.0,
+        (_, false) => 88.0,
+        (_, true) => 106.0,
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+
+    let mut size = if width < 160.0 {
+        FontId::proportional(25.0)
+    } else {
+        font::display()
+    };
+    let mut big = layout(&main.text, size.clone(), tokens.text);
+    if big.size().x > width {
+        // A mark of doubt must not be what gets cut off.
+        size.size *= width / big.size().x * 0.98;
+        big = layout(&main.text, size, tokens.text);
+    }
+    let at = Rect::from_min_size(rect.left_top() + vec2(-1.0, 2.0), big.size());
+    ui.painter().galley(at.min, big, tokens.text);
+    let big = at;
+    // Without room beside the number, the unit goes to the line below.
+    let beside = big.right() + 6.0 + unit.size().x <= rect.right();
     let distance = value(values.integrated).filter(|value| value.is_finite());
     let below = match distance {
         Some(value) => {
             let distance = value - target;
             let side = if distance >= 0.0 { "above" } else { "below" };
+            let sign = if distance >= 0.0 { "+" } else { "" };
+            let signed = format!("{sign}{}", number(distance, 1));
             let distance = number(distance.abs(), 1);
-            if rect.width() < 200.0 {
+            if width < 200.0 && beside {
                 format!("{distance} LU {side}")
+            } else if width < 200.0 {
+                format!("LUFS, {signed} LU")
             } else {
                 format!("Integrated, {distance} LU {side} target")
             }
         }
-        None => "Integrated".to_owned(),
+        None if beside => "Integrated".to_owned(),
+        None => "LUFS, integrated".to_owned(),
     };
-    ui.painter().text(
-        pos2(rect.left(), big.bottom() + 6.0),
+    if beside {
+        let at = pos2(big.right() + 6.0, big.bottom() - 7.0 - unit.size().y);
+        ui.painter().galley(at, unit, tokens.text_muted);
+    }
+    let caption = pos2(rect.left(), big.bottom() + 6.0);
+    let used = elided(
+        ui.painter(),
+        caption,
         Align2::LEFT_CENTER,
-        below,
+        width,
+        note.map_or(&below, |(text, _)| text),
         font::label(),
-        tokens.text_faint,
+        if note.is_some() {
+            tokens.text_muted
+        } else {
+            tokens.text_faint
+        },
     );
-    hint(ui, big.union(unit), "integrated", main.note);
+    hint(ui, big, "integrated", main.note);
+    if let Some((_, true)) = note {
+        let place = Rect::from_center_size(caption + vec2(used / 2.0, 0.0), vec2(used, 12.0));
+        hint(ui, place, "moment", ONLY_NEWEST);
+    }
 
-    let others = [
-        ("Momentary", values.momentary),
-        ("Short-term", values.short_term),
-    ];
     for (index, (name, reading)) in others.into_iter().enumerate() {
-        let reading = lufs(reading);
         let index = index as f32;
         let (label_at, value_at) = if wide {
             let y = rect.top() + 14.0 + index * 20.0;
-            (pos2(rect.right() - 48.0, y), pos2(rect.right(), y))
+            (
+                pos2(rect.right() - values_width - 8.0, y),
+                pos2(rect.right(), y),
+            )
         } else {
-            let left = rect.left() + index * rect.width() / 2.0;
-            let label = pos2(left, rect.bottom() - 12.0);
+            let label = if stacked {
+                pos2(rect.left(), rect.bottom() - 30.0 + index * 18.0)
+            } else {
+                let left = rect.left() + index * rect.width() / 2.0;
+                pos2(left, rect.bottom() - 12.0)
+            };
             let text = ui.painter().text(
                 label,
                 Align2::LEFT_CENTER,
@@ -260,14 +364,16 @@ fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32) {
                 font::label(),
                 tokens.text_muted,
             );
-            let at = pos2(text.right() + 6.0, label.y);
-            ui.painter().text(
+            // Below each other, the numbers start at the same place.
+            let at = pos2(text.right().max(rect.left() + 10.0) + 6.0, label.y);
+            let text = ui.painter().text(
                 at,
                 Align2::LEFT_CENTER,
                 reading.text,
                 font::strong(),
                 tokens.text,
             );
+            hint(ui, text, name, reading.note);
             continue;
         };
         ui.painter().text(
@@ -361,12 +467,9 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
             tokens.text,
         );
     }
-    let scale = if has_bar {
-        round_values(view.floor_db, top, bar.width(), 34.0).values
-    } else {
-        Vec::new()
-    };
-    for level in scale {
+    let scale = round_values(view.floor_db, top, bar.width(), 34.0);
+    let decimals = scale.decimals();
+    for level in scale.values.into_iter().filter(|_| has_bar) {
         let at = pos2(x(level), bar.top() + count as f32 * row + 4.0);
         ui.painter().vline(
             at.x,
@@ -377,7 +480,7 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
         ui.painter().text(
             at,
             Align2::CENTER_TOP,
-            number(level, 0),
+            number(level, decimals),
             font::small(),
             color,
         );
@@ -395,10 +498,10 @@ fn name(channel: usize, count: usize) -> String {
     }
 }
 
-/// Width of a value column, and how many channels fit.
-fn columns(width: f32, channels: usize) -> (f32, usize) {
+/// Width of a value column, and how many channels fit. Values need at least `needed`.
+fn columns(width: f32, channels: usize, needed: f32) -> (f32, usize) {
     // The label keeps at least enough room for its short form.
-    let column = (width * 0.27).clamp(38.0, 66.0);
+    let column = (width * 0.27).clamp(38.0, 66.0).max(needed);
     let fit = ((width - 34.0).min(width * 0.75) / column) as usize;
     (column, channels.max(1).min(fit.max(1)))
 }
@@ -408,7 +511,7 @@ pub fn table(ui: &mut Ui, look: &Look, items: &[MeterItem], meters: &Values, pea
     let channels = &meters.channels;
     let width = ui.available_width();
     // Even without a signal there is a place for both sides.
-    let (column, fit) = columns(width, channels.len().max(2));
+    let (column, fit) = columns(width, channels.len().max(2), marked(ui, items, meters));
     let count = channels.len();
     for start in (0..count.max(1)).step_by(fit) {
         let shown = start..(start + fit).min(count);
@@ -433,6 +536,22 @@ pub fn table(ui: &mut Ui, look: &Look, items: &[MeterItem], meters: &Values, pea
             }
         });
     }
+}
+
+/// Room for values with the marks of doubt that these readings carry, or 0 without any. It depends
+/// on the marks alone, so that the columns do not move with the digits.
+fn marked(ui: &Ui, items: &[MeterItem], meters: &Values) -> f32 {
+    let cells = meters.channels.iter().flat_map(|channel| {
+        let cell = |item: &MeterItem| cell(*item, channel, meters.unvalidated, 0.0);
+        items.iter().map(cell)
+    });
+    let cells: Vec<Shown> = cells.filter(Shown::is_doubtful).collect();
+    if cells.is_empty() {
+        return 0.0;
+    }
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(longest(&cells), font::body(), Color32::PLACEHOLDER);
+    galley.size().x + 12.0
 }
 
 fn table_head(ui: &mut Ui, look: &Look, shown: Range<usize>, count: usize, column: f32) {
@@ -530,7 +649,7 @@ fn table_row(
     } else {
         item.label()
     };
-    let used = crate::widgets::elided(
+    let used = elided(
         ui.painter(),
         rect.left_center(),
         Align2::LEFT_CENTER,
@@ -705,7 +824,7 @@ mod tests {
     #[test]
     fn both_channels_fit_even_in_a_narrow_tile() {
         for width in [112.0, 160.0, 250.0, 600.0] {
-            let (column, fit) = columns(width, 2);
+            let (column, fit) = columns(width, 2, 0.0);
             assert_eq!(fit, 2, "{width}");
             assert!(width - 2.0 * column >= 34.0, "{width}");
         }

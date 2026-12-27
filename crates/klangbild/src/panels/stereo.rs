@@ -1,11 +1,13 @@
 //! Goniometer, correlation and stereo width.
 
-use eframe::egui::{Align2, Id, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2};
-use klangbild_core::{Reading, StereoFrame};
+use eframe::egui::{Align2, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use klangbild_core::{Reading, StereoFrame, WIDTH_BAND_EDGES};
 
 use super::{PanelCx, notice, pixels};
 use crate::{
+    cursor::{Cursor, Link, Mark, When},
     layout::PanelId,
+    live::Signal,
     render::{PhosphorPaint, Segment},
     settings::Stereo,
     theme::font,
@@ -27,6 +29,36 @@ struct Progress {
     clock: f64,
     /// Until when old light is still visible.
     glows_until: f64,
+}
+
+/// Lowest and highest frequency of a width band.
+fn band_range(index: usize) -> [f32; 2] {
+    let top = WIDTH_BAND_EDGES.get(index + 1).copied().unwrap_or(20_000.0);
+    [WIDTH_BAND_EDGES[index], top]
+}
+
+/// The newest points are the only ones on screen, and the bands know their frequencies.
+pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
+    let shown = signal.stereo_reading().is_some_and(|frame| {
+        let end = signal.moment(frame.end);
+        let length = (RECORD * f64::from(signal.sample_rate())) as u64;
+        cursor.moment.is_some_and(|moment| {
+            let range = end.frame.saturating_sub(length)..=end.frame;
+            moment.era == end.era && range.contains(&moment.frame)
+        })
+    });
+    let hz = cursor.hz.and_then(|[low, high]| {
+        let centre = (low * high).sqrt();
+        let holds = |range: &[f32; 2]| (range[0]..range[1]).contains(&centre);
+        (0..BANDS.len()).map(band_range).find(holds)
+    });
+    Mark {
+        time: match cursor.moment {
+            Some(_) if !shown => When::Newest,
+            _ => When::Unmarked,
+        },
+        hz: hz.filter(|_| !signal.is_mono()),
+    }
 }
 
 pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut PanelCx<'_>) {
@@ -97,11 +129,11 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut
         }
     }
 
-    let mono = cx.live.view().is_mono();
+    let mono = cx.live.seen(cx.link.linked).is_mono();
     if side > 20.0 && !mono {
         phosphor(ui, picture, reach, panel, view, cx);
     }
-    if mono && cx.live.view().is_running() {
+    if mono && cx.live.seen(cx.link.linked).is_running() {
         let color = tokens.text_faint;
         ui.painter().text(
             centre,
@@ -112,8 +144,9 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut
         );
     }
 
-    let latest = cx.live.view().stereo_reading().cloned();
-    let latest = latest.filter(|_| cx.live.view().is_running() || cx.live.is_frozen());
+    let latest = cx.live.seen(cx.link.linked).stereo_reading().cloned();
+    let latest = latest
+        .filter(|_| cx.live.seen(cx.link.linked).is_running() || cx.live.holds(cx.link.linked));
     let mut top = info.top();
     if info.width() > 90.0 {
         if view.correlation && info.bottom() - top >= correlation - 1.0 {
@@ -123,10 +156,15 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut
         }
         if view.bands && info.bottom() - top >= bands - 1.0 {
             let at = Rect::from_min_size(pos2(info.left(), top), vec2(info.width(), bands));
-            draw_bands(ui, &look, at, latest.as_ref());
+            let hovered = draw_bands(ui, &look, at, latest.as_ref(), &cx.link);
+            if let Some(index) = hovered.filter(|_| latest.is_some()) {
+                cx.link.point(panel, None, Some(band_range(index)));
+            }
         }
     }
-    notice(ui, rect, cx);
+    if !notice(ui, rect, cx) {
+        cx.link.caption(ui, &look, rect, Align2::RIGHT_TOP);
+    }
 }
 
 fn phosphor(
@@ -142,10 +180,18 @@ fn phosphor(
     let elapsed = (cx.clock - progress.clock).max(0.0);
     let size = pixels(ui, picture);
     let pass = ui.ctx().cumulative_pass_nr();
-    let stream = cx.live.view().stream.as_ref().map(|stream| stream.epoch);
+    let stream = cx
+        .live
+        .seen(cx.link.linked)
+        .stream
+        .as_ref()
+        .map(|stream| stream.epoch);
     // After a resize or a time out of sight the light is drawn again from the recent frames. That
     // also brings back a held picture. Light of another source does not linger.
-    let restart = progress.size != size || pass > progress.pass + 1 || progress.stream != stream;
+    // Time runs backwards when a panel goes back from the running signal to a frozen one.
+    let backwards = cx.clock < progress.clock;
+    let restart =
+        progress.size != size || pass > progress.pass + 1 || progress.stream != stream || backwards;
     if restart {
         progress = Progress::default();
     }
@@ -159,10 +205,15 @@ fn phosphor(
     // Left is drawn on the left, so the side axis (left minus right) points that way.
     let place = |[side, mid]: [f32; 2]| [centre[0] - side * gain, centre[1] - mid * gain];
 
-    let rate = f64::from(cx.live.view().sample_rate);
+    let rate = f64::from(cx.live.seen(cx.link.linked).sample_rate());
     let mut segments = Vec::new();
-    let newest = cx.live.view().stereo.back().map(|(_, frame)| frame.end);
-    for (number, frame) in &cx.live.view().stereo {
+    let newest = cx
+        .live
+        .seen(cx.link.linked)
+        .stereo
+        .back()
+        .map(|(_, frame)| frame.end);
+    for (number, frame) in &cx.live.seen(cx.link.linked).stereo {
         if *number <= progress.frame {
             continue;
         }
@@ -220,7 +271,7 @@ fn phosphor(
         },
     };
     ui.painter().add(paint.callback(picture));
-    if !cx.live.is_frozen() && cx.clock < progress.glows_until {
+    if !cx.live.holds(cx.link.linked) && cx.clock < progress.glows_until {
         ui.ctx().request_repaint();
     }
     ui.data_mut(|data| data.insert_temp(id, progress));
@@ -274,7 +325,14 @@ fn draw_correlation(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame
     }
 }
 
-fn draw_bands(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame>) {
+/// Returns the band under the pointer.
+fn draw_bands(
+    ui: &Ui,
+    look: &Look,
+    rect: Rect,
+    frame: Option<&StereoFrame>,
+    link: &Link,
+) -> Option<usize> {
     let tokens = look.tokens;
     let painter = ui.painter();
     let color = tokens.text_muted;
@@ -291,6 +349,10 @@ fn draw_bands(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame>) {
         let left = rect.left() + index as f32 * column;
         let slot = Rect::from_x_y_ranges(left..=left + column - 4.0, bars.y_range());
         painter.rect_filled(slot, 2.0, tokens.control);
+        if link.mark.hz == Some(band_range(index)) {
+            let line = Stroke::new(1.0, tokens.text_muted);
+            painter.rect_stroke(slot, 2.0, line, StrokeKind::Outside);
+        }
         let reading = frame.map(|frame| frame.width[index]).unwrap_or_default();
         if let Reading::Valid(value) | Reading::Provisional(value) | Reading::Partial(value) =
             reading
@@ -317,6 +379,10 @@ fn draw_bands(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame>) {
             tokens.text_faint,
         );
     }
+    let response = ui.interact(bars, ui.scope_id().with("bands"), Sense::hover());
+    let at = link.pointer(ui, &response)?;
+    let index = ((at.x - bars.left()) / column) as usize;
+    Some(index.min(BANDS.len() - 1))
 }
 
 pub fn options(ui: &mut Ui, look: &Look, view: &mut Stereo) {

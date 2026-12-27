@@ -1,0 +1,1836 @@
+//! The cursor that all views share.
+//!
+//! It is a moment and a range of frequencies, never a place on screen. Every view works out for
+//! itself what that means for it, and says so if it cannot show the moment.
+
+use eframe::egui::{Align2, Rect, Response, Sense, Ui, Vec2, vec2};
+
+use crate::{
+    layout::{Panel, PanelId},
+    theme::font,
+    time::Moment,
+    wheel::Wheel,
+    widgets::Look,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cursor {
+    /// `None` where the view it points at has no time, such as between two sources.
+    pub moment: Option<Moment>,
+    /// Lowest and highest frequency; equal for a single one.
+    pub hz: Option<[f32; 2]>,
+    /// The panel it was set in.
+    pub panel: PanelId,
+    pub window: u32,
+    /// Whether it was set in a linked panel. Otherwise it stays in its own.
+    pub linked: bool,
+    /// Set with the keyboard. It then stays with its moment until it is hidden or the pointer moves.
+    pub by_key: bool,
+}
+
+impl Cursor {
+    pub fn reaches(&self, panel: &Panel) -> bool {
+        self.panel == panel.id || (self.linked && panel.linked)
+    }
+}
+
+/// What one panel shows of the cursor. A window is only drawn again if one of these changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mark {
+    pub time: When,
+    pub hz: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum When {
+    /// There is nothing to say.
+    #[default]
+    Unmarked,
+    /// On the axis of the timeline or in samples of a record, depending on the view.
+    At(f64),
+    /// Why the moment is not on screen.
+    Absent(&'static str),
+    /// The view has only its newest reading, and that is about another moment.
+    Newest,
+}
+
+/// Explains the note of such a view.
+pub const ONLY_NEWEST: &str = "This view has no history, so it shows its newest reading and not \
+                               the moment of the cursor. An age counts back from the newest \
+                               input, or from the end of a frozen picture.";
+
+/// The cursor while one window is drawn.
+#[derive(Default)]
+pub struct Link {
+    pub cursor: Option<Cursor>,
+    /// Where the pointer is in this window, if a view under it can tell.
+    pub hovered: Option<Cursor>,
+    /// Whether it was hidden, and the pointer has not moved since.
+    pub hidden: bool,
+    /// The movement of the wheel in this window.
+    pub wheel: Wheel,
+    /// For the panel being drawn.
+    pub mark: Mark,
+    /// What that panel says about the moment, if it does not show it.
+    pub note: Option<String>,
+    /// Whether that panel shares its time with others.
+    pub linked: bool,
+    pub window: u32,
+}
+
+impl Link {
+    /// Position of the pointer over a view, unless the keyboard has moved or hidden the cursor since.
+    pub fn pointer(&self, ui: &Ui, response: &Response) -> Option<eframe::egui::Pos2> {
+        let moved = ui.input(|input| input.pointer.delta() != Vec2::ZERO);
+        let by_key = self.cursor.is_some_and(|cursor| cursor.by_key);
+        response
+            .hover_pos()
+            .filter(|_| moved || !(by_key || self.hidden))
+    }
+
+    /// Sets the cursor from the view under the pointer.
+    pub fn point(&mut self, panel: PanelId, moment: Option<Moment>, hz: Option<[f32; 2]>) {
+        self.hovered = Some(Cursor {
+            moment,
+            hz,
+            panel,
+            window: self.window,
+            linked: self.linked,
+            by_key: false,
+        });
+        self.cursor = self.hovered;
+    }
+
+    /// Whether the keyboard moves the cursor in this panel.
+    pub fn is_steered(&self, panel: PanelId) -> bool {
+        let steered = |cursor: Cursor| cursor.by_key && cursor.panel == panel;
+        self.cursor.is_some_and(steered)
+    }
+
+    /// Says quietly in a corner what this view shows instead of the moment.
+    pub fn caption(&self, ui: &Ui, look: &Look, area: Rect, corner: Align2) {
+        let Some(text) = &self.note else {
+            return;
+        };
+        let tokens = look.tokens;
+        let mut job = eframe::egui::text::LayoutJob::simple_singleline(
+            text.clone(),
+            font::small(),
+            tokens.text_muted,
+        );
+        let width = area.width() - 16.0;
+        job.wrap = eframe::egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+        let galley = ui.painter().layout_job(job);
+        let size = galley.size() + vec2(8.0, 4.0);
+        if width < 40.0 || size.y > area.height() {
+            return;
+        }
+        let place = corner.align_size_within_rect(size, area.shrink(4.0));
+        ui.painter()
+            .rect_filled(place, 4.0, tokens.panel.gamma_multiply(0.9));
+        ui.painter()
+            .galley(place.min + vec2(4.0, 2.0), galley, tokens.text_muted);
+        if matches!(self.mark.time, When::Newest | When::Unmarked) {
+            ui.interact(place, ui.scope_id().with("note"), Sense::hover())
+                .on_hover_text(ONLY_NEWEST);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use eframe::egui::{Event, Key, Modifiers, Pos2, Shape, epaint::ClippedShape, pos2};
+    use klangbild_core::{Channels, Event as EngineEvent, Meters, ScopeFrame, Stamp, StereoFrame};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        action::Action,
+        app::tests::Bench,
+        command::Command,
+        layout::{MAIN, Side},
+        live::tests::{row, running, stereo},
+        settings::Headers,
+        time::Era,
+    };
+
+    /// End of the signal in samples: the last row is centred at 599 * 512.
+    const END: f64 = 601.0 * 512.0;
+
+    /// 600 rows, of which ten are missing, and the readings that go with the end of them.
+    fn signal() -> Vec<EngineEvent> {
+        let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
+        let rows = (0..600).filter(|index| !(400..410).contains(index));
+        events.extend(rows.map(|index| EngineEvent::Spectrum(row(1, index * 512, -30.0))));
+        let end = Stamp {
+            epoch: 1,
+            frame: 600 * 512,
+        };
+        let EngineEvent::Stereo(frame) = stereo(1) else {
+            unreachable!()
+        };
+        events.push(EngineEvent::Stereo(StereoFrame { end, ..frame }));
+        events.push(EngineEvent::Meters(Meters {
+            end,
+            channels: vec![Default::default(); 2],
+            ..Default::default()
+        }));
+        events.push(EngineEvent::Scope(ScopeFrame {
+            start: Stamp {
+                epoch: 1,
+                frame: 590 * 512,
+            },
+            sample_rate: 48_000,
+            trigger: Some(240.0),
+            samples: vec![[0.5, -0.5]; 960].into(),
+        }));
+        events
+    }
+
+    fn tabs(kind: &str) -> serde_json::Value {
+        json!({ "tabs": [{ "kind": kind }], "active": 0 })
+    }
+
+    fn split(axis: &str, first: serde_json::Value, second: serde_json::Value) -> serde_json::Value {
+        json!({ "split": axis, "ratio": 0.5, "first": first, "second": second })
+    }
+
+    /// A spectrogram over an oscilloscope, a Mel view with another time span over meters in the
+    /// second window, and a stereo field and a file audit in windows of their own. All of it
+    /// stands still.
+    fn bench(name: &str) -> Bench {
+        let mut bench = Bench::new(name);
+        let mut mel = tabs("mel");
+        mel["tabs"][0]["settings"] = json!({ "seconds": 5.0 });
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": split("column", tabs("spectrogram"), tabs("scope")) },
+            { "number": 2, "root": split("column", mel, tabs("meters")) },
+            { "number": 3, "root": tabs("audit") },
+            { "number": 4, "root": tabs("stereo") },
+        ] }));
+        bench.feed(signal());
+        // The right edge has to catch up with the end of the signal, which is at `END`.
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        bench.act(Action::Freeze);
+        assert!(bench.rest(), "a frozen picture stands still");
+        bench
+    }
+
+    /// The area of a picture in a window.
+    fn plot(shapes: &[ClippedShape], index: usize) -> Rect {
+        let pictures = shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Callback(callback) => Some(callback.rect),
+            _ => None,
+        });
+        pictures.into_iter().nth(index).expect("a picture")
+    }
+
+    /// Lines of the cursor inside an area: places of the vertical and of the horizontal ones.
+    fn lines(shapes: &[ClippedShape], area: Rect) -> (Vec<f32>, Vec<f32>) {
+        let look = crate::widgets::tests::look();
+        let color = look.tokens.text.gamma_multiply(0.35);
+        let (mut vertical, mut horizontal) = (Vec::new(), Vec::new());
+        for shape in shapes {
+            if let Shape::LineSegment {
+                points: [a, b],
+                stroke,
+            } = &shape.shape
+                && stroke.color == color
+                && area.expand(1.0).contains(*a)
+            {
+                if a.x == b.x {
+                    vertical.push(a.x);
+                } else {
+                    horizontal.push(a.y);
+                }
+            }
+        }
+        (vertical, horizontal)
+    }
+
+    fn texts(shapes: &[ClippedShape]) -> Vec<&str> {
+        let mut texts = Vec::new();
+        for shape in shapes {
+            if let Shape::Text(text) = &shape.shape {
+                texts.push(text.galley.text());
+            }
+        }
+        texts
+    }
+
+    fn at(area: Rect, x: f32, y: f32) -> Pos2 {
+        area.min + vec2(area.width() * x, area.height() * y)
+    }
+
+    fn press(key: Key) -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn one_moment_is_shown_in_every_window_that_has_it() {
+        let mut bench = bench("cursor-windows");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        let mel = plot(&bench.pass(2, Vec::new()).0, 0);
+        assert!(bench.rest());
+
+        // 2 s before the right edge of 12 s.
+        let pointer = at(picture, 10.0 / 12.0, 0.4);
+        let (main, _) = bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+        let cursor = bench.app.cursor.unwrap();
+        assert!(cursor.moment.is_some() && cursor.hz.is_some());
+        // On the pixel under the pointer.
+        let (vertical, horizontal) = lines(&main, picture);
+        let near = pos2(vertical[0], horizontal[0]) - pointer;
+        assert!(near.x.abs() <= 0.5 && near.y.abs() <= 0.5, "{near:?}");
+
+        assert!(bench.is_asked(2) && bench.is_asked(4));
+        assert!(!bench.is_asked(3), "a file has no part in this");
+        let (second, _) = bench.pass(2, Vec::new());
+        // The same 2 s, but of 5 s.
+        let (vertical, horizontal) = lines(&second, mel);
+        let expected = mel.left() + mel.width() * 3.0 / 5.0;
+        assert!(
+            (vertical[0] - expected).abs() < 1.1,
+            "{vertical:?} {expected}"
+        );
+        let [low, high] = cursor.hz.unwrap();
+        assert_eq!((low, vertical.len(), horizontal.len()), (high, 1, 1));
+        // The meters only know the end, and say so.
+        assert!(texts(&second).contains(&"\u{2212}0.01 s"));
+
+        // Afterwards everything stands still, although the pointer rests on the picture.
+        assert!(bench.rest());
+        let (_, delay) = bench.pass(MAIN, Vec::new());
+        assert!(delay > Duration::from_secs(1), "{delay:?}");
+        assert_eq!(bench.app.cursor, Some(cursor));
+
+        // To the side only the time changes. The stereo field shows nothing else then.
+        let aside = vec![Event::PointerMoved(pointer - vec2(40.0, 0.0))];
+        bench.pass(MAIN, aside);
+        assert!(bench.is_asked(2));
+        assert!(!bench.is_asked(4), "its band and its caption stay the same");
+
+        bench.pass(MAIN, vec![Event::PointerGone]);
+        assert_eq!(bench.app.cursor, None);
+        assert!(bench.is_asked(2) && !bench.is_asked(3));
+        let (second, _) = bench.pass(2, Vec::new());
+        assert_eq!(lines(&second, mel), (vec![], vec![]));
+        assert!(!texts(&second).iter().any(|text| is_note(text)));
+    }
+
+    #[test]
+    fn a_gap_keeps_its_time_and_a_border_has_none() {
+        let mut bench = bench("cursor-gap");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        let mel = plot(&bench.pass(2, Vec::new()).0, 0);
+        let x = |frame: f64| 1.0 - (END - frame) as f32 / 48_000.0 / 12.0;
+        let over = |x| vec![Event::PointerMoved(at(picture, x, 0.5))];
+        // Rows 400 to 410 were never delivered.
+        let (main, _) = bench.pass(MAIN, over(x(405.0 * 512.0)));
+        let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
+        assert!(frame.abs_diff(405 * 512) < 600, "{frame}");
+        assert!(
+            texts(&main)
+                .iter()
+                .any(|text| text.contains("not analysed"))
+        );
+        let (second, _) = bench.pass(2, Vec::new());
+        assert_eq!(lines(&second, mel).0.len(), 1);
+
+        // Another source that counts the same samples is not the same moment.
+        let mut other = bench.app.cursor.unwrap();
+        other.moment.as_mut().unwrap().era = Era {
+            engine: 0,
+            epoch: 9,
+        };
+        other.window = 4;
+        bench.app.cursor = Some(other);
+        let (second, _) = bench.pass(2, Vec::new());
+        assert_eq!(lines(&second, mel).0.len(), 0);
+
+        // Between two sources there is a frequency, but no time.
+        bench.act(Action::Freeze);
+        bench.feed(vec![
+            running("output:2.1", 2, Channels::Stereo),
+            EngineEvent::Spectrum(row(2, 1024, -30.0)),
+        ]);
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        let border = bench.feed_lock().live.view().edge - 2048.0 - 2400.0;
+        let edge = bench.feed_lock().live.view().edge;
+        let x = 1.0 - (edge - border) as f32 / 48_000.0 / 12.0;
+        let (main, _) = bench.pass(MAIN, over(x));
+        assert_eq!(bench.app.cursor.unwrap().moment, None);
+        assert!(
+            texts(&main)
+                .iter()
+                .any(|text| text.contains("source changed"))
+        );
+        let (second, _) = bench.pass(2, Vec::new());
+        let (vertical, horizontal) = lines(&second, mel);
+        assert_eq!((vertical.len(), horizontal.len()), (0, 1));
+        assert!(!texts(&second).iter().any(|text| is_note(text)));
+        // And what lies before it has the name of its source instead of an age.
+        let (main, _) = bench.pass(MAIN, over(0.8));
+        assert!(texts(&main).iter().any(|text| text.contains("from Review")));
+    }
+
+    #[test]
+    fn the_ruler_the_cursor_and_the_stamps_agree_across_uneven_losses() {
+        let mut bench = Bench::new("cursor-losses");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
+        let mut frame = 1024;
+        for _ in 0..200 {
+            // A complete window, then 511 lost samples, then another complete window.
+            let mut row = row(1, frame, -30.0);
+            row.gap_before = frame > 1024;
+            events.push(EngineEvent::Spectrum(row));
+            frame += 2048 + 511;
+        }
+        bench.feed(events);
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        let mut read = |x| {
+            let (shapes, _) = bench.pass(MAIN, vec![Event::PointerMoved(at(picture, x, 0.5))]);
+            let moment = bench.app.cursor.unwrap().moment;
+            let labels = shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => {
+                    let label = text
+                        .galley
+                        .text()
+                        .strip_suffix(" s")?
+                        .replace('\u{2212}', "-");
+                    let centre = text.pos.x + text.galley.rect.center().x;
+                    Some((label.parse::<f32>().ok()?, centre))
+                }
+                _ => None,
+            });
+            (moment, labels.collect::<Vec<_>>())
+        };
+        // All moments, where they are known, lie as far apart as on screen.
+        let known: Vec<_> = (10..=99)
+            .filter_map(|x| Some((x as f32 / 100.0, read(x as f32 / 100.0).0?)))
+            .collect();
+        let (first, last) = (known[0], known[known.len() - 1]);
+        let seconds = (last.1.frame - first.1.frame) as f32 / 48_000.0;
+        let shown = (last.0 - first.0) * 12.0;
+        assert!(
+            (seconds - shown).abs() < 0.02,
+            "{seconds} s are drawn as {shown} s"
+        );
+        // And so do the numbers below the picture.
+        let labels = read(0.5).1;
+        let (left, right) = (labels[labels.len() - 1], labels[0]);
+        let shown = (right.1 - left.1) / picture.width() * 12.0;
+        assert!((right.0 - left.0 - shown).abs() < 0.02, "{labels:?}");
+    }
+
+    #[test]
+    fn the_pointer_reads_its_own_pixel_at_every_size_and_scale() {
+        use crate::time::tests::{Scene, Seen};
+        let scene = Scene::new();
+        let mut bench = Bench::new("cursor-pixels");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        let picture = panel(&bench, MAIN, 0);
+        let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
+        for placed in &scene.rows {
+            if placed.epoch == 2 && placed.frame == 1024 {
+                events.push(running("output:2.1", 2, Channels::Stereo));
+            }
+            let level = if placed.loud { -5.0 } else { -80.0 };
+            let mut row = row(placed.epoch, placed.frame, level);
+            row.gap_before = placed.lost;
+            events.push(EngineEvent::Spectrum(row));
+        }
+        bench.feed(events);
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+
+        let (mut faults, mut checked) = (std::collections::BTreeMap::new(), 0);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            bench.scale = scale;
+            for (points, seconds) in [(200.0, 40.0), (200.0, 4.0), (411.0, 1.9), (730.0, 4.0)] {
+                bench.size = Some(vec2(points, 300.0));
+                bench.app.workspace.set_span(picture, seconds);
+                bench.rest();
+                let rect = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+                // As the renderer does it.
+                let left = (rect.left() * scale).round();
+                let width = ((rect.right() * scale).round() - left) as usize;
+                let span = f64::from(seconds) * 48_000.0;
+                for x in scene.columns(span, width) {
+                    for within in [0.0, 0.5] {
+                        let pointer = pos2((left + x as f32 + within) / scale, rect.center().y);
+                        let (main, _) = bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+                        let known = |text: &&str| {
+                            let says = ["dBFS", "changed", "analysed", "lost", "loss", "no data"];
+                            text.contains("Hz") && says.iter().any(|word| text.contains(word))
+                        };
+                        let texts = texts(&main);
+                        let reading = *texts.iter().find(|text| known(text)).expect("a readout");
+                        let moment = bench.app.cursor.unwrap().moment;
+                        let [from, to] = scene.column(span, width, x);
+                        let (loud, quiet) = (
+                            reading.contains("\u{2212}5.0 dBFS"),
+                            reading.contains("\u{2212}80.0 dBFS"),
+                        );
+                        let fault = match scene.seen([from, to]) {
+                            Seen::Border if !reading.contains("source changed") => "border unnamed",
+                            Seen::Border if reading.contains(" s") && reading.contains("dB") => {
+                                "a level on the border"
+                            }
+                            Seen::Border if moment.is_some() => "a moment on the border",
+                            Seen::Row(true) if quiet => "a loud row that is read as quiet",
+                            Seen::Row(true) if !loud => "a loud row that is not read",
+                            Seen::Row(false) if !quiet => "a quiet row that is not read",
+                            Seen::Between(false) if loud => "a loud row where there is none",
+                            _ => "",
+                        };
+                        // The moment lies in the same column as what is read.
+                        let start = |epoch| if epoch == 2 { scene.border[1] } else { 0.0 };
+                        let at = moment.map(|it| start(it.era.epoch) + it.frame as f64);
+                        let misplaced = at.is_some_and(|at| at < from - 1.0 || at > to + 1.0);
+                        let fault = if fault.is_empty() && misplaced {
+                            "a moment of another column"
+                        } else {
+                            fault
+                        };
+                        if !fault.is_empty() {
+                            *faults.entry(fault).or_insert(0) += 1;
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 600, "{checked}");
+        assert!(faults.is_empty(), "{faults:?} of {checked}");
+    }
+
+    #[test]
+    fn the_keyboard_reads_every_row_it_stops_at() {
+        let mut bench = Bench::new("cursor-rows");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        let picture = panel(&bench, MAIN, 0);
+        let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
+        // Neighbours are far apart.
+        let level = |index: u64| -20.0 - (index * 37 % 60) as f32;
+        let row = |index| row(1, 1024 + index * 512, level(index));
+        events.extend((0..1200).map(|index| EngineEvent::Spectrum(row(index))));
+        bench.feed(events);
+        bench.act(Action::Freeze);
+        bench.app.workspace.focus(MAIN, picture);
+        let mut faults = Vec::new();
+        for (points, scale, seconds, pans) in [
+            (836.0, 1.0, 12.0, 2),
+            (444.0, 1.0, 8.0, 1),
+            (444.0, 1.25, 8.0, 1),
+            (1500.0, 2.0, 8.0, 1),
+            (300.0, 1.5, 1.0, 0),
+            (977.0, 1.0, 1.7, 3),
+            (1280.0, 1.0, 1.0, 5),
+        ] {
+            bench.size = Some(vec2(points, 300.0));
+            bench.scale = scale;
+            bench.app.workspace.set_span(picture, seconds);
+            let newest = bench.feed_lock().live.view().timeline.end();
+            bench.run(Command::Pan(newest));
+            (0..pans).for_each(|_| bench.act(Action::Pan(Side::Left)));
+            bench.rest();
+            let edge = bench.feed_lock().live.view().edge as u64;
+            let span = (f64::from(seconds) * 48_000.0).round() as u64;
+            let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            let width = ((area.right() * scale).round() - (area.left() * scale).round()) as u64;
+            // From close to the right edge to the edge itself, and back over a part of the picture.
+            for start in 1..12 {
+                let pointer = pos2(area.right() - start as f32, area.center().y);
+                bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+                for key in [vec![Key::ArrowRight; 3], vec![Key::ArrowLeft; 9]].concat() {
+                    bench.pass(MAIN, press(key));
+                    let (main, _) = bench.pass(MAIN, Vec::new());
+                    let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
+                    if !frame.is_multiple_of(512) {
+                        // Still where the pointer was, because no row follows.
+                        continue;
+                    }
+                    let column = |frame: u64| {
+                        let sample = (frame + span).checked_sub(edge)?;
+                        (sample < span).then_some(sample * width / span)
+                    };
+                    // The loudest of the rows that share its column is drawn there.
+                    let own = column(frame);
+                    let rows = (0..1200).filter(|index| column(1024 + index * 512) == own);
+                    let loudest = rows.map(level).fold(f32::MIN, f32::max);
+                    let texts = texts(&main);
+                    let read = texts.iter().find_map(|text| text.split_once(" dBFS"));
+                    let read = read.map(|(read, _)| read.replace('\u{2212}', "-"));
+                    let read = read.and_then(|read| read.rsplit(' ').next()?.parse::<f32>().ok());
+                    let fits = read.is_some_and(|read| (read - loudest).abs() < 0.06);
+                    if own.is_none() || !fits {
+                        faults.push((points, scale, frame, read, loudest));
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{} {faults:?}", faults.len());
+    }
+
+    #[test]
+    fn the_keyboard_reaches_both_ends_of_a_picture() {
+        let mut bench = bench("cursor-ends");
+        let own = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, own);
+        for seconds in [2.0, 3.3, 5.0] {
+            bench.app.workspace.set_span(own, seconds);
+            // The end of the picture is between two rows, closer to the one after it.
+            let newest = bench.feed_lock().live.view().timeline.end();
+            let now = bench.feed_lock().live.view().edge;
+            bench.run(Command::Pan(newest - 9856.0 - now));
+            let edge = bench.feed_lock().live.view().edge as u64;
+            let start = edge - (f64::from(seconds) * 48_000.0).round() as u64;
+            // Rows are 512 samples apart.
+            let last = edge / 512 * 512;
+            let first = start.next_multiple_of(512);
+            for (key, end) in [(Key::ArrowRight, last), (Key::ArrowLeft, first)] {
+                (0..120).for_each(|_| drop(bench.pass(MAIN, press(key))));
+                let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
+                assert_eq!(frame, end, "{seconds} s, {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_moment_right_after_a_picture_is_not_in_it() {
+        let mut bench = bench("cursor-edge");
+        let own = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, own);
+        bench.app.workspace.set_span(own, 2.0);
+        bench.rest();
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.9, 0.5))]);
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        let marked = bench.app.cursor.unwrap().moment.unwrap();
+        let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+        for (after, seen) in [(0.0, false), (1.0, true)] {
+            let place = bench.feed_lock().live.view().timeline.find(marked);
+            let crate::time::Place::At(position) = place else {
+                panic!("{place:?}");
+            };
+            let wanted = position + after;
+            let now = edge(&bench);
+            bench.run(Command::Pan(wanted - now));
+            assert_eq!(edge(&bench), wanted);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let area = plot(&main, 0);
+            assert_eq!(lines(&main, area).0.len(), usize::from(seen), "{after}");
+            assert_eq!(texts(&main).contains(&"Cursor is later"), !seen, "{after}");
+            let reads = texts(&main).iter().any(|text| text.contains("dBFS"));
+            assert_eq!(reads, seen, "{after}");
+            if seen {
+                // On the last pixel, and not beyond it.
+                let x = lines(&main, area).0[0];
+                assert!(
+                    (area.right() - 1.0..area.right()).contains(&x),
+                    "{x} {area:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_trace_is_drawn_where_the_pointer_reads_it() {
+        let mut bench = bench("cursor-trace");
+        let mut faults = Vec::new();
+        for scale in [1.0, 1.1, 1.25, 1.33333, 1.5, 1.75, 2.0] {
+            bench.scale = scale;
+            for points in [413.0, 700.0, 1281.0] {
+                bench.size = Some(vec2(points, 611.0));
+                bench.rest();
+                let trace = plot(&bench.pass(MAIN, Vec::new()).0, 1);
+                // The renderer rounds the corners to whole pixels.
+                let left = (trace.left() * scale).round();
+                let width = (trace.right() * scale).round() - left;
+                for sample in [1.0, 240.0, 517.0, 958.0] {
+                    let drawn = (left + sample / 960.0 * width) / scale;
+                    let pointer = Event::PointerMoved(pos2(drawn, trace.center().y));
+                    let (main, _) = bench.pass(MAIN, vec![pointer]);
+                    let line = lines(&main, trace).0;
+                    // The line has to be there at all.
+                    let error = line.first().map_or(9.0, |line| (line - drawn) * scale);
+                    if error.abs() > 0.05 {
+                        faults.push((scale, points, sample, error));
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{} {faults:?}", faults.len());
+    }
+
+    #[test]
+    fn a_scope_and_a_band_point_into_the_history() {
+        let mut bench = bench("cursor-scope");
+        let shapes = bench.pass(MAIN, Vec::new()).0;
+        let (picture, scope) = (plot(&shapes, 0), plot(&shapes, 1));
+        bench.pass(MAIN, vec![Event::PointerMoved(at(scope, 0.5, 0.5))]);
+        let cursor = bench.app.cursor.unwrap();
+        // The trigger is a quarter into 20 ms, at sample 240.
+        let frame = cursor.moment.unwrap().frame;
+        assert!(frame.abs_diff(590 * 512 + 480) < 3, "{frame}");
+        assert_eq!(cursor.hz, None);
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        let (vertical, horizontal) = lines(&main, picture);
+        let seconds = (END - (590 * 512 + 480) as f64) / 48_000.0;
+        let expected = picture.right() - picture.width() * seconds as f32 / 12.0;
+        assert!(
+            (vertical[0] - expected).abs() < 1.0,
+            "{vertical:?} {expected}"
+        );
+        assert_eq!(horizontal.len(), 0, "a waveform has no frequency");
+
+        // The bands are at the bottom of the stereo field. The third one is 500 Hz to 1 kHz.
+        bench.pass(MAIN, vec![Event::PointerGone]);
+        let (field, _) = bench.pass(4, Vec::new());
+        let find = |wanted: &str| {
+            let mut texts = field.iter().filter_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == wanted => Some(text.pos),
+                _ => None,
+            });
+            texts.next().expect("a label")
+        };
+        let band = pos2(find("500").x + 6.0, find("500").y - 20.0);
+        bench.pass(4, vec![Event::PointerMoved(band)]);
+        let cursor = bench.app.cursor.unwrap();
+        assert_eq!((cursor.moment, cursor.hz), (None, Some([500.0, 1000.0])));
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        assert_eq!(lines(&main, picture).1.len(), 2, "both ends of the band");
+        assert!(!texts(&main).iter().any(|text| is_note(text)));
+    }
+
+    #[test]
+    fn two_scopes_point_at_the_same_sample() {
+        let mut bench = bench("cursor-samples");
+        bench.act(Action::Freeze);
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("scope") },
+            { "number": 2, "root": tabs("scope") },
+        ] }));
+        bench.app.document.settings.analysis.scope_ms = 1.0;
+        bench.size = Some(vec2(1100.0, 400.0));
+        bench.feed(vec![EngineEvent::Scope(ScopeFrame {
+            start: Stamp {
+                epoch: 1,
+                frame: 590 * 512,
+            },
+            sample_rate: 48_000,
+            // The trigger lies between two samples.
+            trigger: Some(12.3),
+            samples: vec![[0.5, -0.5]; 48].into(),
+        })]);
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        let plot_1 = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        // The record ends a little before the picture does.
+        for step in 1..=48 {
+            let x = step as f32 / 50.0;
+            let pointer = Event::PointerMoved(at(plot_1, x, 0.5));
+            let (main, _) = bench.pass(MAIN, vec![pointer]);
+            let (second, _) = bench.pass(2, Vec::new());
+            let own = lines(&main, plot_1).0[0] - plot_1.left();
+            let plot_2 = plot(&second, 0);
+            let other = lines(&second, plot_2).0[0] - plot_2.left();
+            assert!((own - other).abs() < 0.01, "{x}: {own} and {other}");
+            // The nearest one of 48, except at the very ends of the record.
+            let near = (own / plot_1.width() - x).abs();
+            assert!(near < 1.02 / 48.0, "{x}: {near}");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_moves_the_cursor_and_escape_hides_it() {
+        let mut bench = bench("cursor-keys");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.app.workspace.focus(MAIN, panel(&bench, MAIN, 0));
+
+        // The pointer rests on the picture all the time.
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.2, 0.2))]);
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        let start = bench.app.cursor.unwrap();
+        assert!(start.by_key);
+        bench.pass(MAIN, press(Key::ArrowUp));
+        let higher = bench.app.cursor.unwrap();
+        assert_eq!(higher.moment, start.moment);
+        assert!(higher.hz.unwrap()[0] > start.hz.unwrap()[0]);
+        assert!(bench.rest());
+        assert_eq!(
+            bench.app.cursor,
+            Some(higher),
+            "a resting pointer does not take over"
+        );
+        let (second, _) = bench.pass(2, Vec::new());
+        let mel = plot(&second, 0);
+        assert_eq!(lines(&second, mel).1.len(), 1);
+
+        // Across the gap, one step after the other, without ever pointing into it.
+        let mut frames = Vec::new();
+        for _ in 0..70 {
+            bench.pass(MAIN, press(Key::ArrowRight));
+            frames.push(bench.app.cursor.unwrap().moment.unwrap().frame / 512);
+        }
+        assert!(frames.is_sorted());
+        assert!(
+            frames[0] < 400 && *frames.last().unwrap() > 410,
+            "{frames:?}"
+        );
+        assert!(!frames.iter().any(|row| (400..410).contains(row)));
+        assert!(*frames.last().unwrap() < 600);
+
+        bench.pass(MAIN, press(Key::Escape));
+        assert_eq!(bench.app.cursor, None);
+        assert!(bench.rest());
+
+        // The pointer takes over as soon as it moves.
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        assert!(bench.app.cursor.unwrap().by_key);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.7, 0.2))]);
+        assert!(!bench.app.cursor.unwrap().by_key);
+        assert!(bench.app.obstacle(Action::HideCursor, MAIN).is_none());
+        // Meters have nothing to move along.
+        let obstacle = |bench: &Bench| bench.app.obstacle(Action::Cursor(Side::Left), 2);
+        bench.app.workspace.focus(2, panel(&bench, 2, 0));
+        assert_eq!(obstacle(&bench), None);
+        bench.app.workspace.focus(2, panel(&bench, 2, 1));
+        assert!(obstacle(&bench).unwrap().contains("spectrogram"));
+    }
+
+    fn spans(bench: &Bench) -> Vec<f32> {
+        let panels = bench.app.workspace.panels();
+        panels.filter_map(|panel| panel.view.span()).collect()
+    }
+
+    /// Notches of a wheel, in points.
+    fn wheel(delta: Vec2) -> Event {
+        turn(delta, Modifiers::NONE)
+    }
+
+    fn turn(delta: Vec2, modifiers: Modifiers) -> Event {
+        Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Line,
+            delta: delta / 40.0,
+            phase: eframe::egui::TouchPhase::Move,
+            source: eframe::egui::MouseWheelSource::Unknown,
+            modifiers,
+        }
+    }
+
+    fn undo() -> Vec<Event> {
+        let mut events = press(Key::Z);
+        for event in &mut events {
+            if let Event::Key { modifiers, .. } = event {
+                *modifiers = Modifiers::CTRL;
+            }
+        }
+        events
+    }
+
+    /// More of the signal: rows from `from` on.
+    fn more(bench: &mut Bench, from: u64) {
+        let rows = (from..from + 100).map(|at| EngineEvent::Spectrum(row(1, at * 512, -30.0)));
+        bench.feed(rows.collect());
+    }
+
+    #[test]
+    fn a_picture_that_is_connecting_is_not_frozen() {
+        let mut bench = bench("connecting");
+        bench.act(Action::Freeze);
+        let connecting = EngineEvent::Status(klangbild_core::Status::Connecting);
+        bench.feed(vec![connecting]);
+        bench.act(Action::Freeze);
+        assert!(!bench.app.is_frozen());
+        assert!(bench.notice().contains("running"), "{}", bench.notice());
+        // Then the source is there, and nothing says that it is connecting.
+        bench.feed(vec![
+            running("output:2.1", 2, Channels::Stereo),
+            EngineEvent::Spectrum(row(2, 1024, -30.0)),
+        ]);
+        bench.act(Action::Freeze);
+        assert!(bench.app.is_frozen());
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        assert!(!texts(&main).iter().any(|text| text.contains("Connecting")));
+    }
+
+    #[test]
+    fn freezing_holds_linked_panels_everywhere_and_nothing_else() {
+        let mut bench = bench("link-freeze");
+        let edge = |bench: &Bench, linked: bool| {
+            let feed = bench.feed_lock();
+            let signal = feed.live.seen(linked);
+            (signal.edge, signal.stft.lock().unwrap().total())
+        };
+        let own = panel(&bench, 2, 0);
+        let held = edge(&bench, true);
+
+        // The history goes on behind the picture, and an unlinked panel shows it.
+        bench.app.workspace.focus(2, own);
+        bench.pass(2, press(Key::L));
+        assert!(!bench.app.workspace.panel_mut(own).unwrap().linked);
+        more(&mut bench, 600);
+        for _ in 0..80 {
+            bench.pass(2, Vec::new());
+        }
+        assert_eq!(edge(&bench, true), held);
+        assert_eq!(edge(&bench, false).1, held.1 + 100);
+        assert!(edge(&bench, false).0 > held.0 + 90.0 * 512.0);
+        let (_, running) = bench.pass(2, Vec::new());
+        // It has to catch up with the change of the layout first.
+        for _ in 0..5 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let (_, still) = bench.pass(MAIN, Vec::new());
+        assert!(running < Duration::from_millis(50), "{running:?}");
+        assert!(still > Duration::from_millis(500), "{still:?}");
+        let (second, _) = bench.pass(2, Vec::new());
+        assert!(texts(&second).contains(&"live"), "in its header");
+        assert!(texts(&second).contains(&"now"));
+        assert!(texts(&bench.pass(MAIN, Vec::new()).0).contains(&"frozen"));
+
+        // Its cursor is its own, too.
+        let mel = plot(&second, 0);
+        bench.pass(2, vec![Event::PointerMoved(at(mel, 0.5, 0.5))]);
+        assert!(bench.app.cursor.is_some());
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        assert_eq!(lines(&main, plot(&main, 0)), (vec![], vec![]));
+        bench.pass(2, vec![Event::PointerGone]);
+
+        // Linked again it stands still with the others, and undo takes the link back.
+        bench.pass(2, press(Key::L));
+        bench.settle();
+        assert!(bench.rest(), "everything stands still again");
+        assert!(texts(&bench.pass(2, Vec::new()).0).contains(&"frozen"));
+        bench.act(Action::Undo);
+        assert!(!bench.app.workspace.panel_mut(own).unwrap().linked);
+        bench.act(Action::Redo);
+
+        bench.act(Action::Freeze);
+        assert_eq!(edge(&bench, true).1, held.1 + 100, "nothing was lost");
+    }
+
+    #[test]
+    fn the_wheel_changes_the_time_of_all_linked_panels() {
+        let mut bench = bench("link-zoom");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        assert_eq!(
+            spans(&bench),
+            [12.0, 5.0],
+            "files keep the spans they were saved with"
+        );
+        let pointer = at(picture, 0.7, 0.5);
+        bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+        let moment = bench.app.cursor.unwrap().moment.unwrap();
+        assert!(bench.rest());
+
+        bench.pass(MAIN, vec![wheel(vec2(0.0, 120.0))]);
+        for _ in 0..30 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let zoomed = spans(&bench);
+        assert!(zoomed[0] < 10.0 && zoomed[0] == zoomed[1], "{zoomed:?}");
+        // The moment under the pointer stayed there.
+        let now = bench.app.cursor.unwrap().moment.unwrap();
+        assert_eq!(now.era, moment.era);
+        assert!(
+            now.frame.abs_diff(moment.frame) < 1024,
+            "{now:?} {moment:?}"
+        );
+        assert!(bench.is_asked(2));
+        assert!(!bench.is_asked(3), "a file audit has no time span");
+        bench.settle();
+        assert!(bench.rest());
+
+        // One turn of the wheel is one step to undo.
+        bench.act(Action::Undo);
+        assert_eq!(spans(&bench), [12.0, 5.0]);
+        bench.act(Action::Redo);
+        assert_eq!(spans(&bench), zoomed);
+        assert!(bench.rest());
+
+        // Sideways it looks through the frozen picture, but never past its end.
+        let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+        let newest = edge(&bench);
+        bench.pass(MAIN, vec![wheel(vec2(200.0, 0.0))]);
+        for _ in 0..30 {
+            bench.pass(MAIN, Vec::new());
+        }
+        assert!(edge(&bench) < newest - 10.0 * 512.0);
+        assert!(bench.is_asked(2) && !bench.is_asked(3));
+        bench.pass(MAIN, vec![wheel(vec2(-900.0, 0.0))]);
+        for _ in 0..30 {
+            bench.pass(MAIN, Vec::new());
+        }
+        assert_eq!(edge(&bench), bench.feed_lock().live.newest_edge(true));
+    }
+
+    #[test]
+    fn what_the_cursor_says_covers_nothing_and_is_not_cut_off() {
+        let mut bench = bench("cursor-room");
+        let heights = (200..460).step_by(20).map(|height| (420.0, height as f32));
+        let widths = [150.0, 230.0, 900.0].map(|width| (width, 260.0));
+        for (width, height) in widths.into_iter().chain(heights) {
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("spectrogram") },
+                { "number": 2, "root": tabs("meters") },
+            ] }));
+            bench.size = Some(vec2(width, height));
+            assert!(bench.rest());
+            let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            let pointer = Event::PointerMoved(at(picture, 0.7, 0.1));
+            let (main, _) = bench.pass(MAIN, vec![pointer]);
+            let reading = main.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text().contains("dBFS") => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            });
+            let reading = reading.expect("a readout");
+            assert!(
+                picture.contains_rect(reading),
+                "{width}: {reading:?} {picture:?}"
+            );
+
+            let (second, _) = bench.pass(2, Vec::new());
+            let place = |shape: &ClippedShape| match &shape.shape {
+                Shape::Text(text) if !text.galley.text().is_empty() => Some((
+                    text.galley.text().to_owned(),
+                    text.galley
+                        .mesh_bounds
+                        .translate(text.pos.to_vec2())
+                        .intersect(shape.clip_rect),
+                )),
+                _ => None,
+            };
+            let places: Vec<_> = second.iter().filter_map(place).collect();
+            let caption = places.iter().find(|(text, _)| is_note(text));
+            let caption = caption.expect("it says so").1;
+            for (text, at) in places
+                .iter()
+                .filter(|(_, at)| at.is_positive() && *at != caption)
+            {
+                assert!(
+                    !at.intersects(caption),
+                    "{width} x {height}: it covers {text:?}"
+                );
+            }
+            bench.pass(MAIN, vec![Event::PointerGone]);
+        }
+    }
+
+    #[test]
+    fn notches_of_one_turn_are_undone_together() {
+        let mut bench = bench("link-turn");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.7, 0.5))]);
+        let turn = |bench: &mut Bench| {
+            for _ in 0..3 {
+                bench.pass(MAIN, vec![wheel(vec2(0.0, 60.0))]);
+                // The display is far faster than a hand.
+                for _ in 0..12 {
+                    bench.pass(MAIN, Vec::new());
+                }
+            }
+            bench.settle();
+            spans(bench)
+        };
+        let first = turn(&mut bench);
+        // After a pause it is another step.
+        for _ in 0..40 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let second = turn(&mut bench);
+        assert!(second[0] < first[0] && first[0] < 12.0);
+        bench.act(Action::Undo);
+        assert_eq!(spans(&bench), first);
+        bench.act(Action::Undo);
+        assert_eq!(spans(&bench), [12.0, 5.0]);
+    }
+
+    #[test]
+    fn undo_ends_a_wheel_that_is_still_gliding() {
+        for delay in [0, 1, 5, 10, 50] {
+            let mut bench = bench(&format!("link-glide-{delay}"));
+            let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.7, 0.3))]);
+            let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+            let before = edge(&bench);
+            // It zooms and pans at once.
+            bench.pass(MAIN, vec![wheel(vec2(80.0, 120.0))]);
+            assert_ne!(spans(&bench), [12.0, 5.0]);
+            for _ in 0..delay {
+                bench.pass(MAIN, Vec::new());
+            }
+            bench.pass(MAIN, undo());
+            let lifted = Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: Vec2::ZERO,
+                phase: eframe::egui::TouchPhase::End,
+                source: eframe::egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            };
+            bench.pass(MAIN, vec![lifted]);
+            bench.settle();
+            assert!(bench.rest());
+            assert_eq!(spans(&bench), [12.0, 5.0], "after {delay} passes");
+            assert_eq!(edge(&bench), before, "after {delay} passes");
+            assert!(bench.app.history.can_redo(), "after {delay} passes");
+            // The next movement counts again, and is a step of its own.
+            bench.pass(MAIN, vec![wheel(vec2(0.0, 60.0))]);
+            bench.settle();
+            assert!(spans(&bench)[0] < 12.0);
+            bench.act(Action::Undo);
+            assert!(bench.rest());
+            assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
+        }
+    }
+
+    #[test]
+    fn a_cancelled_turn_never_comes_back() {
+        let touchpad = Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -30.0),
+            phase: eframe::egui::TouchPhase::Move,
+            source: eframe::egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        };
+        let next = [
+            ("pan", turn(vec2(0.0, 40.0), Modifiers::SHIFT)),
+            ("back", wheel(vec2(0.0, -40.0))),
+            ("on", wheel(vec2(0.0, 40.0))),
+            ("pinch", Event::Zoom(1.2)),
+            ("touchpad", touchpad),
+        ];
+        // Moves the wheel in a window after an earlier turn there, which was undone in the same or
+        // in another window some passes before.
+        let run = |over: u32, cancelled: Option<(u32, usize)>, event: &Event| {
+            let mut bench = bench("link-cancelled");
+            for number in [1, 2] {
+                let picture = plot(&bench.pass(number, Vec::new()).0, 0);
+                let pointer = Event::PointerMoved(at(picture, 0.7, 0.4));
+                bench.pass(number, vec![pointer]);
+            }
+            let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+            let before = edge(&bench);
+            if let Some((by, delay)) = cancelled {
+                bench.pass(over, vec![wheel(vec2(0.0, 40.0)); 3]);
+                bench.pass(over, Vec::new());
+                bench.pass(by, undo());
+                (0..delay).for_each(|_| drop(bench.pass(over, Vec::new())));
+                assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
+                assert!(bench.app.history.can_redo());
+            }
+            bench.pass(over, vec![event.clone()]);
+            for _ in 0..30 {
+                bench.pass(1, Vec::new());
+                bench.pass(2, Vec::new());
+            }
+            let after = (spans(&bench), edge(&bench), bench.app.history.can_redo());
+            if after.0 != [12.0, 5.0] {
+                // It is a step of its own.
+                bench.act(Action::Undo);
+                assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
+            }
+            after
+        };
+        let mut faults = Vec::new();
+        for (name, event) in &next {
+            for over in [1, 2] {
+                let expected = run(over, None, event);
+                assert!(expected.0 != [12.0, 5.0] || *name == "pan", "{expected:?}");
+                for by in [1, 2] {
+                    for delay in [0, 1, 2, 4, 8, 24] {
+                        let found = run(over, Some((by, delay)), event);
+                        let near = (found.0[0] - expected.0[0]).abs() < 0.001
+                            && (found.1 - expected.1).abs() < 5.0
+                            && (*name != "pan" || found.2);
+                        if !near {
+                            faults.push((name, over, by, delay, found, expected.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{} {faults:?}", faults.len());
+    }
+
+    #[test]
+    fn undo_brings_back_the_place_and_not_only_the_span() {
+        let mut bench = bench("link-place");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.7, 0.3))]);
+        assert!(bench.rest());
+        let state = |bench: &Bench| {
+            let edge = bench.feed_lock().live.view().edge;
+            (edge, bench.app.cursor.unwrap().moment, spans(bench))
+        };
+        let before = state(&bench);
+        bench.pass(MAIN, vec![wheel(vec2(0.0, 120.0))]);
+        bench.settle();
+        assert!(bench.rest());
+        let zoomed = state(&bench);
+        assert!(zoomed.0 < before.0 && zoomed.2 != before.2);
+        for _ in 0..2 {
+            bench.act(Action::Undo);
+            assert!(bench.rest());
+            assert_eq!(state(&bench), before);
+            bench.act(Action::Redo);
+            assert!(bench.rest());
+            assert_eq!(state(&bench), zoomed);
+        }
+        // In another frozen picture that place means nothing.
+        bench.act(Action::Freeze);
+        more(&mut bench, 600);
+        bench.act(Action::Freeze);
+        bench.act(Action::Undo);
+        assert!(bench.rest());
+        let live = &bench.feed_lock().live;
+        assert_eq!(live.view().edge, live.newest_edge(true));
+    }
+
+    #[test]
+    fn a_window_whose_history_is_hidden_is_left_alone() {
+        let mut bench = bench("link-hidden");
+        let mut hidden = tabs("audit");
+        hidden["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "kind": "mel" }));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": hidden },
+            { "number": 3, "root": tabs("mel") },
+        ] }));
+        assert!(bench.rest());
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.settle();
+        assert!(bench.rest());
+        let saved = |bench: &Bench| std::fs::read_to_string(bench.file()).unwrap_or_default();
+
+        bench.app.commands.push(Command::Pan(-9600.0));
+        bench.pass(MAIN, Vec::new());
+        assert!(bench.is_asked(3) && !bench.is_asked(2), "moved");
+        assert!(bench.rest());
+
+        // Until the change is recorded and saved as well.
+        let before = saved(&bench);
+        bench.pass(MAIN, press(Key::Plus));
+        assert!(bench.is_asked(3) && !bench.is_asked(2), "zoomed");
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while saved(&bench) == before && std::time::Instant::now() < end {
+            bench.pass(MAIN, Vec::new());
+            assert!(!bench.is_asked(2), "recorded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(saved(&bench), before);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!bench.is_asked(2), "saved");
+        // The hidden one has the new span nevertheless.
+        assert_eq!(spans(&bench), [9.6; 3]);
+    }
+
+    #[test]
+    fn numbers_on_the_time_axes_are_all_different() {
+        let mut bench = bench("axis-numbers");
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": tabs("scope") },
+        ] }));
+        bench.size = Some(vec2(1600.0, 500.0));
+        for (seconds, milliseconds, back) in
+            [(1.0, 1.0, 0.0), (1.0, 2.0, 60_000.0), (12.0, 20.0, 0.0)]
+        {
+            let picture = panel(&bench, MAIN, 0);
+            bench.app.workspace.set_span(picture, seconds);
+            bench.app.document.settings.analysis.scope_ms = milliseconds;
+            bench.run(Command::Pan(-back));
+            assert!(bench.rest());
+            for number in [MAIN, 2] {
+                let (shapes, _) = bench.pass(number, Vec::new());
+                let unit = if number == MAIN { " s" } else { " ms" };
+                let mut labels = texts(&shapes);
+                labels.retain(|text| text.ends_with(unit) && text.len() < 16);
+                let count = labels.len();
+                labels.sort_unstable();
+                labels.dedup();
+                assert!(count > 5 && labels.len() == count, "{seconds}: {labels:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn history_that_is_not_kept_is_not_offered_in_silence() {
+        let mut bench = Bench::new("horizon");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        let mut feed = |rows: std::ops::Range<u64>| {
+            let rows = rows.map(|index| {
+                let row = row(1, 1024 + index * 512, -30.0);
+                let sample_rate = 192_000;
+                EngineEvent::Spectrum(klangbild_core::SpectrumRow { sample_rate, ..row })
+            });
+            bench.feed(rows.collect());
+            for _ in 0..80 {
+                bench.pass(MAIN, Vec::new());
+            }
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes);
+            texts
+                .into_iter()
+                .find(|text| text.contains("kept"))
+                .map(str::to_owned)
+        };
+        // At first it only has not been recorded yet. 12 s never fit at this rate.
+        assert_eq!(feed(0..1000), None);
+        assert_eq!(feed(1000..5000).unwrap(), "Only 10.2 s are kept");
+    }
+
+    #[test]
+    fn different_changes_are_undone_one_by_one() {
+        let mut bench = bench("link-kinds");
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.settle();
+        let linked = |bench: &mut Bench| bench.app.workspace.panel_mut(picture).unwrap().linked;
+        // One pass is 20 ms, far less than the pause that ends a turn of the wheel.
+        bench.pass(MAIN, press(Key::Plus));
+        bench.pass(MAIN, press(Key::L));
+        bench.pass(MAIN, press(Key::Plus));
+        bench.settle();
+        assert_eq!(
+            (spans(&bench), linked(&mut bench)),
+            (vec![9.6 / 1.25, 9.6], false)
+        );
+        bench.act(Action::Undo);
+        assert_eq!((spans(&bench), linked(&mut bench)), (vec![9.6, 9.6], false));
+        bench.act(Action::Undo);
+        assert_eq!((spans(&bench), linked(&mut bench)), (vec![9.6, 9.6], true));
+        bench.act(Action::Undo);
+        assert_eq!(spans(&bench), [12.0, 5.0]);
+    }
+
+    #[test]
+    fn the_cursor_reaches_whom_its_panel_is_linked_to_now() {
+        // Every way in which the panel can leave the others.
+        type Leave = fn(&mut Bench, PanelId);
+        let ways: [(&str, Leave); 4] = [
+            ("unlink", |bench, _| {
+                bench.pass(MAIN, press(Key::L));
+            }),
+            ("close", |bench, _| bench.act(Action::ClosePanel)),
+            ("undo", |bench, id| {
+                // It was unlinked, linked again, and that is undone.
+                bench.app.workspace.panel_mut(id).unwrap().linked = false;
+                bench.settle();
+                bench.app.workspace.panel_mut(id).unwrap().linked = true;
+                bench.settle();
+                bench.pass(MAIN, press(Key::ArrowLeft));
+                bench.act(Action::Undo);
+            }),
+            ("layout", |bench, _| bench.act(Action::Layout(1))),
+        ];
+        for (name, leave) in ways {
+            let mut bench = bench(&format!("cursor-{name}"));
+            let source = panel(&bench, MAIN, 0);
+            let mel = panel(&bench, 2, 0);
+            bench.app.workspace.focus(MAIN, source);
+            bench.pass(MAIN, press(Key::ArrowLeft));
+            assert!(bench.rest());
+            let (second, _) = bench.pass(2, Vec::new());
+            assert_eq!(lines(&second, plot(&second, 0)).0.len(), 1, "{name}");
+
+            leave(&mut bench, source);
+            // An unlinked panel goes on, so there is no rest.
+            bench.rest();
+            if bench.app.workspace.panel_mut(mel).is_none() {
+                assert_eq!(bench.app.cursor, None, "{name}");
+                continue;
+            }
+            let (second, _) = bench.pass(2, Vec::new());
+            let marks = lines(&second, plot(&second, 0));
+            assert_eq!(marks, (vec![], vec![]), "{name}");
+        }
+
+        // Moving the panel to another window is not leaving.
+        let mut bench = bench("cursor-moved");
+        bench.app.workspace.focus(MAIN, panel(&bench, MAIN, 0));
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        let cursor = bench.app.cursor.unwrap();
+        bench.act(Action::DetachPanel);
+        let now = bench.app.cursor.unwrap();
+        assert_eq!((now.moment, now.linked), (cursor.moment, true));
+        assert_ne!(now.window, cursor.window);
+    }
+
+    #[test]
+    fn time_is_reachable_with_the_keyboard() {
+        let mut bench = bench("link-keys");
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.pass(MAIN, press(Key::Minus));
+        assert_eq!(spans(&bench), [15.0, 15.0]);
+        bench.pass(MAIN, press(Key::Plus));
+        bench.pass(MAIN, press(Key::Plus));
+        assert_eq!(spans(&bench), [9.6, 9.6]);
+        // The oscilloscope has no span of its own, but shares the time of the others.
+        bench.app.workspace.focus(MAIN, panel(&bench, MAIN, 1));
+        bench.pass(MAIN, press(Key::Num0));
+        assert_eq!(spans(&bench), [12.0, 12.0]);
+
+        let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+        let newest = edge(&bench);
+        let shift = |key| {
+            let event = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            };
+            vec![event]
+        };
+        bench.run(Command::Action(Action::Pan(Side::Left)));
+        // The signal is shorter than the span, so half of the picture is the limit.
+        assert_eq!(edge(&bench), 12.0 * 48_000.0 / 2.0);
+        bench.run(Command::Action(Action::Pan(Side::Right)));
+        assert_eq!(edge(&bench), newest);
+        bench.pass(MAIN, press(Key::Plus));
+        bench.app.workspace.set_span(picture, 2.0);
+        bench.pass(MAIN, shift(Key::ArrowLeft));
+        assert!(
+            (edge(&bench) - (newest - 9600.0)).abs() < 0.01,
+            "{}",
+            edge(&bench)
+        );
+        bench.pass(MAIN, shift(Key::ArrowRight));
+        assert_eq!(edge(&bench), newest);
+
+        // Every reason is told instead of doing nothing.
+        let why = |bench: &Bench, action| bench.app.obstacle(action, MAIN).unwrap_or("");
+        assert_eq!(why(&bench, Action::Pan(Side::Left)), "");
+        bench.act(Action::Freeze);
+        assert!(why(&bench, Action::Pan(Side::Left)).contains("Freeze"));
+        bench.app.workspace.focus(MAIN, picture);
+        bench.act(Action::LinkPanel);
+        bench.act(Action::Freeze);
+        assert!(why(&bench, Action::Pan(Side::Left)).contains("unlinked"));
+    }
+
+    /// Where a text is, without the space around its letters.
+    fn place(shapes: &[ClippedShape], wanted: &str) -> Option<Rect> {
+        shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == wanted => {
+                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                Some(ink.intersect(shape.clip_rect))
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether a text says which moment a reading is from. No axis has such digits here.
+    fn is_note(text: &str) -> bool {
+        let age = text
+            .strip_prefix('\u{2212}')
+            .and_then(|it| it.strip_suffix(" s"));
+        let digits = age.and_then(|age| age.split_once('.'));
+        let is_age = digits.is_some_and(|(_, digits)| digits.len() == 2);
+        is_age || text == "live" || text == "at end" || text.starts_with("held at")
+    }
+
+    fn click(at: Pos2) -> Vec<Event> {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: eframe::egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        vec![Event::PointerMoved(at), button(true), button(false)]
+    }
+
+    #[test]
+    fn a_reading_tells_which_moment_it_is_from() {
+        let mut bench = bench("note");
+        bench.act(Action::Freeze);
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": tabs("meters") },
+            { "number": 3, "root": tabs("scope") },
+            { "number": 4, "root": tabs("stereo") },
+        ] }));
+        let notes = |bench: &mut Bench| {
+            [2, 3, 4].map(|number| {
+                let (shapes, _) = bench.pass(number, Vec::new());
+                let mut texts = texts(&shapes).into_iter();
+                let note = texts.find(|text| is_note(text));
+                note.unwrap_or("").to_owned()
+            })
+        };
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        assert_eq!(notes(&mut bench), ["", "", ""], "there is nothing to say");
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.5, 0.5))]);
+        assert_eq!(notes(&mut bench), ["live"; 3]);
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        // The meters end at 600 * 512, the record at 590 * 512 + 960. The input goes on until
+        // 601 * 512, which is what the ages in the picture count from as well.
+        let expected = ["\u{2212}0.01", "\u{2212}0.10", "\u{2212}0.01"];
+        // The header says that it is held, so the note does not.
+        assert_eq!(notes(&mut bench), expected.map(|age| format!("{age} s")));
+        for headers in [Headers::Hover, Headers::Hidden] {
+            bench.app.document.settings.appearance.headers = headers;
+            let full = expected.map(|age| format!("held at {age} s"));
+            assert_eq!(notes(&mut bench), full, "{headers:?}");
+        }
+        // Nor does it if there is only room for the title.
+        bench.app.document.settings.appearance.headers = Headers::Shown;
+        bench.size = Some(vec2(120.0, 300.0));
+        assert_eq!(notes(&mut bench)[1], "held at \u{2212}0.10 s");
+        bench.size = None;
+        // Without a moment there is nothing to compare with.
+        bench.pass(MAIN, vec![Event::PointerGone]);
+        assert_eq!(notes(&mut bench), ["", "", ""]);
+
+        // A reading of the last input has no offset.
+        bench.act(Action::Freeze);
+        let end = Stamp {
+            epoch: 1,
+            frame: 601 * 512,
+        };
+        bench.feed(vec![EngineEvent::Meters(Meters {
+            end,
+            ..Default::default()
+        })]);
+        bench.act(Action::Freeze);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.5, 0.5))]);
+        assert_eq!(notes(&mut bench)[0], "at end");
+        bench.app.document.settings.appearance.headers = Headers::Hidden;
+        assert_eq!(notes(&mut bench)[0], "held at end");
+    }
+
+    #[test]
+    fn a_waiting_trigger_shows_the_age_of_its_trace() {
+        let mut bench = bench("trigger");
+        bench.act(Action::Freeze);
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": tabs("scope") },
+        ] }));
+        bench.app.document.settings.analysis.trigger = crate::settings::Trigger::Normal;
+        // Far more than the history keeps, and no new trace.
+        for from in (600..5600).step_by(100) {
+            more(&mut bench, from);
+        }
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        // The trace ended at 590 * 512 + 960, and the input at 5601 * 512.
+        let seconds = (5601.0 * 512.0 - (590.0 * 512.0 + 960.0)) / 48_000.0;
+        let expected = format!("waiting for trigger, \u{2212}{seconds:.1} s");
+        for x in [None, Some(0.9)] {
+            let pointer = x.map(|x| Event::PointerMoved(at(picture, x, 0.5)));
+            bench.pass(MAIN, pointer.into_iter().collect());
+            let (shapes, _) = bench.pass(2, Vec::new());
+            let texts = texts(&shapes);
+            assert!(!texts.contains(&"live"), "{x:?}: {texts:?}");
+            assert!(texts.contains(&expected.as_str()), "{x:?}: {texts:?}");
+        }
+        // Also while the pointer is on the trace itself, or next to it.
+        for (milliseconds, x) in [(20.0, 0.5), (20.0, 0.97), (40.0, 0.9)] {
+            bench.app.document.settings.analysis.scope_ms = milliseconds;
+            let trace = plot(&bench.pass(2, Vec::new()).0, 0);
+            bench.pass(2, vec![Event::PointerMoved(at(trace, x, 0.9))]);
+            let (shapes, _) = bench.pass(2, Vec::new());
+            let texts = texts(&shapes);
+            let reads = texts
+                .iter()
+                .any(|text| text.ends_with(" ms") && text.contains('.'));
+            assert_eq!(reads, milliseconds == 20.0, "{texts:?}");
+            assert!(texts.contains(&expected.as_str()), "{x}: {texts:?}");
+            // Both can be read.
+            let ink = |text: &&str| place(&shapes, text).unwrap();
+            let note = ink(&expected.as_str());
+            let tag = texts.iter().rfind(|text| text.ends_with(" ms"));
+            if let Some(tag) = tag.filter(|_| reads) {
+                assert!(!ink(tag).intersects(note), "{x}: {tag} covers the note");
+            }
+        }
+        bench.pass(2, vec![Event::PointerGone]);
+        bench.app.document.settings.analysis.scope_ms = 20.0;
+        // The age stays when the picture is held, although its row is long gone.
+        bench.act(Action::Freeze);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.8, 0.5))]);
+        let age = format!("\u{2212}{seconds:.2} s");
+        let (shapes, _) = bench.pass(2, Vec::new());
+        let texts = texts(&shapes);
+        assert!(texts.iter().any(|text| text.contains(&age)), "{texts:?}");
+
+        // The window is drawn while the trace gets older, but only for such a trigger.
+        use crate::{
+            layout::{Kind, View},
+            live::Parts,
+            panels::parts,
+            settings::Trigger,
+        };
+        let scope = View::new(Kind::Scope);
+        assert_ne!(parts(&scope, Trigger::Normal), Parts::SCOPE);
+        assert_eq!(parts(&scope, Trigger::Auto), Parts::SCOPE);
+    }
+
+    #[test]
+    fn nothing_is_called_live_without_a_source() {
+        let mut bench = bench("cursor-gone");
+        let own = panel(&bench, 2, 0);
+        bench.app.workspace.panel_mut(own).unwrap().linked = false;
+        let says = |bench: &mut Bench, word: &str| {
+            let (shapes, _) = bench.pass(2, Vec::new());
+            texts(&shapes).contains(&word)
+        };
+        assert!(says(&mut bench, "live") && says(&mut bench, "now"));
+        for status in [
+            klangbild_core::Status::Lost {
+                label: "Player".to_owned(),
+            },
+            klangbild_core::Status::Connecting,
+            klangbild_core::Status::Idle,
+        ] {
+            bench.feed(vec![EngineEvent::Status(status.clone())]);
+            assert!(!says(&mut bench, "live"), "{status:?}");
+            assert!(!says(&mut bench, "now"), "{status:?}");
+            assert!(says(&mut bench, "own time"), "{status:?}");
+            // The others are still held.
+            assert!(says(&mut bench, "held"), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_view_without_a_reading_is_not_called_live() {
+        let mut bench = Bench::new("cursor-no-trace");
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": tabs("scope") },
+        ] }));
+        bench.app.document.settings.analysis.trigger = crate::settings::Trigger::Normal;
+        let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
+        let rows = (0..200).map(|index| row(1, 1024 + index * 512, -30.0));
+        events.extend(rows.map(EngineEvent::Spectrum));
+        bench.feed(events);
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.95, 0.5))]);
+        assert!(bench.app.cursor.unwrap().moment.is_some());
+        let (second, _) = bench.pass(2, Vec::new());
+        let texts = texts(&second);
+        assert!(texts.contains(&"Waiting for the trigger"), "{texts:?}");
+        assert!(!texts.iter().any(|text| is_note(text)), "{texts:?}");
+    }
+
+    #[test]
+    fn escape_hides_the_cursor_until_the_pointer_moves() {
+        let mut bench = bench("cursor-hide");
+        bench.app.workspace.focus(MAIN, panel(&bench, MAIN, 0));
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        let pointer = at(picture, 0.8, 0.3);
+        for by_key in [false, true] {
+            bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+            if by_key {
+                bench.pass(MAIN, press(Key::ArrowLeft));
+            }
+            assert_eq!(bench.app.cursor.unwrap().by_key, by_key);
+            bench.pass(MAIN, press(Key::Escape));
+            assert!(bench.rest());
+            assert_eq!(bench.app.cursor, None, "the pointer has not moved");
+            let (second, _) = bench.pass(2, Vec::new());
+            assert_eq!(lines(&second, plot(&second, 0)), (vec![], vec![]));
+            let moved = pointer + vec2(3.0, 0.0);
+            bench.pass(MAIN, vec![Event::PointerMoved(moved)]);
+            assert!(bench.app.cursor.is_some());
+            assert!(bench.rest());
+            assert!(bench.app.cursor.is_some(), "and it stays");
+        }
+        // The keyboard brings it back as well.
+        bench.pass(MAIN, press(Key::Escape));
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        assert!(bench.rest() && bench.app.cursor.unwrap().by_key);
+    }
+
+    #[test]
+    fn a_header_shows_link_and_state_and_changes_the_link() {
+        let mut bench = bench("header");
+        let own = panel(&bench, 2, 0);
+        let linked = |bench: &mut Bench| bench.app.workspace.panel_mut(own).unwrap().linked;
+        let (second, _) = bench.pass(2, Vec::new());
+        let held = place(&second, "held").expect("a state");
+        bench.pass(2, click(held.center()));
+        bench.pass(2, Vec::new());
+        assert!(!linked(&mut bench));
+        let (second, _) = bench.pass(2, vec![Event::PointerGone]);
+        let live = place(&second, "live").expect("another state");
+        // Both are visible at once: what goes on, and that the rest is held.
+        assert!(place(&second, "held").is_some());
+        let main = bench.pass(MAIN, Vec::new()).0;
+        assert!(texts(&main).contains(&"Linked frozen"));
+        bench.act(Action::Freeze);
+        let second = bench.pass(2, Vec::new()).0;
+        assert!(place(&second, "own time").is_some());
+        let live = pos2(live.right(), live.center().y);
+        bench.pass(2, click(live));
+        bench.pass(2, Vec::new());
+        assert!(linked(&mut bench));
+        // Linked and running is the normal state, which needs no words.
+        bench.settle();
+        let second = bench.pass(2, vec![Event::PointerGone]).0;
+        assert!(
+            !texts(&second)
+                .iter()
+                .any(|text| ["held", "live", "own time"].contains(text))
+        );
+    }
+
+    #[test]
+    fn a_header_has_room_for_its_state() {
+        let mut bench = bench("header-room");
+        for kind in ["spectrogram", "mel", "scope", "stereo", "meters"] {
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("audit") },
+                { "number": 2, "root": tabs(kind) },
+            ] }));
+            for width in (90..420).step_by(15) {
+                bench.size = Some(vec2(width as f32, 300.0));
+                assert!(bench.rest());
+                let (second, _) = bench.pass(2, Vec::new());
+                let Some(held) = place(&second, "held") else {
+                    assert!(width <= 170, "{kind}, {width}");
+                    continue;
+                };
+                for shape in &second {
+                    let Shape::Text(text) = &shape.shape else {
+                        continue;
+                    };
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    let ink = ink.intersect(shape.clip_rect);
+                    let name = text.galley.text();
+                    let apart = name == "held" || !ink.is_positive() || !ink.intersects(held);
+                    assert!(apart, "{kind}, {width}: {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_covers_the_title_of_a_narrow_panel() {
+        let mut bench = bench("title-room");
+        let mut faults = Vec::new();
+        for (kind, title) in [
+            ("spectrogram", "Spectrogram"),
+            ("mel", "Mel"),
+            ("scope", "Oscilloscope"),
+            ("stereo", "Stereo field"),
+            ("meters", "Meters"),
+        ] {
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("audit") },
+                { "number": 2, "root": tabs(kind) },
+            ] }));
+            let own = panel(&bench, 2, 0);
+            for (linked, maximized) in [(true, false), (false, false), (false, true), (true, true)]
+            {
+                bench.app.workspace.panel_mut(own).unwrap().linked = linked;
+                bench.app.workspace.window_mut(2).unwrap().maximized = maximized.then_some(own);
+                for width in (90..300).step_by(6) {
+                    bench.size = Some(vec2(width as f32, 300.0));
+                    bench.pass(2, Vec::new());
+                    let (shapes, _) = bench.pass(2, Vec::new());
+                    let is_title = |shape: &ClippedShape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == title);
+                    let index = shapes.iter().position(is_title).expect("a title");
+                    let ink = place(&shapes[index..], title).unwrap().shrink(1.0);
+                    let over = shapes[index + 1..].iter().any(|shape| {
+                        // A text without letters has no extent at all.
+                        let area = shape.shape.visual_bounding_rect();
+                        area.is_finite()
+                            && area.intersect(shape.clip_rect).intersect(ink).is_positive()
+                    });
+                    if over {
+                        faults.push((title, linked, maximized, width));
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{} {faults:?}", faults.len());
+    }
+
+    #[test]
+    fn help_is_there_when_a_panel_is_maximized() {
+        let mut bench = bench("maximized-help");
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.window_mut(MAIN).unwrap().maximized = Some(picture);
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        let title = place(&main, "Spectrogram").expect("a title");
+        // The first button after the title.
+        let mut at = pos2(title.right() + 5.0, title.center().y);
+        let shown = loop {
+            bench.pass(MAIN, click(at));
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let texts: Vec<_> = texts(&main).into_iter().map(str::to_owned).collect();
+            if texts.iter().any(|text| text.starts_with("Hide the cursor")) {
+                break texts;
+            }
+            at.x += 10.0;
+            assert!(at.x < 3000.0, "no help");
+        };
+        assert!(!shown.iter().any(|text| text == "Reset panel"), "{shown:?}");
+    }
+
+    #[test]
+    fn help_names_the_keys_that_work() {
+        use crate::{
+            action::Keymap,
+            layout::{Kind, View},
+            panels::gestures,
+        };
+        let mut own = std::collections::BTreeMap::new();
+        own.insert("freeze".to_owned(), Some("F".to_owned()));
+        own.insert("link".to_owned(), None);
+        let keymap = Keymap::new(&own);
+        let keys = |kind| -> Vec<String> {
+            let all = gestures(&View::new(kind), &keymap);
+            all.into_iter().map(|(keys, _)| keys).collect()
+        };
+        let picture = keys(Kind::Spectrogram);
+        assert_eq!(picture[0], "Wheel");
+        for expected in [
+            "F",
+            "Esc",
+            "Shift+\u{2190}  Shift+\u{2192}",
+            "\u{2191}  \u{2193}",
+        ] {
+            assert!(picture.iter().any(|keys| keys == expected), "{picture:?}");
+        }
+        assert!(!picture.iter().any(|keys| keys == "Space" || keys == "L"));
+        assert_eq!(keys(Kind::Meters), ["F"]);
+    }
+
+    fn panel(bench: &Bench, window: u32, index: usize) -> PanelId {
+        let window = bench.app.workspace.window(window).unwrap();
+        let mut panels = window.dock.iter_all_tabs().map(|(_, panel)| panel.id);
+        panels.nth(index).unwrap()
+    }
+}

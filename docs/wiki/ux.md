@@ -51,6 +51,15 @@ Klangbild never replaces a file whose content it does not know: exports only rep
 
 Settings are readable, versioned files. Unknown or invalid values fall back one by one, never by discarding the whole file.
 
+## Linked time
+
+- Pointing at a moment or frequency marks it in every linked panel and window. The value shown always belongs to the pixel and the moment pointed at.
+- Freeze and time zoom are shared. The wheel or `+`, `-` and `0` zoom, Shift with the wheel or the left and right arrows moves a frozen picture, Escape hides the cursor until the pointer moves.
+- `L` or the link button in the header gives a panel its own time. Without room for the button, the panel menu and the key remain; titles come first.
+- Each reading says which moment it is from, as an offset. "held" appears once, in the header. A trace that waits for its trigger shows its age. Nothing is called live without a running source, and a connecting source cannot be frozen.
+- Undo restores the span and the place, and ends a gliding wheel.
+- A key the user chose always wins over a new default.
+
 ## Windows on Hyprland
 
 - Detached panels are real top-level windows, so Hyprland can tile, float, group, pin and move them between workspaces and monitors.

@@ -15,22 +15,24 @@ use std::{
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
-    AuditId, AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format, MEL_BANDS,
-    Meters, ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame, Waker,
+    AnalysisConfig, AuditId, AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format,
+    MEL_BANDS, Meters, ScopeFrame, SourceId, SourceInfo, SpectrumRow, Stamp, Status, StereoFrame,
+    Waker,
 };
 
-use crate::widgets::number;
+use crate::{
+    time::{Era, Gap, Moment, Timeline},
+    widgets::number,
+};
 
-/// Rows kept per spectrogram, about 43 s at 48 kHz.
+/// Rows in memory per spectrogram, about 43 s at 48 kHz.
 pub const HISTORY: usize = 4096;
 /// Calibrated range of stored levels, independent of what a panel displays.
 pub const STORED_DB: (f32, f32) = (-110.0, 20.0);
 /// Rows the display stays behind, so that uneven delivery does not make scrolling stutter.
 const LAG: f64 = 3.0;
 
-/// Stored for time without data.
-pub const MISSING: u16 = 0;
-/// Stored for bins that never have data. All other values are levels.
+/// Stored for bins that never have data. All greater values are levels.
 pub const UNSUPPORTED: u16 = 1;
 
 /// Ring of quantized rows. The GPU texture has the same layout, so uploads are plain slices.
@@ -40,17 +42,14 @@ pub struct Ring {
     data: Vec<u16>,
     /// Rows ever written.
     total: u64,
-    /// Changes when the row format does; the texture must then be recreated.
-    pub generation: u32,
 }
 
 impl Ring {
-    pub fn new(bins: usize, generation: u32) -> Self {
+    pub fn new(bins: usize) -> Self {
         Self {
             bins,
             data: vec![0; bins * HISTORY],
             total: 0,
-            generation,
         }
     }
 
@@ -87,34 +86,26 @@ impl Ring {
         }
     }
 
-    /// Empty rows keep missing time visible instead of closing the gap.
-    pub fn push_gap(&mut self, rows: u64) {
-        for _ in 0..rows.min(HISTORY as u64) {
-            let slot = slot(self.total);
-            self.data[slot * self.bins..][..self.bins].fill(MISSING);
-            self.total += 1;
-        }
-    }
-
-    /// Slots written since `seen`, as at most two contiguous ranges.
-    pub fn unseen(&self, seen: u64) -> [Range<usize>; 2] {
-        let count = (self.total - seen).min(HISTORY as u64) as usize;
-        let start = slot(self.total - count as u64);
+    /// Slots of the rows from `seen` up to `until`, as at most two contiguous ranges.
+    pub fn unseen(&self, seen: u64, until: u64) -> [Range<usize>; 2] {
+        let until = until.min(self.total);
+        let first = seen.max(self.total.saturating_sub(HISTORY as u64));
+        let count = until.saturating_sub(first) as usize;
+        let start = slot(first);
         let before_wrap = count.min(HISTORY - start);
         [start..start + before_wrap, 0..count - before_wrap]
     }
 
-    /// What is stored for a row, counted back from the newest one, or `None` if it is not held.
-    pub fn stored(&self, age: i64, bin: usize) -> Option<u16> {
-        let age = u64::try_from(age).ok()?;
-        let held = age < self.total.min(HISTORY as u64) && bin < self.bins;
-        held.then(|| self.data[slot(self.total - 1 - age) * self.bins + bin])
+    /// What is stored in a slot.
+    pub fn stored(&self, slot: u32, bin: usize) -> u16 {
+        self.data[slot as usize * self.bins + bin]
     }
 
-    /// Level at a row counted from the first one ever, or `None` if it is gone or missing.
+    /// Level at a row counted from the first one ever, or `None` if it is gone.
     #[cfg(test)]
-    pub fn level(&self, row: i64, bin: usize) -> Option<f32> {
-        let stored = self.stored(self.total as i64 - 1 - row, bin)?;
+    pub fn level(&self, row: u64, bin: usize) -> Option<f32> {
+        let held = row < self.total && self.total - row <= HISTORY as u64;
+        let stored = held.then(|| self.stored(slot(row) as u32, bin))?;
         (stored > UNSUPPORTED).then(|| dequantize(f32::from(stored)))
     }
 }
@@ -122,8 +113,8 @@ impl Ring {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Peak {
     pub level: Option<f32>,
-    /// Whether time is missing.
-    pub missing: bool,
+    /// Why there is nothing for a part of this time, or for all of it.
+    pub gap: Option<Gap>,
     /// Whether the analysis has no data for this frequency.
     pub unsupported: bool,
 }
@@ -134,9 +125,8 @@ impl Peak {
     pub fn text(self, unit: &str) -> String {
         let (low, high) = STORED_DB;
         match self.level {
-            None if self.missing => "missing".to_owned(),
             None if self.unsupported => "no data at this FFT size".to_owned(),
-            None => "no data".to_owned(),
+            None => self.gap.map_or("no data", Gap::text).to_owned(),
             Some(level) => {
                 let text = if level <= low + 0.01 {
                     format!("\u{2264} {}", number(low, 0))
@@ -145,7 +135,11 @@ impl Peak {
                 } else {
                     number(level, 1)
                 };
-                let note = if self.missing { ", partly missing" } else { "" };
+                let note = match self.gap {
+                    Some(Gap::Lost) => ", beside a gap with input loss",
+                    Some(Gap::Unanalysed) => ", some not analysed",
+                    _ => "",
+                };
                 format!("{text} {unit}{note}")
             }
         }
@@ -156,7 +150,7 @@ fn slot(row: u64) -> usize {
     (row % HISTORY as u64) as usize
 }
 
-/// 0 is reserved for missing data.
+/// 0 is what an empty slot holds.
 fn quantize(level: f32) -> u16 {
     let (low, high) = STORED_DB;
     let unit = ((level - low) / (high - low)).clamp(0.0, 1.0);
@@ -189,10 +183,12 @@ pub struct Signal {
     pub stream: Option<Stream>,
     pub stft: Arc<Mutex<Ring>>,
     pub mel: Arc<Mutex<Ring>>,
-    pub sample_rate: u32,
-    hop: usize,
-    last_row: Option<(u64, u64)>,
-    /// Right edge of the spectrograms in rows, slightly behind the newest one.
+    /// Where the rows of both rings lie in time, and what the input was. It also knows a source of
+    /// which nothing has arrived yet, unlike the rows.
+    pub timeline: Timeline,
+    /// Counts the engines, because each of them starts its epochs from the beginning.
+    engine: u32,
+    /// Right edge of the spectrograms on the axis of the timeline, slightly behind the input.
     pub edge: f64,
     pub scope: Option<ScopeFrame>,
     /// Recent frames with a running number, so that every goniometer draws each one once.
@@ -211,11 +207,10 @@ impl Signal {
         Self {
             status: Status::Connecting,
             stream: None,
-            stft: Arc::new(Mutex::new(Ring::new(1025, 0))),
-            mel: Arc::new(Mutex::new(Ring::new(MEL_BANDS, 0))),
-            sample_rate: 48_000,
-            hop: 512,
-            last_row: None,
+            stft: Arc::new(Mutex::new(Ring::new(1025))),
+            mel: Arc::new(Mutex::new(Ring::new(MEL_BANDS))),
+            timeline: Timeline::new(512, 2048, 48_000),
+            engine: 0,
             edge: 0.0,
             scope: None,
             stereo: VecDeque::new(),
@@ -238,6 +233,7 @@ impl Signal {
             stream: self.stream.clone(),
             stft: copy(&self.stft),
             mel: copy(&self.mel),
+            timeline: self.timeline.clone(),
             scope: self.scope.clone(),
             stereo: self.stereo.clone(),
             meters: self.meters.clone(),
@@ -245,12 +241,8 @@ impl Signal {
         }
     }
 
-    fn newest(&self) -> f64 {
-        self.stft.lock().expect("never poisoned").total as f64
-    }
-
-    pub fn rows_per_second(&self) -> f64 {
-        f64::from(self.sample_rate) / self.hop as f64
+    pub fn sample_rate(&self) -> u32 {
+        self.timeline.sample_rate()
     }
 
     pub fn is_running(&self) -> bool {
@@ -295,6 +287,17 @@ impl Signal {
         stream.is_some_and(|stream| stream.epoch == stamp.epoch)
     }
 
+    /// The moment of a stamp that the current engine sent.
+    pub fn moment(&self, stamp: Stamp) -> Moment {
+        Moment {
+            era: Era {
+                engine: self.engine,
+                epoch: stamp.epoch,
+            },
+            frame: stamp.frame,
+        }
+    }
+
     /// Time until the source counts as silent, zero if it does, `None` if nothing is running.
     pub fn silent_in(&self, now: Instant) -> Option<Duration> {
         let since = self.heard.unwrap_or(self.started);
@@ -312,76 +315,119 @@ impl Signal {
     }
 
     fn set_status(&mut self, status: Status) {
-        if let Status::Running {
+        self.status = status;
+        let Status::Running {
             source,
             epoch,
             format,
             ..
-        } = &status
-        {
-            let stream = Some(Stream {
-                source: source.clone(),
-                epoch: *epoch,
-                format: *format,
-            });
-            if self.stream != stream {
-                // Readings of another run would be misleading.
-                self.stream = stream;
-                self.meters = None;
-                self.scope = None;
-                self.stereo.clear();
-                self.heard = None;
-                self.started = Instant::now();
-            }
+        } = &self.status
+        else {
+            return;
+        };
+        let stream = Some(Stream {
+            source: source.clone(),
+            epoch: *epoch,
+            format: *format,
+        });
+        if self.stream != stream {
+            // Readings of another run would be misleading.
+            self.stream = stream;
+            self.meters = None;
+            self.scope = None;
+            self.stereo.clear();
+            self.heard = None;
+            self.started = Instant::now();
+            self.end_source();
         }
-        self.status = status;
     }
 
-    fn push_row(&mut self, row: &SpectrumRow) {
-        let mut stft = self.stft.lock().expect("never poisoned");
-        let mut mel = self.mel.lock().expect("never poisoned");
-        let new_format = stft.bins != row.stft_db.len()
-            || self.sample_rate != row.sample_rate
-            || self.hop != row.hop;
-        if new_format {
-            let generation = stft.generation + 1;
-            *stft = Ring::new(row.stft_db.len(), generation);
-            *mel = Ring::new(MEL_BANDS, generation);
-            self.sample_rate = row.sample_rate;
-            self.hop = row.hop;
-            self.edge = 0.0;
-        } else if let Some((epoch, frame)) = self.last_row {
-            let missing = if epoch == row.centre.epoch {
-                let step = row.centre.frame.saturating_sub(frame);
-                (step / row.hop as u64).saturating_sub(1)
-            } else {
-                2
-            };
-            let missing = missing.max(u64::from(row.gap_before));
-            stft.push_gap(missing);
-            mel.push_gap(missing);
-        }
-        self.last_row = Some((row.centre.epoch, row.centre.frame));
-        stft.push(&row.stft_db);
-        mel.push_supported(&row.mel_db, &row.mel_supported);
-    }
-
-    /// Returns whether the frame belongs to a source with two channels.
-    fn push_stereo(&mut self, frame: StereoFrame) -> bool {
+    /// What is on screen belongs to an earlier source from now on, although nothing of the new one
+    /// has arrived.
+    fn end_source(&mut self) {
         let stream = self.stream.as_ref();
-        let two = stream.is_some_and(|stream| stream.format.channels == Channels::Stereo);
-        if !two || !self.belongs(frame.end) {
+        let (epoch, rate) = stream.map_or((0, self.sample_rate()), |stream| {
+            (stream.epoch, stream.format.sample_rate)
+        });
+        if rate != self.sample_rate() {
+            // Samples of another length cannot share an axis.
+            let bins = self.stft.lock().expect("never poisoned").bins;
+            self.restart(bins, self.timeline.hop() as usize, rate);
+        }
+        let era = Era {
+            engine: self.engine,
+            epoch,
+        };
+        let name = self.label().unwrap_or_default().to_owned();
+        self.timeline.begin(era, &name);
+    }
+
+    /// Starts an empty history of rows with another format. The old rings stay as they are for a
+    /// picture that is about to be drawn from them.
+    fn restart(&mut self, bins: usize, hop: usize, sample_rate: u32) {
+        self.stft = Arc::new(Mutex::new(Ring::new(bins)));
+        self.mel = Arc::new(Mutex::new(Ring::new(MEL_BANDS)));
+        self.timeline = Timeline::new(hop, 2 * bins.saturating_sub(1), sample_rate);
+        self.edge = 0.0;
+    }
+
+    /// Returns whether the row belongs to the current source.
+    fn push_row(&mut self, row: &SpectrumRow) -> bool {
+        if self.stream.is_some() && !self.belongs(row.centre) {
             return false;
         }
+        let bins = self.stft.lock().expect("never poisoned").bins;
+        let (hop, rate) = (self.timeline.hop() as usize, self.sample_rate());
+        if (bins, hop, rate) != (row.stft_db.len(), row.hop, row.sample_rate) {
+            // Rows of another format cannot be compared, so their time is forgotten with them.
+            self.restart(row.stft_db.len(), row.hop, row.sample_rate);
+            if self.stream.is_some() {
+                self.end_source();
+            }
+        }
+        if !self.timeline.push(self.moment(row.centre), row.gap_before) {
+            return false;
+        }
+        let mut stft = self.stft.lock().expect("never poisoned");
+        stft.push(&row.stft_db);
+        let mut mel = self.mel.lock().expect("never poisoned");
+        mel.push_supported(&row.mel_db, &row.mel_supported);
+        true
+    }
+
+    /// Notes that the input is known up to a stamp.
+    fn hear(&mut self, end: Stamp) {
+        if self.belongs(end) {
+            self.timeline.heard(self.moment(end));
+        }
+    }
+
+    /// Whether the frame belongs to the current source, and that has two channels.
+    fn takes_stereo(&self, frame: &StereoFrame) -> bool {
+        let stream = self.stream.as_ref();
+        let two = stream.is_some_and(|stream| stream.format.channels == Channels::Stereo);
+        two && self.belongs(frame.end)
+    }
+
+    fn push_stereo(&mut self, frame: StereoFrame) {
+        self.hear(frame.end);
         self.stereo_frames += 1;
         self.stereo.push_back((self.stereo_frames, frame));
         if self.stereo.len() > 32 {
             self.stereo.pop_front();
         }
-        true
+    }
+
+    fn set_scope(&mut self, frame: ScopeFrame) {
+        self.hear(Stamp {
+            frame: frame.start.frame + frame.samples.len() as u64,
+            ..frame.start
+        });
+        self.scope = Some(frame);
     }
 
     fn set_meters(&mut self, meters: Meters) {
+        self.hear(meters.end);
         let audible = |channel: &ChannelMeter| channel.peak_dbfs >= SILENCE_DB;
         if meters.channels.iter().any(audible) {
             self.heard = Some(Instant::now());
@@ -390,14 +436,33 @@ impl Signal {
     }
 }
 
+/// A frozen picture. There is only one, for all linked panels together, so that it takes a bounded
+/// amount of memory.
+struct Held {
+    signal: Signal,
+    /// Counts the holds, because a place in one of them means nothing in another.
+    number: u32,
+    clock: f64,
+}
+
+/// The part of a frozen picture that is on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewpoint {
+    hold: u32,
+    pub edge: f64,
+}
+
 pub struct Live {
     pub sources: Vec<SourceInfo>,
     signal: Signal,
     /// The moment on screen while frozen. The signal itself goes on behind it.
-    held: Option<Signal>,
+    held: Option<Held>,
+    holds: u32,
     last: f64,
-    /// Seconds of display time; stands still while frozen.
-    pub clock: f64,
+    /// Seconds of display time.
+    clock: f64,
+    /// Length of the oscilloscope in milliseconds.
+    pub scope_ms: f32,
     pub audit: Audit,
 }
 
@@ -483,8 +548,10 @@ impl Live {
             sources: Vec::new(),
             signal: Signal::new(),
             held: None,
+            holds: 0,
             last: 0.0,
             clock: 0.0,
+            scope_ms: AnalysisConfig::default().scope_ms,
             audit: Audit::default(),
         }
     }
@@ -494,28 +561,86 @@ impl Live {
         &self.signal
     }
 
-    /// What the panels show: the held moment, or else the signal as it is now.
+    /// What linked panels show: the held moment, or else the signal as it is now.
     pub fn view(&self) -> &Signal {
-        self.held.as_ref().unwrap_or(&self.signal)
+        self.held.as_ref().map_or(&self.signal, |held| &held.signal)
     }
 
     pub fn is_frozen(&self) -> bool {
         self.held.is_some()
     }
 
-    /// Holds the picture. Returns `false` if there is none yet.
+    /// What a panel shows. Those that are not linked never stand still.
+    pub fn seen(&self, linked: bool) -> &Signal {
+        if linked { self.view() } else { &self.signal }
+    }
+
+    /// Whether a panel stands still.
+    pub fn holds(&self, linked: bool) -> bool {
+        linked && self.is_frozen()
+    }
+
+    /// Seconds of display time for a panel; stands still while it does.
+    pub fn clock(&self, linked: bool) -> f64 {
+        let held = self.held.as_ref().filter(|_| linked);
+        held.map_or(self.clock, |held| held.clock)
+    }
+
+    /// The position that counts as now in a picture. A frozen one can show an earlier part.
+    pub fn newest_edge(&self, linked: bool) -> f64 {
+        let held = self.held.as_ref().filter(|_| linked);
+        held.map_or(self.signal.edge, |held| held.signal.timeline.end())
+    }
+
+    /// Holds the picture up to the newest known input, where all readings end. Returns `false` if
+    /// nothing of the current source has arrived: an earlier one must not be held in its name.
+    /// Neither can the picture be held without a running source, because it would go on saying so
+    /// when there is one again.
     pub fn freeze(&mut self) -> bool {
-        if self.signal.newest() == 0.0 {
+        if !self.signal.is_running() || self.signal.timeline.era().is_none() {
             return false;
         }
-        self.held = Some(self.signal.snapshot());
+        let mut signal = self.signal.snapshot();
+        signal.edge = signal.timeline.end();
+        self.holds += 1;
+        self.held = Some(Held {
+            signal,
+            number: self.holds,
+            clock: self.clock,
+        });
         true
+    }
+
+    pub fn viewpoint(&self) -> Option<Viewpoint> {
+        self.held.as_ref().map(|held| Viewpoint {
+            hold: held.number,
+            edge: held.signal.edge,
+        })
+    }
+
+    /// Whether the frozen picture is the one that this place was in.
+    pub fn has(&self, viewpoint: Viewpoint) -> bool {
+        self.viewpoint()
+            .is_some_and(|now| now.hold == viewpoint.hold)
+    }
+
+    /// Moves the right edge of the frozen picture. `span` is the length on screen in samples, and at
+    /// least half of them stay within what is held. A short history can be looked at closely too.
+    pub fn look_at(&mut self, edge: f64, span: f64) {
+        if let Some(held) = &mut self.held {
+            let newest = held.signal.timeline.end();
+            let oldest = held.signal.timeline.oldest() as f64 + span / 2.0;
+            let edge = edge.max(oldest.min(newest)).min(newest).round();
+            held.signal.edge = edge;
+        }
     }
 
     /// Goes back to the newest signal. What arrived in the meantime is already in the history.
     pub fn resume(&mut self) {
-        self.held = None;
-        self.signal.edge = (self.signal.newest() - LAG).max(0.0);
+        if self.held.take().is_some() {
+            let timeline = &self.signal.timeline;
+            self.signal.edge = (timeline.end() - LAG * timeline.hop()).max(0.0);
+        }
     }
 
     /// Prepares for another engine, whose stamps have nothing to do with the old ones.
@@ -526,10 +651,11 @@ impl Live {
         // The next engine counts its epochs from the start again.
         self.signal.stream = None;
         self.signal.stereo.clear();
-        self.signal.last_row = self.signal.last_row.map(|_| (u64::MAX, 0));
+        self.signal.engine += 1;
+        self.signal.end_source();
     }
 
-    /// Takes all pending events. Returns what changed on screen.
+    /// Takes all pending events. Returns what changed.
     pub fn drain(&mut self, engine: &mut dyn Engine) -> Parts {
         let silent = self.signal.is_silent(Instant::now());
         let mut changed = Parts::NONE;
@@ -546,25 +672,23 @@ impl Live {
     pub fn advance(&mut self, now: f64) {
         let elapsed = (now - self.last).clamp(0.0, 1.0);
         self.last = self.last.max(now);
-        if !self.is_frozen() {
-            self.clock += elapsed;
-            let signal = &mut self.signal;
-            let newest = signal.newest();
-            let target = newest - LAG;
-            signal.edge += elapsed * signal.rows_per_second();
-            signal.edge += (target - signal.edge) * (elapsed * 4.0).min(1.0);
-            signal.edge = signal.edge.clamp(newest - 12.0, newest);
-        }
+        self.clock += elapsed;
+        let signal = &mut self.signal;
+        let (newest, hop) = (signal.timeline.end(), signal.timeline.hop());
+        let target = newest - LAG * hop;
+        signal.edge += elapsed * f64::from(signal.sample_rate());
+        signal.edge += (target - signal.edge) * (elapsed * 4.0).min(1.0);
+        signal.edge = signal.edge.clamp(newest - 12.0 * hop, newest).round();
     }
 
     /// Whether spectrograms still have to scroll. A source that sends nothing stands still.
-    pub fn is_scrolling(&self) -> bool {
-        !self.is_frozen()
+    pub fn is_scrolling(&self, linked: bool) -> bool {
+        !self.holds(linked)
             && self.signal.is_running()
             && self.signal.received.elapsed() < Duration::from_secs(1)
     }
 
-    /// Returns what changed on screen.
+    /// Returns what changed.
     fn apply(&mut self, event: Event) -> Parts {
         let signal = &mut self.signal;
         let changed = match event {
@@ -578,34 +702,26 @@ impl Live {
             }
             // Only the file engine is asked for audits.
             Event::Audit(_) => return Parts::NONE,
-            Event::Spectrum(row) => {
-                signal.push_row(&row);
-                Parts::SPECTRA
-            }
+            Event::Spectrum(row) if signal.push_row(&row) => Parts::SPECTRA,
             Event::Scope(frame) if signal.belongs(frame.start) => {
-                signal.scope = Some(frame);
+                signal.set_scope(frame);
                 Parts::SCOPE
             }
-            Event::Scope(_) => Parts::NONE,
-            Event::Stereo(frame) => {
-                if signal.push_stereo(frame) {
-                    Parts::STEREO
-                } else {
-                    Parts::NONE
-                }
+            Event::Stereo(frame) if signal.takes_stereo(&frame) => {
+                signal.push_stereo(frame);
+                Parts::STEREO
             }
-            Event::Meters(meters) => {
+            Event::Meters(meters) if signal.belongs(meters.end) => {
                 signal.set_meters(meters);
                 Parts::METERS
             }
+            // Late data of an earlier source.
+            Event::Spectrum(_) | Event::Scope(_) | Event::Stereo(_) | Event::Meters(_) => {
+                return Parts::NONE;
+            }
         };
         signal.received = Instant::now();
-        // The signal goes on behind a frozen picture.
-        if self.is_frozen() {
-            Parts::NONE
-        } else {
-            changed
-        }
+        changed
     }
 }
 
@@ -636,6 +752,29 @@ impl std::ops::BitOrAssign for Parts {
     }
 }
 
+/// The data behind the panels of one window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub linked: Parts,
+    /// Behind panels with a time of their own, which go on while the others are frozen.
+    pub own: Parts,
+}
+
+impl Shown {
+    pub const ALL: Self = Self {
+        linked: Parts::ALL,
+        own: Parts::ALL,
+    };
+
+    pub fn add(&mut self, parts: Parts, linked: bool) {
+        if linked {
+            self.linked |= parts;
+        } else {
+            self.own |= parts;
+        }
+    }
+}
+
 /// The engine and what it delivered, shared by all windows.
 pub struct Feed {
     /// Missing only after the end.
@@ -644,7 +783,7 @@ pub struct Feed {
     files: Option<Box<dyn Engine>>,
     pub live: Live,
     /// Open windows and what each of them shows.
-    windows: Vec<(ViewportId, Parts)>,
+    windows: Vec<(ViewportId, Shown)>,
 }
 
 impl Feed {
@@ -653,7 +792,7 @@ impl Feed {
             engine: Some(engine),
             files: None,
             live: Live::new(),
-            windows: vec![(ViewportId::ROOT, Parts::ALL)],
+            windows: vec![(ViewportId::ROOT, Shown::ALL)],
         }
     }
 
@@ -673,7 +812,7 @@ impl Feed {
         let old = std::mem::take(&mut self.windows);
         let known = |id| old.iter().find(|(other, _)| *other == id);
         self.windows = windows
-            .map(|id| known(id).copied().unwrap_or((id, Parts::ALL)))
+            .map(|id| known(id).copied().unwrap_or((id, Shown::ALL)))
             .collect();
     }
 
@@ -682,18 +821,29 @@ impl Feed {
     }
 
     /// Notes what a window has just drawn.
-    pub fn set_shown(&mut self, window: ViewportId, parts: Parts) {
-        if let Some((_, shown)) = self.windows.iter_mut().find(|(id, _)| *id == window) {
-            *shown = parts;
-            *shown |= Parts::STATUS;
+    pub fn set_shown(&mut self, window: ViewportId, shown: Shown) {
+        if let Some((_, known)) = self.windows.iter_mut().find(|(id, _)| *id == window) {
+            *known = shown;
         }
     }
 
     /// Windows that show something of what changed.
     fn affected(&self, changed: Parts) -> impl Iterator<Item = ViewportId> {
+        let frozen = self.live.is_frozen();
+        let concerned = move |shown: &Shown| {
+            // The state of the source and an audit go on while the signal is frozen.
+            let mut parts = Parts::STATUS;
+            parts |= shown.own;
+            if !frozen {
+                parts |= shown.linked;
+            } else if shown.linked.overlaps(Parts::AUDIT) {
+                parts |= Parts::AUDIT;
+            }
+            parts.overlaps(changed)
+        };
         let windows = self.windows.iter();
         windows
-            .filter(move |(_, shown)| shown.overlaps(changed))
+            .filter(move |(_, shown)| concerned(shown))
             .map(|(id, _)| *id)
     }
 
@@ -798,9 +948,9 @@ pub mod tests {
     use klangbild_core::{Reading, SourceKind};
 
     use super::*;
-    use klangbild_core::Stamp;
+    use crate::time::{KEPT, Place, Strip};
 
-    fn row(epoch: u64, frame: u64, level: f32) -> SpectrumRow {
+    pub fn row(epoch: u64, frame: u64, level: f32) -> SpectrumRow {
         SpectrumRow {
             centre: Stamp { epoch, frame },
             sample_rate: 48_000,
@@ -822,33 +972,32 @@ pub mod tests {
 
     #[test]
     fn only_new_slots_are_uploaded_and_split_at_the_wrap() {
-        let mut ring = Ring::new(4, 0);
-        for _ in 0..3 {
-            ring.push(&[0.0; 4]);
-        }
-        assert_eq!(ring.unseen(0), [0..3, 0..0]);
-        assert_eq!(ring.unseen(2), [2..3, 0..0]);
-        assert_eq!(ring.unseen(3), [3..3, 0..0]);
+        let mut ring = Ring::new(4);
+        let push = |ring: &mut Ring, rows| (0..rows).for_each(|_| ring.push(&[0.0; 4]));
+        push(&mut ring, 3);
+        assert_eq!(ring.unseen(0, 3), [0..3, 0..0]);
+        assert_eq!(ring.unseen(2, 3), [2..3, 0..0]);
+        assert_eq!(ring.unseen(3, 3), [3..3, 0..0]);
+        // A picture from before the newest rows, and one from before those already uploaded.
+        assert_eq!(ring.unseen(1, 2), [1..2, 0..0]);
+        assert!(ring.unseen(3, 2).iter().all(Range::is_empty));
 
-        ring.push_gap(HISTORY as u64 - 4);
+        push(&mut ring, HISTORY - 4);
         let seen = ring.total();
-        for _ in 0..3 {
-            ring.push(&[0.0; 4]);
-        }
-        assert_eq!(ring.unseen(seen), [HISTORY - 1..HISTORY, 0..2]);
+        push(&mut ring, 3);
+        assert_eq!(ring.unseen(seen, seen + 3), [HISTORY - 1..HISTORY, 0..2]);
         // A viewer that missed more than the ring holds gets all of it once.
-        ring.push_gap(HISTORY as u64);
-        let [first, second] = ring.unseen(0);
+        push(&mut ring, HISTORY);
+        let [first, second] = ring.unseen(0, ring.total());
         assert_eq!(first.len() + second.len(), HISTORY);
     }
 
     #[test]
     fn old_rows_are_forgotten() {
-        let mut ring = Ring::new(1, 0);
+        let mut ring = Ring::new(1);
         ring.push(&[-6.0]);
         assert!((ring.level(0, 0).unwrap() + 6.0).abs() < 0.01);
         assert_eq!(ring.level(1, 0), None);
-        assert_eq!(ring.level(-1, 0), None);
         assert_eq!(ring.level(0, 1), None);
         for _ in 0..HISTORY {
             ring.push(&[-20.0]);
@@ -935,15 +1084,18 @@ pub mod tests {
         let mut feed = Feed::new(Box::new(source.clone()));
         let [main, audit, scope] = [0, 1, 2].map(|n: u32| ViewportId::from_hash_of(n));
         feed.set_windows([main, audit, scope].into_iter());
-        let mut everything = Parts::SPECTRA;
-        everything |= Parts::METERS;
-        feed.set_shown(main, everything);
-        feed.set_shown(audit, Parts::AUDIT);
-        feed.set_shown(scope, Parts::SCOPE);
+        let linked = |parts: &[Parts]| {
+            let mut shown = Shown::default();
+            parts.iter().for_each(|part| shown.add(*part, true));
+            shown
+        };
+        feed.set_shown(main, linked(&[Parts::SPECTRA, Parts::METERS]));
+        feed.set_shown(audit, linked(&[Parts::AUDIT]));
+        feed.set_shown(scope, linked(&[Parts::SCOPE]));
         // Opening another window does not forget what the others show.
         let new = ViewportId::from_hash_of(3);
         feed.set_windows([main, audit, scope, new].into_iter());
-        feed.set_shown(new, Parts::NONE);
+        feed.set_shown(new, Shown::default());
 
         let mut redrawn = |event: Event| {
             source.emit(event);
@@ -960,10 +1112,17 @@ pub mod tests {
             samples: vec![[0.0; 2]; 4].into(),
         };
         assert_eq!(redrawn(Event::Scope(frame)), [scope]);
-        assert_eq!(redrawn(Event::Meters(Meters::default())), [main]);
+        let meters = |epoch| {
+            Event::Meters(Meters {
+                end: Stamp { epoch, frame: 1 },
+                ..Default::default()
+            })
+        };
+        assert_eq!(redrawn(meters(1)), [main]);
+        assert_eq!(redrawn(meters(0)), []);
         assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
         // A mono source has no stereo picture, and late data changes nothing.
-        feed.set_shown(scope, Parts::STEREO);
+        feed.set_shown(scope, linked(&[Parts::STEREO]));
         let mut redrawn = |event: Event| {
             source.emit(event);
             let changed = feed.drain();
@@ -974,9 +1133,62 @@ pub mod tests {
         assert_eq!(redrawn(stereo(2)), []);
         assert_eq!(redrawn(stereo(1)), []);
 
-        feed.live.freeze();
-        source.emit(Event::Spectrum(row(1, 512, -10.0)));
-        assert_eq!(feed.drain(), Parts::NONE);
+        // Behind a frozen picture only panels with their own time go on.
+        let mut own = Shown::default();
+        own.add(Parts::SPECTRA, false);
+        feed.set_shown(new, own);
+        feed.live.apply(Event::Spectrum(row(2, 0, -10.0)));
+        assert!(feed.live.freeze());
+        let mut redrawn = |event: Event| {
+            source.emit(event);
+            let changed = feed.drain();
+            feed.affected(changed).collect::<Vec<_>>()
+        };
+        assert_eq!(redrawn(Event::Spectrum(row(2, 512, -10.0))), [new]);
+        assert_eq!(redrawn(Event::Spectrum(row(1, 512, -10.0))), []);
+        assert_eq!(redrawn(meters(2)), []);
+        assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
+    }
+
+    #[test]
+    fn a_frozen_picture_can_be_looked_through_within_its_limits() {
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        for index in 0..5000 {
+            live.apply(Event::Spectrum(row(1, index * 512, -10.0)));
+        }
+        live.advance(0.1);
+        let at = |row: u64| (row * 512) as f64;
+        live.look_at(at(3000), at(100));
+        assert!(
+            live.view().edge > at(4980),
+            "only a frozen picture can be moved"
+        );
+        live.freeze();
+        let newest = live.view().edge;
+        live.look_at(at(3000), at(100));
+        assert_eq!(
+            (live.view().edge, live.newest_edge(true)),
+            (at(3000), newest)
+        );
+        live.look_at(0.0, at(100));
+        assert_eq!(live.view().edge, at(5000 - KEPT) - 256.0 + at(50));
+        live.look_at(at(9999), at(100));
+        assert_eq!(live.view().edge, newest);
+
+        // A panel with its own time goes on meanwhile.
+        live.look_at(at(3000), at(100));
+        let clock = live.clock(true);
+        for index in 5000..5010 {
+            live.apply(Event::Spectrum(row(1, index * 512, -20.0)));
+        }
+        live.advance(0.2);
+        assert!(live.seen(false).edge > newest && live.clock(false) > clock);
+        assert_eq!((live.seen(true).edge, live.clock(true)), (at(3000), clock));
+        assert!(live.is_scrolling(false) == live.now().is_running());
+        assert!(!live.is_scrolling(true));
+        live.resume();
+        assert_eq!(live.view().edge, at(5009) + 1024.0 - LAG * 512.0);
     }
 
     /// An engine that takes its time to stop and leaves word when it did.
@@ -1111,23 +1323,224 @@ pub mod tests {
         assert!(audit.failed.is_none(), "a new request replaces the failure");
     }
 
+    /// Position of a sample of the first engine.
+    fn place(signal: &Signal, epoch: u64, frame: u64) -> f64 {
+        match signal.timeline.find(signal.moment(Stamp { epoch, frame })) {
+            Place::At(position) => position,
+            other => panic!("{epoch}, {frame}: {other:?}"),
+        }
+    }
+
+    fn end_of(signal: &Signal) -> Moment {
+        let end = signal.timeline.moment(signal.timeline.end());
+        end.expect("something has arrived")
+    }
+
     #[test]
-    fn missing_time_stays_visible() {
+    fn a_hold_reaches_the_newest_input_and_marks_what_is_not_analysed() {
         let mut live = Live::new();
-        live.apply(Event::Spectrum(row(1, 1024, -10.0)));
-        live.apply(Event::Spectrum(row(1, 1536, -10.0)));
-        live.apply(Event::Spectrum(row(1, 1536 + 4 * 512, -10.0)));
-        let ring = live.now().stft.lock().unwrap();
-        assert_eq!(ring.total(), 6);
-        assert_eq!(ring.level(2, 0), None);
-        assert!(ring.level(5, 0).is_some());
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        for index in 0..=96 {
+            live.apply(Event::Spectrum(row(1, 1024 + index * 512, -30.0)));
+        }
+        let start = Stamp {
+            epoch: 1,
+            frame: 50_240,
+        };
+        live.apply(Event::Scope(ScopeFrame {
+            start,
+            sample_rate: 48_000,
+            trigger: None,
+            samples: vec![[0.5, -0.5]; 960].into(),
+        }));
+        live.apply(Event::Meters(Meters {
+            end: Stamp {
+                epoch: 1,
+                frame: 51_300,
+            },
+            ..Default::default()
+        }));
+        live.advance(1.0);
+        assert!(live.view().edge < 51_300.0, "it scrolls a little behind");
+        assert!(live.freeze());
+        // Everything that has a reading is within reach, not only the rows.
+        let held = live.view();
+        assert_eq!(held.edge, 51_300.0);
+        assert_eq!(end_of(held).frame, 51_300);
+        assert!(place(held, 1, 50_240) < held.edge);
+        live.look_at(f64::MAX, 48_000.0);
+        assert_eq!(live.view().edge, 51_300.0);
+        // The last row is centred at 50176. What follows is neither stretched nor silent.
+        let timeline = &live.view().timeline;
+        let gap = |frame: f64| timeline.columns(&Strip::new(frame + 1.0, 1.0, 1))[0].gap();
+        assert_eq!(gap(50_300.0), None);
+        assert_eq!(gap(50_500.0), Some(Gap::Pending));
+    }
+
+    #[test]
+    fn only_a_running_source_can_be_held() {
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(Event::Spectrum(row(1, 1024, -30.0)));
+        // One from before stays, whatever happens to the source.
+        assert!(live.freeze());
+        for status in [
+            Status::Connecting,
+            Status::Idle,
+            Status::Error("no PipeWire".to_owned()),
+            Status::Lost {
+                label: "Player".to_owned(),
+            },
+        ] {
+            live.apply(Event::Status(status.clone()));
+            assert!(live.view().is_running(), "{status:?}");
+            live.resume();
+            assert!(!live.freeze(), "{status:?}");
+            // The same run goes on, and its picture is still there.
+            live.apply(running("output:1.5", 1, Channels::Stereo));
+            assert!(live.freeze(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_hold_never_shows_an_old_source_under_a_new_name() {
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        for index in 0..100 {
+            live.apply(Event::Spectrum(row(1, index * 512, -30.0)));
+        }
+        live.advance(0.5);
+        assert!(live.freeze());
+        // A hold from before the switch stays what it was.
+        let edge = live.view().edge;
+        live.apply(running("output:2.1", 2, Channels::Stereo));
+        let held = live.view();
+        assert_eq!(held.stream.as_ref().unwrap().epoch, 1);
+        assert!(held.timeline.age(edge - 5000.0, edge).is_some());
+        live.resume();
+
+        // Nothing of the new source has arrived.
+        assert!(!live.freeze(), "an old picture under a new name");
+        // What is still on screen is no longer recent, but earlier.
+        let now = live.now();
+        let old = place(now, 1, 50 * 512);
+        assert_eq!(now.timeline.age(old, now.timeline.end()), None);
+        assert_eq!(now.timeline.earlier_source(old), Some("Review"));
+        // Rows that were on their way still have the old name on them.
+        assert_eq!(
+            live.apply(Event::Spectrum(row(1, 100 * 512, 0.0))),
+            Parts::NONE
+        );
+
+        // Its first readings can come before its first row.
+        live.apply(Event::Meters(Meters {
+            end: Stamp {
+                epoch: 2,
+                frame: 1600,
+            },
+            ..Default::default()
+        }));
+        assert!(live.freeze());
+        let held = live.view();
+        assert_eq!(end_of(held).era.epoch, 2);
+        let old = place(held, 1, 50 * 512);
+        assert_eq!(held.timeline.age(old, held.edge), None);
+        assert_eq!(held.timeline.earlier_source(old), Some("Review"));
+        live.resume();
+
+        // The same goes for another engine, before it says anything.
+        live.reconnect();
+        assert!(!live.freeze());
+        live.apply(running("output:2.1", 1, Channels::Stereo));
+        assert!(!live.freeze());
+    }
+
+    #[test]
+    fn late_readings_of_an_earlier_source_change_nothing() {
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(running("output:2.1", 2, Channels::Stereo));
+        live.apply(Event::Spectrum(row(2, 1024, -80.0)));
+        let end = live.now().timeline.end();
+        live.apply(Event::Meters(Meters {
+            end: Stamp {
+                epoch: 1,
+                frame: 9000,
+            },
+            channels: vec![ChannelMeter {
+                peak_dbfs: -2.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        assert!(live.now().meters.is_none() && !live.now().was_heard());
+        // A repeated row takes no place in the rings, which would then disagree with the axis.
+        live.apply(Event::Spectrum(row(2, 1024, -10.0)));
+        assert_eq!((total(live.now()), live.now().timeline.end()), (1, end));
+        assert_eq!(level(live.now(), 0), Some(-80.0));
+    }
+
+    #[test]
+    fn another_sample_rate_starts_a_new_axis_at_once() {
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(Event::Spectrum(row(1, 1024, -30.0)));
+        let old = Arc::clone(&live.now().stft);
+        let Event::Status(Status::Running {
+            label,
+            source,
+            mut format,
+            ..
+        }) = running("output:1.5", 2, Channels::Stereo)
+        else {
+            unreachable!()
+        };
+        format.sample_rate = 96_000;
+        live.apply(Event::Status(Status::Running {
+            label,
+            source,
+            epoch: 2,
+            format,
+        }));
+        // Readings come before the first row, and count samples of half the length.
+        live.apply(Event::Meters(Meters {
+            end: Stamp {
+                epoch: 2,
+                frame: 96_000,
+            },
+            ..Default::default()
+        }));
+        let now = live.now();
+        assert_eq!((now.sample_rate(), total(now)), (96_000, 0));
+        let half = now.timeline.age(place(now, 2, 95_040), now.timeline.end());
+        assert!((half.unwrap() - 0.01).abs() < 1e-9, "{half:?}");
+        // A picture that is about to be drawn still has its rows.
+        assert_eq!(old.lock().unwrap().total(), 1);
+        let mut first = row(2, 96_512, -10.0);
+        first.sample_rate = 96_000;
+        live.apply(Event::Spectrum(first));
+        assert_eq!(total(live.now()), 1);
+        assert_eq!(end_of(live.now()).frame, 96_512 + 1024);
+
+        // Another FFT size within the same source keeps its times.
+        let mut other = row(2, 200_000, -10.0);
+        (other.sample_rate, other.stft_db) = (96_000, vec![-10.0; 513].into());
+        live.apply(Event::Spectrum(other));
+        let now = live.now();
+        assert_eq!(total(now), 1);
+        assert_eq!(
+            now.timeline.moment(place(now, 2, 200_000)).unwrap().frame,
+            200_000
+        );
+        assert_eq!(now.timeline.earlier_source(place(now, 2, 200_000)), None);
+        assert!(live.freeze());
     }
 
     fn total(signal: &Signal) -> u64 {
         signal.stft.lock().unwrap().total()
     }
 
-    fn level(signal: &Signal, row: i64) -> Option<f32> {
+    fn level(signal: &Signal, row: u64) -> Option<f32> {
         signal.stft.lock().unwrap().level(row, 0).map(f32::round)
     }
 
@@ -1135,6 +1548,7 @@ pub mod tests {
     fn freezing_holds_the_picture_while_the_history_goes_on() {
         let mut live = Live::new();
         assert!(!live.freeze(), "there is nothing to hold yet");
+        live.apply(running("output:1.5", 1, Channels::Stereo));
         for index in 0..20 {
             live.apply(Event::Spectrum(row(1, index * 512, -10.0)));
         }
@@ -1151,16 +1565,17 @@ pub mod tests {
         }));
         live.advance(50.0);
         assert_eq!((total(live.view()), live.view().edge), (20, edge));
+        assert_eq!(edge, 19.0 * 512.0 + 1024.0);
         assert_eq!(level(live.view(), 19), Some(-10.0));
-        assert_eq!(live.view().status, Status::Connecting);
+        assert!(live.view().is_running());
         assert!(matches!(live.now().status, Status::Lost { .. }));
 
         live.resume();
         let newest = 20 + HISTORY as u64;
         assert_eq!(total(live.view()), newest);
-        assert_eq!(live.view().edge, newest as f64 - LAG);
+        assert_eq!(live.view().edge, live.view().timeline.end() - LAG * 512.0);
         // Every row since then is there: the hold itself leaves no gap.
-        for row in 20..newest as i64 {
+        for row in 20..newest {
             assert_eq!(level(live.view(), row), Some(-30.0));
         }
     }
@@ -1168,19 +1583,52 @@ pub mod tests {
     #[test]
     fn a_real_gap_during_a_hold_stays_visible() {
         let mut live = Live::new();
-        live.apply(Event::Spectrum(row(1, 0, -10.0)));
-        live.freeze();
-        live.apply(Event::Spectrum(row(1, 3 * 512, -10.0)));
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(Event::Spectrum(row(1, 1024, -10.0)));
+        assert!(live.freeze());
+        let mut after = row(1, 1024 + 3 * 512, -10.0);
+        after.gap_before = true;
+        live.apply(Event::Spectrum(after));
         live.resume();
-        assert_eq!(total(live.view()), 4);
-        assert_eq!(level(live.view(), 1), None);
-        assert_eq!(level(live.view(), 3), Some(-10.0));
+        let now = live.view();
+        assert_eq!(total(now), 2);
+        let (from, to) = (place(now, 1, 1024), place(now, 1, 1024 + 3 * 512));
+        assert_eq!(to - from, 3.0 * 512.0);
+        let gap = |at: f64| now.timeline.columns(&Strip::new(at + 1.0, 1.0, 1))[0].gap();
+        assert_eq!(
+            [from, from + 700.0, to].map(gap),
+            [None, Some(Gap::Lost), None]
+        );
+    }
+
+    #[test]
+    fn a_loss_is_not_said_to_be_where_samples_arrived() {
+        // Two complete windows, and one lost sample between them.
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(Event::Spectrum(row(1, 1024, -10.0)));
+        let mut after = row(1, 1024 + 2049, -10.0);
+        after.gap_before = true;
+        live.apply(Event::Spectrum(after));
+        // Sample 1500 is part of the first window, so it is known to have arrived.
+        let now = live.now();
+        let at = place(now, 1, 1500);
+        let gap = now.timeline.columns(&Strip::new(at + 1.0, 1.0, 1))[0].gap();
+        let peak = |level| Peak {
+            level,
+            gap,
+            unsupported: false,
+        };
+        assert_eq!(peak(None).text("dBFS"), "analysis gap with input loss");
+        let beside = peak(Some(-10.0)).text("dBFS");
+        assert_eq!(beside, "\u{2212}10.0 dBFS, beside a gap with input loss");
     }
 
     #[test]
     fn silence_is_noticed_after_a_while() {
         let meters = |peak_dbfs| {
             Event::Meters(Meters {
+                end: Stamp { epoch: 1, frame: 1 },
                 channels: vec![ChannelMeter {
                     peak_dbfs,
                     ..Default::default()
@@ -1239,7 +1687,11 @@ pub mod tests {
         );
         live.apply(running("output:1.5", 1, Channels::Stereo));
         live.apply(stereo(1));
-        live.apply(Event::Meters(Meters::default()));
+        live.apply(Event::Meters(Meters {
+            end: Stamp { epoch: 1, frame: 1 },
+            ..Default::default()
+        }));
+        assert!(live.now().meters.is_some());
         live.apply(Event::Spectrum(row(1, 0, -10.0)));
         assert!(live.now().stereo_reading().is_some());
         assert!(live.freeze());
@@ -1303,15 +1755,5 @@ pub mod tests {
             label: "Review".to_owned(),
         }));
         assert_eq!(live.now().source(), None);
-    }
-
-    #[test]
-    fn another_engine_starts_after_a_visible_gap() {
-        let mut live = Live::new();
-        live.apply(Event::Spectrum(row(1, 512, -10.0)));
-        live.reconnect();
-        live.apply(Event::Spectrum(row(1, 1024, -10.0)));
-        assert_eq!(total(live.now()), 4);
-        assert_eq!(level(live.now(), 1), None);
     }
 }

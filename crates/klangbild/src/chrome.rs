@@ -12,8 +12,9 @@ use crate::{
     action::Action,
     app::{App, Overlay},
     command::Command,
-    layout::{Kind, MAIN},
+    layout::{Kind, MAIN, View},
     live::{Live, source_name},
+    panels,
     settings::Choice as _,
     theme::font,
     widgets::{
@@ -90,20 +91,10 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            let height = ui.ctx().content_rect().height() * 0.5;
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    let commands = &mut app.commands;
-                    app.problems.retain(|problem| {
-                        let answer = message(ui, look, &problem.text, problem.action);
-                        if let Some(Answer::Act(action)) = answer {
-                            commands.push(Command::Action(action));
-                        }
-                        answer.is_none()
-                    });
-                });
+            // Even an empty scroll area takes room and covers what is below it.
+            if !app.problems.is_empty() {
+                problems(app, ui, look);
+            }
             if let Some(notice) = &app.notice {
                 match message(ui, look, &notice.text, notice.action) {
                     Some(Answer::Act(action)) => {
@@ -123,6 +114,23 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
                     None => {}
                 }
             }
+        });
+}
+
+fn problems(app: &mut App, ui: &mut Ui, look: &Look) {
+    let height = ui.ctx().content_rect().height() * 0.5;
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            let commands = &mut app.commands;
+            app.problems.retain(|problem| {
+                let answer = message(ui, look, &problem.text, problem.action);
+                if let Some(Answer::Act(action)) = answer {
+                    commands.push(Command::Action(action));
+                }
+                answer.is_none()
+            });
         });
 }
 
@@ -296,9 +304,16 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     let mut facts = Vec::new();
     if frozen {
         // The held picture may show another source than the one that is running now.
+        let mut panels = app.workspace.panels();
+        let some_go_on = panels.any(|panel| !panel.linked && panel.view != View::Audit);
+        let frozen = if some_go_on {
+            "Linked frozen"
+        } else {
+            "Frozen"
+        };
         let text = match live.view().label() {
-            Some(held) if live.view().stream != signal.stream => format!("Frozen: {held}"),
-            _ => "Frozen".to_owned(),
+            Some(held) if live.view().stream != signal.stream => format!("{frozen}: {held}"),
+            _ => frozen.to_owned(),
         };
         facts.push((text, tokens.accent));
     } else if silent {
@@ -572,8 +587,35 @@ impl App {
         let (possible, reason) = match action {
             action if action.needs_panel() => {
                 let target = window.and_then(Window::target);
-                (target.is_some(), "Open or focus a panel first")
+                let mut panels = self.workspace.panels();
+                let view = panels.find(|panel| Some(panel.id) == target);
+                let view = view.map(|panel| &panel.view);
+                let timed = self.timed_panel(number);
+                if view.is_none() {
+                    (false, "Open or focus a panel first")
+                } else if action == Action::LinkPanel {
+                    let audit = view == Some(&View::Audit);
+                    (!audit, "A file audit has no time to share")
+                } else if matches!(
+                    action,
+                    Action::LessTime | Action::MoreTime | Action::DefaultTime
+                ) {
+                    (timed.is_some(), "Focus a spectrogram first")
+                } else if matches!(action, Action::Pan(_)) {
+                    let own = timed.is_some_and(|panel| !panel.linked);
+                    match (own, self.is_frozen()) {
+                        (true, _) => (false, "An unlinked panel does not freeze"),
+                        (_, false) => (false, "Freeze the picture first"),
+                        _ => (timed.is_some(), "Focus a spectrogram first"),
+                    }
+                } else if matches!(action, Action::Cursor(_)) {
+                    let steerable = view.is_some_and(panels::has_cursor);
+                    (steerable, "Focus a spectrogram or the oscilloscope first")
+                } else {
+                    (true, "")
+                }
             }
+            Action::HideCursor => (self.cursor.is_some(), "There is no cursor"),
             Action::Undo => (self.history.can_undo(), "Nothing to undo"),
             Action::Redo => (self.history.can_redo(), "Nothing to redo"),
             Action::SaveLayout | Action::ResetLayout => {

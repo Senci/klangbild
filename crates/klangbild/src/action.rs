@@ -10,6 +10,16 @@ use crate::layout::{Kind, Side};
 pub enum Action {
     Freeze,
     ResetMeters,
+    /// Left and right in time, above and below in frequency.
+    Cursor(Side),
+    HideCursor,
+    /// Shows less or more time.
+    LessTime,
+    MoreTime,
+    DefaultTime,
+    /// Moves a frozen picture, left to earlier and right to later.
+    Pan(Side),
+    LinkPanel,
     OpenFile,
     FollowDefault,
     PlayDemo,
@@ -84,6 +94,17 @@ const fn entry(
 pub const ACTIONS: &[Entry] = &[
     entry(Action::Freeze, "freeze", "Freeze or resume", "Signal", Some("Space")),
     entry(Action::ResetMeters, "reset-meters", "Reset meters", "Signal", Some("R")),
+    entry(Action::Cursor(Side::Left), "cursor-earlier", "Cursor: earlier", "Signal", Some("Left")),
+    entry(Action::Cursor(Side::Right), "cursor-later", "Cursor: later", "Signal", Some("Right")),
+    entry(Action::Cursor(Side::Above), "cursor-higher", "Cursor: higher frequency", "Signal", Some("Up")),
+    entry(Action::Cursor(Side::Below), "cursor-lower", "Cursor: lower frequency", "Signal", Some("Down")),
+    entry(Action::HideCursor, "cursor-hide", "Cursor: hide", "Signal", None),
+    entry(Action::LessTime, "time-less", "Time: show less", "Signal", Some("Plus")),
+    entry(Action::MoreTime, "time-more", "Time: show more", "Signal", Some("Minus")),
+    entry(Action::DefaultTime, "time-default", "Time: default span", "Signal", Some("0")),
+    entry(Action::Pan(Side::Left), "pan-earlier", "Time: look further back", "Signal", Some("Shift+Left")),
+    entry(Action::Pan(Side::Right), "pan-later", "Time: look further ahead", "Signal", Some("Shift+Right")),
+    entry(Action::LinkPanel, "link", "Link or unlink panel", "Panels", Some("L")),
     entry(Action::OpenFile, "open-file", "Audit an audio file…", "Signal", Some("Ctrl+O")),
     entry(Action::FollowDefault, "follow-default", "Source: default output", "Signal", None),
     entry(Action::PlayDemo, "demo", "Source: demo signal", "Signal", None),
@@ -188,6 +209,12 @@ impl Action {
         match self {
             Self::Freeze => "pause hold stop continue",
             Self::ResetMeters => "clear peaks loudness",
+            Self::Cursor(_) | Self::HideCursor => "crosshair inspect readout step",
+            Self::LessTime => "zoom in seconds span",
+            Self::MoreTime => "zoom out seconds span",
+            Self::DefaultTime => "zoom reset seconds span",
+            Self::Pan(_) => "scroll history move past",
+            Self::LinkPanel => "independent own time sync follow",
             Self::OpenFile => "analyse analyze measure check",
             Self::FollowDefault => "system live real listen",
             Self::PlayDemo => "example test",
@@ -220,7 +247,13 @@ impl Action {
     pub fn needs_panel(self) -> bool {
         matches!(
             self,
-            Self::PanelOptions
+            Self::Cursor(_)
+                | Self::LessTime
+                | Self::MoreTime
+                | Self::DefaultTime
+                | Self::Pan(_)
+                | Self::LinkPanel
+                | Self::PanelOptions
                 | Self::Maximize
                 | Self::DuplicatePanel
                 | Self::ClosePanel
@@ -244,6 +277,10 @@ impl Action {
         matches!(
             self,
             Self::Resize(_)
+                | Self::Cursor(_)
+                | Self::LessTime
+                | Self::MoreTime
+                | Self::Pan(_)
                 | Self::Focus(_)
                 | Self::ZoomIn
                 | Self::ZoomOut
@@ -359,14 +396,18 @@ impl std::fmt::Display for Chord {
     }
 }
 
-/// Effective shortcuts: the defaults with the user's changes on top.
+/// Effective shortcuts: the user's own, and the defaults for whatever keys those leave free. So a
+/// new default never takes a key that somebody already uses for something else.
 pub struct Keymap(Vec<(Action, Chord)>);
 
 impl Keymap {
     pub fn new(overrides: &BTreeMap<String, Option<String>>) -> Self {
         let chord = |entry: &Entry| match overrides.get(entry.id) {
             Some(text) => Chord::parse(text.as_deref()?),
-            None => Chord::parse(entry.shortcut?),
+            None => {
+                let chord = Chord::parse(entry.shortcut?);
+                chord.filter(|chord| owner(overrides, *chord).is_none())
+            }
         };
         Self(
             ACTIONS
@@ -406,6 +447,24 @@ impl Keymap {
     }
 }
 
+/// The action that the user gave a key to.
+fn owner(overrides: &BTreeMap<String, Option<String>>, chord: Chord) -> Option<&'static Entry> {
+    ACTIONS.iter().find(|entry| {
+        let own = overrides.get(entry.id).and_then(Option::as_deref);
+        own.and_then(Chord::parse) == Some(chord)
+    })
+}
+
+/// The default key of an action that has none because the user gave it to another one.
+pub fn displaced(
+    overrides: &BTreeMap<String, Option<String>>,
+    entry: &Entry,
+) -> Option<(Chord, &'static Entry)> {
+    let chord = Chord::parse(entry.shortcut?)?;
+    let is_default = !overrides.contains_key(entry.id);
+    Some((chord, owner(overrides, chord).filter(|_| is_default)?))
+}
+
 /// Binds `action` to `chord`, or to nothing. Stores only differences from the defaults.
 pub fn bind(
     overrides: &mut BTreeMap<String, Option<String>>,
@@ -413,9 +472,9 @@ pub fn bind(
     chord: Option<Chord>,
 ) {
     let entry = action.entry();
-    if chord == entry.shortcut.and_then(Chord::parse) {
-        overrides.remove(entry.id);
-    } else {
+    overrides.remove(entry.id);
+    let free = chord.is_none_or(|chord| owner(overrides, chord).is_none());
+    if !free || chord != entry.shortcut.and_then(Chord::parse) {
         overrides.insert(entry.id.to_owned(), chord.map(|chord| chord.to_string()));
     }
 }
@@ -510,6 +569,44 @@ mod tests {
         assert_eq!(overrides.len(), 1);
         bind(&mut overrides, Action::Freeze, Some(chord("Space")));
         assert!(overrides.is_empty());
+    }
+
+    #[test]
+    fn a_key_the_user_chose_is_never_taken_by_a_default() {
+        let used = |id: &str, keys: &str| {
+            let text = format!(
+                r#"{{ "version": 2, "settings": {{ "shortcuts": {{ "{id}": "{keys}" }} }} }}"#
+            );
+            let mut issues = Vec::new();
+            let document = crate::document::Document::parse(&text, &mut issues).unwrap();
+            assert!(issues.is_empty(), "{issues:?}");
+            document.settings.shortcuts
+        };
+        // `L` had no meaning when this file was written.
+        let mut overrides = used("maximize", "L");
+        let keymap = Keymap::new(&overrides);
+        assert_eq!(keymap.action(chord("L")), Some(Action::Maximize));
+        assert_eq!(keymap.text(Action::Maximize), "L");
+        // Nothing promises a key that does something else, but it is told why there is none.
+        assert_eq!(keymap.text(Action::LinkPanel), "");
+        let (key, other) = displaced(&overrides, Action::LinkPanel.entry()).unwrap();
+        assert_eq!((key, other.action), (chord("L"), Action::Maximize));
+        // Taking the default key back is possible, and then it is free again.
+        bind(&mut overrides, Action::LinkPanel, Some(chord("L")));
+        bind(&mut overrides, Action::Maximize, None);
+        let keymap = Keymap::new(&overrides);
+        assert_eq!(keymap.action(chord("L")), Some(Action::LinkPanel));
+
+        // The same for every default and an action that comes before or after it.
+        for entry in ACTIONS {
+            let Some(text) = entry.shortcut else { continue };
+            for own in [Action::Freeze, Action::ResetLayout] {
+                let keymap = Keymap::new(&used(own.entry().id, text));
+                assert_eq!(keymap.action(chord(text)), Some(own), "{text}");
+                let shown = |other: &&Entry| keymap.chord(other.action) == Some(chord(text));
+                assert_eq!(ACTIONS.iter().filter(shown).count(), 1, "{text}");
+            }
+        }
     }
 
     #[test]

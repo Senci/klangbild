@@ -40,6 +40,9 @@ pub enum Icon {
     Up,
     Down,
     File,
+    Link,
+    Unlink,
+    Help,
 }
 
 impl Icon {
@@ -57,6 +60,32 @@ impl Icon {
             painter.rect_stroke(rect, 1.5, stroke, StrokeKind::Middle);
         };
         match self {
+            Self::Link | Self::Unlink => {
+                // Two links of a chain, together or apart.
+                let apart = if self == Self::Link { 0.0 } else { 0.2 };
+                for side in [-1.0, 1.0] {
+                    let inner = side * (apart - 0.1);
+                    let outer = side * (0.8 + apart / 2.0);
+                    let min = (f32::min(inner, outer), -0.32);
+                    let link = Rect::from_min_max(at(min.0, min.1), at(inner.max(outer), 0.32));
+                    painter.rect_stroke(link, 0.32 * s, stroke, StrokeKind::Middle);
+                }
+                if self == Self::Unlink {
+                    line(&[(0.25, -0.85), (-0.25, 0.85)]);
+                }
+            }
+            Self::Help => {
+                painter.circle_stroke(c, 0.85 * s, stroke);
+                line(&[
+                    (-0.28, -0.25),
+                    (-0.15, -0.45),
+                    (0.15, -0.45),
+                    (0.28, -0.22),
+                    (0.0, 0.05),
+                    (0.0, 0.18),
+                ]);
+                painter.circle_filled(at(0.0, 0.45), 1.0, color);
+            }
             Self::Pause => {
                 for x in [-0.4, 0.4] {
                     let bar = Rect::from_center_size(at(x, 0.0), vec2(2.4, 1.5 * s));
@@ -203,6 +232,69 @@ pub fn icon_button(ui: &mut Ui, look: &Look, icon: Icon, name: &str, on: bool) -
     icon.paint(ui.painter(), rect, color);
     focus_ring(ui, &response, rect, 6, tokens);
     response.on_hover_text(name)
+}
+
+/// The state that [`link_button`] can say next to its icon. The usual one needs no word.
+pub fn link_word(linked: bool, frozen: bool) -> &'static str {
+    match (linked, frozen) {
+        (true, false) => "",
+        (true, true) => "held",
+        (false, false) => "own time",
+        (false, true) => "live",
+    }
+}
+
+/// Whether a panel shares its time and stands still, which a click on it changes. `text` leaves
+/// room for a word. Quiet unless there is something to tell.
+pub fn link_button(
+    ui: &mut Ui,
+    look: &Look,
+    linked: bool,
+    frozen: bool,
+    text: bool,
+    keys: &str,
+) -> Response {
+    let tokens = &look.tokens;
+    let (icon, name) = match (linked, frozen) {
+        (true, false) => (Icon::Link, "Linked: it shares cursor, freeze and time span"),
+        (true, true) => (Icon::Link, "Linked, and held with the other linked panels"),
+        (false, false) => (Icon::Unlink, "Own time: it is not linked"),
+        (false, true) => (Icon::Unlink, "Own time: it goes on while others are held"),
+    };
+    let verb = if linked {
+        "Click to unlink"
+    } else {
+        "Click to link"
+    };
+    let keys = if keys.is_empty() {
+        String::new()
+    } else {
+        format!(" ({keys})")
+    };
+    let word = if text { link_word(linked, frozen) } else { "" };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(word.to_owned(), font::small(), Color32::PLACEHOLDER);
+    let side = 20.0f32.min(look.metrics.control);
+    let gap = if word.is_empty() { 0.0 } else { 5.0 };
+    let size = vec2(side + galley.size().x + gap, side);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, linked, name));
+    let color = if response.hovered() || response.has_focus() {
+        tokens.text
+    } else if linked && frozen {
+        tokens.accent
+    } else if linked {
+        tokens.text_faint
+    } else {
+        tokens.text_muted
+    };
+    let icon_at = Rect::from_min_size(rect.min, Vec2::splat(side));
+    icon.paint(ui.painter(), icon_at, color);
+    let at = pos2(icon_at.right(), rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, color);
+    focus_ring(ui, &response, rect, 5, tokens);
+    response.on_hover_text(format!("{name}.\n{verb}{keys}."))
 }
 
 /// A button with text; `primary` marks the one suggested action.

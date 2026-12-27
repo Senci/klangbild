@@ -93,6 +93,14 @@ pub struct RoundValues {
     pub values: Vec<f32>,
 }
 
+impl RoundValues {
+    /// Digits after the point that tell two neighbours apart.
+    pub fn decimals(&self) -> usize {
+        // Steps are 1, 2 or 5 times a power of ten, so nothing lies close to the next digit.
+        (0.01 - self.step.log10().floor()).clamp(0.0, 6.0) as usize
+    }
+}
+
 /// Upper limit for one axis, whatever its length claims to be.
 const MAX_TICKS: f32 = 256.0;
 
@@ -136,6 +144,23 @@ pub fn stft_bin(hz: f32, bins: usize, sample_rate: u32) -> f32 {
 mod tests {
     use super::*;
     use crate::settings::Choice as _;
+
+    #[test]
+    fn neighbours_on_an_axis_never_look_the_same() {
+        use crate::widgets::number;
+        for exponent in -3..5 {
+            for factor in [1.0, 1.3, 2.7, 4.9, 7.7] {
+                let length = factor * 10f32.powi(exponent);
+                let ticks = round_values(-length * 0.8, length * 0.2, 1600.0, 70.0);
+                let text = |value: &f32| number(*value, ticks.decimals());
+                let texts: Vec<_> = ticks.values.iter().map(text).collect();
+                assert!(texts.windows(2).all(|pair| pair[0] != pair[1]), "{texts:?}");
+                // And they are no longer than they have to be.
+                let last = |text: &String| text.contains('.') && text.ends_with('0');
+                assert!(!texts.iter().all(last), "{texts:?}");
+            }
+        }
+    }
 
     #[test]
     fn axes_invert_and_cover_their_range() {
