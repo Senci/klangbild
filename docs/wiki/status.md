@@ -12,7 +12,10 @@ sources:
 
 ## Now
 
-- [ ] Linked cursor, freeze and time zoom: rebuilt on `feat/linked-time`; the second review left 7 findings to fix before release and 5 that can wait
+- [ ] Two ways left to lose a file, fixed first
+    - [ ] Exporting to a path written like a folder, such as `notes/`, replaces a regular file `notes`
+    - [ ] Settings behind a link that leads nowhere count as a first start, and can be replaced later without a backup
+- [ ] Linked cursor, freeze and time zoom on `feat/linked-time`: the release check left 3 findings that block and 2 that can wait
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
