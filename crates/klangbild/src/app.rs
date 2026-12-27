@@ -1841,6 +1841,150 @@ pub mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), before.0);
     }
 
+    /// Exports, waits for the worker and returns what the app says about it.
+    fn export_to(bench: &mut Bench, path: &std::path::Path) -> String {
+        bench.app.problems.clear();
+        bench.app.question = None;
+        bench.app.notice = None;
+        bench.run(Command::Export(path.to_owned()));
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.app.transfers.is_idle()
+        }));
+        bench.frame();
+        bench.notice()
+    }
+
+    #[test]
+    fn an_export_replaces_only_an_exported_layout_or_an_empty_file() {
+        use std::os::unix::fs::symlink;
+        let mut bench = Bench::new("export-content");
+        bench.run(Command::SaveAs("Personal".to_owned()));
+        assert!(bench.quits());
+        let folder = bench.folder.clone();
+        let settings = std::fs::read(bench.file()).unwrap();
+        let ours = document::export("Ours", &bench.app.workspace.capture());
+        let newer = ours.replace("\"klangbild_layout\": 2", "\"klangbild_layout\": 3");
+        assert_ne!(newer, ours);
+
+        let others = [
+            ("notes", "private notes"),
+            ("data.json", r#"{ "name": "x", "layout": {} }"#),
+            ("copy.json", std::str::from_utf8(&settings).unwrap()),
+            ("newer.json", &newer),
+            ("cut.json", &ours[..ours.len() / 2]),
+        ];
+        let mut wrong = Vec::new();
+        for (name, text) in others {
+            let path = folder.join(name);
+            std::fs::write(&path, text).unwrap();
+            let said = export_to(&mut bench, &path);
+            let told = said.contains(&format!("{} was not exported", path.display()));
+            if !told || std::fs::read_to_string(&path).unwrap() != text || bench.quits() {
+                wrong.push(name.to_owned());
+            }
+        }
+        // Too large to be read, and a link that leads nowhere.
+        let large = folder.join("large.json");
+        std::fs::File::create(&large)
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        let dangling = folder.join("dangling.json");
+        symlink("nothing.json", &dangling).unwrap();
+        for path in [&large, &dangling] {
+            let said = export_to(&mut bench, path);
+            if !said.contains("was not exported") {
+                wrong.push(path.display().to_string());
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(std::fs::metadata(&large).unwrap().len(), 1 << 30);
+        assert!(std::fs::symlink_metadata(&dangling).unwrap().is_symlink());
+        assert_eq!(std::fs::read(bench.file()).unwrap(), settings);
+
+        // A new file, an empty one as a file dialog may leave it, and the same ones again, also
+        // without any panel and after another start.
+        let empty = folder.join("empty.json");
+        std::fs::write(&empty, "").unwrap();
+        let targets = [empty, folder.join("mine.json")];
+        let export_all = |bench: &mut Bench| {
+            for path in &targets {
+                let said = export_to(bench, path);
+                assert!(said.contains("Exported to"), "{said}");
+                let written = std::fs::read_to_string(path).unwrap();
+                assert!(written.contains("klangbild_layout"), "{written}");
+            }
+        };
+        export_all(&mut bench);
+        export_all(&mut bench);
+        while bench.app.workspace.panels().count() > 0 {
+            bench.act(Action::ClosePanel);
+        }
+        export_all(&mut bench);
+        export_all(&mut bench);
+        assert!(bench.quits(), "{}", bench.notice());
+        restart(&mut bench, folder.join("workspace.json"));
+        export_all(&mut bench);
+        assert!(bench.quits(), "{}", bench.notice());
+    }
+
+    #[test]
+    fn an_export_path_written_like_a_folder_is_refused_before_anything_happens() {
+        let mut bench = Bench::new("export-folder");
+        bench.run(Command::SaveAs("Personal".to_owned()));
+        assert!(bench.quits());
+        let folder = bench.folder.clone();
+        let settings = std::fs::read(bench.file()).unwrap();
+        // Also a file that an export may replace.
+        let ours = document::export("Ours", &bench.app.workspace.capture());
+        let notes = folder.join("notes");
+        std::fs::write(&notes, &ours).unwrap();
+        let before = std::fs::read_dir(&folder).unwrap().count();
+        let notes = notes.display();
+        let new = folder.join("new");
+        let new = new.display();
+        let mut wrong = Vec::new();
+        for written in [
+            format!("{notes}/"),
+            format!("{notes}/."),
+            format!("{notes}//"),
+            format!("{notes}/./"),
+            format!("{notes}/.."),
+            format!("file://{notes}%2F"),
+            format!("{new}/"),
+            format!("{new}/deeper/."),
+            format!("{new}/deeper/.."),
+        ] {
+            let path = crate::appearance::parse_path(&written).unwrap();
+            let said = export_to(&mut bench, &path);
+            if !said.contains("written like a folder") || bench.quits() {
+                wrong.push(format!("{written}: {said}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(
+            std::fs::read(folder.join("notes")).unwrap(),
+            ours.as_bytes()
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), before);
+        assert_eq!(std::fs::read(bench.file()).unwrap(), settings);
+    }
+
+    /// Ends the app and starts it again with these settings.
+    fn restart(bench: &mut Bench, path: PathBuf) {
+        bench.app.shut_down();
+        let launch = Launch {
+            loaded: document::load(&path),
+            path,
+            vsync: false,
+            demo: false,
+            start: |demo, _| (Box::new(Mute), demo),
+        };
+        bench.app = App::assemble(&bench.ctx, None, Portal::default(), launch);
+        bench.settle();
+    }
+
     #[test]
     fn quitting_waits_for_the_last_change_and_for_exports() {
         let mut bench = Bench::new("quit");

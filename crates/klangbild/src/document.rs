@@ -1,12 +1,15 @@
 //! The saved state: settings and named layouts, with undo and a versioned file format.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read as _, Write as _},
     os::{
         fd::AsRawFd as _,
-        unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{MetadataExt as _, OpenOptionsExt as _},
+        },
     },
     path::{Path, PathBuf},
     sync::{
@@ -367,9 +370,12 @@ pub fn import(text: &str, issues: &mut Vec<String>) -> Result<(String, Layout), 
     Ok((name.unwrap_or("Imported layout").to_owned(), layout))
 }
 
-/// Writes a layout to a file of its own, but never in place of the settings.
+/// Writes a layout to a file of its own. It takes the place of an exported layout or of an empty
+/// file, never of anything else and never of the settings.
 pub fn export_file(path: &Path, text: &str, settings: &Path) -> io::Result<()> {
-    // A missing folder can change where a path leads, so it is created before anything is compared.
+    // Before any folder is made for it.
+    file_name(path)?;
+    // A missing folder can change where a path leads, so it is created before anything is checked.
     let mut created = Vec::new();
     let written = create_folders(folder_of(path), &mut created)
         .and_then(|()| Destination::open(path))
@@ -390,6 +396,19 @@ fn folder_of(path: &Path) -> &Path {
     } else {
         folder
     }
+}
+
+/// The name of the file that a path asks for. [`Path`] drops a trailing `/` or `/.` and would take
+/// `notes/`, which asks for a folder, for the file `notes`.
+fn file_name(path: &Path) -> io::Result<&OsStr> {
+    let mut parts = path.as_os_str().as_bytes().rsplit(|byte| *byte == b'/');
+    let name = path
+        .file_name()
+        .filter(|_| !matches!(parts.next(), Some(b"" | b"." | b"..")));
+    name.ok_or_else(|| {
+        let reason = "it is written like a folder, not like a file";
+        io::Error::new(io::ErrorKind::InvalidFilename, reason)
+    })
 }
 
 /// Like [`fs::create_dir_all`], but notes which folders are new.
@@ -420,7 +439,7 @@ struct Destination {
 
 impl Destination {
     fn open(path: &Path) -> io::Result<Self> {
-        let name = path.file_name().ok_or(io::ErrorKind::InvalidFilename)?;
+        let name = file_name(path)?;
         let folder = File::options()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
@@ -439,7 +458,7 @@ impl Destination {
         }
         let path = folder.join(&self.name);
         replace(&path, text, || match is_same_file(&path, settings) {
-            Ok(false) => Ok(()),
+            Ok(false) => may_take_an_export(&path),
             Ok(true) => Err(io::Error::other(
                 "Klangbild keeps its settings in this file. Choose another name",
             )),
@@ -448,6 +467,34 @@ impl Destination {
             ))),
         })
     }
+}
+
+/// Whether there is nothing that would be lost if an export took the place of this: no file, an
+/// empty one or an exported layout.
+fn may_take_an_export(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let bytes = read(path).map_err(|error| {
+        io::Error::other(format!(
+            "what this file holds could not be read: {error}. Choose another name"
+        ))
+    })?;
+    if bytes.is_empty() || is_export(&bytes) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "this file does not hold an exported layout, so it is kept. Choose another name",
+        ))
+    }
+}
+
+/// Whether this is what [`export`] writes. The layout itself need not be one that can be imported:
+/// without any panel it cannot, and it is still ours to replace.
+fn is_export(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
+        value[EXPORTED] == VERSION && value["name"].is_string() && value["layout"].is_object()
+    })
 }
 
 /// Device and number, which are the same for all names of a file or folder.
