@@ -385,7 +385,9 @@ impl Signal {
                 self.end_source();
             }
         }
-        self.timeline.push(self.moment(row.centre), row.gap_before);
+        if !self.timeline.push(self.moment(row.centre), row.gap_before) {
+            return false;
+        }
         let mut stft = self.stft.lock().expect("never poisoned");
         stft.push(&row.stft_db);
         let mut mel = self.mel.lock().expect("never poisoned");
@@ -709,11 +711,13 @@ impl Live {
                 signal.push_stereo(frame);
                 Parts::STEREO
             }
-            // Late data of an earlier source.
-            Event::Spectrum(_) | Event::Scope(_) | Event::Stereo(_) => return Parts::NONE,
-            Event::Meters(meters) => {
+            Event::Meters(meters) if signal.belongs(meters.end) => {
                 signal.set_meters(meters);
                 Parts::METERS
+            }
+            // Late data of an earlier source.
+            Event::Spectrum(_) | Event::Scope(_) | Event::Stereo(_) | Event::Meters(_) => {
+                return Parts::NONE;
             }
         };
         signal.received = Instant::now();
@@ -1108,7 +1112,14 @@ pub mod tests {
             samples: vec![[0.0; 2]; 4].into(),
         };
         assert_eq!(redrawn(Event::Scope(frame)), [scope]);
-        assert_eq!(redrawn(Event::Meters(Meters::default())), [main]);
+        let meters = |epoch| {
+            Event::Meters(Meters {
+                end: Stamp { epoch, frame: 1 },
+                ..Default::default()
+            })
+        };
+        assert_eq!(redrawn(meters(1)), [main]);
+        assert_eq!(redrawn(meters(0)), []);
         assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
         // A mono source has no stereo picture, and late data changes nothing.
         feed.set_shown(scope, linked(&[Parts::STEREO]));
@@ -1135,7 +1146,7 @@ pub mod tests {
         };
         assert_eq!(redrawn(Event::Spectrum(row(2, 512, -10.0))), [new]);
         assert_eq!(redrawn(Event::Spectrum(row(1, 512, -10.0))), []);
-        assert_eq!(redrawn(Event::Meters(Meters::default())), []);
+        assert_eq!(redrawn(meters(2)), []);
         assert_eq!(redrawn(Event::Sources(Vec::new())).len(), 4);
     }
 
@@ -1445,6 +1456,31 @@ pub mod tests {
     }
 
     #[test]
+    fn late_readings_of_an_earlier_source_change_nothing() {
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(running("output:2.1", 2, Channels::Stereo));
+        live.apply(Event::Spectrum(row(2, 1024, -80.0)));
+        let end = live.now().timeline.end();
+        live.apply(Event::Meters(Meters {
+            end: Stamp {
+                epoch: 1,
+                frame: 9000,
+            },
+            channels: vec![ChannelMeter {
+                peak_dbfs: -2.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        assert!(live.now().meters.is_none() && !live.now().was_heard());
+        // A repeated row takes no place in the rings, which would then disagree with the axis.
+        live.apply(Event::Spectrum(row(2, 1024, -10.0)));
+        assert_eq!((total(live.now()), live.now().timeline.end()), (1, end));
+        assert_eq!(level(live.now(), 0), Some(-80.0));
+    }
+
+    #[test]
     fn another_sample_rate_starts_a_new_axis_at_once() {
         let mut live = Live::new();
         live.apply(running("output:1.5", 1, Channels::Stereo));
@@ -1592,6 +1628,7 @@ pub mod tests {
     fn silence_is_noticed_after_a_while() {
         let meters = |peak_dbfs| {
             Event::Meters(Meters {
+                end: Stamp { epoch: 1, frame: 1 },
                 channels: vec![ChannelMeter {
                     peak_dbfs,
                     ..Default::default()
@@ -1650,7 +1687,11 @@ pub mod tests {
         );
         live.apply(running("output:1.5", 1, Channels::Stereo));
         live.apply(stereo(1));
-        live.apply(Event::Meters(Meters::default()));
+        live.apply(Event::Meters(Meters {
+            end: Stamp { epoch: 1, frame: 1 },
+            ..Default::default()
+        }));
+        assert!(live.now().meters.is_some());
         live.apply(Event::Spectrum(row(1, 0, -10.0)));
         assert!(live.now().stereo_reading().is_some());
         assert!(live.freeze());

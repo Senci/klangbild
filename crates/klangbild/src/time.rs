@@ -266,26 +266,27 @@ impl Timeline {
         piece.to = piece.to.max(frame + offset);
     }
 
-    /// Adds a row. `lost` says that samples are missing since the one before it.
-    pub fn push(&mut self, centre: Moment, lost: bool) {
-        let half = (self.window / 2) as u64;
-        let end = Moment {
-            frame: centre.frame + half,
-            ..centre
-        };
-        self.heard(end);
-        let piece = self.pieces.back().expect("just heard");
-        let mut start = centre.frame as i64 + piece.offset.expect("just heard");
-        let last = self.runs.back().filter(|run| run.start >= piece.from);
-        let next = last.map(|run| run.start + run.rows as i64 * self.hop);
-        if next.is_some_and(|next| start < next) {
-            // Time that runs backwards cannot continue on the same stretch.
-            let name = piece.name.clone();
-            self.separate(centre.era, name);
-            self.heard(end);
-            let piece = self.pieces.back().expect("just begun");
-            start = centre.frame as i64 + piece.offset.expect("just heard");
+    /// Adds a row. `lost` says that samples are missing since the one before it. Returns `false`
+    /// for one that is not after the last one. It would give the same moment a second place.
+    pub fn push(&mut self, centre: Moment, lost: bool) -> bool {
+        let frame = centre.frame as i64;
+        let mut next = None;
+        if let Some(piece) = self.pieces.back()
+            && let Some(offset) = piece.offset
+            && piece.era >= centre.era
+        {
+            let last = self.runs.back().filter(|run| run.start >= piece.from);
+            next = last.map(|run| run.start + run.rows as i64 * self.hop);
+            if piece.era > centre.era || frame + offset < next.unwrap_or(piece.from) {
+                return false;
+            }
         }
+        self.heard(Moment {
+            frame: centre.frame + (self.window / 2) as u64,
+            ..centre
+        });
+        let piece = self.pieces.back().expect("just heard");
+        let start = frame + piece.offset.expect("just heard");
         match self.runs.back_mut() {
             Some(run) if next == Some(start) && !lost => run.rows += 1,
             _ => self.runs.push_back(Run {
@@ -297,6 +298,7 @@ impl Timeline {
         }
         self.total += 1;
         self.forget();
+        true
     }
 
     fn forget(&mut self) {
@@ -864,10 +866,30 @@ pub mod tests {
         let again = place(&timeline, restarted(1024));
         assert_ne!(again, place(&timeline, at(1, 1024)));
         assert_eq!(timeline.moment(again), Some(restarted(1024)));
-        // Time that runs backwards is not joined either.
-        timeline.push(restarted(9000), false);
-        timeline.push(restarted(1024), false);
-        assert!(place(&timeline, restarted(1024)) > again);
+        // A late row of an earlier source has no place any longer.
+        assert!(!timeline.push(at(2, 5000), false));
+        assert_eq!(timeline.era(), Some(restarted(0).era));
+    }
+
+    #[test]
+    fn a_repeated_row_changes_nothing() {
+        let mut timeline = timeline(&[(1, 1024), (1, 1536), (1, 2048)]);
+        let end = timeline.end();
+        let known = [1024, 1536, 2048].map(|frame| place(&timeline, at(1, frame)));
+        for frame in [1536, 2048, 1024, 2559, 0] {
+            timeline.push(at(1, frame), false);
+            assert_eq!(timeline.end(), end, "{frame}");
+            assert_eq!(timeline.borders().count(), 0, "{frame}");
+            let now = [1024, 1536, 2048].map(|frame| place(&timeline, at(1, frame)));
+            assert_eq!(now, known, "{frame}");
+        }
+        // It took no slot either.
+        timeline.push(at(1, 2560), false);
+        let position = place(&timeline, at(1, 2560));
+        assert_eq!(
+            timeline.columns(&Strip::new(position + 1.0, 2.0, 1))[0].first,
+            3
+        );
     }
 
     #[test]
