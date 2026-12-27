@@ -147,6 +147,8 @@ struct HistoryTexture {
     view: wgpu::TextureView,
     /// Rows uploaded so far.
     seen: u64,
+    /// Some rows before this one were overwritten in the ring before they could be uploaded.
+    complete_from: u64,
 }
 
 struct Lines {
@@ -458,11 +460,16 @@ impl HistoryTexture {
             view: texture.create_view(&Default::default()),
             texture,
             seen: 0,
+            complete_from: 0,
         }
     }
 
     /// Uploads the rows up to `until` that this texture has not seen yet.
     fn sync(&mut self, ring: &Ring, until: u64, queue: &wgpu::Queue) {
+        let oldest = ring.total().saturating_sub(HISTORY as u64);
+        if self.seen < oldest.min(until) {
+            self.complete_from = oldest;
+        }
         for range in ring.unseen(self.seen, until) {
             if range.is_empty() {
                 continue;
@@ -481,6 +488,27 @@ impl HistoryTexture {
             );
         }
         self.seen = self.seen.max(until);
+    }
+
+    /// The columns of a picture made when the ring had `total` rows. Those whose rows are no longer
+    /// there are marked, because other rows have their place now. A window has to wait for the GPU
+    /// very long for that, and its next picture is complete again.
+    fn check(&self, columns: &[Column], total: u64) -> Vec<Column> {
+        let slots = u64::from(SLOTS);
+        let last = total.saturating_sub(1);
+        let is_kept = |column: &Column| {
+            let back = (last % slots + slots - u64::from(column.first)) % slots;
+            let first = last.saturating_sub(back + u64::from(column.toward < 0.0));
+            first >= self.complete_from && first + slots >= self.seen
+        };
+        let check = |column: &Column| {
+            if column.count == 0 || is_kept(column) {
+                *column
+            } else {
+                Column::forgotten()
+            }
+        };
+        columns.iter().map(check).collect()
     }
 }
 
@@ -617,6 +645,7 @@ impl CallbackTrait for HistoryPaint {
         let history = &mut gpu.histories[at];
         history.sync(&ring, self.total, queue);
         drop(ring);
+        let checked = history.check(&self.columns, self.total);
 
         let width = self.columns.len().max(1) as u32;
         let current = matches!(
@@ -656,7 +685,7 @@ impl CallbackTrait for HistoryPaint {
                 bytes_per_row: Some(size.width * size_of::<Column>() as u32),
                 rows_per_image: None,
             };
-            let bytes = cast_slice(&self.columns);
+            let bytes = cast_slice(&checked);
             queue.write_texture(columns.as_image_copy(), bytes, layout, size);
         }
         Vec::new()
@@ -1248,6 +1277,50 @@ mod tests {
         assert_eq!(screen.draw(&waiting), shown);
         let newest = screen.draw(&picture(&running));
         assert_eq!(Screen::new().unwrap().draw(&picture(&running)), newest);
+    }
+
+    #[test]
+    fn a_picture_that_comes_too_late_shows_no_rows_of_another_time() {
+        use crate::time::KEPT;
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let lag = (KEPT as usize - WIDTH) as f64;
+        let mut blank = history(WIDTH, 0, Some(4)).picture(1.0, 0.0, view());
+        blank.columns.fill(Column::forgotten());
+        let blank = screen.draw(&blank)[0];
+        // The GPU has none of the rows, or some of them from an earlier picture.
+        for known in [0, 300] {
+            for late in [0, 256, 257, 262, 400, HISTORY] {
+                let mut history = history(HISTORY, 256, Some(4));
+                if known > 0 {
+                    let mut earlier = history.picture(1.0, 0.0, view());
+                    earlier.total = known;
+                    screen.draw(&earlier);
+                }
+                let waiting = history.picture(1.0, lag, view());
+                let expected = screen.draw(&history.hold().picture(1.0, lag, view()));
+                (0..late).for_each(|_| history.push(&[-30.0; BINS]));
+                let drawn = screen.draw(&waiting);
+                let mut missing = 0;
+                for (at, (drawn, expected)) in drawn.iter().zip(&expected).enumerate() {
+                    missing += usize::from(*drawn == blank);
+                    let fine = drawn == expected || *drawn == blank;
+                    assert!(fine, "{late} rows late, pixel {at}: {drawn} for {expected}");
+                }
+                // The first column shows row 256, the oldest one that is kept. As many rows as came
+                // late are overwritten, which does no harm to those that the GPU has already.
+                let gone = late as u64 > known.max(256);
+                assert_eq!(missing > 0, gone, "{known} known, {late} late: {missing}");
+                // The next picture has everything again.
+                let next = screen.draw(&history.picture(1.0, 0.0, view()));
+                let fresh = Screen::new()
+                    .unwrap()
+                    .draw(&history.picture(1.0, 0.0, view()));
+                assert_eq!(next, fresh);
+            }
+        }
     }
 
     #[test]

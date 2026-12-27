@@ -114,6 +114,14 @@ pub struct Column {
 }
 
 impl Column {
+    /// For a picture that comes too late for its rows.
+    pub fn forgotten() -> Self {
+        Self {
+            gaps: Gap::Forgotten.bit(),
+            ..Self::default()
+        }
+    }
+
     /// The most important gap inside.
     pub fn gap(self) -> Option<Gap> {
         Gap::ALL.into_iter().find(|gap| self.gaps & gap.bit() != 0)
