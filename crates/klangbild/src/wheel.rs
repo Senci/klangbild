@@ -1,10 +1,13 @@
-//! The wheel over a picture with a time axis.
+//! The wheel, and two fingers, over a picture with a time axis.
 //!
 //! egui smooths the notches of a wheel as well, but there nothing can be taken back: what is left of
 //! a turn that was undone comes along with the next one. Here every window has a movement of its
 //! own, made of nothing but what has arrived since it was last stopped.
 
-use eframe::egui::{Event, InputOptions, Modifiers, MouseWheelUnit, TouchPhase, Vec2, emath, vec2};
+use eframe::egui::{
+    Event, InputOptions, Modifiers, MouseWheelUnit, MultiTouchInfo, Pos2, TouchId, TouchPhase,
+    Vec2, emath, vec2,
+};
 
 use crate::layout::PanelId;
 
@@ -26,6 +29,24 @@ pub struct Wheel {
     /// not turn a movement to the side into a zoom.
     held: Option<Modifiers>,
     taken: bool,
+    /// The fingers on a touchscreen, and where they were put down.
+    down: Vec<(TouchId, Pos2)>,
+    pinch: Option<Pinch>,
+}
+
+/// Two fingers on a touchscreen.
+#[derive(Clone, Debug)]
+struct Pinch {
+    /// When they were put down, which tells one gesture from the next.
+    start: f64,
+    /// The point in the middle between them.
+    centre: Pos2,
+    /// The zoom since the last pass.
+    factor: f32,
+    /// The picture they were put down on. It keeps them, wherever they go.
+    panel: Option<PanelId>,
+    /// The point in the middle when they were put down, in the first pass that knows of them.
+    begins: Option<Pos2>,
 }
 
 impl Wheel {
@@ -33,6 +54,15 @@ impl Wheel {
         let (unit, delta, phase, mut keys) = match event {
             Event::Zoom(factor) => {
                 self.fingers.y += factor.ln();
+                return;
+            }
+            Event::Touch { id, phase, pos, .. } => {
+                if *phase != TouchPhase::Move {
+                    self.down.retain(|(other, _)| other != id);
+                }
+                if *phase == TouchPhase::Start {
+                    self.down.push((*id, *pos));
+                }
                 return;
             }
             Event::MouseWheel {
@@ -46,14 +76,19 @@ impl Wheel {
         };
         let smooth = unit == MouseWheelUnit::Point;
         if smooth {
-            match phase {
-                TouchPhase::Start => self.held = Some(keys),
-                TouchPhase::Move => {}
-                TouchPhase::End | TouchPhase::Cancel => self.held = None,
+            if phase == TouchPhase::Start {
+                self.held = Some(keys);
             }
             if let Some(held) = &mut self.held {
                 *held |= keys;
                 keys = *held;
+            }
+            // The last movement still belongs to the gesture, unless it was called off.
+            if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                self.held = None;
+            }
+            if phase == TouchPhase::Cancel {
+                return;
             }
         }
         let mut points = match unit {
@@ -103,6 +138,35 @@ impl Wheel {
             self.rest[axis] -= part;
         }
         (now.x, now.y.exp())
+    }
+
+    /// Notes where the fingers are in this pass. They may have moved since they were put down.
+    pub fn touch(&mut self, touch: Option<MultiTouchInfo>) {
+        let sum = |sum: Vec2, (_, at): &(TouchId, Pos2)| sum + at.to_vec2();
+        let origin = self.down.iter().fold(Vec2::ZERO, sum) / self.down.len().max(1) as f32;
+        let before = self.pinch.take();
+        self.pinch = touch.map(|touch| {
+            let known = before.filter(|pinch| pinch.start == touch.start_time);
+            Pinch {
+                start: touch.start_time,
+                centre: touch.center_pos,
+                factor: touch.zoom_delta,
+                begins: known.is_none().then(|| origin.to_pos2()),
+                panel: known.and_then(|pinch| pinch.panel),
+            }
+        });
+    }
+
+    /// The factor of a zoom with two fingers and the point between them, if they were put down on
+    /// this picture. `shows` tells whether a point is on it and nothing lies above.
+    pub fn pinch(&mut self, panel: PanelId, shows: impl Fn(Pos2) -> bool) -> Option<(f32, Pos2)> {
+        let pinch = self.pinch.as_mut()?;
+        if pinch.panel.is_none() && pinch.begins.is_some_and(shows) {
+            pinch.panel = Some(panel);
+        }
+        // Two fingers at the same point have no distance to compare with.
+        let factor = Some(pinch.factor).filter(|factor| factor.is_normal());
+        (pinch.panel == Some(panel)).then_some((factor.unwrap_or(1.0), pinch.centre))
     }
 
     /// Drops everything that has not been taken yet.
@@ -215,5 +279,23 @@ mod tests {
         slide(TouchPhase::End, Modifiers::NONE);
         let next = slide(TouchPhase::Move, Modifiers::NONE);
         assert!(next.x == 0.0 && next.y > 0.0);
+    }
+
+    #[test]
+    fn the_last_movement_of_fingers_keeps_its_direction() {
+        for (end, last) in [(TouchPhase::End, 24.0), (TouchPhase::Cancel, 0.0)] {
+            let mut wheel = Wheel::default();
+            let mut slide = |phase, keys| {
+                let event = moved(MouseWheelUnit::Point, vec2(0.0, 24.0), phase, keys);
+                feed(&mut wheel, &event);
+                all(&mut wheel, 7).0
+            };
+            slide(TouchPhase::Start, Modifiers::SHIFT);
+            slide(TouchPhase::Move, Modifiers::NONE);
+            // A cancelled one was not meant.
+            assert_eq!(slide(end, Modifiers::NONE), vec2(last, 0.0), "{end:?}");
+            let next = slide(TouchPhase::Start, Modifiers::NONE);
+            assert!(next.x == 0.0 && next.y > 0.0);
+        }
     }
 }

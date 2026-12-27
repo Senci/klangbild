@@ -9,18 +9,18 @@ mod stereo;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Theme, Ui, pos2, vec2};
-use klangbild_core::{ScopeFrame, Stamp, Status};
+use klangbild_core::{Projection, ScopeFrame, Stamp, Status};
 
 use crate::{
     action::{Action, Keymap},
     command::Command,
     cursor::{Cursor, Link, Mark, When},
     layout::{Panel, Side, View},
-    live::{Live, Parts},
-    settings::{Settings, Trigger},
+    live::{Live, Parts, Signal},
+    settings::{ChannelMode, Settings, Trigger},
     theme::font,
-    time::Moment,
-    widgets::{Look, elided, number, section, setting, toggle},
+    time::{Moment, Part},
+    widgets::{Look, choose, elided, number, section, setting, toggle},
 };
 
 /// What a panel may read and change while it draws.
@@ -36,6 +36,8 @@ pub struct PanelCx<'a> {
     /// Whether the panel being drawn is the one in use. Only that one offers a way out when the
     /// source is missing; the others just say so.
     pub in_use: bool,
+    /// Whether the header always shows the title of the panel, which names the channel.
+    pub titled: bool,
     /// Seconds of display time, standing still while the panel does.
     pub clock: f64,
     /// Text of the path field in the file audit.
@@ -88,25 +90,33 @@ fn end_of_trace(frame: &ScopeFrame) -> Stamp {
     }
 }
 
+/// Where the reading of a view without a history ends. It is always of the newest source.
+fn end_of_reading(view: &View, signal: &Signal) -> Option<Stamp> {
+    match view {
+        View::Scope(_) => signal.scope.as_ref().map(end_of_trace),
+        View::Stereo(_) => signal.stereo_reading().map(|frame| frame.end),
+        View::Meters(_) => signal.meters.as_ref().map(|meters| meters.end),
+        _ => None,
+    }
+}
+
 /// What a panel says about its reading, or about the moment of the cursor if it does not show that.
 /// A view without a history tells which moment its reading is from. `told` says that the header
 /// calls it held already.
 pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String> {
     let signal = live.seen(panel.linked);
     let held = live.holds(panel.linked);
-    let end = match &panel.view {
-        View::Scope(_) => signal.scope.as_ref().map(end_of_trace),
-        View::Stereo(_) => signal.stereo_reading().map(|frame| frame.end),
-        View::Meters(_) => signal.meters.as_ref().map(|meters| meters.end),
-        _ => None,
-    };
+    let end = end_of_reading(&panel.view, signal);
     let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
     // An old trace looks like the present, so it says what it is without being asked.
     let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
+    // So does any reading beside pictures that look back.
+    let looks_back = held && signal.edge < signal.timeline.end();
     match mark.time {
         When::Absent(text) => Some(text.to_owned()),
         // Pointing at an old trace does not make it any younger.
-        When::At(_) | When::Unmarked if !waits => None,
+        When::At(_) if !waits => None,
+        When::Unmarked if !waits && !looks_back => None,
         _ if held => {
             let age = age?;
             let at = match number(-age as f32, 2) {
@@ -192,6 +202,10 @@ pub fn has_cursor(view: &View) -> bool {
 pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let id = panel.id;
+    let mono = has_one_channel(panel, cx.live);
+    if let Some(channel) = panel.view.channel_mut() {
+        channel_setting(ui, &look, channel, mono);
+    }
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
         View::Mel(view) => spectrum::options(ui, id, view, true, cx),
@@ -242,6 +256,127 @@ pub fn parts(view: &View, trigger: Trigger) -> Parts {
         View::Meters(_) => Parts::METERS,
         View::Audit => Parts::AUDIT,
     }
+}
+
+/// The spectra that a panel needs from the engine.
+pub fn projection(view: &View) -> Option<Projection> {
+    match view {
+        View::Spectrogram(view) | View::Mel(view) => Some(view.channel.projection()),
+        // The oscilloscope gets the samples of both channels.
+        _ => None,
+    }
+}
+
+/// The kinds of sources that a panel shows. It can still be about an earlier source while another one
+/// plays, or about several.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Kinds {
+    stereo: bool,
+    mono: bool,
+}
+
+impl Kinds {
+    fn of(view: &View, signal: &Signal) -> Self {
+        let mut kinds = Self::default();
+        for part in sources(view, signal) {
+            kinds.mono |= part.is_mono;
+            kinds.stereo |= !part.is_mono;
+        }
+        // The other views have only the newest readings, and an empty picture waits for some.
+        if kinds == Self::default() {
+            kinds.mono = signal.is_mono();
+            kinds.stereo = !kinds.mono;
+        }
+        kinds
+    }
+
+    /// What to call a channel of all of them, if it is not the usual one.
+    fn name(self, channel: ChannelMode) -> Option<String> {
+        let name = channel.name(!self.stereo)?;
+        Some(match (self.stereo, self.mono) {
+            (true, true) => format!("{name}, {}", channel.name(true)?),
+            _ => name.to_owned(),
+        })
+    }
+}
+
+/// The sources in a picture with a history, oldest first.
+fn sources<'a>(view: &View, signal: &'a Signal) -> Vec<Part<'a>> {
+    match view {
+        View::Spectrogram(view) => spectrum::parts(view, false, signal),
+        View::Mel(view) => spectrum::parts(view, true, signal),
+        _ => Vec::new(),
+    }
+}
+
+/// What to call the channel that a panel shows, if it is not the usual one.
+pub fn channel_name(panel: &Panel, live: &Live) -> Option<String> {
+    let kinds = Kinds::of(&panel.view, live.seen(panel.linked));
+    kinds.name(panel.view.channel()?)
+}
+
+/// What to add about the sources of the held panels on screen, and whether the format of the one that
+/// plays now is worth telling beside it. A name alone holds for all of these panels. Several earlier
+/// sources are named in the pictures.
+pub fn held_sources(drawn: &[&Panel], live: &Live) -> (String, bool) {
+    let signal = live.view();
+    let goes_on = signal.stream == live.now().stream;
+    let (mut earlier, mut in_picture, mut at_end) = (Vec::new(), false, false);
+    for panel in drawn.iter().filter(|panel| panel.linked) {
+        for part in sources(&panel.view, signal) {
+            in_picture |= part.is_newest;
+            if !part.is_newest && !earlier.contains(&part.name) {
+                earlier.push(part.name);
+            }
+        }
+        at_end |= end_of_reading(&panel.view, signal).is_some();
+    }
+    let newest = (in_picture || at_end).then(|| signal.timeline.newest_source());
+    let (only, end) = match (&earlier[..], newest) {
+        ([], newest) => (newest.filter(|_| !goes_on), None),
+        ([only], newest) if !in_picture => (Some(*only), newest.filter(|name| name != only)),
+        (_, newest) => (None, newest.filter(|_| !goes_on || !in_picture)),
+    };
+    let known = |name: &&str| !name.is_empty();
+    let only = only.filter(known).map(|name| format!(": {name}"));
+    let end = end.filter(known).map(|name| format!(", end: {name}"));
+    let current = goes_on && (in_picture || earlier.is_empty());
+    let text = only.unwrap_or_default() + &end.unwrap_or_default();
+    (text, current)
+}
+
+/// Whether choosing a channel would change nothing, neither in the picture nor in what comes next.
+pub fn has_one_channel(panel: &Panel, live: &Live) -> bool {
+    let signal = live.seen(panel.linked);
+    signal.is_mono() && !Kinds::of(&panel.view, signal).stereo
+}
+
+/// Names the channel in a picture, if it is not the usual one and no header does it.
+fn name_channel(ui: &Ui, plot: Rect, name: Option<&str>, cx: &PanelCx<'_>) {
+    if let Some(name) = name.filter(|_| !cx.titled) {
+        let at = plot.min + vec2(6.0, 6.0);
+        tag(ui, &cx.look, at, Align2::LEFT_TOP, name, plot);
+    }
+}
+
+/// The choice of the channel, in the options and in the menu of a panel. `mono` says that there is
+/// none.
+pub fn channel_setting(ui: &mut Ui, look: &Look, channel: &mut ChannelMode, mono: bool) {
+    ui.add_enabled_ui(!mono, |ui| {
+        let default = ChannelMode::Stereo;
+        setting(ui, look, "Channel", channel, &default, |ui, value| {
+            choose(ui, look, value);
+        });
+    });
+    if mono {
+        faint(ui, look, "This source has only one channel.");
+    }
+}
+
+/// A line of explanation below a setting.
+fn faint(ui: &mut Ui, look: &Look, text: &str) {
+    let text = egui::RichText::new(text).font(font::small());
+    ui.label(text.color(look.tokens.text_faint));
 }
 
 /// Explains why nothing moves and offers a way on. Returns whether it covers the picture.
@@ -355,6 +490,47 @@ fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds:
         // One reading below the other.
         galley = layout(text.replace("   ", "\n"));
     }
+    boxed(ui, look, at, anchor, galley, bounds);
+}
+
+/// Says something in the middle of an area, in several lines if it is narrow.
+fn hint(ui: &Ui, look: &Look, area: Rect, text: &str) {
+    let color = look.tokens.text;
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        font::label(),
+        color,
+        (area.width() - 22.0).max(1.0),
+    );
+    job.halign = egui::Align::Center;
+    let galley = ui.painter().layout_job(job);
+    boxed(ui, look, area.center(), Align2::CENTER_CENTER, galley, area);
+}
+
+/// Names something in a corner of an area, cut off if there is too little room. Without enough for
+/// a few letters it says nothing.
+fn label(ui: &Ui, look: &Look, area: Rect, corner: Align2, text: &str) {
+    let width = area.width() - 22.0;
+    if width < 24.0 || area.height() < 34.0 {
+        return;
+    }
+    let (font, color) = (font::small(), look.tokens.text_muted);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let galley = ui.painter().layout_job(job);
+    let at = corner.pos_in_rect(&area);
+    boxed(ui, look, at, corner, galley, area);
+}
+
+fn boxed(
+    ui: &Ui,
+    look: &Look,
+    at: egui::Pos2,
+    anchor: Align2,
+    galley: std::sync::Arc<egui::Galley>,
+    bounds: Rect,
+) {
+    let tokens = look.tokens;
     let size = galley.size() + vec2(14.0, 8.0);
     let mut rect = anchor.anchor_size(at, size);
     // Keep it inside the panel.
@@ -381,7 +557,8 @@ fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds:
         Stroke::new(1.0, tokens.hairline),
         egui::StrokeKind::Inside,
     );
-    let at = rect.min + vec2(7.0, 4.0);
+    // Centred text begins left of its origin.
+    let at = rect.min + vec2(7.0, 4.0) - galley.rect.min.to_vec2();
     ui.painter().galley(at, galley, Color32::PLACEHOLDER);
 }
 
@@ -534,6 +711,7 @@ pub mod tests {
                 demo: false,
                 target: "",
                 in_use: true,
+                titled: true,
                 clock: 0.0,
                 audit_path: &mut String::new(),
                 link: Link {
@@ -567,6 +745,7 @@ pub mod tests {
                         demo: false,
                         target: "",
                         in_use: true,
+                        titled: true,
                         clock: 0.0,
                         audit_path: &mut String::new(),
                         link: Link::default(),

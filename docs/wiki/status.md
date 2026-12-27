@@ -12,12 +12,13 @@ sources:
 
 ## Now
 
-- [ ] Pinch on a touchscreen does not zoom; a touchpad may change direction at the end of a gesture
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
-- [ ] Review the kept copy of settings, together with the waveform view
+- [ ] Review the kept copy of settings and the toolbar's source names, together with the waveform view
+- [ ] Accessibility text for the plots: what is shown, from when, and the reading at the cursor
+- [ ] Stereo field: the label "Side energy by band" is cut off in a narrow panel
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 
@@ -26,7 +27,6 @@ sources:
 Order and acceptance checks: [product design](../research/product-design.md).
 
 - [ ] Contract additions: channel modes, waveform blocks, bass stream, reference profiles, RMS
-- [ ] Channel choice per panel
 - [ ] Scrolling waveform and running RMS
 - [ ] Spectrum graph with average and peak hold
 - [ ] Bass view with higher frequency resolution
@@ -44,6 +44,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 ## Done
 
 - [x] Only files that Klangbild wrote are read and replaced as settings; a copy is kept if saving would drop anything
+- [x] Channel choice per panel: stereo, left, right, mid or side, also for hidden panels; two-finger zoom
 - [x] "Save settings now" reports only what it did, "Set aside" is its own command, Klangbild's own writers take turns, and a linked settings file stays a link
 - [x] Linked cursor, freeze and time zoom across panels and windows
 - [x] Exports replace only exported layouts or empty files; settings that nobody has read are never replaced; quitting drops only what it names; failures stay visible

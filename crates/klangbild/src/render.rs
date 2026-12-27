@@ -4,14 +4,19 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, Weak},
+    ops::Range,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use eframe::{
-    egui::{Color32, PaintCallback, PaintCallbackInfo, Rect, Theme},
+    egui::{Color32, Context, PaintCallback, PaintCallbackInfo, Rect, Theme, ViewportId},
     egui_wgpu::{self, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor},
 };
+use futures_lite::future::block_on;
 use wgpu::util::DeviceExt as _;
 
 use crate::{
@@ -191,13 +196,45 @@ pub struct Gpu {
     palettes: wgpu::TextureView,
     histories: Vec<HistoryTexture>,
     panels: HashMap<PanelId, PanelResources>,
+    /// Set when something failed that no picture tells about.
+    failed: Arc<AtomicBool>,
+}
+
+/// Makes something on the graphics card, or `None` if it has no memory for it. Without this, wgpu
+/// would end the app.
+fn attempt<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> Option<T> {
+    let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let made = make();
+    let errors = [memory.pop(), invalid.pop()].map(block_on);
+    errors.iter().all(Option::is_none).then_some(made)
 }
 
 impl Gpu {
-    /// Creates the pipelines and hands them to egui's renderer, which all windows share.
-    pub fn install(state: &RenderState) {
+    /// Creates the pipelines and hands them to egui's renderer, which all windows share. Returns
+    /// what is set as soon as the card fails in a way that no picture tells about.
+    pub fn install(state: &RenderState, ctx: &Context) -> Arc<AtomicBool> {
         let gpu = Self::new(&state.device, &state.queue, state.target_format);
+        let failed = Arc::clone(&gpu.failed);
+        let tell = {
+            let (failed, ctx) = (Arc::clone(&failed), ctx.clone());
+            move |what: &str| {
+                if !failed.swap(true, Relaxed) {
+                    eprintln!("klangbild: the graphics card failed: {what}");
+                    ctx.request_repaint();
+                }
+            }
+        };
+        let lost = tell.clone();
+        let device = &state.device;
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| tell(&error.to_string())));
+        device.set_device_lost_callback(move |reason, what| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                lost(&what);
+            }
+        });
         state.renderer.write().callback_resources.insert(gpu);
+        failed
     }
 
     /// Frees what closed panels used, and histories that are gone.
@@ -364,6 +401,7 @@ impl Gpu {
             palettes: palettes.create_view(&Default::default()),
             histories: Vec::new(),
             panels: HashMap::new(),
+            failed: Arc::default(),
         }
     }
 }
@@ -389,11 +427,13 @@ fn texture_defaults() -> wgpu::TextureDescriptor<'static> {
     }
 }
 
-fn uniform<T: Pod>(device: &wgpu::Device, value: &T) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+/// A buffer for one value, which has to be written before each use.
+fn uniform<T: Pod>(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        contents: bytes_of(value),
+        size: size_of::<T>() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     })
 }
 
@@ -448,46 +488,126 @@ fn bind(
 }
 
 impl HistoryTexture {
-    fn new(ring: &Arc<Mutex<Ring>>, bins: usize, device: &wgpu::Device) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("history"),
-            size: extent(bins as u32, SLOTS),
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            ..texture_defaults()
-        });
-        Self {
+    fn new(ring: &Arc<Mutex<Ring>>, bins: usize, device: &wgpu::Device) -> Option<Self> {
+        let size = extent(bins as u32, SLOTS);
+        let texture = attempt(device, || {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("history"),
+                size,
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                ..texture_defaults()
+            })
+        })?;
+        Some(Self {
             ring: Arc::downgrade(ring),
             view: texture.create_view(&Default::default()),
             texture,
             seen: 0,
             complete_from: 0,
-        }
+        })
     }
 
-    /// Uploads the rows up to `until` that this texture has not seen yet.
-    fn sync(&mut self, ring: &Ring, until: u64, queue: &wgpu::Queue) {
-        let oldest = ring.total().saturating_sub(HISTORY as u64);
-        if self.seen < oldest.min(until) {
-            self.complete_from = oldest;
+    /// Fetches the rows up to `until` that this texture has not seen yet. A new one for a held
+    /// picture gets them from the texture of the ring that this one is a copy of, which takes the
+    /// card almost no time. Returns whether there was memory for that.
+    fn sync(
+        &mut self,
+        ring: &Ring,
+        until: u64,
+        original: Option<&Self>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> bool {
+        let slots = HISTORY as u64;
+        let oldest = ring.total().saturating_sub(slots);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut missing = self.seen..until;
+        let mut complete_from = self.complete_from;
+        let usable = |it: &&Self| it.seen > oldest && it.complete_from <= oldest;
+        if let Some(original) = original.filter(usable).filter(|_| self.seen == 0) {
+            let (from, to) = (&original.texture, &self.texture);
+            encoder.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), to.size());
+            missing = if original.seen <= until {
+                original.seen..until
+            } else {
+                // Newer rows have the places of these ones there.
+                oldest..original.seen.saturating_sub(slots).min(until)
+            };
+        } else if self.seen < oldest.min(until) {
+            complete_from = oldest;
         }
-        for range in ring.unseen(self.seen, until) {
-            if range.is_empty() {
+        let missing = ring.unseen(missing.start, missing.end);
+        if !self.upload(ring, missing, &mut encoder, device) {
+            return false;
+        }
+        queue.submit([encoder.finish()]);
+        self.complete_from = complete_from;
+        self.seen = self.seen.max(until);
+        true
+    }
+
+    /// Queue writes would do the same, but without memory for them the whole device is lost.
+    fn upload(
+        &self,
+        ring: &Ring,
+        slots: [Range<usize>; 2],
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+    ) -> bool {
+        let count: usize = slots.iter().map(ExactSizeIterator::len).sum();
+        if count == 0 {
+            return true;
+        }
+        let width = ring.bins() * size_of::<u16>();
+        let stride = width.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        let buffer = attempt(device, || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rows"),
+                size: (count * stride) as u64,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
+        });
+        let Some(buffer) = buffer else {
+            return false;
+        };
+        let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
+            return false;
+        };
+        let mut at = 0;
+        for slots in slots {
+            if slots.is_empty() {
                 continue;
             }
             let mut origin = self.texture.as_image_copy();
-            origin.origin.y = range.start as u32;
-            queue.write_texture(
-                origin,
-                cast_slice(ring.rows(&range)),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(2 * ring.bins() as u32),
+            origin.origin.y = slots.start as u32;
+            let source = wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: at as u64,
+                    bytes_per_row: Some(stride as u32),
                     rows_per_image: None,
                 },
-                extent(ring.bins() as u32, range.len() as u32),
-            );
+            };
+            let size = extent(ring.bins() as u32, slots.len() as u32);
+            encoder.copy_buffer_to_texture(source, origin, size);
+            let mut left = slots;
+            while !left.is_empty() {
+                let (rows, count) = ring.rows(&left);
+                for row in rows.chunks_exact(ring.bins()) {
+                    mapped
+                        .slice(at..at + width)
+                        .copy_from_slice(cast_slice(row));
+                    at += stride;
+                }
+                left.start += count;
+            }
         }
-        self.seen = self.seen.max(until);
+        drop(mapped);
+        buffer.unmap();
+        true
     }
 
     /// The columns of a picture made when the ring had `total` rows. Those whose rows are no longer
@@ -525,7 +645,7 @@ fn columns_texture(device: &wgpu::Device, width: u32) -> wgpu::Texture {
 
 impl Lines {
     fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
-        let uniform = uniform(device, &TraceView::zeroed());
+        let uniform = uniform::<TraceView>(device);
         Self {
             bind_group: bind(device, layout, &[uniform.as_entire_binding()]),
             uniform,
@@ -553,7 +673,12 @@ impl Lines {
     ) {
         let bytes: &[u8] = cast_slice(segments);
         if self.segments.size() < bytes.len() as u64 {
-            self.segments = Self::buffer(device, segments.len().next_power_of_two());
+            let size = segments.len().next_power_of_two();
+            let Some(buffer) = attempt(device, || Self::buffer(device, size)) else {
+                self.count = 0;
+                return;
+            };
+            self.segments = buffer;
         }
         queue.write_buffer(&self.segments, 0, bytes);
         self.count = segments.len() as u32;
@@ -577,7 +702,7 @@ impl Lines {
 
 impl Phosphor {
     fn new(gpu: &Gpu, device: &wgpu::Device, size: [u32; 2]) -> Self {
-        let uniform = uniform(device, &PhosphorView::zeroed());
+        let uniform = uniform::<PhosphorView>(device);
         let target = || {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("phosphor"),
@@ -614,6 +739,10 @@ pub struct HistoryPaint {
     pub total: u64,
     pub columns: Vec<Column>,
     pub view: HistoryView,
+    /// Whether the panel says that there is no memory for the picture, and where to ask for another
+    /// frame when that is no longer right.
+    pub refused: bool,
+    pub window: (Context, ViewportId),
 }
 
 impl HistoryPaint {
@@ -633,18 +762,61 @@ impl CallbackTrait for HistoryPaint {
     ) -> Vec<wgpu::CommandBuffer> {
         let gpu: &mut Gpu = resources.get_mut().expect("installed at start");
         gpu.forget();
-        let own = Arc::downgrade(&self.ring);
-        let known = |history: &HistoryTexture| history.ring.ptr_eq(&own);
-        let at = gpu.histories.iter().position(known);
-        let ring = self.ring.lock().expect("never poisoned");
-        let at = at.unwrap_or_else(|| {
-            let history = HistoryTexture::new(&self.ring, ring.bins(), device);
-            gpu.histories.push(history);
-            gpu.histories.len() - 1
-        });
-        let history = &mut gpu.histories[at];
-        history.sync(&ring, self.total, queue);
+        let ready = self.fetch(gpu, device, queue);
+        if !ready {
+            // Otherwise it would go on showing what it did before.
+            gpu.panels.remove(&self.panel);
+        }
+        let mut ring = self.ring.lock().expect("never poisoned");
+        if ready {
+            ring.refused.remove(&self.panel);
+        } else {
+            ring.refused.insert(self.panel);
+        }
         drop(ring);
+        if ready == self.refused {
+            let (ctx, window) = &self.window;
+            ctx.request_repaint_of(*window);
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _: PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        resources: &CallbackResources,
+    ) {
+        let gpu: &Gpu = resources.get().expect("installed at start");
+        if let Some(PanelResources::History { bind_group, .. }) = gpu.panels.get(&self.panel) {
+            pass.set_pipeline(&gpu.history_pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+impl HistoryPaint {
+    /// Brings everything to the card that the picture needs, or returns `false` if it does not fit.
+    fn fetch(&self, gpu: &mut Gpu, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let own = Arc::downgrade(&self.ring);
+        let ring = self.ring.lock().expect("never poisoned");
+        let known = gpu.histories.iter().position(|it| it.ring.ptr_eq(&own));
+        let history = match known {
+            Some(at) => Some(gpu.histories.swap_remove(at)),
+            None => HistoryTexture::new(&self.ring, ring.bins(), device),
+        };
+        let Some(mut history) = history else {
+            return false;
+        };
+        let mut others = gpu.histories.iter();
+        let original = others.find(|it| ring.is_copy_of(&it.ring));
+        let ready = history.sync(&ring, self.total, original, device, queue);
+        drop(ring);
+        gpu.histories.push(history);
+        let Some(history) = gpu.histories.last().filter(|_| ready) else {
+            return false;
+        };
         let checked = history.check(&self.columns, self.total);
 
         let width = self.columns.len().max(1) as u32;
@@ -654,23 +826,30 @@ impl CallbackTrait for HistoryPaint {
                 if ring.ptr_eq(&own) && columns.width() == width
         );
         if !current {
-            let uniform = uniform(device, &self.view);
-            let columns = columns_texture(device, width);
-            let bind_group = bind(
-                device,
-                &gpu.history_layout,
-                &[
-                    uniform.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(&history.view),
-                    wgpu::BindingResource::TextureView(&gpu.palettes),
-                    wgpu::BindingResource::TextureView(&columns.create_view(&Default::default())),
-                ],
-            );
-            let resources = PanelResources::History {
-                uniform,
-                columns,
-                bind_group,
-                ring: own,
+            let resources = attempt(device, || {
+                let uniform = uniform::<HistoryView>(device);
+                let columns = columns_texture(device, width);
+                let bind_group = bind(
+                    device,
+                    &gpu.history_layout,
+                    &[
+                        uniform.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(&history.view),
+                        wgpu::BindingResource::TextureView(&gpu.palettes),
+                        wgpu::BindingResource::TextureView(
+                            &columns.create_view(&Default::default()),
+                        ),
+                    ],
+                );
+                PanelResources::History {
+                    uniform,
+                    columns,
+                    bind_group,
+                    ring: own,
+                }
+            });
+            let Some(resources) = resources else {
+                return false;
             };
             gpu.panels.insert(self.panel, resources);
         }
@@ -688,21 +867,7 @@ impl CallbackTrait for HistoryPaint {
             let bytes = cast_slice(&checked);
             queue.write_texture(columns.as_image_copy(), bytes, layout, size);
         }
-        Vec::new()
-    }
-
-    fn paint(
-        &self,
-        _: PaintCallbackInfo,
-        pass: &mut wgpu::RenderPass<'static>,
-        resources: &CallbackResources,
-    ) {
-        let gpu: &Gpu = resources.get().expect("installed at start");
-        if let Some(PanelResources::History { bind_group, .. }) = gpu.panels.get(&self.panel) {
-            pass.set_pipeline(&gpu.history_pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        true
     }
 }
 
@@ -743,7 +908,10 @@ impl CallbackTrait for TracePaint {
     ) -> Vec<wgpu::CommandBuffer> {
         let gpu: &mut Gpu = resources.get_mut().expect("installed at start");
         if !matches!(gpu.panels.get(&self.panel), Some(PanelResources::Lines(_))) {
-            let lines = Lines::new(device, &gpu.trace_layout);
+            let Some(lines) = attempt(device, || Lines::new(device, &gpu.trace_layout)) else {
+                gpu.failed.store(true, Relaxed);
+                return Vec::new();
+            };
             gpu.panels.insert(self.panel, PanelResources::Lines(lines));
         }
         if let Some(PanelResources::Lines(lines)) = gpu.panels.get_mut(&self.panel) {
@@ -799,7 +967,12 @@ impl CallbackTrait for PhosphorPaint {
             Some(PanelResources::Phosphor(phosphor)) if phosphor.size == self.size
         );
         if !current {
-            let phosphor = Phosphor::new(gpu, device, self.size);
+            let phosphor = attempt(device, || Phosphor::new(gpu, device, self.size));
+            let Some(phosphor) = phosphor else {
+                gpu.panels.remove(&self.panel);
+                gpu.failed.store(true, Relaxed);
+                return Vec::new();
+            };
             gpu.panels
                 .insert(self.panel, PanelResources::Phosphor(Box::new(phosphor)));
         }
@@ -880,13 +1053,19 @@ mod tests {
 
     impl Screen {
         fn new() -> Option<Self> {
+            Self::with(|_| {})
+        }
+
+        fn with(change: impl Fn(&mut wgpu::Limits)) -> Option<Self> {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::VULKAN,
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
             let adapter = instance.request_adapter(&Default::default());
             let adapter = futures_lite::future::block_on(adapter).ok()?;
-            let device = adapter.request_device(&Default::default());
+            let mut descriptor = wgpu::DeviceDescriptor::default();
+            change(&mut descriptor.required_limits);
+            let device = adapter.request_device(&descriptor);
             let (device, queue) = futures_lite::future::block_on(device).ok()?;
             let mut resources = CallbackResources::default();
             let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -999,7 +1178,7 @@ mod tests {
     impl History {
         fn new(bins: usize) -> Self {
             Self {
-                ring: Arc::new(Mutex::new(Ring::new(bins))),
+                ring: Arc::new(Mutex::new(Ring::new(bins, 0))),
                 timeline: Timeline::new(HOP as usize, HOP as usize, 48_000),
                 next: 0,
                 lost: false,
@@ -1028,7 +1207,7 @@ mod tests {
         /// A copy that later rows do not change, as when the picture is frozen.
         fn hold(&self) -> Self {
             Self {
-                ring: Arc::new(Mutex::new(self.ring.lock().unwrap().clone())),
+                ring: Ring::hold(&self.ring),
                 timeline: self.timeline.clone(),
                 ..*self
             }
@@ -1046,6 +1225,8 @@ mod tests {
                     .timeline
                     .columns(&Strip::new(edge, step * WIDTH as f64, WIDTH)),
                 view,
+                refused: false,
+                window: (Context::default(), ViewportId::ROOT),
             }
         }
     }
@@ -1108,6 +1289,358 @@ mod tests {
                 assert_eq!(*pixel != quiet, at % WIDTH == x, "row {row}, pixel {at}");
             }
             assert_eq!(read(&gap).gap, Some(Gap::Lost));
+        }
+    }
+
+    #[test]
+    fn a_picture_without_memory_says_so_and_ends_nothing() {
+        // Too small for any history. For the app that is the same as a full card.
+        let Some(mut small) = Screen::with(|limits| limits.max_texture_dimension_2d = 1024) else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let history = history(WIDTH, 3, Some(9));
+        let refused = |history: &History| !history.ring.lock().unwrap().refused.is_empty();
+        for _ in 0..3 {
+            let pixels = small.draw(&history.picture(1.0, 0.0, view()));
+            assert!(pixels.iter().all(|pixel| *pixel == 0), "nothing is drawn");
+            assert!(refused(&history));
+        }
+        // It is there as soon as there is memory.
+        let mut large = Screen::new().unwrap();
+        let pixels = large.draw(&history.picture(1.0, 0.0, view()));
+        assert!(pixels.iter().any(|pixel| *pixel != pixels[0]));
+        assert!(!refused(&history));
+    }
+
+    #[test]
+    fn a_refused_panel_says_nothing_about_another_one_with_the_same_history() {
+        use std::sync::atomic::AtomicUsize;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let ctx = Context::default();
+        let count = Arc::clone(&requests);
+        ctx.set_request_repaint_callback(move |_| {
+            count.fetch_add(1, Relaxed);
+        });
+        // The histories fit, but not the columns of a picture that is wider than this.
+        let limit = |limits: &mut wgpu::Limits| limits.max_texture_dimension_2d = HISTORY as u32;
+        for order in [[1, 2], [2, 1]] {
+            let Some(mut screen) = Screen::with(limit) else {
+                eprintln!("skipped: no Vulkan device");
+                return;
+            };
+            let history = history(WIDTH, 3, Some(9));
+            let refused = |panel: PanelId| {
+                let ring = history.ring.lock().unwrap();
+                ring.refused.contains(&panel)
+            };
+            // The second panel gets too wide, and narrow again.
+            for (pass, wide) in [true, true, true, false, false, true, true]
+                .iter()
+                .enumerate()
+            {
+                // As in the app: all panels are laid out before the first one is drawn.
+                let told = order.map(refused);
+                // Until egui itself needs no more frames.
+                for _ in 0..4 {
+                    ctx.run_ui(Default::default(), |_| {})
+                        .drop_without_applying_deltas();
+                }
+                requests.store(0, Relaxed);
+                for (panel, told) in order.into_iter().zip(told) {
+                    let mut paint = history.picture(1.0, 0.0, view());
+                    (paint.panel, paint.refused) = (panel, told);
+                    paint.window.0 = ctx.clone();
+                    if panel == 2 && *wide {
+                        paint.columns.resize(HISTORY + 1, Column::default());
+                    }
+                    let shown = screen.draw(&paint).iter().any(|pixel| *pixel != 0);
+                    let what = format!("{order:?}, pass {pass}, panel {panel}");
+                    assert_eq!(shown, panel == 1 || !wide, "{what}");
+                }
+                assert_eq!(order.map(refused), order.map(|it| it == 2 && *wide));
+                // Another frame is needed only if what was said is no longer right.
+                let changed = [0, 3, 5].contains(&pass);
+                assert_eq!(
+                    requests.load(Relaxed) > 0,
+                    changed,
+                    "{order:?}, pass {pass}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quick_changes_leave_nothing_of_the_past_on_the_card() {
+        use klangbild_core::{Channels, Event, Projection};
+
+        use crate::{
+            live::{
+                Live,
+                tests::{row_of, running},
+            },
+            panels::tests::Script,
+        };
+
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let mut live = Live::new();
+        live.want(&Projection::ALL);
+        live.drain(&mut Script(
+            [running("output:1.5", 1, Channels::Stereo)].into(),
+        ));
+        let (mut frame, mut size, mut seed) = (100_000, 2048, 3_u32);
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % below
+        };
+        let mut shown = [Projection::Stereo; 3];
+        let (mut epoch, mut channels) = (1, Channels::Stereo);
+        for step in 0..160 {
+            match random(7) {
+                0 => size = [1024, 2048, 4096, 8192][random(4) as usize],
+                1 if live.is_frozen() => live.resume(),
+                // Refused before the first row.
+                1 => drop(live.freeze()),
+                2 => {
+                    epoch += 1;
+                    channels = [Channels::Mono, Channels::Stereo][random(2) as usize];
+                    live.drain(&mut Script([running("output:1.5", epoch, channels)].into()));
+                }
+                _ => shown[random(3) as usize] = Projection::ALL[random(5) as usize],
+            }
+            live.want(&shown);
+            for _ in 0..random(60) + 1 {
+                let mut levels = shown
+                    .map(|it| (it, -80.0 + 15.0 * it as u8 as f32))
+                    .to_vec();
+                if channels == Channels::Mono {
+                    levels = vec![(Projection::Stereo, -12.0)];
+                }
+                let mut row = row_of(epoch, frame, &levels);
+                for spectrum in &mut row.spectra {
+                    let level = spectrum.stft_db[0];
+                    spectrum.stft_db = vec![level; size / 2 + 1].into();
+                }
+                live.drain(&mut Script([Event::Spectrum(row)].into()));
+                frame += 512;
+            }
+            let mut fresh = Screen::new().unwrap();
+            // The last panel has a time of its own and goes on while the others are held.
+            for (panel, projection) in shown.into_iter().enumerate() {
+                let signal = live.seen(panel < 2);
+                let strip = Strip::new(signal.timeline.end(), 48_000.0, WIDTH);
+                let ring = Arc::clone(signal.ring(projection, false));
+                let total = ring.lock().unwrap().total();
+                let paint = HistoryPaint {
+                    panel: panel as PanelId + 1,
+                    ring,
+                    total,
+                    columns: signal.columns(projection, &strip).0,
+                    view: view(),
+                    refused: false,
+                    window: (Context::default(), ViewportId::ROOT),
+                };
+                assert_eq!(
+                    screen.draw(&paint),
+                    fresh.draw(&paint),
+                    "{step}, {projection:?}"
+                );
+            }
+            let gpu: &Gpu = screen.resources.get().unwrap();
+            let gone = |it: &&HistoryTexture| it.ring.strong_count() == 0;
+            assert_eq!(gpu.histories.iter().filter(gone).count(), 0, "{step}");
+            assert!(gpu.histories.len() <= 10 && gpu.panels.len() <= 3);
+        }
+    }
+
+    #[test]
+    fn a_failed_attempt_leaves_the_device_working() {
+        // The one that computes on the processor, so that no card has to be full for this.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
+                for_resource_creation: Some(100),
+                for_device_loss: None,
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapters = block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+        let is_cpu = |it: &wgpu::Adapter| it.get_info().device_type == wgpu::DeviceType::Cpu;
+        let Some(adapter) = adapters.into_iter().find(is_cpu) else {
+            eprintln!("skipped: no Vulkan on the processor");
+            return;
+        };
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        };
+        let (device, queue) = block_on(adapter.request_device(&descriptor)).unwrap();
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&lost);
+        device.set_device_lost_callback(move |_, _| flag.store(true, Relaxed));
+        // 1 TiB, which is refused before anything is reserved.
+        let side = device.limits().max_texture_dimension_2d.min(16_384);
+        let large = || {
+            device.create_texture(&wgpu::TextureDescriptor {
+                size: wgpu::Extent3d {
+                    depth_or_array_layers: 256,
+                    ..extent(side, side)
+                },
+                format: wgpu::TextureFormat::Rgba32Uint,
+                usage: wgpu::TextureUsages::COPY_DST,
+                ..texture_defaults()
+            })
+        };
+        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        drop(large());
+        let error = block_on(memory.pop());
+        assert!(
+            matches!(error, Some(wgpu::Error::OutOfMemory { .. })),
+            "{error:?}"
+        );
+        assert!(attempt(&device, large).is_none());
+        assert!(attempt(&device, || uniform::<HistoryView>(&device)).is_some());
+        queue.submit([]);
+        assert!(!lost.load(Relaxed));
+    }
+
+    #[test]
+    fn a_held_picture_is_the_same_whenever_the_card_gets_it() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let level = |row: usize| [-100.0 + (row * 37 % 97) as f32; BINS];
+        // Before and after the ring is full.
+        for rows in [500, HISTORY + 700] {
+            // Rows that the card did not have when the picture was held, and those that it got
+            // of the running one before it had to draw the held one.
+            for (late, more) in [(0, 0), (30, 0), (0, 3), (0, 900), (200, HISTORY + 10)] {
+                let mut live = History::new(BINS);
+                (0..rows - late).for_each(|row| live.push(&level(row)));
+                screen.draw(&live.picture(1.0, 0.0, view()));
+                (rows - late..rows).for_each(|row| live.push(&level(row)));
+                let held = live.hold();
+                if more > 0 {
+                    (0..more).for_each(|row| live.push(&level(row + 11)));
+                    screen.draw(&live.picture(1.0, 0.0, view()));
+                }
+                // Drawn from the beginning by a card that knows nothing.
+                let mut fresh = Screen::new().unwrap();
+                // The oldest rows that a picture still shows.
+                let oldest = rows.min(crate::time::KEPT as usize) - WIDTH;
+                for lag in [0, 40, 1000, oldest].map(|lag| lag.min(oldest)) {
+                    let picture = || held.picture(1.0, lag as f64, view());
+                    let what = format!("{rows} rows, {late} late, {more} more, lag {lag}");
+                    assert_eq!(screen.draw(&picture()), fresh.draw(&picture()), "{what}");
+                }
+            }
+        }
+    }
+
+    /// `cargo test --release -p klangbild holding_takes -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn how_long_holding_takes_with_five_channels() {
+        use std::time::Instant;
+
+        use klangbild_core::{Channels, Event, Projection};
+
+        use crate::{
+            live::{
+                Live,
+                tests::{row_of, running},
+            },
+            panels::tests::Script,
+        };
+
+        let Some(mut screen) = Screen::new() else {
+            panic!("no Vulkan device");
+        };
+        for (fft_size, seconds) in [(2048, 12.0), (8192, 12.0), (8192, 40.0)] {
+            let mut live = Live::new();
+            live.want(&Projection::ALL);
+            let mut frame = 100_000;
+            let mut play = |live: &mut Live, rows: usize| {
+                let rows = (0..rows).map(|_| {
+                    let mut row = row_of(1, frame, &Projection::ALL.map(|it| (it, -20.0)));
+                    for spectrum in &mut row.spectra {
+                        spectrum.stft_db = vec![-20.0; fft_size / 2 + 1].into();
+                    }
+                    frame += 512;
+                    Event::Spectrum(row)
+                });
+                let start = Instant::now();
+                live.drain(&mut Script(rows.collect()));
+                start.elapsed()
+            };
+            live.drain(&mut Script(
+                [running("output:1.5", 1, Channels::Stereo)].into(),
+            ));
+            for _ in 0..HISTORY / 64 + 1 {
+                play(&mut live, 64);
+            }
+            let mut draw = |live: &Live, linked: bool| {
+                let signal = live.seen(linked);
+                let encoder = Default::default();
+                let mut encoder = screen.device.create_command_encoder(&encoder);
+                let strip = Strip::new(signal.timeline.end(), seconds * 48_000.0, 1000);
+                let area = ScreenDescriptor {
+                    size_in_pixels: [1000, 200],
+                    pixels_per_point: 1.0,
+                };
+                let start = Instant::now();
+                for (panel, projection) in (1..).zip(Projection::ALL) {
+                    let ring = Arc::clone(signal.ring(projection, false));
+                    let total = ring.lock().unwrap().total();
+                    let paint = HistoryPaint {
+                        panel,
+                        total,
+                        ring,
+                        columns: signal.columns(projection, &strip).0,
+                        view: view(),
+                        refused: false,
+                        window: (Context::default(), ViewportId::ROOT),
+                    };
+                    let resources = &mut screen.resources;
+                    paint.prepare(
+                        &screen.device,
+                        &screen.queue,
+                        &area,
+                        &mut encoder,
+                        resources,
+                    );
+                }
+                screen.queue.submit([encoder.finish()]);
+                let took = start.elapsed();
+                screen
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                (took, start.elapsed())
+            };
+            println!("FFT {fft_size}, {seconds} s, five channels");
+            println!("  first picture: {:.1?}", draw(&live, true));
+            play(&mut live, 2);
+            println!("  next picture: {:.1?}", draw(&live, true));
+            for held_for in [2, 1000, HISTORY] {
+                let start = Instant::now();
+                assert!(live.freeze());
+                let froze = start.elapsed();
+                let first = draw(&live, true);
+                let wrote = play(&mut live, 2);
+                println!("  freeze {froze:.1?}, picture {first:.1?}, next rows {wrote:.1?}");
+                play(&mut live, held_for);
+                let start = Instant::now();
+                live.resume();
+                let resumed = start.elapsed();
+                let picture = draw(&live, true);
+                println!("  after {held_for} rows: resume {resumed:.1?}, picture {picture:.1?}");
+            }
         }
     }
 

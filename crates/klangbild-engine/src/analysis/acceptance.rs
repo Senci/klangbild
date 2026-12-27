@@ -6,8 +6,8 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
 
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{
-    AnalysisConfig, Edge, Event, Loudness, Meters, Reading, ScopeFrame, SpectrumRow, StereoFrame,
-    TriggerMode,
+    AnalysisConfig, Edge, Event, FLOOR_DB, Loudness, Meters, Projection, Reading, ScopeFrame,
+    SpectrumRow, StereoFrame, TriggerMode,
 };
 
 use super::{
@@ -40,6 +40,19 @@ fn sine(f: f64, a: f64, n: usize) -> Vec<f32> {
     sine_at(F, f, a, 0.0, n)
 }
 
+/// What the spectra of every projection say about one stereo signal.
+fn project(samples: &[f32]) -> Out {
+    let mut analyzer = Analyzer::new(F, 2, 1, AnalysisConfig::default());
+    analyzer.observe(&Projection::ALL);
+    let mut out = Out::default();
+    feed(&mut analyzer, &mut out, samples);
+    out
+}
+
+fn projections(row: &SpectrumRow) -> Vec<Projection> {
+    row.spectra.iter().map(|s| s.projection).collect()
+}
+
 /// 1500 → 6000 Hz over one second.
 fn sweep() -> Vec<f32> {
     (0..F)
@@ -56,6 +69,185 @@ fn scaled(x: &[f32], k: f32) -> Vec<f32> {
 
 fn stereo(l: &[f32], r: &[f32]) -> Vec<f32> {
     l.iter().zip(r).flat_map(|(&l, &r)| [l, r]).collect()
+}
+
+// --- Projections ---
+
+#[test]
+fn projections_of_known_signals_have_their_levels() {
+    // A tone of amplitude 0.5 is −6.0206 dBFS, and mean power halves once more.
+    let tone = sine(1500.0, 0.5, 4096);
+    let half = scaled(&tone, 0.5);
+    let none = vec![0.0; tone.len()];
+    let inverted = scaled(&tone, -1.0);
+    let silent = f32::NEG_INFINITY as f64;
+    // Stereo, left, right, mid and side.
+    for (name, left, right, expected) in [
+        (
+            "only left",
+            &tone,
+            &none,
+            [-9.0309, -6.0206, silent, -9.0309, -9.0309],
+        ),
+        (
+            "only right",
+            &none,
+            &tone,
+            [-9.0309, silent, -6.0206, -9.0309, -9.0309],
+        ),
+        (
+            "equal",
+            &tone,
+            &tone,
+            [-6.0206, -6.0206, -6.0206, -3.0103, silent],
+        ),
+        (
+            "opposite",
+            &tone,
+            &inverted,
+            [-6.0206, -6.0206, -6.0206, silent, -3.0103],
+        ),
+        // (0.5 ± 0.25) / √2 are 0.53033 and 0.17678.
+        (
+            "left louder",
+            &tone,
+            &half,
+            [-8.0618, -6.0206, -12.0412, -5.5091, -15.0515],
+        ),
+    ] {
+        let out = project(&stereo(left, right));
+        let row = &out.rows[0];
+        assert_eq!(projections(row), Projection::ALL);
+        for (spectrum, expected) in row.spectra.iter().zip(expected) {
+            println!("{name}: {:?} {}", spectrum.projection, spectrum.stft_db[64]);
+            let bands = || spectrum.mel_db.iter().filter(|db| db.is_finite());
+            if expected == silent {
+                let mut levels = spectrum.stft_db.iter().chain(bands());
+                assert!(levels.all(|&db| db == FLOOR_DB), "{name}");
+            } else {
+                near(spectrum.stft_db[64] as f64, expected, 0.02);
+                // The power of a sine is 3.01 dB below its peak. It is spread over triangles
+                // that add up to one.
+                let power: f64 = bands().map(|&db| 10f64.powf(db as f64 / 10.0)).sum();
+                near(10.0 * power.log10(), expected - 3.0103, 0.05);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_projection_is_the_spectrum_of_the_projected_samples() {
+    let (left, right) = (noise(7, 0.1, 2048), noise(8, 0.2, 2048));
+    let mixed = |sign: f32| -> Vec<f32> {
+        let pairs = left.iter().zip(&right);
+        pairs
+            .map(|(l, r)| (l + sign * r) * FRAC_1_SQRT_2 as f32)
+            .collect()
+    };
+    let out = project(&stereo(&left, &right));
+    let spectra = &out.rows[0].spectra;
+    for (at, samples) in [(1, &left), (2, &right), (3, &mixed(1.0)), (4, &mixed(-1.0))] {
+        let alone = analyze(1, samples);
+        let alone = &alone.rows[0].spectra[0];
+        let pairs = spectra[at].stft_db.iter().zip(alone.stft_db.iter());
+        let pairs = pairs.chain(spectra[at].mel_db.iter().zip(alone.mel_db.iter()));
+        for (&projected, &expected) in pairs {
+            if expected > -100.0 {
+                near(projected as f64, expected as f64, 0.01);
+            }
+        }
+    }
+    // Mid and side together have the power of left and right.
+    let power = |at: usize, k: usize| 10f64.powf(spectra[at].stft_db[k] as f64 / 10.0);
+    for k in 0..1025 {
+        let sum = power(1, k) + power(2, k);
+        near((power(3, k) + power(4, k)) / sum, 1.0, 1e-3);
+        near(2.0 * power(0, k) / sum, 1.0, 1e-3);
+    }
+}
+
+#[test]
+fn rows_have_the_spectra_that_were_asked_for_last() {
+    use Projection::{Left, Mid, Side, Stereo};
+    let tone = sine(1500.0, 0.5, 9600);
+    let samples = stereo(&tone, &scaled(&tone, 0.5));
+    let mut analyzer = Analyzer::new(F, 2, 1, AnalysisConfig::default());
+    let mut centre = None;
+    let mut width = None;
+    for (asked, expected) in [
+        (None, vec![Stereo]),
+        (Some(vec![Side, Left, Side, Left]), vec![Left, Side]),
+        (Some(vec![]), vec![]),
+        (Some(vec![Mid]), vec![Mid]),
+    ] {
+        if let Some(asked) = asked {
+            analyzer.observe(&asked);
+        }
+        let mut out = Out::default();
+        feed(&mut analyzer, &mut out, &samples);
+        assert!(!out.rows.is_empty() && !out.scopes.is_empty());
+        for row in &out.rows {
+            assert_eq!(projections(row), expected);
+            // The rows go on without a hole.
+            assert!(!row.gap_before);
+            if let Some(before) = centre.replace(row.centre.frame) {
+                assert_eq!(row.centre.frame, before + 512);
+            }
+        }
+        // And the width does not depend on what is shown.
+        let width_now = out.stereo.last().unwrap().width;
+        let mut valid = width_now.iter().filter(|w| matches!(w, Reading::Valid(_)));
+        let now = value(*valid.next().unwrap());
+        near(now, *width.get_or_insert(now), 1e-4);
+    }
+    // New transforms keep the request.
+    analyzer.configure(AnalysisConfig {
+        fft_size: 4096,
+        ..Default::default()
+    });
+    let mut out = Out::default();
+    feed(&mut analyzer, &mut out, &samples);
+    assert_eq!(projections(&out.rows[0]), [Mid]);
+}
+
+#[test]
+fn a_mono_source_answers_with_its_only_channel() {
+    use Projection::{Left, Side, Stereo};
+    let tone = sine(1500.0, 0.5, 4096);
+    for (asked, expected) in [(vec![Side, Left], vec![Stereo]), (vec![], vec![])] {
+        let mut analyzer = Analyzer::new(F, 1, 1, AnalysisConfig::default());
+        analyzer.observe(&asked);
+        let mut out = Out::default();
+        feed(&mut analyzer, &mut out, &tone);
+        assert_eq!(projections(&out.rows[0]), expected);
+        for spectrum in &out.rows[0].spectra {
+            near(spectrum.stft_db[64] as f64, -6.0206, 0.02);
+        }
+    }
+}
+
+/// `cargo test --release -p klangbild-engine load -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check"]
+fn load_of_one_two_and_five_projections() {
+    let seconds = 60;
+    let frames = seconds * F as usize;
+    let samples = stereo(&noise(1, 0.1, frames), &noise(2, 0.1, frames));
+    for count in [0, 1, 2, 5] {
+        let mut analyzer = Analyzer::new(F, 2, 1, AnalysisConfig::default());
+        analyzer.observe(&Projection::ALL[..count]);
+        let mut hops: Vec<f64> = Vec::new();
+        // One hop at a time, as the worker does it at most.
+        for hop in samples.chunks(1024) {
+            let start = std::time::Instant::now();
+            analyzer.ingest(hop, &mut |event| drop(std::hint::black_box(event)));
+            hops.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        let load = hops.iter().sum::<f64>() / (seconds as f64 * 1e3) * 100.0;
+        hops.sort_by(f64::total_cmp);
+        let p99 = hops[hops.len() * 99 / 100];
+        println!("{count} projections: {load:.2} % of one core, p99 {p99:.3} ms per hop");
+    }
 }
 
 /// Seeded standard normal noise (xorshift64* and Box-Muller).
@@ -117,6 +309,7 @@ fn transform(channels: usize, samples: &[f32]) -> Stft {
     let mut stft = Stft::new(channels, 2048, 512);
     let done = samples.chunks_exact(channels).any(|f| stft.push(f));
     assert!(done, "signal shorter than one window");
+    stft.project(Projection::Stereo);
     stft
 }
 
@@ -144,10 +337,13 @@ fn stft_tone_level_and_power() {
     let antiphase = stereo(&tone, &scaled(&tone, -1.0));
     for (channels, signal) in [(1, &tone), (2, &antiphase)] {
         let row = &analyze(channels, signal).rows[0];
-        assert_eq!(row.stft_db.len(), 1025);
+        assert_eq!(row.spectra[0].stft_db.len(), 1025);
         assert_eq!(row.centre.frame, 1024);
-        assert_eq!(peak_index(row.stft_db.iter().map(|&v| v as f64)), 64);
-        near(row.stft_db[64] as f64, -6.0206, 0.02);
+        assert_eq!(
+            peak_index(row.spectra[0].stft_db.iter().map(|&v| v as f64)),
+            64
+        );
+        near(row.spectra[0].stft_db[64] as f64, -6.0206, 0.02);
         near(transform(channels, signal).power.iter().sum(), 0.125, 1e-5);
     }
 }
@@ -155,11 +351,16 @@ fn stft_tone_level_and_power() {
 #[test]
 fn stft_dc_is_not_doubled() {
     let row = &analyze(1, &[0.25; 2048]).rows[0];
-    near(row.stft_db[0] as f64, -12.041, 0.02);
+    near(row.spectra[0].stft_db[0] as f64, -12.041, 0.02);
     // A periodic Hann window puts the same one-sided amplitude into bin 1, so
     // bin 0 ties for the maximum rather than being the only peak.
-    assert!(row.stft_db.iter().all(|&v| v <= row.stft_db[0] + 0.001));
-    near(row.stft_db[1] as f64, -12.041, 0.02);
+    assert!(
+        row.spectra[0]
+            .stft_db
+            .iter()
+            .all(|&v| v <= row.spectra[0].stft_db[0] + 0.001)
+    );
+    near(row.spectra[0].stft_db[1] as f64, -12.041, 0.02);
 }
 
 #[test]
@@ -171,13 +372,13 @@ fn sweep_ridge_follows_stft_and_mel() {
     // Only full windows exist, so there are no partial end windows to skip.
     for row in &out.rows {
         let target = 1500.0 + 4500.0 * row.centre.frame as f64 / F as f64;
-        let ridge = peak_index(row.stft_db.iter().map(|&v| v as f64));
+        let ridge = peak_index(row.spectra[0].stft_db.iter().map(|&v| v as f64));
         near(ridge as f64 * bin, target, bin);
         let nearest = peak_index(mel.centres.iter().map(|c| {
             let m = |f: f64| (1.0 + f / 700.0).ln();
             -(m(*c) - m(target)).abs()
         }));
-        let band = peak_index(row.mel_db.iter().map(|&v| v as f64));
+        let band = peak_index(row.spectra[0].mel_db.iter().map(|&v| v as f64));
         assert!(band.abs_diff(nearest) <= 1, "{band} vs {nearest}");
     }
 }
@@ -201,7 +402,7 @@ fn mel_band_power() {
     near(10.0 * quiet[26].log10(), -9.627, 0.08);
     assert!(quiet.iter().sum::<f64>() <= 0.125 + 1e-5);
     near(
-        analyze(2, &antiphase).rows[0].mel_db[26] as f64,
+        analyze(2, &antiphase).rows[0].spectra[0].mel_db[26] as f64,
         -9.627,
         0.08,
     );
@@ -234,7 +435,7 @@ fn mel_marks_bands_without_fft_support() {
     );
     let mut out = Out::default();
     feed(&mut analyzer, &mut out, &[0.0; 256]);
-    let mel = &out.rows[0].mel_db;
+    let mel = &out.rows[0].spectra[0].mel_db;
     assert!(mel.contains(&f32::NEG_INFINITY));
     assert!(
         mel.iter()
@@ -274,7 +475,7 @@ fn mel_bands_without_a_bin_are_marked_apart_from_silence() {
             feed(&mut analyzer, &mut out, &signal);
             let row = &out.rows[0];
             assert_eq!(&row.mel_supported[..], &expected[..], "{rate} {fft_size}");
-            for (&level, &supported) in row.mel_db.iter().zip(row.mel_supported.iter()) {
+            for (&level, &supported) in row.spectra[0].mel_db.iter().zip(row.mel_supported.iter()) {
                 // Supported bands always carry a level, silent ones the floor.
                 assert_eq!(level.is_finite(), supported, "{rate} {fft_size}: {level}");
             }
@@ -902,7 +1103,7 @@ fn nothing_is_analysed_across_a_gap() {
     // The first window after the gap starts at the resume position and holds
     // only new data: DC, nothing at 1500 Hz.
     assert_eq!(after.rows[0].centre.frame, resume + 1024);
-    assert!(after.rows[0].stft_db[64] < -100.0);
+    assert!(after.rows[0].spectra[0].stft_db[64] < -100.0);
     for scope in &after.scopes {
         assert!(scope.start.frame >= resume);
         assert!(scope.samples.iter().all(|s| *s == [0.25; 2]));
@@ -938,7 +1139,7 @@ fn non_finite_frames_are_gaps() {
     assert!(
         out.rows
             .iter()
-            .all(|r| r.stft_db.iter().all(|v| v.is_finite()))
+            .all(|r| r.spectra[0].stft_db.iter().all(|v| v.is_finite()))
     );
     // The dropped frame still counts in the stream position.
     assert_eq!(out.meters.last().unwrap().end.frame, 5 * 1600 + 1);
@@ -1000,7 +1201,11 @@ fn configure_changes_views_without_resetting_meters() {
     });
     let mut after = Out::default();
     feed(&mut analyzer, &mut after, &[0.0; 9600]);
-    assert_eq!(after.rows[0].stft_db.len(), 513, "rounded to 1024");
+    assert_eq!(
+        after.rows[0].spectra[0].stft_db.len(),
+        513,
+        "rounded to 1024"
+    );
     assert_eq!(after.scopes.last().unwrap().samples.len(), 240);
     assert_eq!(after.meters.last().unwrap().channels[0].overs, 4800);
 }

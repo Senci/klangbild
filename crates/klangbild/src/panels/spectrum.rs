@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    Align2, Color32, Mesh, Rect, Response, RichText, Sense, Shape, Stroke, Ui,
-    emath::GuiRounding as _, pos2, vec2,
+    Align2, Color32, Mesh, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, emath::GuiRounding as _,
+    pos2, vec2,
 };
 use klangbild_core::MEL_BANDS;
 
-use super::{PanelCx, notice, pixel_at, pixels, tag};
+use super::{Kinds, PanelCx, faint, hint, label, name_channel, notice, pixel_at, pixels, tag};
 use crate::{
     axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
     command::Command,
@@ -16,9 +16,9 @@ use crate::{
     layout::{PanelId, Side},
     live::{STORED_DB, Signal},
     render::{HistoryPaint, HistoryView, palette_row, premultiplied},
-    settings::{Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
+    settings::{ChannelMode, Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
     theme::{self, font},
-    time::{Moment, Place, Strip},
+    time::{Moment, Part, Place, Strip},
     widgets::{
         choose, elided, hertz, hertz_short, number, section, segmented, setting, slider, toggle,
     },
@@ -96,6 +96,12 @@ impl Projection {
     fn hz(&self, plot: Rect, y: f32) -> f32 {
         self.axis.hz((plot.bottom() - y) / plot.height())
     }
+}
+
+/// The sources in the picture, oldest first.
+pub fn parts<'a>(view: &Spectrum, mel: bool, signal: &'a Signal) -> Vec<Part<'a>> {
+    let projection = Projection::new(view, mel, signal);
+    signal.timeline.parts(&projection.strip(1.0))
 }
 
 pub fn mark(view: &Spectrum, mel: bool, signal: &Signal, cursor: &Cursor) -> Mark {
@@ -208,14 +214,11 @@ pub fn show(
     let axis = projection.axis;
     let palette = view.palette.unwrap_or(cx.settings.appearance.palette);
 
-    let ring = if mel {
-        &cx.live.seen(cx.link.linked).mel
-    } else {
-        &cx.live.seen(cx.link.linked).stft
-    };
-    let (bins, total) = {
+    let shown = view.channel.projection();
+    let ring = cx.live.seen(cx.link.linked).ring(shown, mel);
+    let (bins, total, refused) = {
         let ring = ring.lock().expect("never poisoned");
-        (ring.bins(), ring.total())
+        (ring.bins(), ring.total(), ring.refused.contains(&panel))
     };
     let size = pixels(ui, plot);
     let range = view.max_db - view.min_db;
@@ -224,18 +227,20 @@ pub fn show(
         gap: premultiplied(tokens.text_faint.gamma_multiply(0.35)),
         ..projection.picture(view, size, bins, rate)
     };
-    let timeline = &cx.live.seen(cx.link.linked).timeline;
     let strip = projection.strip(size[0]);
-    let columns = timeline.columns(&strip);
+    let (columns, missing) = cx.live.seen(cx.link.linked).columns(shown, &strip);
     let paint = HistoryPaint {
         panel,
         ring: Arc::clone(ring),
         total,
         columns: columns.clone(),
         view: uniforms,
+        refused,
+        window: (ui.ctx().clone(), ui.ctx().viewport_id()),
     };
     ui.painter().add(paint.callback(plot));
 
+    let parts = cx.live.seen(cx.link.linked).timeline.parts(&strip);
     let y = |hz: f32| projection.y(plot, hz);
     let spacing = 26.0 / plot.height();
     let ticks = axis.ticks(spacing);
@@ -272,25 +277,27 @@ pub fn show(
                 "end"
             },
         };
-        time_labels(ui, plot, &times, tokens.text_faint);
+        let taken = time_labels(ui, plot, &times, tokens.text_faint);
         // Before that there are only names.
-        for (end, _, name) in signal.timeline.borders() {
-            let x = projection.x(plot, end) - 6.0;
-            let room = x - plot.left();
-            if name.is_empty() || room < 40.0 || x > plot.right() {
+        for (index, part) in parts.iter().enumerate().filter(|(_, it)| !it.is_newest) {
+            let x = (projection.x(plot, part.to) - 6.0).min(taken - 8.0);
+            // Before the first one is nothing that could need the room.
+            let from = match index {
+                0 => plot.left(),
+                _ => projection.x(plot, part.from),
+            };
+            let room = x - from;
+            if part.name.is_empty() || room < 40.0 {
                 continue;
             }
-            let at = pos2(x, plot.bottom() + 11.0);
-            let color = tokens.text_faint;
-            let anchor = Align2::RIGHT_CENTER;
             elided(
                 ui.painter(),
-                at,
-                anchor,
+                pos2(x, plot.bottom() + 11.0),
+                Align2::RIGHT_CENTER,
                 room.min(160.0),
-                name,
+                part.name,
                 font::small(),
-                color,
+                tokens.text_faint,
             );
         }
     }
@@ -334,6 +341,24 @@ pub fn show(
             );
         }
     }
+
+    let (from, to) = longest(&missing);
+    let mono = timeline.is_mono_at(strip.centre((from + to) / 2));
+    let [from, to] = [from, to].map(|x| plot.left() + x as f32 / scale);
+    if refused {
+        let text = "The graphics card has no memory for this picture";
+        hint(ui, &cx.look, plot, text);
+    } else if to - from > 80.0 {
+        // The lines there could also be a loss, or a source that delivered nothing.
+        let name = match mono {
+            Some(true) => "Mono",
+            _ => view.channel.label(),
+        };
+        let text = format!("{name} was not analysed");
+        let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
+        hint(ui, &cx.look, area, &text);
+    }
+    name_parts(ui, plot, &projection, view.channel, &parts, labels, cx);
 
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
@@ -403,12 +428,17 @@ pub fn show(
         },
         None => String::new(),
     };
-    let ring = if mel { &signal.mel } else { &signal.stft };
-    let ring = ring.lock().expect("never poisoned");
+    let ring = signal.ring(shown, mel).lock().expect("never poisoned");
     let peak = uniforms.read(&ring, &columns, pixel);
     drop(ring);
     let level = peak.text(if mel { "dB in band" } else { "dBFS" });
-    let text = format!("{}   {level}{when}", hertz(hz));
+    // The channel at that moment, which can be of another source than the newest one. A border is
+    // of none.
+    let mono = position.and_then(|at| timeline.is_mono_at(at));
+    let channel = mono.and_then(|mono| view.channel.name(mono));
+    let channel = channel.map(|name| format!("{name}   "));
+    let channel = channel.unwrap_or_default();
+    let text = format!("{channel}{}   {level}{when}", hertz(hz));
     let left = at.x > plot.center().x;
     let anchor = if left {
         Align2::RIGHT_BOTTOM
@@ -419,7 +449,78 @@ pub fn show(
     tag(ui, &cx.look, at + offset, anchor, &text, plot);
 }
 
-/// The wheel over the picture changes the time span, and sideways it moves a frozen picture.
+/// Says in the picture which part of it is from which channel and source, as far as nothing else
+/// does.
+fn name_parts(
+    ui: &Ui,
+    plot: Rect,
+    projection: &Projection,
+    channel: ChannelMode,
+    parts: &[Part<'_>],
+    ruler: bool,
+    cx: &PanelCx<'_>,
+) {
+    let area = |part: &Part<'_>| {
+        let [from, to] = [part.from, part.to].map(|at| projection.x(plot, at));
+        Rect::from_x_y_ranges(from.max(plot.left())..=to.min(plot.right()), plot.y_range())
+    };
+    // Neighbours of the same kind need one name only.
+    let mut kinds: Vec<(Rect, bool)> = Vec::new();
+    for part in parts {
+        match kinds.last_mut() {
+            Some((place, mono)) if *mono == part.is_mono => *place = place.union(area(part)),
+            _ => kinds.push((area(part), part.is_mono)),
+        }
+    }
+    if let [(_, mono)] = kinds[..] {
+        name_channel(ui, plot, channel.name(mono), cx);
+    } else if kinds.is_empty() {
+        let mono = cx.live.seen(cx.link.linked).is_mono();
+        name_channel(ui, plot, channel.name(mono), cx);
+    } else {
+        let fits = |(place, _): &(Rect, bool)| place.width() >= 56.0;
+        if cx.titled || kinds.iter().all(fits) {
+            for (place, mono) in kinds.iter().filter(|it| fits(it)) {
+                if let Some(name) = channel.name(*mono) {
+                    let at = place.min + vec2(6.0, 6.0);
+                    tag(ui, &cx.look, at, Align2::LEFT_TOP, name, *place);
+                }
+            }
+        } else {
+            let both = Kinds {
+                stereo: true,
+                mono: true,
+            };
+            name_channel(ui, plot, both.name(channel).as_deref(), cx);
+        }
+    }
+    if ruler {
+        return;
+    }
+    for part in parts
+        .iter()
+        .filter(|it| !it.is_newest && !it.name.is_empty())
+    {
+        label(ui, &cx.look, area(part), Align2::RIGHT_BOTTOM, part.name);
+    }
+}
+
+/// Where the longest stretch of columns begins and ends.
+fn longest(columns: &[bool]) -> (usize, usize) {
+    let mut best = (0, 0);
+    let mut from = 0;
+    for (x, on) in columns.iter().enumerate() {
+        if !on {
+            from = x + 1;
+        } else if x + 1 - from > best.1 - best.0 {
+            best = (from, x + 1);
+        }
+    }
+    best
+}
+
+/// The wheel over the picture and two fingers on it change the time span. Sideways the wheel moves a
+/// frozen picture.
 fn navigate(
     ui: &Ui,
     plot: Rect,
@@ -429,20 +530,25 @@ fn navigate(
     response: &Response,
     cx: &mut PanelCx<'_>,
 ) {
-    let Some(at) = response.hover_pos() else {
-        return;
-    };
-    let (seconds_passed, touch) = ui.input(|input| (input.stable_dt.min(0.1), input.multi_touch()));
-    let (aside, zoom) = cx.link.wheel.take(panel, seconds_passed);
-    let factor = zoom * touch.map_or(1.0, |touch| touch.zoom_delta);
     let frozen = cx.live.holds(cx.link.linked);
-    if factor != 1.0 {
+    let zoom = |factor: f32, at: Pos2| {
         // The newest moment stays at the edge while the picture runs.
         let strip = projection.strip(pixels(ui, plot)[0]);
         let anchor = frozen.then(|| strip.centre(pixel_at(ui, plot, at)[0]));
-        let command = Command::Span(panel, seconds / factor, anchor);
-        cx.commands.push(command);
+        (factor != 1.0).then(|| Command::Span(panel, seconds / factor, anchor))
+    };
+    // The first finger counts as a button that is held down, so nothing is hovered meanwhile.
+    let shows = |at| plot.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+    if let Some((factor, centre)) = cx.link.wheel.pinch(panel, shows) {
+        cx.commands.extend(zoom(factor, centre));
+        return;
     }
+    let Some(at) = response.hover_pos() else {
+        return;
+    };
+    let seconds_passed = ui.input(|input| input.stable_dt.min(0.1));
+    let (aside, factor) = cx.link.wheel.take(panel, seconds_passed);
+    cx.commands.extend(zoom(factor, at));
     if aside != 0.0 && frozen {
         let samples = f64::from(aside / plot.width()) * projection.span;
         cx.commands.push(Command::Pan(-samples));
@@ -473,7 +579,9 @@ struct Times {
     newest: &'static str,
 }
 
-fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) {
+/// Returns where the leftmost label begins.
+fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) -> f32 {
+    let mut taken = plot.right() + 8.0;
     let end = times.back + times.seconds;
     let ticks = round_values(times.back, end, plot.width(), 70.0);
     let decimals = ticks.decimals();
@@ -494,9 +602,12 @@ fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) {
                 format!("{} s", number(-age, decimals)),
             )
         };
-        ui.painter()
+        let place = ui
+            .painter()
             .text(pos2(x, y), anchor, text, font::small(), color);
+        taken = taken.min(place.left());
     }
+    taken
 }
 
 /// The palette as a strip, loud at the top or at the right.
@@ -605,8 +716,7 @@ pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: 
             hertz(timeline.sample_rate() as f32),
             number(timeline.horizon() as f32, 0)
         );
-        let text = RichText::new(text).font(font::small());
-        ui.label(text.color(look.tokens.text_faint));
+        faint(ui, &look, &text);
     }
     if seconds != view.seconds {
         // It also belongs to the other linked panels.
@@ -726,8 +836,7 @@ mod tests {
                     };
                     let projection = Projection::new(&view, mel, signal);
                     let plot = Rect::from_min_size(pos2(50.0, 20.0), vec2(width, 200.0));
-                    let ring = if mel { &signal.mel } else { &signal.stft };
-                    let ring = ring.lock().unwrap();
+                    let ring = signal.ring(Default::default(), mel).lock().unwrap();
                     let size = [width, 200.0];
                     let picture = projection.picture(&view, size, ring.bins(), 48_000);
                     let strip = projection.strip(width);

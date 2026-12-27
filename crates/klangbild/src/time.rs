@@ -44,6 +44,20 @@ struct Piece {
     to: i64,
     /// Position of its sample 0, known once anything arrived.
     offset: Option<i64>,
+    /// Whether it has only one channel.
+    mono: bool,
+}
+
+/// What a picture shows of one source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part<'a> {
+    /// Where it begins and ends in the picture.
+    pub from: f64,
+    pub to: f64,
+    /// The name of the source, if that is known.
+    pub name: &'a str,
+    pub is_mono: bool,
+    pub is_newest: bool,
 }
 
 /// Rows that follow each other exactly one hop apart.
@@ -242,6 +256,7 @@ impl Timeline {
             from,
             to: from,
             offset: None,
+            mono: false,
         });
         if self.pieces.len() > MAX_PIECES {
             self.pieces.pop_front();
@@ -321,6 +336,37 @@ impl Timeline {
         while self.pieces.len() > 1 && self.pieces[0].to < oldest {
             self.pieces.pop_front();
         }
+    }
+
+    /// Notes that the newest source has only one channel.
+    pub fn mark_mono(&mut self) {
+        if let Some(piece) = self.pieces.back_mut() {
+            piece.mono = true;
+        }
+    }
+
+    /// Whether the source at a position has only one channel, or `None` where there is none.
+    pub fn is_mono_at(&self, position: f64) -> Option<bool> {
+        self.piece_at(position).map(|piece| piece.mono)
+    }
+
+    /// The sources that a picture shows, oldest first.
+    pub fn parts(&self, strip: &Strip) -> Vec<Part<'_>> {
+        let first = strip.start.max(self.oldest());
+        let end = strip.start + strip.span;
+        let parts = self.pieces.iter().map(|piece| Part {
+            from: piece.from.max(first) as f64,
+            to: piece.to.min(end) as f64,
+            name: &piece.name,
+            is_mono: piece.mono,
+            is_newest: Some(piece) == self.pieces.back(),
+        });
+        parts.filter(|part| part.from < part.to).collect()
+    }
+
+    /// Rows ever written.
+    pub fn total(&self) -> u64 {
+        self.total
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -424,6 +470,11 @@ impl Timeline {
         Some(samples.max(0) as f64 / f64::from(self.sample_rate))
     }
 
+    /// The name of the newest source.
+    pub fn newest_source(&self) -> &str {
+        self.pieces.back().map_or("", |piece| &piece.name)
+    }
+
     /// The name of the source at a position, unless it is the newest one.
     pub fn earlier_source(&self, position: f64) -> Option<&str> {
         let piece = self.piece_at(position)?;
@@ -432,6 +483,7 @@ impl Timeline {
 
     /// Where each earlier source ends and the next one starts, with the name of the earlier one,
     /// from the newest one back.
+    #[cfg(test)]
     pub fn borders(&self) -> impl Iterator<Item = (f64, f64, &str)> {
         let pairs = self.pieces.iter().zip(self.pieces.iter().skip(1));
         pairs
@@ -534,6 +586,37 @@ impl Timeline {
             columns.push(column);
         }
         columns
+    }
+
+    /// Leaves only the rows whose numbers are in one of these ranges, which are in order. For the
+    /// others there was no analysis of what the picture is about.
+    pub fn restrict(&self, columns: &mut [Column], known: &[Range<u64>]) {
+        let slots = HISTORY as u64;
+        let last = self.total.saturating_sub(1);
+        for column in columns.iter_mut().filter(|column| column.count > 0) {
+            let back = (last % slots + slots - u64::from(column.first)) % slots;
+            let first = last.saturating_sub(back);
+            let end = first + u64::from(column.count);
+            let from = known.partition_point(|range| range.end <= first);
+            let parts = known[from..].iter().take_while(|range| range.start < end);
+            let parts = parts.map(|range| range.start.max(first)..range.end.min(end));
+            let (mut whole, mut rows) = (None::<Range<u64>>, 0);
+            for part in parts {
+                rows += part.end - part.start;
+                whole = Some(whole.map_or(part.start, |whole| whole.start)..part.end);
+            }
+            if rows == end - first {
+                continue;
+            }
+            column.gaps |= Gap::Unanalysed.bit();
+            if let Some(whole) = whole {
+                // Rows between two parts are empty in the ring.
+                column.first = slot(whole.start);
+                column.count = (whole.end - whole.start) as u32;
+            } else {
+                (column.first, column.count, column.toward) = (0, 0, 0.0);
+            }
+        }
     }
 
     /// The sample that a column stands for, or `None` if there is no time in it.

@@ -141,8 +141,13 @@ impl Link {
 mod tests {
     use std::time::Duration;
 
-    use eframe::egui::{Event, Key, Modifiers, Pos2, Shape, epaint::ClippedShape, pos2};
-    use klangbild_core::{Channels, Event as EngineEvent, Meters, ScopeFrame, Stamp, StereoFrame};
+    use eframe::egui::{
+        Event, Key, Modifiers, PointerButton, Pos2, Shape, TouchDeviceId, TouchId, TouchPhase,
+        epaint::ClippedShape, pos2,
+    };
+    use klangbild_core::{
+        Channels, Event as EngineEvent, Meters, Projection, ScopeFrame, Stamp, StereoFrame,
+    };
     use serde_json::json;
 
     use super::*;
@@ -151,9 +156,9 @@ mod tests {
         app::tests::Bench,
         command::Command,
         layout::{MAIN, Side},
-        live::tests::{row, running, stereo},
-        settings::Headers,
-        time::Era,
+        live::tests::{row, row_of, running, stereo},
+        settings::{ChannelMode, Headers},
+        time::{Era, Strip},
     };
 
     /// End of the signal in samples: the last row is centred at 599 * 512.
@@ -881,7 +886,14 @@ mod tests {
         let edge = |bench: &Bench, linked: bool| {
             let feed = bench.feed_lock();
             let signal = feed.live.seen(linked);
-            (signal.edge, signal.stft.lock().unwrap().total())
+            (
+                signal.edge,
+                signal
+                    .ring(Default::default(), false)
+                    .lock()
+                    .unwrap()
+                    .total(),
+            )
         };
         let own = panel(&bench, 2, 0);
         let held = edge(&bench, true);
@@ -1105,6 +1117,1192 @@ mod tests {
             assert!(bench.rest());
             assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
         }
+    }
+
+    /// A picture with that channel, one row for each hop.
+    fn channel(kind: &str, channel: &str) -> serde_json::Value {
+        let settings = json!({ "channel": channel });
+        json!({ "tabs": [{ "kind": kind, "settings": settings }], "active": 0 })
+    }
+
+    /// What the engine was asked for, in a fixed order.
+    fn observed(bench: &Bench) -> Vec<Projection> {
+        let feed = bench.feed_lock();
+        let asked = feed.observed();
+        let all = Projection::ALL.into_iter();
+        all.filter(|it| asked.contains(it)).collect()
+    }
+
+    fn rows(
+        epoch: u64,
+        rows: std::ops::Range<u64>,
+        levels: &[(Projection, f32)],
+    ) -> Vec<EngineEvent> {
+        let row = |index| EngineEvent::Spectrum(row_of(epoch, 1024 + index * 512, levels));
+        rows.map(row).collect()
+    }
+
+    #[test]
+    fn a_picture_says_which_channel_it_is() {
+        use Projection::{Left, Side, Stereo};
+        let names = ["Stereo", "Left", "Right", "Mid", "Side", "Mono"];
+        let mut bench = Bench::new("channel-names");
+        let levels = [(Stereo, -10.0), (Left, -20.0), (Side, -30.0)];
+        for headers in [Headers::Shown, Headers::Hover, Headers::Hidden] {
+            bench.app.document.settings.appearance.headers = headers;
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": split("column", channel("spectrogram", "side"), tabs("mel")) },
+                { "number": 2, "root": split("column", channel("mel", "left"), channel("scope", "mid")) },
+            ] }));
+            bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+            bench.feed(rows(1, 0..600, &levels));
+            for _ in 0..80 {
+                bench.pass(MAIN, Vec::new());
+                bench.pass(2, Vec::new());
+            }
+            assert_eq!(observed(&bench), [Stereo, Left, Side]);
+            let shown = headers == Headers::Shown;
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let (other, _) = bench.pass(2, Vec::new());
+            let (main_texts, other_texts) = (texts(&main), texts(&other));
+            // Once and not twice, in the header or else in the picture. The dock draws a header that
+            // nobody can see as well.
+            if shown {
+                assert!(main_texts.contains(&"Side \u{b7} Spectrogram"));
+                assert!(other_texts.contains(&"Left \u{b7} Mel"));
+                assert!(other_texts.contains(&"Mid \u{b7} Oscilloscope"));
+            }
+            assert_eq!(
+                main_texts.contains(&"Side"),
+                !shown,
+                "{headers:?} {main_texts:?}"
+            );
+            assert_eq!(other_texts.contains(&"Left"), !shown);
+            // The oscilloscope names its trace anyway.
+            assert!(other_texts.contains(&"Mid"), "{other_texts:?}");
+
+            // The reading at the pointer, and the one at the linked cursor in the same way.
+            let side = plot(&main, 0);
+            bench.pass(MAIN, vec![Event::PointerMoved(at(side, 0.6, 0.5))]);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let is_side =
+                |text: &&str| text.starts_with("Side   ") && text.contains("\u{2212}30.0 dBFS");
+            assert!(texts(&main).iter().any(is_side), "{:?}", texts(&main));
+            bench.pass(MAIN, press(Key::ArrowLeft));
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            assert!(texts(&main).iter().any(is_side));
+            // The usual one looks as it always did.
+            let mel = plot(&main, 1);
+            bench.pass(MAIN, vec![Event::PointerMoved(at(mel, 0.6, 0.5))]);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let reading = texts(&main)
+                .into_iter()
+                .find(|text| text.contains("dB in band"));
+            let reading = reading.unwrap();
+            assert!(reading.contains("\u{2212}10.0 dB"), "{reading}");
+            assert!(
+                !names.iter().any(|name| reading.contains(name)),
+                "{reading}"
+            );
+            assert!(!texts(&main).contains(&"Stereo"));
+            bench.pass(MAIN, vec![Event::PointerGone]);
+        }
+    }
+
+    #[test]
+    fn time_without_an_analysis_of_a_channel_says_so() {
+        use Projection::{Side, Stereo};
+        let mut bench = Bench::new("channel-late");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..600, &[(Stereo, -10.0)]));
+        let run = |bench: &mut Bench| (0..80).for_each(|_| drop(bench.pass(MAIN, Vec::new())));
+        run(&mut bench);
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        let read = |bench: &mut Bench, x: f32| {
+            let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            bench.pass(MAIN, vec![Event::PointerMoved(at(area, x, 0.5))]);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&main).into_iter().map(str::to_owned);
+            texts.collect::<Vec<_>>()
+        };
+        let has = |texts: &[String], wanted: &str| texts.iter().any(|text| text.contains(wanted));
+        assert!(!has(&read(&mut bench, 0.9), "analysed"));
+
+        bench.act(Action::Channel(ChannelMode::Side));
+        assert_eq!(observed(&bench), [Side]);
+        let texts = read(&mut bench, 0.9);
+        assert!(has(&texts, "Side was not analysed"), "{texts:?}");
+        assert!(has(&texts, "   not analysed"), "{texts:?}");
+        assert!(!has(&texts, "dBFS"), "no level is made up: {texts:?}");
+        // From now on it is there, next to the part that never was.
+        bench.feed(rows(1, 600..1000, &[(Side, -40.0)]));
+        run(&mut bench);
+        assert!(has(&read(&mut bench, 0.9), "\u{2212}40.0 dBFS"));
+        let texts = read(&mut bench, 0.3);
+        assert!(has(&texts, "Side was not analysed") && has(&texts, "   not analysed"));
+
+        // Undo brings the channel back, and with it what is known of it.
+        bench.rest();
+        bench.act(Action::Undo);
+        run(&mut bench);
+        assert_eq!(
+            bench
+                .app
+                .workspace
+                .panel_mut(picture)
+                .unwrap()
+                .view
+                .channel(),
+            Some(ChannelMode::Stereo)
+        );
+        assert_eq!(observed(&bench), [Stereo]);
+        assert!(has(&read(&mut bench, 0.3), "\u{2212}10.0 dBFS"));
+        assert!(has(&read(&mut bench, 0.9), "Stereo was not analysed"));
+        bench.act(Action::Redo);
+        assert_eq!(
+            bench
+                .app
+                .workspace
+                .panel_mut(picture)
+                .unwrap()
+                .view
+                .channel(),
+            Some(ChannelMode::Side)
+        );
+
+        // The same in a held picture: what was not analysed before stays so.
+        bench.act(Action::Freeze);
+        bench.feed(rows(1, 1000..1400, &[(Projection::Mid, -50.0)]));
+        bench.act(Action::Channel(ChannelMode::Mid));
+        assert_eq!(observed(&bench), [Projection::Mid]);
+        assert!(has(&read(&mut bench, 0.5), "Mid was not analysed"));
+    }
+
+    #[test]
+    fn hints_about_a_channel_fit_into_narrow_panels() {
+        let mut bench = Bench::new("channel-narrow");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": channel("mel", "side") }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..1200, &[(Projection::Stereo, -10.0)]));
+        for width in [170.0, 230.0, 330.0, 700.0] {
+            bench.size = Some(vec2(width, 400.0));
+            bench.rest();
+            for _ in 0..80 {
+                bench.pass(MAIN, Vec::new());
+            }
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let area = plot(&shapes, 0);
+            let hint = shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text().contains("Side was not") => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            });
+            let Some(hint) = hint else {
+                assert!(area.width() < 90.0, "{width}: nothing said");
+                continue;
+            };
+            assert!(area.contains_rect(hint), "{width}: {hint:?} {area:?}");
+        }
+    }
+
+    #[test]
+    fn a_mono_source_offers_no_other_channel() {
+        use Projection::{Side, Stereo};
+        let mut bench = Bench::new("channel-mono");
+        let window = |tabs| json!({ "windows": [{ "number": 1, "root": tabs }] });
+        bench.arrange(window(channel("spectrogram", "side")));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..300, &[(Side, -30.0)]));
+        bench.feed(vec![running("input:1.5", 2, Channels::Mono)]);
+        bench.feed(rows(2, 0..300, &[(Stereo, -10.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        assert!(texts(&main).contains(&"Side, Mono \u{b7} Spectrogram"));
+        // Each moment is named after its own source.
+        let area = plot(&main, 0);
+        for (x, name, level) in [(0.9, "Mono   ", "10.0"), (0.6, "Side   ", "30.0")] {
+            bench.pass(MAIN, vec![Event::PointerMoved(at(area, x, 0.5))]);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let reading = texts(&main).into_iter().find(|text| text.contains("dBFS"));
+            let reading = reading.unwrap();
+            assert!(
+                reading.starts_with(name) && reading.contains(level),
+                "{reading}"
+            );
+        }
+        // As soon as nothing else is in view there is no choice.
+        bench.feed(rows(2, 300..1300, &[(Stereo, -10.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        assert!(texts(&main).contains(&"Mono \u{b7} Spectrogram"));
+        let reason = Some("This source has only one channel");
+        for entry in crate::action::ACTIONS {
+            if matches!(entry.action, Action::Channel(_)) {
+                assert_eq!(bench.app.obstacle(entry.action, MAIN), reason);
+                bench.act(entry.action);
+            }
+        }
+        // The choice waits for a source with two channels.
+        let own = |bench: &mut Bench| {
+            bench
+                .app
+                .workspace
+                .panel_mut(picture)
+                .unwrap()
+                .view
+                .channel()
+        };
+        assert_eq!(own(&mut bench), Some(ChannelMode::Side));
+        bench.feed(vec![running("output:1.5", 3, Channels::Stereo)]);
+        bench.pass(MAIN, Vec::new());
+        assert_eq!(
+            bench.app.obstacle(Action::Channel(ChannelMode::Mid), MAIN),
+            None
+        );
+        // Nothing of it is in view yet.
+        let title = |bench: &mut Bench, wanted: &str| {
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            assert!(texts(&main).contains(&wanted), "{:?}", texts(&main));
+        };
+        title(&mut bench, "Mono \u{b7} Spectrogram");
+        bench.feed(rows(3, 0..300, &[(Side, -30.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        title(&mut bench, "Side, Mono \u{b7} Spectrogram");
+    }
+
+    /// The reading at a place in a picture, without moving the pointer there for good.
+    fn reading(bench: &mut Bench, window: u32, index: usize, [x, y]: [f32; 2]) -> String {
+        let area = plot(&bench.pass(window, Vec::new()).0, index);
+        bench.pass(window, vec![Event::PointerMoved(at(area, x, y))]);
+        let (shapes, _) = bench.pass(window, Vec::new());
+        let mut texts = texts(&shapes).into_iter();
+        let text = texts.find(|text| text.contains("Hz   ") || text.contains("Hz\n"));
+        let text = text.unwrap_or_default().replace('\n', "   ");
+        bench.pass(window, vec![Event::PointerGone]);
+        text
+    }
+
+    /// Where exactly this text is on screen.
+    fn placed(shapes: &[ClippedShape], wanted: &str) -> Vec<Rect> {
+        let place = |shape: &ClippedShape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == wanted => {
+                Some(text.galley.rect.translate(text.pos.to_vec2()))
+            }
+            _ => None,
+        };
+        shapes.iter().filter_map(place).collect()
+    }
+
+    fn named(label: &str, epoch: u64, channels: Channels) -> EngineEvent {
+        let mut event = running(&format!("output:{epoch}.5"), epoch, channels);
+        if let EngineEvent::Status(klangbild_core::Status::Running { label: old, .. }) = &mut event
+        {
+            label.clone_into(old);
+        }
+        event
+    }
+
+    #[test]
+    fn names_are_about_what_is_in_view() {
+        use Projection::{Right, Side, Stereo};
+        let picture = |kind: &str, name: &str, seconds: f32| {
+            let settings = json!({ "channel": name, "seconds": seconds });
+            json!({ "tabs": [{ "kind": kind, "settings": settings }], "active": 0 })
+        };
+        let arrange = |bench: &mut Bench, seconds| {
+            let pictures = [("spectrogram", "side"), ("mel", "right")];
+            let [first, second] = pictures.map(|(kind, name)| picture(kind, name, seconds));
+            let root = split(
+                "column",
+                split("column", first, second),
+                channel("scope", "mid"),
+            );
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        };
+        let cases = [Headers::Shown, Headers::Hover, Headers::Hidden]
+            .map(|headers| [(headers, 900.0), (headers, 250.0), (headers, 180.0)]);
+        for (headers, width) in cases.into_iter().flatten() {
+            let what = format!("{headers:?}, {width}");
+            let mut bench = Bench::new("channel-in-view");
+            bench.app.document.settings.appearance.headers = headers;
+            bench.size = Some(vec2(width, 800.0));
+            arrange(&mut bench, 12.0);
+            bench.feed(vec![named("Old mic", 1, Channels::Mono)]);
+            bench.feed(rows(1, 0..1200, &[(Stereo, -17.0)]));
+            bench.feed(vec![named("Player", 2, Channels::Stereo)]);
+            bench.feed(rows(2, 0..400, &[(Side, -47.0), (Right, -57.0)]));
+            let first = panel(&bench, MAIN, 0);
+            bench.app.workspace.focus(MAIN, first);
+            bench.act(Action::Freeze);
+            let look = |bench: &mut Bench, edge: Option<f64>, seconds: f64| {
+                let mut feed = bench.feed_lock();
+                let edge = edge.unwrap_or(feed.live.view().timeline.end());
+                feed.live.look_at(edge, seconds * 48_000.0);
+                drop(feed);
+                bench.pass(MAIN, Vec::new());
+                bench.pass(MAIN, Vec::new()).0
+            };
+            let titled = headers == Headers::Shown;
+            let choice = Action::Channel(ChannelMode::Left);
+
+            // Both ends of the earlier source are outside.
+            let shapes = look(&mut bench, Some(600_000.0), 12.0);
+            let found = texts(&shapes);
+            let wrong = |text: &&&str| {
+                text.contains("Side") || text.starts_with("Right") && !text.contains("click")
+            };
+            assert_eq!(found.iter().find(wrong), None, "{what}");
+            for title in ["Mono \u{b7} Spectrogram", "Mono \u{b7} Mel"] {
+                assert!(!titled || found.contains(&title), "{what}: {found:?}");
+            }
+            let names = found.iter().filter(|text| **text == "Mono").count();
+            assert_eq!(names, if titled { 0 } else { 2 }, "{what}: {found:?}");
+            // The oscilloscope has the newest trace, wherever the pictures are.
+            if titled {
+                assert!(found.contains(&"Mid \u{b7} Oscilloscope"), "{what}");
+            }
+            let plots = [0, 1].map(|index| plot(&shapes, index));
+            let sources = placed(&shapes, "Old mic");
+            assert_eq!(sources.len(), 2, "{what}: {found:?}");
+            for (plot, source) in plots.iter().zip(&sources) {
+                assert!(
+                    plot.expand2(vec2(0.0, 20.0)).contains_rect(*source),
+                    "{what}"
+                );
+            }
+            assert_eq!(bench.app.obstacle(choice, MAIN), None, "{what}");
+
+            // Parts of both.
+            let shapes = look(&mut bench, None, 12.0);
+            let found = texts(&shapes);
+            for title in ["Side, Mono \u{b7} Spectrogram", "Right, Mono \u{b7} Mel"] {
+                assert!(!titled || found.contains(&title), "{what}: {found:?}");
+            }
+            let plots = [0, 1].map(|index| plot(&shapes, index));
+            // The newer one has 4.3 of the 12 seconds.
+            for (plot, own) in plots.iter().zip(["Side", "Right"]) {
+                let border = plot.right() - 0.36 * plot.width();
+                let inside = |text| {
+                    let places = placed(&shapes, text).into_iter();
+                    places
+                        .filter(|it| plot.contains_rect(*it))
+                        .collect::<Vec<_>>()
+                };
+                let (own_name, mono) = (inside(own), inside("Mono"));
+                if width > 200.0 {
+                    let [own_name, mono] = [&own_name, &mono].map(|it| it.first().unwrap());
+                    assert!(own_name.left() > border && mono.right() < border, "{what}");
+                } else if !titled {
+                    let both = inside(&format!("{own}, Mono"));
+                    assert!(own_name.len() + both.len() == 1, "{what}: {found:?}");
+                }
+            }
+
+            // Only the newer one.
+            arrange(&mut bench, 2.0);
+            let shapes = look(&mut bench, None, 2.0);
+            let found = texts(&shapes);
+            let old = |text: &&&str| text.contains("Mono") || text.contains("Old mic");
+            assert_eq!(found.iter().find(old), None, "{what}");
+            let title = "Side \u{b7} Spectrogram";
+            assert!(!titled || found.contains(&title), "{what}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn looking_back_is_told_by_the_toolbar_and_by_views_without_a_history() {
+        use Projection::Stereo;
+        let mut bench = Bench::new("look-back");
+        let root = split("column", tabs("spectrogram"), tabs("meters"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        let meters = |epoch, frame| {
+            EngineEvent::Meters(Meters {
+                end: Stamp { epoch, frame },
+                ..Meters::default()
+            })
+        };
+        bench.feed(vec![named("Old mic", 1, Channels::Mono)]);
+        bench.feed(rows(1, 0..1200, &[(Stereo, -17.0)]));
+        bench.feed(vec![named("Player", 2, Channels::Stereo)]);
+        bench.feed(rows(2, 0..300, &[(Stereo, -47.0)]));
+        bench.feed(vec![meters(2, 1024 + 299 * 512 + 1024)]);
+        bench.act(Action::Freeze);
+        let look = |bench: &mut Bench, back: f64| {
+            let mut feed = bench.feed_lock();
+            let edge = feed.live.view().timeline.end() - back;
+            feed.live.look_at(edge, 576_000.0);
+            drop(feed);
+            bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes).into_iter().map(str::to_owned);
+            texts.collect::<Vec<_>>()
+        };
+        let has = |texts: &[String], wanted: &str| texts.iter().any(|text| text == wanted);
+        // The newest part, as always.
+        let newest = look(&mut bench, 0.0);
+        assert!(has(&newest, "Frozen") && has(&newest, "48 kHz stereo"));
+        assert!(!has(&newest, "at end") && !has(&newest, "held at end"));
+        // Only the earlier source. What runs now has another format.
+        let earlier = look(&mut bench, 170_000.0);
+        assert!(has(&earlier, "Frozen: Old mic, end: Player"), "{earlier:?}");
+        assert!(!has(&earlier, "48 kHz stereo"), "{earlier:?}");
+        let told = has(&earlier, "at end") || has(&earlier, "held at end");
+        assert!(told, "the meters are not about the picture: {earlier:?}");
+        // Something of both.
+        let both = look(&mut bench, 50_000.0);
+        assert!(
+            has(&both, "Frozen") && has(&both, "48 kHz stereo"),
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn the_toolbar_is_about_the_panels_on_screen() {
+        use Projection::Stereo;
+        let mut bench = Bench::new("toolbar-shown");
+        let mut both = tabs("meters");
+        let hidden = tabs("mel")["tabs"][0].clone();
+        both["tabs"].as_array_mut().unwrap().push(hidden);
+        let right = split("column", both, tabs("scope"));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": split("row", tabs("spectrogram"), right) },
+            { "number": 2, "root": tabs("mel") },
+        ] }));
+        for (epoch, name) in [(1, "Player"), (2, "Mic"), (3, "DAW")] {
+            bench.feed(vec![named(name, epoch, Channels::Stereo)]);
+            bench.feed(rows(epoch, 0..300, &[(Stereo, -17.0)]));
+        }
+        let end = Stamp {
+            epoch: 3,
+            frame: 1024 + 299 * 512,
+        };
+        bench.feed(vec![
+            EngineEvent::Meters(Meters {
+                end,
+                ..Meters::default()
+            }),
+            EngineEvent::Scope(ScopeFrame {
+                start: Stamp {
+                    frame: end.frame - 960,
+                    ..end
+                },
+                sample_rate: 48_000,
+                trigger: None,
+                samples: vec![[0.5, -0.5]; 960].into(),
+            }),
+        ]);
+        bench.act(Action::Freeze);
+        // Every window has a pass, as after any change in the app.
+        let told = |bench: &mut Bench| {
+            bench.pass(2, Vec::new());
+            bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes);
+            let is_state = |text: &&&str| text.starts_with("Frozen") || text.starts_with("Linked");
+            let state = texts.iter().find(is_state);
+            let format = texts.contains(&"48 kHz stereo");
+            (state.map(|text| (*text).to_owned()), format)
+        };
+        let is = |text: &str, format| (Some(text.to_owned()), format);
+        let maximized = |bench: &mut Bench, index| {
+            let id = panel(bench, MAIN, index);
+            bench.app.workspace.focus(MAIN, id);
+            bench.act(Action::Maximize);
+            let shown = told(bench);
+            bench.act(Action::Maximize);
+            shown
+        };
+        let look = |bench: &mut Bench, back: f64, seconds: f32| {
+            let panels = bench.app.workspace.panels().map(|panel| panel.id);
+            for id in panels.collect::<Vec<_>>() {
+                let panel = bench.app.workspace.panel_mut(id).unwrap();
+                if let Some(span) = panel.view.span_mut() {
+                    *span = seconds;
+                }
+            }
+            let mut feed = bench.feed_lock();
+            let edge = feed.live.view().timeline.end() - back;
+            feed.live.look_at(edge, f64::from(seconds) * 48_000.0);
+        };
+        let [spectrogram, meters, mel, scope] = [0, 1, 2, 3];
+        // All of what follows is about the first source, the second and the last one.
+        for changed in [false, true] {
+            if changed {
+                // Behind the hold.
+                bench.feed(vec![named("Headset", 4, Channels::Stereo)]);
+                bench.feed(rows(4, 0..100, &[(Stereo, -30.0)]));
+            }
+            // At the end and with a part of each.
+            look(&mut bench, 0.0, 12.0);
+            let last = if changed {
+                is("Frozen: DAW", false)
+            } else {
+                is("Frozen", true)
+            };
+            let mixed = if changed {
+                is("Frozen, end: DAW", false)
+            } else {
+                is("Frozen", true)
+            };
+            assert_eq!(told(&mut bench), mixed);
+            assert_eq!(maximized(&mut bench, spectrogram), mixed);
+            assert_eq!(maximized(&mut bench, meters), last);
+
+            // Only the one in the middle, in all pictures.
+            look(&mut bench, 200_000.0, 1.0);
+            let apart = is("Frozen: Mic, end: DAW", false);
+            assert_eq!(told(&mut bench), apart);
+            for index in [meters, scope] {
+                assert_eq!(maximized(&mut bench, index), last, "{index}, {changed}");
+                assert_eq!(told(&mut bench), apart, "restored");
+            }
+            assert_eq!(maximized(&mut bench, spectrogram), is("Frozen: Mic", false));
+
+            // The parts of two earlier ones are named in the picture.
+            look(&mut bench, 260_000.0, 2.0);
+            assert_eq!(told(&mut bench), is("Frozen, end: DAW", false));
+            assert_eq!(maximized(&mut bench, spectrogram), is("Frozen", false));
+        }
+
+        // A tab in front of a picture, which another window shows as well.
+        look(&mut bench, 200_000.0, 1.0);
+        let picture = panel(&bench, MAIN, spectrogram);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.act(Action::ClosePanel);
+        assert_eq!(told(&mut bench), is("Frozen: DAW", false));
+        let mel = panel(&bench, MAIN, mel - 1);
+        bench.app.workspace.focus(MAIN, mel);
+        assert_eq!(told(&mut bench), is("Frozen: Mic, end: DAW", false));
+        // One that goes on is no part of what is held.
+        bench.act(Action::LinkPanel);
+        let unlinked = told(&mut bench).0.unwrap();
+        assert_eq!(unlinked, "Linked frozen: DAW");
+        bench.act(Action::LinkPanel);
+
+        // With little room it says less, but nothing else.
+        let mut said = Vec::new();
+        for width in (300..1200).step_by(20) {
+            bench.size = Some(vec2(width as f32, 700.0));
+            said.extend(told(&mut bench).0);
+        }
+        said.dedup();
+        assert_eq!(said, ["Frozen", "Frozen: Mic, end: DAW"]);
+    }
+
+    #[test]
+    fn names_below_a_picture_leave_room_for_the_time() {
+        let mut faults = Vec::new();
+        for newest in [20, 60, 100, 200, 400] {
+            let mut bench = Bench::new("ruler-room");
+            let root = tabs("spectrogram");
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            let levels = [(Projection::Stereo, -17.0)];
+            bench.feed(vec![named("Demo microphone (mono)", 1, Channels::Mono)]);
+            bench.feed(rows(1, 0..500, &levels));
+            bench.feed(vec![named("Player", 2, Channels::Stereo)]);
+            bench.feed(rows(2, 0..newest, &levels));
+            for frozen in [false, true] {
+                if frozen {
+                    bench.act(Action::Freeze);
+                }
+                for width in (180..900).step_by(30) {
+                    bench.size = Some(vec2(width as f32, 400.0));
+                    for _ in 0..40 {
+                        bench.pass(MAIN, Vec::new());
+                    }
+                    let (shapes, _) = bench.pass(MAIN, Vec::new());
+                    let area = plot(&shapes, 0);
+                    let ruler = Rect::from_x_y_ranges(
+                        area.left()..=area.right(),
+                        area.bottom() + 1.0..=area.bottom() + 21.0,
+                    );
+                    let places = shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Text(text) => {
+                            let place = text.galley.rect.translate(text.pos.to_vec2());
+                            let below = ruler.contains(place.center());
+                            below.then(|| (place, text.galley.text().to_owned()))
+                        }
+                        _ => None,
+                    });
+                    let places: Vec<_> = places.collect();
+                    for (index, (place, text)) in places.iter().enumerate() {
+                        let clash = |(other, _): &&(Rect, String)| {
+                            place.expand2(vec2(2.0, 0.0)).intersects(*other)
+                        };
+                        if let Some((_, other)) = places[index + 1..].iter().find(clash) {
+                            faults.push((newest, width, text.clone(), other.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{}: {:?}", faults.len(), &faults[..3]);
+    }
+
+    #[test]
+    fn a_gap_and_a_border_are_not_named_after_another_source() {
+        use Projection::Side;
+        let mut bench = Bench::new("channel-gap");
+        let root = channel("spectrogram", "side");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        bench.feed(vec![named("Player", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..400, &[(Side, -30.0)]));
+        // Nobody asked for anything during the mono source.
+        bench.feed(vec![named("Mic", 2, Channels::Mono)]);
+        bench.feed(rows(2, 0..300, &[]));
+        bench.feed(vec![named("Player", 3, Channels::Stereo)]);
+        bench.feed(rows(3, 0..300, &[(Side, -30.0)]));
+        bench.act(Action::Freeze);
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert_eq!(placed(&shapes, "Mono was not analysed").len(), 1);
+        assert!(placed(&shapes, "Side was not analysed").is_empty());
+        let border = {
+            let feed = bench.feed_lock();
+            let signal = feed.live.view();
+            let (from, to, _) = signal.timeline.borders().next().unwrap();
+            1.0 - (signal.edge - (from + to) / 2.0) / (12.0 * 48_000.0)
+        };
+        let text = reading(&mut bench, MAIN, 0, [border as f32, 0.5]);
+        assert!(text.contains("source changed"), "{text}");
+        assert!(!text.contains("Side") && !text.contains("Mono"), "{text}");
+    }
+
+    #[test]
+    fn a_stereo_part_in_view_can_be_chosen_from() {
+        use Projection::{Mid, Side, Stereo};
+        let mut bench = Bench::new("channel-part");
+        let root = channel("spectrogram", "side");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        bench.feed(vec![named("Player", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..600, &[(Side, -30.0), (Mid, -40.0)]));
+        bench.feed(vec![named("New mic", 2, Channels::Mono)]);
+        bench.feed(rows(2, 0..300, &[(Stereo, -10.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.act(Action::Freeze);
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert!(texts(&shapes).contains(&"Side, Mono \u{b7} Spectrogram"));
+        assert_eq!(
+            bench.app.obstacle(Action::Channel(ChannelMode::Mid), MAIN),
+            None
+        );
+        // Also by hand, in the menu of the panel.
+        let area = plot(&shapes, 0);
+        let button = |pressed| Event::PointerButton {
+            pos: area.center(),
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        bench.pass(MAIN, vec![Event::PointerMoved(area.center()), button(true)]);
+        bench.pass(MAIN, vec![button(false)]);
+        bench.pass(MAIN, Vec::new());
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert!(!texts(&shapes).contains(&"This source has only one channel."));
+        let mid = placed(&shapes, "Mid")[0].center();
+        let button = |pressed| Event::PointerButton {
+            pos: mid,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        bench.pass(MAIN, vec![Event::PointerMoved(mid), button(true)]);
+        bench.pass(MAIN, vec![button(false)]);
+        bench.pass(MAIN, press(Key::Escape));
+        bench.settle();
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert!(texts(&shapes).contains(&"Mid, Mono \u{b7} Spectrogram"));
+    }
+
+    #[test]
+    fn mono_rows_stay_after_undo_and_a_change_of_layout() {
+        use Projection::{Mid, Side, Stereo};
+        let both = |name: &str| {
+            let root = split("column", channel("spectrogram", name), channel("mel", name));
+            json!({ "windows": [{ "number": 1, "root": root }] })
+        };
+        let mut bench = Bench::new("channel-mono-kept");
+        bench.arrange(both("side"));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..300, &[(Side, -30.0)]));
+        let first = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, first);
+        bench.act(Action::Channel(ChannelMode::Mid));
+        bench.feed(rows(1, 300..500, &[(Side, -30.0), (Mid, -40.0)]));
+        bench.feed(vec![running("input:1.5", 2, Channels::Mono)]);
+        bench.feed(rows(2, 0..500, &[(Stereo, -17.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        // The mono part is about the right half. Before it only what was asked for is known.
+        let check = |bench: &mut Bench, names: [&str; 2], known: [bool; 2]| {
+            for (index, (name, known)) in names.into_iter().zip(known).enumerate() {
+                let mono = reading(bench, MAIN, index, [0.8, 0.5]);
+                assert!(mono.starts_with("Mono   "), "{mono}");
+                assert!(mono.contains("\u{2212}17.0 dB"), "{mono}");
+                let before = reading(bench, MAIN, index, [0.2, 0.5]);
+                assert!(before.starts_with(name), "{before}");
+                assert_eq!(before.contains(" dB"), known, "{before}");
+                assert_eq!(before.contains("not analysed"), !known, "{before}");
+            }
+        };
+        for held in [false, true] {
+            if held {
+                bench.act(Action::Freeze);
+            }
+            check(&mut bench, ["Mid", "Side"], [false, true]);
+            bench.act(Action::Undo);
+            check(&mut bench, ["Side", "Side"], [true, true]);
+            bench.act(Action::Redo);
+            check(&mut bench, ["Mid", "Side"], [false, true]);
+        }
+        for (name, title, known) in [("right", "Right", false), ("side", "Side", true)] {
+            bench.arrange(both(name));
+            check(&mut bench, [title; 2], [known; 2]);
+        }
+    }
+
+    #[test]
+    fn panels_behind_others_keep_their_history() {
+        use Projection::{Left, Mid, Right, Stereo};
+        let behind = |front: serde_json::Value, back: serde_json::Value| json!({ "tabs": [front["tabs"][0], back["tabs"][0]], "active": 0 });
+        let mut bench = Bench::new("channel-hidden");
+        let first = behind(tabs("meters"), channel("spectrogram", "right"));
+        let second = behind(tabs("scope"), channel("mel", "stereo"));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": split("column", channel("spectrogram", "left"), first) },
+            { "number": 2, "root": second },
+        ] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        let [left, meters, hidden] = [0, 1, 2].map(|index| panel(&bench, MAIN, index));
+        let mut at = 0;
+        // The engine computes what it was asked for, whatever is on screen at the time.
+        let mut play = |bench: &mut Bench| {
+            for _ in 0..3 {
+                bench.pass(MAIN, Vec::new());
+                bench.pass(2, Vec::new());
+            }
+            let levels: Vec<_> = observed(bench).into_iter().map(|it| (it, -20.0)).collect();
+            bench.feed(rows(1, at..at + 100, &levels));
+            at += 100;
+        };
+        play(&mut bench);
+        for id in [left, meters] {
+            bench.app.workspace.focus(MAIN, id);
+            bench.act(Action::Maximize);
+            play(&mut bench);
+            bench.act(Action::Maximize);
+            play(&mut bench);
+        }
+        bench.app.workspace.focus(MAIN, hidden);
+        play(&mut bench);
+        bench.app.workspace.focus(MAIN, meters);
+        play(&mut bench);
+        assert_eq!(observed(&bench), [Stereo, Left, Right]);
+        let feed = bench.feed_lock();
+        let signal = feed.live.now();
+        for projection in [Stereo, Left, Right] {
+            let strip = Strip::new(signal.timeline.end() - 768.0, 690.0 * 512.0, 690);
+            let (columns, missing) = signal.columns(projection, &strip);
+            let gaps = columns.iter().filter(|column| column.gap().is_some());
+            assert_eq!(gaps.count(), 0, "{projection:?}");
+            assert!(!missing.contains(&true), "{projection:?}");
+        }
+        drop(feed);
+
+        // What no open panel shows is not computed: a closed one, and those of another layout.
+        bench.app.workspace.focus(MAIN, hidden);
+        bench.act(Action::ClosePanel);
+        assert_eq!(observed(&bench), [Stereo, Left]);
+        bench.act(Action::ReopenPanel);
+        assert_eq!(observed(&bench), [Stereo, Left, Right]);
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": behind(
+            channel("scope", "side"), channel("mel", "mid")) }] }));
+        assert_eq!(observed(&bench), [Mid], "a scope needs no spectrum");
+    }
+
+    #[test]
+    fn all_channels_fit_at_every_fft_size() {
+        let mut bench = Bench::new("channel-all");
+        let names = ["stereo", "left", "right", "mid", "side"];
+        let all = names.map(|name| channel("spectrogram", name)["tabs"][0].clone());
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": { "tabs": all, "active": 0 } }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        let mut at = 0;
+        for fft_size in crate::settings::FFT_SIZES {
+            bench.app.document.settings.analysis.fft_size = fft_size;
+            bench.rest();
+            assert_eq!(observed(&bench), Projection::ALL, "{fft_size}");
+            let levels = Projection::ALL.map(|it| (it, -20.0));
+            for event in rows(1, at..at + 50, &levels) {
+                let EngineEvent::Spectrum(mut row) = event else {
+                    unreachable!()
+                };
+                for spectrum in &mut row.spectra {
+                    spectrum.stft_db = vec![-20.0; fft_size / 2 + 1].into();
+                }
+                bench.feed(vec![EngineEvent::Spectrum(row)]);
+            }
+            at += 50;
+            for held in [false, true] {
+                if held {
+                    bench.act(Action::Freeze);
+                }
+                for index in 0..5 {
+                    let id = panel(&bench, MAIN, index);
+                    bench.app.workspace.focus(MAIN, id);
+                    let (main, _) = bench.pass(MAIN, Vec::new());
+                    let has = |word: &str| texts(&main).iter().any(|text| text.contains(word));
+                    assert!(
+                        !has("memory") && !has("analysed"),
+                        "{fft_size} {held} {index}"
+                    );
+                    let feed = bench.feed_lock();
+                    let signal = feed.live.view();
+                    let ring = signal.ring(Projection::ALL[index], false).lock().unwrap();
+                    assert_eq!(ring.bins(), fft_size / 2 + 1);
+                    assert!(ring.stored(49, 7) > 1);
+                }
+            }
+            bench.act(Action::Freeze);
+        }
+    }
+
+    #[test]
+    fn quick_changes_leave_no_wrong_label_and_no_memory() {
+        use crate::settings::Choice as _;
+
+        // One level for each channel, so that a wrong one gives itself away.
+        let level = |it: Projection| -20.0 - 10.0 * it as u8 as f32;
+        let name = |it: ChannelMode| it.name(false).map(|name| format!("{name}   "));
+        let layouts = [
+            split("column", tabs("spectrogram"), tabs("mel")),
+            split(
+                "row",
+                tabs("spectrogram"),
+                split("column", tabs("scope"), tabs("spectrogram")),
+            ),
+            json!({ "tabs": [tabs("mel")["tabs"][0], tabs("spectrogram")["tabs"][0]], "active": 1 }),
+        ];
+        let mut bench = Bench::new("channel-storm");
+        let arrange = |bench: &mut Bench, index: usize| {
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": layouts[index] }] }));
+        };
+        arrange(&mut bench, 0);
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        let (mut at, mut seed, mut read) = (0, 7_u32, 0);
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % below
+        };
+        let sizes = crate::settings::FFT_SIZES;
+        let (mut epoch, mut channels) = (1, Channels::Stereo);
+        for step in 0..300 {
+            let before = bench.app.document.settings.analysis.fft_size;
+            let asked = observed(&bench);
+            match random(9) {
+                0 => arrange(&mut bench, random(3) as usize),
+                1 => {
+                    let size = sizes[random(sizes.len() as u32) as usize];
+                    bench.app.document.settings.analysis.fft_size = size;
+                }
+                2 => bench.act(Action::Freeze),
+                3 => bench.act(Action::Undo),
+                4 => {
+                    epoch += 1;
+                    channels = [Channels::Mono, Channels::Stereo][random(2) as usize];
+                    bench.feed(vec![running("output:1.5", epoch, channels)]);
+                }
+                _ => {
+                    let count = bench.app.workspace.panels().count() as u32;
+                    let id = panel(&bench, MAIN, random(count) as usize);
+                    bench.app.workspace.focus(MAIN, id);
+                    let channel = ChannelMode::ALL[random(5) as usize];
+                    bench.act(Action::Channel(channel));
+                }
+            }
+            bench.pass(MAIN, Vec::new());
+            // First what the engine had already computed before it knew, then what is wanted now.
+            let after = bench.app.document.settings.analysis.fft_size;
+            let now = observed(&bench);
+            for (size, projections, count) in [(before, asked, 2), (after, now, 40)] {
+                let mut levels: Vec<_> = projections.iter().map(|it| (*it, level(*it))).collect();
+                if channels == Channels::Mono {
+                    levels = vec![(Projection::Stereo, -75.0)];
+                }
+                let mut events = rows(epoch, at..at + count, &levels);
+                at += count;
+                for event in &mut events {
+                    let EngineEvent::Spectrum(row) = event else {
+                        unreachable!()
+                    };
+                    for spectrum in &mut row.spectra {
+                        let level = spectrum.stft_db[0];
+                        spectrum.stft_db = vec![level; size / 2 + 1].into();
+                    }
+                }
+                bench.feed(events);
+            }
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let callbacks = shapes.iter();
+            let callbacks = callbacks.filter(|it| matches!(it.shape, Shape::Callback(_)));
+            for index in 0..callbacks.count() {
+                let area = plot(&shapes, index);
+                bench.pass(MAIN, vec![Event::PointerMoved(at_edge(area))]);
+                let (main, _) = bench.pass(MAIN, Vec::new());
+                let texts = texts(&main);
+                let is_reading = |text: &&&str| {
+                    text.contains("dBFS")
+                        || text.contains("dB in band")
+                        || text.ends_with("analysed") && text.contains("Hz")
+                };
+                // The oscilloscope has none.
+                let Some(reading) = texts.iter().find(is_reading) else {
+                    continue;
+                };
+                let mono = "\u{2212}75.0 dB";
+                if reading.starts_with("Mono   ") {
+                    // It is known for every channel, also in a held picture.
+                    assert!(reading.contains(mono), "{step}: {reading}");
+                    read += 1;
+                    continue;
+                }
+                let known = |it: &&ChannelMode| match name(**it) {
+                    Some(name) => reading.starts_with(&name),
+                    None => ChannelMode::ALL[1..]
+                        .iter()
+                        .all(|other| !reading.starts_with(&name(*other).unwrap())),
+                };
+                let channel = *ChannelMode::ALL.iter().find(known).unwrap();
+                let shown = bench
+                    .app
+                    .workspace
+                    .panels()
+                    .map(|panel| panel.view.channel());
+                assert!(
+                    shown.into_iter().any(|it| it == Some(channel)),
+                    "{step}: {reading}"
+                );
+                let text = format!("\u{2212}{:.1} dB", -level(channel.projection()));
+                let held = bench.app.is_frozen();
+                assert!(
+                    reading.contains(&text)
+                        || held && reading.contains("not analysed")
+                        || channel == ChannelMode::Stereo && reading.contains(mono),
+                    "{step}, {after}: {reading}, not {text}"
+                );
+                read += 1;
+            }
+            bench.pass(MAIN, vec![Event::PointerGone]);
+            let feed = bench.feed_lock();
+            // At most every channel once for the running and once for the held picture.
+            let one = (sizes.iter().max().unwrap() / 2 + 1 + klangbild_core::MEL_BANDS) * 2 * 4096;
+            assert!(crate::live::tests::memory(&feed.live) <= 10 * one);
+        }
+        assert!(read > 250, "{read}");
+    }
+
+    /// Just inside the newest moment of a picture.
+    fn at_edge(area: Rect) -> Pos2 {
+        at(area, 0.995, 0.5)
+    }
+
+    #[test]
+    fn a_hidden_picture_is_not_drawn() {
+        let mut bench = Bench::new("channel-still");
+        let mut both = tabs("meters");
+        let hidden = channel("spectrogram", "side")["tabs"][0].clone();
+        both["tabs"].as_array_mut().unwrap().push(hidden);
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": both }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        assert_eq!(observed(&bench), [Projection::Side]);
+        for block in 0..5 {
+            let at = block * 100;
+            bench.feed(rows(1, at..at + 100, &[(Projection::Side, -20.0)]));
+            assert!(bench.rest(), "its rows ask for no redraw");
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let callback = |shape: &ClippedShape| matches!(shape.shape, Shape::Callback(_));
+            assert!(!shapes.iter().any(callback), "and nothing goes to the GPU");
+        }
+    }
+
+    /// What a touchscreen reports for two fingers, as winit and egui pass it on: the first one is
+    /// also a pointer with its button down.
+    struct Fingers([Pos2; 2]);
+
+    impl Fingers {
+        fn touch(&self, finger: usize, phase: TouchPhase) -> Event {
+            Event::Touch {
+                device_id: TouchDeviceId(1),
+                id: TouchId(finger as u64),
+                phase,
+                pos: self.0[finger],
+                force: None,
+            }
+        }
+
+        fn button(&self, pressed: bool) -> Event {
+            Event::PointerButton {
+                pos: self.0[0],
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        fn first(&self) -> Vec<Event> {
+            let moved = Event::PointerMoved(self.0[0]);
+            vec![self.touch(0, TouchPhase::Start), moved, self.button(true)]
+        }
+
+        fn second(&self) -> Vec<Event> {
+            vec![self.touch(1, TouchPhase::Start)]
+        }
+
+        fn slide(&mut self, to: [Pos2; 2]) -> Vec<Event> {
+            self.0 = to;
+            let moved = Event::PointerMoved(to[0]);
+            let [first, second] = [0, 1].map(|finger| self.touch(finger, TouchPhase::Move));
+            vec![first, moved, second]
+        }
+
+        fn lift(&self) -> Vec<Event> {
+            let [first, second] = [0, 1].map(|finger| self.touch(finger, TouchPhase::End));
+            vec![first, self.button(false), Event::PointerGone, second]
+        }
+    }
+
+    /// Two fingers around a point, one next to the other.
+    fn around(centre: Pos2, half: f32) -> [Pos2; 2] {
+        [centre - vec2(half, 0.0), centre + vec2(half, 0.0)]
+    }
+
+    #[test]
+    fn two_fingers_zoom_the_picture_they_began_on() {
+        // In both windows, with both fingers at once or one after the other.
+        for (over, together) in [(1, true), (1, false), (2, true), (2, false)] {
+            let mut bench = bench("touch-pinch");
+            let picture = plot(&bench.pass(over, Vec::new()).0, 0);
+            let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+            let before = edge(&bench);
+            let centre = at(picture, 0.6, 0.5);
+            // The moment in the middle between the fingers.
+            let seconds = if over == 1 { 12.0 } else { 5.0 };
+            let under = |edge: f64, span: f64| edge - 0.4 * span * 48_000.0;
+            let anchor = under(before, seconds);
+
+            let mut fingers = Fingers(around(centre, 40.0));
+            if together {
+                let both = [fingers.first(), fingers.second()].concat();
+                bench.pass(over, both);
+            } else {
+                bench.pass(over, fingers.first());
+                bench.pass(over, fingers.second());
+            }
+            bench.pass(over, Vec::new());
+            for half in [50.0, 60.0, 70.0, 80.0] {
+                bench.pass(over, fingers.slide(around(centre, half)));
+            }
+            let half = seconds as f32 / 2.0;
+            for span in spans(&bench) {
+                assert!((span - half).abs() < 0.001, "{over} {together}: {span}");
+            }
+            let moved = under(edge(&bench), seconds / 2.0) - anchor;
+            let pixel = seconds * 48_000.0 / f64::from(picture.width());
+            assert!(moved.abs() < pixel, "{over} {together}: {moved} samples");
+            bench.pass(over, fingers.lift());
+            bench.settle();
+            assert!(bench.rest());
+            assert!((spans(&bench)[0] - half).abs() < 0.001);
+            // All of it is one step.
+            bench.act(Action::Undo);
+            assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
+        }
+    }
+
+    #[test]
+    fn two_fingers_change_nothing_but_the_picture_they_began_on() {
+        let mut bench = bench("touch-elsewhere");
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let [picture, trace] = [0, 1].map(|index| plot(&shapes, index));
+        // From the oscilloscope on to the spectrogram.
+        let mut fingers = Fingers(around(trace.center(), 40.0));
+        bench.pass(MAIN, [fingers.first(), fingers.second()].concat());
+        for half in [60.0, 90.0, 120.0] {
+            bench.pass(MAIN, fingers.slide(around(picture.center(), half)));
+        }
+        bench.pass(MAIN, fingers.lift());
+        bench.settle();
+        assert_eq!(spans(&bench), [12.0, 5.0], "it began on the oscilloscope");
+
+        // The other way round it goes on.
+        let mut fingers = Fingers(around(picture.center(), 40.0));
+        bench.pass(MAIN, [fingers.first(), fingers.second()].concat());
+        bench.pass(MAIN, Vec::new());
+        bench.pass(MAIN, fingers.slide(around(trace.center(), 80.0)));
+        bench.pass(MAIN, fingers.lift());
+        bench.settle();
+        assert_eq!(spans(&bench), [6.0, 6.0], "it began on the picture");
+        bench.act(Action::Undo);
+
+        // Something that lies over the picture keeps it for itself, also if it closes meanwhile.
+        let open = Command::Action(Action::CommandPalette);
+        bench.app.commands.push(open);
+        for _ in 0..3 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let centre = pos2(640.0, picture.top() + 90.0);
+        let above = bench.ctx.layer_id_at(centre).unwrap();
+        assert_ne!(above.order, eframe::egui::Order::Background);
+        let mut fingers = Fingers(around(centre, 40.0));
+        bench.pass(MAIN, [fingers.first(), fingers.second()].concat());
+        bench.pass(MAIN, fingers.slide(around(centre, 60.0)));
+        bench.app.overlay = None;
+        bench.pass(MAIN, fingers.slide(around(centre, 90.0)));
+        bench.pass(MAIN, fingers.lift());
+        bench.settle();
+        assert_eq!(spans(&bench), [12.0, 5.0], "it began on the palette");
+    }
+
+    #[test]
+    fn a_finger_that_rests_during_a_pinch_opens_no_menu() {
+        let mut bench = bench("touch-menu");
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        let menu = |shapes: &[ClippedShape]| texts(shapes).contains(&"Duplicate");
+        let from = around(picture.center(), 40.0);
+        let mut fingers = Fingers(from);
+        bench.pass(MAIN, [fingers.first(), fingers.second()].concat());
+        // For longer than a long press takes.
+        for step in 0..100 {
+            let to = from[1] + vec2(step as f32, 0.0);
+            let (shapes, _) = bench.pass(MAIN, fingers.slide([from[0], to]));
+            assert!(!menu(&shapes), "after {step} passes");
+        }
+        assert!(spans(&bench)[0] < 7.0);
+        bench.pass(MAIN, fingers.lift());
+        bench.settle();
+        // One finger alone still opens it.
+        let mut shown = false;
+        bench.pass(MAIN, fingers.first());
+        for _ in 0..100 {
+            shown |= menu(&bench.pass(MAIN, Vec::new()).0);
+        }
+        assert!(shown);
     }
 
     #[test]

@@ -302,8 +302,9 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     Popup::menu(&source).show(|ui| source_menu(app, ui, look, live));
 
     let mut facts = Vec::new();
+    // Whether the panels are about what runs now.
+    let mut current = true;
     if frozen {
-        // The held picture may show another source than the one that is running now.
         let mut panels = app.workspace.panels();
         let some_go_on = panels.any(|panel| !panel.linked && panel.view != View::Audit);
         let frozen = if some_go_on {
@@ -311,11 +312,20 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
         } else {
             "Frozen"
         };
-        let text = match live.view().label() {
-            Some(held) if live.view().stream != signal.stream => format!("{frozen}: {held}"),
-            _ => frozen.to_owned(),
-        };
-        facts.push((text, tokens.accent));
+        // They may show another source than the one that is running now. Other windows have no
+        // toolbar, and what is hidden is nothing to talk about.
+        let drawn = app.workspace.window(MAIN).map(Window::drawn);
+        let (sources, is_current) = panels::held_sources(&drawn.unwrap_or_default(), live);
+        current = is_current;
+        let mut text = format!("{frozen}{sources}");
+        let color = tokens.accent;
+        let full = left
+            .painter()
+            .layout_no_wrap(text.clone(), font::label(), color);
+        if left.available_width() < full.size().x + 10.0 {
+            frozen.clone_into(&mut text);
+        }
+        facts.push((text, color));
     } else if silent {
         facts.push(("Silent".to_owned(), tokens.text_muted));
     }
@@ -323,7 +333,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     if app.demo && label != "Demo signal" {
         facts.push(("Demo signal".to_owned(), tokens.text_muted));
     }
-    if let Some(format) = signal.format() {
+    if let Some(format) = signal.format().filter(|_| current) {
         let channels = match format.channels {
             Channels::Mono => "mono".to_owned(),
             Channels::Stereo => "stereo".to_owned(),
@@ -588,14 +598,23 @@ impl App {
             action if action.needs_panel() => {
                 let target = window.and_then(Window::target);
                 let mut panels = self.workspace.panels();
-                let view = panels.find(|panel| Some(panel.id) == target);
-                let view = view.map(|panel| &panel.view);
+                let panel = panels.find(|panel| Some(panel.id) == target);
+                let view = panel.map(|panel| &panel.view);
                 let timed = self.timed_panel(number);
                 if view.is_none() {
                     (false, "Open or focus a panel first")
                 } else if action == Action::LinkPanel {
                     let audit = view == Some(&View::Audit);
                     (!audit, "A file audit has no time to share")
+                } else if matches!(action, Action::Channel(_)) {
+                    if view.is_some_and(|view| view.channel().is_none()) {
+                        (false, "Focus a spectrogram or the oscilloscope first")
+                    } else {
+                        (
+                            !panel.is_some_and(|it| self.is_mono(it.id)),
+                            "This source has only one channel",
+                        )
+                    }
                 } else if matches!(
                     action,
                     Action::LessTime | Action::MoreTime | Action::DefaultTime

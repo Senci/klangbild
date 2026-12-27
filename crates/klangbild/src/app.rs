@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{Receiver, TryRecvError, sync_channel},
     },
     time::{Duration, Instant},
@@ -19,7 +20,9 @@ use eframe::{
     egui_wgpu::RenderState,
 };
 use egui_dock::DockArea;
-use klangbild_core::{AnalysisConfig, Command as EngineCommand, Engine, SourceId, Waker};
+use klangbild_core::{
+    AnalysisConfig, Command as EngineCommand, Engine, Projection, SourceId, Waker,
+};
 
 use crate::{
     action::{Action, Chord, Keymap},
@@ -81,6 +84,8 @@ pub struct App {
     portal: Portal,
     /// Missing only in tests.
     gpu: Option<RenderState>,
+    /// Set once the card has failed, until that has been told.
+    gpu_failed: Option<Arc<AtomicBool>>,
     pub demo: bool,
     start: StartEngine,
     waker: Waker,
@@ -117,6 +122,8 @@ pub struct App {
     cursor_hidden: bool,
     /// Whether the linked panels stand still.
     frozen: bool,
+    /// Panels in which there is no choice of a channel.
+    mono: HashSet<PanelId>,
     /// The change of a time span that is under way.
     turn: Option<Turn>,
     /// How the wheel moves in each window.
@@ -163,6 +170,7 @@ enum About {
     Start,
     /// Settings and layouts that cannot be saved.
     Changes,
+    Graphics,
     File(u64, PathBuf),
 }
 
@@ -335,13 +343,11 @@ impl App {
             .wgpu_render_state
             .clone()
             .ok_or("No Vulkan graphics device is available")?;
-        Gpu::install(&gpu);
-        Ok(Self::assemble(
-            ctx,
-            Some(gpu),
-            Portal::watch(ctx.clone()),
-            launch,
-        ))
+        let failed = Gpu::install(&gpu, ctx);
+        let portal = Portal::watch(ctx.clone());
+        let mut app = Self::assemble(ctx, Some(gpu), portal, launch);
+        app.gpu_failed = Some(failed);
+        Ok(app)
     }
 
     fn assemble(ctx: &Context, gpu: Option<RenderState>, portal: Portal, launch: Launch) -> Self {
@@ -406,6 +412,7 @@ impl App {
             retired: Retired::default(),
             portal,
             gpu,
+            gpu_failed: None,
             demo,
             start,
             waker,
@@ -430,6 +437,7 @@ impl App {
             cursor: None,
             cursor_hidden: false,
             frozen: false,
+            mono: HashSet::new(),
             turn: None,
             wheels: HashMap::new(),
             spread,
@@ -468,6 +476,12 @@ impl App {
         self.poll_dialog();
         self.poll_transfers();
         self.poll_saver();
+        let failed = |it: &mut Arc<AtomicBool>| it.load(Relaxed);
+        if self.gpu_failed.take_if(failed).is_some() {
+            let text = "The graphics card failed or has no memory left. Pictures can be missing \
+                        until Klangbild is started again.";
+            self.report(About::Graphics, text.to_owned(), None);
+        }
         // The main window may be hidden and get no passes.
         self.keep_quitting(&ctx);
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
@@ -481,6 +495,9 @@ impl App {
         let mut feed = feed.lock().expect("never poisoned");
         feed.live.advance(ctx.input(|input| input.time));
         self.frozen = feed.live.is_frozen();
+        let panels = self.workspace.panels();
+        let mono = panels.filter(|panel| panels::has_one_channel(panel, &feed.live));
+        self.mono = mono.map(|panel| panel.id).collect();
 
         let bare = self
             .workspace
@@ -587,6 +604,7 @@ impl App {
                 commands: &mut self.commands,
                 demo: self.demo,
                 in_use: false,
+                titled: false,
                 target: &self.target,
                 clock,
                 audit_path: &mut self.audit_path,
@@ -1031,6 +1049,8 @@ impl App {
                     wheel.feed(event, &options, input.viewport_rect().height());
                 }
             }
+            let wheel = self.wheels.entry(number).or_default();
+            wheel.touch(input.multi_touch());
         });
         if ended && self.turn.take().is_some() {
             self.record();
@@ -1274,6 +1294,11 @@ impl App {
         self.frozen
     }
 
+    /// Whether a panel has nothing but one channel to show.
+    pub fn is_mono(&self, panel: PanelId) -> bool {
+        self.mono.contains(&panel)
+    }
+
     /// Switches between the live engine and the demo.
     fn connect(&mut self, demo: bool) {
         let (engine, demo) = (self.start)(demo, Arc::clone(&self.waker));
@@ -1406,6 +1431,13 @@ impl App {
                 } else {
                     "Panel unlinked: it keeps its own time and does not freeze"
                 });
+            }
+            Action::Channel(channel) => {
+                let panel = focused.and_then(|id| self.workspace.panel_mut(id));
+                if let Some(own) = panel.and_then(|panel| panel.view.channel_mut()) {
+                    *own = channel;
+                    self.changed();
+                }
             }
             Action::ResetMeters => self.send(EngineCommand::ResetMeters),
             Action::OpenFile => self.choose(ctx, Then::Audit),
@@ -1750,6 +1782,15 @@ impl App {
             self.configured = Some(config);
             self.send(EngineCommand::Configure(config));
         }
+        // Also for panels that something else hides: they must have no hole when they come back.
+        let panels = self.workspace.panels();
+        let needed = panels.filter_map(|panel| panels::projection(&panel.view));
+        let needed: HashSet<_> = needed.collect();
+        let mut all = Projection::ALL.to_vec();
+        all.retain(|projection| needed.contains(projection));
+        let mut feed = self.feed.lock().expect("never poisoned");
+        feed.observe(&all);
+        drop(feed);
         let input = ctx.input(|input| {
             let moved = |event: &Event| matches!(event, Event::PointerMoved(_));
             input.raw.events.iter().any(|event| !moved(event))
@@ -2050,6 +2091,8 @@ pub mod tests {
             assert!(issues.is_empty(), "{issues:?}");
             self.app.workspace.apply(&layout);
             self.app.shown = layout.windows.iter().map(|window| window.number).collect();
+            let windows = self.app.shown.iter().map(|number| viewport_id(*number));
+            self.feed_lock().set_windows(windows);
             self.app.changed();
             self.rest();
         }
@@ -2105,6 +2148,21 @@ pub mod tests {
             self.app.shut_down();
             let _ = std::fs::remove_dir_all(&self.folder);
         }
+    }
+
+    #[test]
+    fn a_failed_graphics_card_is_told_once() {
+        let mut bench = Bench::new("graphics");
+        let failed = Arc::new(AtomicBool::new(false));
+        bench.app.gpu_failed = Some(Arc::clone(&failed));
+        bench.pass(MAIN, Vec::new());
+        assert!(bench.app.problems.is_empty());
+        failed.store(true, Relaxed);
+        bench.pass(MAIN, Vec::new());
+        assert!(bench.app.problems[0].text.contains("graphics card"));
+        bench.app.problems.clear();
+        bench.pass(MAIN, Vec::new());
+        assert!(bench.app.problems.is_empty());
     }
 
     #[test]

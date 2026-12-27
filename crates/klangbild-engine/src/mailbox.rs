@@ -8,12 +8,13 @@ use std::{
     time::Duration,
 };
 
-use klangbild_core::AnalysisConfig;
+use klangbild_core::{AnalysisConfig, Projection};
 
 pub(crate) struct Pending<T> {
     /// The newest request that changes what is being measured.
     pub source: Option<T>,
     pub configure: Option<AnalysisConfig>,
+    pub observe: Option<Vec<Projection>>,
     pub reset_meters: bool,
     pub shutdown: bool,
 }
@@ -23,6 +24,7 @@ impl<T> Default for Pending<T> {
         Self {
             source: None,
             configure: None,
+            observe: None,
             reset_meters: false,
             shutdown: false,
         }
@@ -31,7 +33,11 @@ impl<T> Default for Pending<T> {
 
 impl<T> Pending<T> {
     fn is_empty(&self) -> bool {
-        self.source.is_none() && self.configure.is_none() && !self.reset_meters && !self.shutdown
+        self.source.is_none()
+            && self.configure.is_none()
+            && self.observe.is_none()
+            && !self.reset_meters
+            && !self.shutdown
     }
 }
 

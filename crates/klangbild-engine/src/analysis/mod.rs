@@ -10,7 +10,7 @@ pub(crate) mod stereo;
 
 use std::ops::RangeInclusive;
 
-use klangbild_core::{AnalysisConfig, Event, Meters, Reading, Stamp, StereoFrame};
+use klangbild_core::{AnalysisConfig, Event, Meters, Projection, Reading, Stamp, StereoFrame};
 
 use levels::{Meter, Span};
 use scope::Scope;
@@ -122,6 +122,8 @@ pub(crate) struct Analyzer {
     config: AnalysisConfig,
     meter: Meter,
     spectrum: Spectrum,
+    /// The spectra to compute, without repetition and in a fixed order.
+    wanted: Vec<Projection>,
     scope: Scope,
     /// Display publications happen every `tick` frames, about 30 Hz.
     tick: usize,
@@ -144,6 +146,7 @@ impl Analyzer {
             config,
             meter: Meter::new(rate, channels, Span::Live),
             spectrum: Spectrum::new(rate, channels, &config),
+            wanted: vec![Projection::Stereo],
             scope: Scope::new(rate, &config, tick),
             tick,
             until_tick: tick,
@@ -202,6 +205,17 @@ impl Analyzer {
         self.config = config;
     }
 
+    /// Changes which spectra the next rows have. Everything else goes on.
+    pub fn observe(&mut self, spectra: &[Projection]) {
+        self.wanted.clear();
+        if self.channels == 2 {
+            let asked = Projection::ALL.into_iter().filter(|p| spectra.contains(p));
+            self.wanted.extend(asked);
+        } else if !spectra.is_empty() {
+            self.wanted.push(Projection::Stereo);
+        }
+    }
+
     pub fn reset_meters(&mut self) {
         self.meter = Meter::new(self.rate, self.channels, Span::Live);
         self.dropped_frames = 0;
@@ -228,7 +242,10 @@ impl Analyzer {
             self.meter.push(run, None);
             for frame in run.chunks_exact(ch) {
                 let lr = [frame[0], frame[ch - 1]];
-                if let Some(row) = self.spectrum.push(frame, self.epoch, self.frame) {
+                let row = self
+                    .spectrum
+                    .push(frame, self.epoch, self.frame, &self.wanted);
+                if let Some(row) = row {
                     out(Event::Spectrum(row));
                 }
                 self.scope.push(self.frame, lr);

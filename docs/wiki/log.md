@@ -170,8 +170,24 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - The lead ran Astra's three probes unchanged: every original survives. A copy of the owner's settings loads and saves without a notice or an extra file. 232 app and 86 engine tests pass.
 - No second model has read this change yet.
 
+## 2026-12-27 | build | Channel choice per panel
+
+- Opus 5.6 built it and fixed touch and touchpad zoom. The lead reran Astra's touch and wheel probes unchanged: all pass.
+- The lead's brief had left gaps in hidden panels and a tight memory limit; both were corrected before the review. 252 app and 91 engine tests pass.
+- Not verified: a full graphics card, touch devices, a real Hyprland desktop and real audio.
+
+## 2026-12-27 | verify | Channel choice reviewed: mono history corrected
+
+- Astra 6.3 confirmed the levels, held pictures, hidden panels and touch input, and found two wrong statements about mono audio in the history. Opus 5.6 fixed both, a wrong warning about graphics memory, and the same kind of fault in toolbar, meters and oscilloscope.
+- Merged with the file protection: 266 app and 91 engine tests pass.
+
 ## 2026-12-27 | verify | The copy of the original outlives the first save
 
 - Astra 6.3 confirmed that files of other programs are safe, and found that a copy moved back over the settings could be lost with the next save. Sonnet 5.6 fixed this and very long file names.
 - The lead ran Astra's restore case unchanged: one exact original is left. The case for long names was rewritten, because it demanded the old refusal. 236 app and 86 engine tests pass.
 - Review rounds now find ever rarer cases. These fixes are released after the reviewer's cases pass; the next full review comes with the waveform view.
+
+## 2026-12-27 | release | Channel choice
+
+- The release check confirmed the earlier fixes and found one more wrong source name, in the toolbar. Opus 5.6 fixed it and three small points.
+- Released after the lead ran the reviewer's cases on the merged code. The last change has not been read by a second model; that comes with the waveform view.

@@ -12,6 +12,7 @@ A Linux desktop app, written in Rust, for seeing and auditing audio signals. Des
 - **Meters:** loudness (LUFS), true peak, sample peak, clipping, DC offset and quiet-block level
 - **Sources:** system output, single applications, microphones, or a built-in demo signal
 - **File audit:** measures a whole audio file and shows evidence such as a high-frequency cutoff
+- **Channels:** stereo, left, right, mid or side for each spectrogram, Mel and oscilloscope panel
 - **Linked time:** point at a moment in one view and see it in the others, across windows; freeze and zoom them together
 - **Layouts:** drag, split and tab panels, or detach them into real windows that Hyprland can tile; save, export and switch layouts
 - **Themes:** light and dark, following the system by default

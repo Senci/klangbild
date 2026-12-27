@@ -178,8 +178,7 @@ mod tests {
             sample_rate: 48_000,
             hop: 512,
             gap_before,
-            stft_db: Arc::new([]),
-            mel_db: Arc::new([]),
+            spectra: Vec::new(),
             mel_supported: Arc::new([]),
         })
     }

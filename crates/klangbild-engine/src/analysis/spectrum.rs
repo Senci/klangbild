@@ -1,9 +1,19 @@
 //! STFT, log-Mel band power and stereo width, all from one FFT per channel.
+//!
+//! What a [`Projection`] shows is taken from the complex bins `L` and `R` of these
+//! transforms, which is the same as transforming the projected samples:
+//!
+//! - Stereo `(|L|² + |R|²) / 2`, or `|L|²` for mono
+//! - Left `|L|²`, right `|R|²`
+//! - Mid `|L + R|² / 2`, side `|L − R|² / 2`
+//!
+//! Mid and side therefore hold the sum of the power of left and right, and stereo
+//! holds half of it.
 
 use std::{collections::VecDeque, f64::consts::TAU, sync::Arc};
 
 use klangbild_core::{
-    AnalysisConfig, FLOOR_DB, MEL_BANDS, Reading, SpectrumRow, Stamp, WIDTH_BAND_EDGES,
+    AnalysisConfig, FLOOR_DB, MEL_BANDS, Projection, Reading, SpectrumRow, Stamp, WIDTH_BAND_EDGES,
 };
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
@@ -93,9 +103,9 @@ pub(crate) struct Stft {
     input: Vec<f32>,
     bins: Vec<Vec<Complex<f32>>>,
     scratch: Vec<Complex<f32>>,
-    /// `mean_c A_c²` per bin, `A` the one-sided tone amplitude.
-    pub tone_square: Vec<f64>,
-    /// `mean_c P_c` per bin, one-sided windowed mean-square power.
+    /// Square of the one-sided tone amplitude per bin, of what was projected last.
+    tone_square: Vec<f64>,
+    /// One-sided windowed mean-square power per bin, of the same.
     pub power: Vec<f64>,
     /// Mid and side power per bin; empty for mono.
     pub mid_side: Vec<[f64; 2]>,
@@ -143,7 +153,6 @@ impl Stft {
     }
 
     fn transform(&mut self) {
-        let channels = self.history.len();
         for (history, bins) in self.history.iter().zip(&mut self.bins) {
             for ((out, &x), &w) in self.input.iter_mut().zip(history).zip(&self.window) {
                 *out = x * w;
@@ -152,25 +161,43 @@ impl Stft {
                 .process_with_scratch(&mut self.input, bins, &mut self.scratch)
                 .expect("buffers come from the plan");
         }
-        let nyquist = self.n / 2;
-        let power_scale = 1.0 / (self.n as f64 * self.window_square_sum);
-        for k in 0..=nyquist {
-            let d = if k == 0 || k == nyquist { 1.0 } else { 2.0 };
-            let square: f64 = self
-                .bins
-                .iter()
-                .map(|bins| widen(bins[k]).norm_sqr())
-                .sum::<f64>()
-                / channels as f64;
-            self.tone_square[k] = square * (d / self.window_sum).powi(2);
-            self.power[k] = square * d * power_scale;
-            if channels == 2 {
-                let (l, r) = (widen(self.bins[0][k]), widen(self.bins[1][k]));
-                let half = 0.5 * d * power_scale;
-                self.mid_side[k] = [(l + r).norm_sqr() * half, (l - r).norm_sqr() * half];
-            }
+        let half = 0.5 * self.power_scale();
+        let bins = self.bins[0].iter().zip(self.bins.last().unwrap());
+        for (k, (out, (&l, &r))) in self.mid_side.iter_mut().zip(bins).enumerate() {
+            let (l, r) = (widen(l), widen(r));
+            let scale = one_sided(k, self.n) * half;
+            *out = [(l + r).norm_sqr() * scale, (l - r).norm_sqr() * scale];
         }
     }
+
+    fn power_scale(&self) -> f64 {
+        1.0 / (self.n as f64 * self.window_square_sum)
+    }
+
+    /// Fills `tone_square` and `power` from the newest transforms.
+    pub fn project(&mut self, projection: Projection) {
+        let power_scale = self.power_scale();
+        // For mono both are the only channel.
+        let (left, right) = (&self.bins[0], self.bins.last().unwrap());
+        for (k, (&l, &r)) in left.iter().zip(right).enumerate() {
+            let (l, r) = (widen(l), widen(r));
+            let square = match projection {
+                Projection::Stereo => 0.5 * (l.norm_sqr() + r.norm_sqr()),
+                Projection::Left => l.norm_sqr(),
+                Projection::Right => r.norm_sqr(),
+                Projection::Mid => 0.5 * (l + r).norm_sqr(),
+                Projection::Side => 0.5 * (l - r).norm_sqr(),
+            };
+            let d = one_sided(k, self.n);
+            self.tone_square[k] = square * (d / self.window_sum).powi(2);
+            self.power[k] = square * d * power_scale;
+        }
+    }
+}
+
+/// Every bin but the first and the last stands for a negative frequency as well.
+fn one_sided(k: usize, n: usize) -> f64 {
+    if k == 0 || k == n / 2 { 1.0 } else { 2.0 }
 }
 
 fn widen(c: Complex<f32>) -> Complex<f64> {
@@ -267,14 +294,23 @@ impl Spectrum {
         self.gap_before = true;
     }
 
-    /// Adds the frame with index `index`; returns a row when a window completes.
-    pub fn push(&mut self, frame: &[f32], epoch: u64, index: u64) -> Option<SpectrumRow> {
+    /// Adds the frame with index `index`; returns a row with the `wanted` spectra
+    /// when a window completes.
+    pub fn push(
+        &mut self,
+        frame: &[f32],
+        epoch: u64,
+        index: u64,
+        wanted: &[Projection],
+    ) -> Option<SpectrumRow> {
         if !self.stft.push(frame) {
             return None;
         }
         if frame.len() == 2 {
             self.width.push(&self.stft.mid_side);
         }
+        let spectra = wanted.iter().map(|&projection| self.levels(projection));
+        let spectra = spectra.collect();
         let n = self.stft.n as u64;
         Some(SpectrumRow {
             centre: Stamp {
@@ -284,21 +320,24 @@ impl Spectrum {
             sample_rate: self.rate,
             hop: self.stft.hop,
             gap_before: std::mem::take(&mut self.gap_before),
-            stft_db: self
-                .stft
-                .tone_square
-                .iter()
-                .map(|&a| floored_db(a))
-                .collect(),
-            // Silence sits on the floor; a band without any FFT bin is −∞ and
-            // marked in `mel_supported`.
-            mel_db: self
-                .mel
-                .apply(&self.stft.power)
-                .map(|p| p.map_or(f32::NEG_INFINITY, floored_db))
-                .collect(),
+            spectra,
             mel_supported: self.mel.supported.clone(),
         })
+    }
+
+    fn levels(&mut self, projection: Projection) -> klangbild_core::Spectrum {
+        self.stft.project(projection);
+        let tones = self.stft.tone_square.iter();
+        // Silence sits on the floor; a band without any FFT bin is −∞ and marked
+        // in `mel_supported`.
+        let bands = self.mel.apply(&self.stft.power);
+        klangbild_core::Spectrum {
+            projection,
+            stft_db: tones.map(|&a| floored_db(a)).collect(),
+            mel_db: bands
+                .map(|p| p.map_or(f32::NEG_INFINITY, floored_db))
+                .collect(),
+        }
     }
 
     pub fn width(&self) -> [Reading<f32>; WIDTH_BANDS] {

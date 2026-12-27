@@ -66,6 +66,28 @@ pub struct Stamp {
     pub frame: u64,
 }
 
+/// What a spectrum is taken from.
+///
+/// Mid is `(L + R) / √2` and side `(L − R) / √2`, applied before levels are
+/// taken. Together they hold the power of left and right. The same signal in both
+/// channels is therefore 3.01 dB higher in mid than in each of them and absent in
+/// side, and a signal in one channel is 3.01 dB lower in both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Projection {
+    /// Mean power of the channels, not the spectrum of their sum, so sound out
+    /// of phase stays. For a mono source that is its only channel.
+    #[default]
+    Stereo,
+    Left,
+    Right,
+    Mid,
+    Side,
+}
+
+impl Projection {
+    pub const ALL: [Self; 5] = [Self::Stereo, Self::Left, Self::Right, Self::Mid, Self::Side];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
     Rising,
@@ -125,6 +147,11 @@ pub enum Command {
     Stop,
     ResetMeters,
     Configure(AnalysisConfig),
+    /// The spectra to publish from now on, instead of only
+    /// [`Projection::Stereo`]. Each one is computed once, however often it is
+    /// named. Without any the rows go on empty, so that the time axis has no
+    /// hole. Holds for every later source. All other events are not affected.
+    Observe(Vec<Projection>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,6 +186,16 @@ pub enum Status {
     Error(String),
 }
 
+/// The levels of one [`Projection`].
+#[derive(Clone, Debug)]
+pub struct Spectrum {
+    pub projection: Projection,
+    /// `fft_size / 2 + 1` tone levels in dBFS, bin `k` at `k * rate / fft_size`.
+    pub stft_db: Arc<[f32]>,
+    /// `MEL_BANDS` integrated band powers in dB. Not comparable to tone dBFS.
+    pub mel_db: Arc<[f32]>,
+}
+
 /// One spectrogram column in time.
 #[derive(Clone, Debug)]
 pub struct SpectrumRow {
@@ -167,10 +204,10 @@ pub struct SpectrumRow {
     pub hop: usize,
     /// Samples were lost since the previous row.
     pub gap_before: bool,
-    /// `fft_size / 2 + 1` tone levels in dBFS, bin `k` at `k * rate / fft_size`.
-    pub stft_db: Arc<[f32]>,
-    /// `MEL_BANDS` integrated band powers in dB. Not comparable to tone dBFS.
-    pub mel_db: Arc<[f32]>,
+    /// All of the same samples: one for each projection asked for, in the order of
+    /// [`Projection::ALL`]. A mono source has nothing but [`Projection::Stereo`]
+    /// and answers every request with it. Empty if none was asked for.
+    pub spectra: Vec<Spectrum>,
     /// For each Mel band, whether any FFT bin falls inside it. Where none does
     /// there is no data: its `mel_db` entry is not a level and not silence.
     pub mel_supported: Arc<[bool]>,
