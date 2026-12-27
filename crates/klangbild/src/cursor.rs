@@ -2457,6 +2457,110 @@ mod tests {
     }
 
     #[test]
+    fn one_stamp_is_in_one_column_of_all_pictures_whatever_their_height_and_labels() {
+        let peak = 153_600;
+        let mut data = steady(1, 0..614_400, levels([0.01; 4], -40.0));
+        for event in &mut data {
+            if let EngineEvent::Wave { blocks, .. } = event {
+                for block in Arc::make_mut(blocks) {
+                    if block.start.frame == peak {
+                        block.levels[0].max = 0.9;
+                    }
+                }
+            }
+        }
+        let mut bench = Bench::new("same-columns");
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(data);
+        bench.feed(rows(1, 0..1197, &[(Projection::Stereo, -25.0)]));
+        let (mut seen, mut low) = (0, 0);
+        for switches in 0..8 {
+            let picture = |index: usize| {
+                let kind = ["spectrogram", "mel", "waveform"][index];
+                let labels = switches & (1 << index) != 0;
+                json!({ "tabs": [{ "kind": kind, "settings": { "labels": labels } }], "active": 0 })
+            };
+            // All three below each other in different heights, and one in a window of its own.
+            let below = split("column", picture(1), picture(2));
+            let mut root = split("column", picture(0), below);
+            root["ratio"] = json!([0.6, 0.2][switches % 2]);
+            root["second"]["ratio"] = json!([0.7, 0.35][switches / 2 % 2]);
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": root },
+                { "number": 2, "root": picture(switches % 3) },
+            ] }));
+            bench.app.cursor = Some(Cursor {
+                moment: Some(Moment {
+                    era: Era {
+                        engine: 0,
+                        epoch: 1,
+                    },
+                    frame: peak + 16,
+                }),
+                hz: None,
+                panel: panel(&bench, MAIN, 0),
+                window: MAIN,
+                linked: true,
+                by_key: true,
+            });
+            if !bench.feed_lock().live.is_frozen() {
+                bench.act(Action::Freeze);
+            }
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                bench.scale = scale;
+                for width in [230.0, 300.0, 511.0, 840.0] {
+                    let mut columns = Vec::new();
+                    let mut peaks = Vec::new();
+                    let mut edges = Vec::new();
+                    for height in [230.0, 415.0, 900.0] {
+                        bench.size = Some(vec2(width, height));
+                        for window in [MAIN, 2] {
+                            bench.pass(window, Vec::new());
+                            let (shapes, _) = bench.pass(window, Vec::new());
+                            for shape in &shapes {
+                                let pixel = |x: f32| (x * scale).round() as i32;
+                                match &shape.shape {
+                                    Shape::LineSegment {
+                                        points: [a, b],
+                                        stroke,
+                                    } if a.x == b.x && stroke.color == cursor_color() => {
+                                        columns.push((a.x * scale).floor() as i32);
+                                        low += usize::from(b.y - a.y < 110.0);
+                                    }
+                                    Shape::Callback(it) => {
+                                        edges.push([it.rect.left(), it.rect.right()].map(pixel));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let bars = bars(&shapes, peak_colors()[0], 0.0, scale);
+                            let Some(tall) = bars.values().map(|bar| bar[1] - bar[0]).max() else {
+                                continue;
+                            };
+                            let ends = [bars.keys().next(), bars.keys().last()];
+                            let [first, last] = ends.map(|x| *x.unwrap() as i32);
+                            edges.push([first, last + 1]);
+                            let is_peak = |it: &(&usize, &[i32; 2])| it.1[1] - it.1[0] == tall;
+                            let found = bars.iter().filter(is_peak).map(|(x, _)| *x as i32);
+                            peaks.push(found.collect::<Vec<_>>());
+                        }
+                    }
+                    let case = format!("{switches:03b}, {width} * {scale}");
+                    let same = |it: &[i32; 2]| *it == edges[0];
+                    assert!(edges.iter().all(same), "{case}: {edges:?}");
+                    assert!(columns.len() >= 9, "{case}: {columns:?}");
+                    let line = columns[0];
+                    assert!(columns.iter().all(|x| *x == line), "{case}: {columns:?}");
+                    let holds = |peak: &Vec<i32>| peak.contains(&line);
+                    assert!(peaks.iter().all(holds), "{case}: {line} {peaks:?}");
+                    seen += columns.len();
+                }
+            }
+        }
+        assert!(seen > 1500 && low > 400, "{seen} {low}");
+    }
+
+    #[test]
     fn a_hidden_waveform_goes_on_without_being_drawn() {
         let mut bench = Bench::new("wave-hidden");
         assert!(!wants_wave(&bench), "the usual layout needs none");

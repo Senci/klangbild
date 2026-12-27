@@ -96,15 +96,23 @@ impl TimeAxis {
 }
 
 /// Where the picture goes, whether there is room for labels around it, and for a scale to its
-/// right. The same for all pictures with a history, so that those above each other line up.
+/// right.
+///
+/// The left and the right edge depend on nothing but the width. So a moment is in the same column
+/// of all pictures above each other, also if one of them is low or has no labels.
 pub fn layout(ui: &Ui, rect: Rect, labels: bool) -> (Rect, bool, bool) {
-    let labels = labels && rect.width() > 240.0 && rect.height() > 110.0;
-    let scale = labels && rect.width() > 420.0;
+    let (wide, wider) = (rect.width() > 240.0, rect.width() > 420.0);
     let mut plot = rect;
-    if labels {
-        plot.min += vec2(38.0, 6.0);
-        plot.max -= vec2(if scale { 48.0 } else { 6.0 }, 20.0);
+    if wide {
+        plot.min.x += 38.0;
+        plot.max.x -= if wider { 48.0 } else { 6.0 };
     }
+    let labels = labels && wide && rect.height() > 110.0;
+    if labels {
+        plot.min.y += 6.0;
+        plot.max.y -= 20.0;
+    }
+    let scale = labels && wider;
     // Pictures consist of whole pixels, so everything on top of them has to start there as well.
     (
         plot.round_to_pixels(ui.ctx().pixels_per_point()),
