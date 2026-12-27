@@ -1,7 +1,7 @@
 ---
 title: Status
 type: status
-updated: 2026-12-26
+updated: 2026-12-27
 sources:
   - docs/architecture.md
 ---
@@ -12,7 +12,7 @@ sources:
 
 ## Now
 
-- [ ] Linked cursor, freeze and time zoom: built on `feat/linked-time`, 12 review findings open
+- [ ] Linked cursor, freeze and time zoom: rebuilt on `feat/linked-time`; the second review left 7 findings to fix before release and 5 that can wait
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
@@ -45,7 +45,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
-- [x] Exports never replace the settings, quitting drops only what it names, failures stay visible
+- [x] Exports never replace the settings, also through links and missing folders; quitting drops only what it names; failures stay visible
 - [x] All findings of the final review and of the second look at the fixes
 - [x] Install and update script with launcher entry and icon
 - [x] App: panels, separate windows, layouts, themes and demo, connected to the engine

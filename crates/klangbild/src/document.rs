@@ -1,9 +1,13 @@
 //! The saved state: settings and named layouts, with undo and a versioned file format.
 
 use std::{
+    ffi::OsString,
     fs::{self, File},
     io::{self, Read as _, Write as _},
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    os::{
+        fd::AsRawFd as _,
+        unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -366,37 +370,147 @@ pub fn import(text: &str, issues: &mut Vec<String>) -> Result<(String, Layout), 
 
 /// Writes a layout to a file of its own, but never in place of the settings.
 pub fn export_file(path: &Path, text: &str, settings: &Path) -> io::Result<()> {
-    if is_same_file(path, settings) {
-        return Err(io::Error::other(
-            "Klangbild keeps its settings in this file. Choose another name",
-        ));
+    // A missing folder can change where a path leads, so it is created before anything is compared.
+    let mut created = Vec::new();
+    let written = create_folders(folder_of(path), &mut created)
+        .and_then(|()| Destination::open(path))
+        .and_then(|destination| destination.replace(text, settings));
+    if written.is_err() {
+        // Only empty ones can be removed.
+        for folder in created.iter().rev() {
+            let _ = fs::remove_dir(folder);
+        }
     }
-    write(path, text)
+    written
 }
 
-/// Whether two paths lead to the same file, whether it exists or not.
-fn is_same_file(a: &Path, b: &Path) -> bool {
-    let node = |path: &Path| fs::metadata(path).map(|data| (data.dev(), data.ino())).ok();
-    let place = |path: &Path| {
-        let mut path = path.to_owned();
-        // A link can lead to a file that does not exist yet. The system follows 40 of them.
-        for _ in 0..40 {
-            let Ok(target) = fs::read_link(&path) else {
-                break;
-            };
-            path.pop();
-            path.push(target);
+fn folder_of(path: &Path) -> &Path {
+    let folder = path.parent().unwrap_or(Path::new(""));
+    if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    }
+}
+
+/// Like [`fs::create_dir_all`], but notes which folders are new.
+fn create_folders(folder: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut result = fs::create_dir(folder);
+    if let Err(error) = &result
+        && error.kind() == io::ErrorKind::NotFound
+        && let Some(parent) = folder.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_folders(parent, created)?;
+        result = fs::create_dir(folder);
+    }
+    match result {
+        Ok(()) => created.push(folder.to_owned()),
+        Err(_) if folder.is_dir() => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+/// A place for a file in a folder that is held open. Whatever happens to the path that led there,
+/// what is checked and what is replaced are in the same folder.
+struct Destination {
+    folder: File,
+    name: OsString,
+}
+
+impl Destination {
+    fn open(path: &Path) -> io::Result<Self> {
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidFilename)?;
+        let folder = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(folder_of(path))?;
+        Ok(Self {
+            folder,
+            name: name.to_owned(),
+        })
+    }
+
+    fn replace(&self, text: &str, settings: &Path) -> io::Result<()> {
+        // The system leads this path to the open folder itself.
+        let folder = PathBuf::from(format!("/proc/self/fd/{}", self.folder.as_raw_fd()));
+        if node(&folder)? != Some(identity(&self.folder.metadata()?)) {
+            return Err(io::Error::other("the folder could not be identified"));
         }
-        let folder = path.parent()?;
-        let folder = if folder.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            folder
+        let path = folder.join(&self.name);
+        replace(&path, text, || match is_same_file(&path, settings) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(io::Error::other(
+                "Klangbild keeps its settings in this file. Choose another name",
+            )),
+            Err(error) => Err(io::Error::other(format!(
+                "it could not be ruled out that Klangbild keeps its settings there: {error}"
+            ))),
+        })
+    }
+}
+
+/// Device and number, which are the same for all names of a file or folder.
+type Identity = (u64, u64);
+
+fn identity(data: &fs::Metadata) -> Identity {
+    (data.dev(), data.ino())
+}
+
+/// What a path leads to, or `None` if there is nothing.
+fn node(path: &Path) -> io::Result<Option<Identity>> {
+    match fs::metadata(path) {
+        Ok(data) => Ok(Some(identity(&data))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether two paths lead to the same file, whether it exists or not. An error says that this
+/// cannot be determined.
+fn is_same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    if let Some(node_a) = node(a)?
+        && node(b)? == Some(node_a)
+    {
+        return Ok(true);
+    }
+    let places = places(a)?;
+    Ok(self::places(b)?.iter().any(|place| places.contains(place)))
+}
+
+/// The place that a path names, and those that it leads to if there is a link.
+fn places(path: &Path) -> io::Result<Vec<(Identity, OsString)>> {
+    let mut places = Vec::new();
+    let mut path = path.to_owned();
+    // Without a name it is a folder.
+    while let Some(name) = path.file_name() {
+        let folder = folder_of(&path);
+        let Some(identity) = node(folder)? else {
+            // Nothing can be in a folder that is missing. But behind a broken link or `..` there
+            // may be another one, which only shows once the rest of the path exists.
+            let missing = folder.ancestors().take_while(|folder| !folder.exists());
+            let mut missing = missing.filter(|folder| !folder.as_os_str().is_empty());
+            if missing.all(|it| it.file_name().is_some() && it.symlink_metadata().is_err()) {
+                break;
+            }
+            return Err(io::Error::other(format!(
+                "{} leads nowhere",
+                folder.display()
+            )));
         };
-        Some(folder.canonicalize().ok()?.join(path.file_name()?))
-    };
-    let same_node = node(a).is_some_and(|a| node(b) == Some(a));
-    same_node || place(a).is_some_and(|a| place(b) == Some(a))
+        let place = (identity, name.to_owned());
+        if places.contains(&place) {
+            // Links in a circle.
+            break;
+        }
+        places.push(place);
+        let Ok(target) = fs::read_link(&path) else {
+            break;
+        };
+        path = folder.join(target);
+    }
+    Ok(places)
 }
 
 /// Reads an exported layout. Returns its name, the layout and what was left out as invalid.
@@ -535,9 +649,17 @@ pub fn load(path: &Path) -> Loaded {
         first_run: false,
         protected,
     };
-    let bytes = match read(path) {
+    let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    let mut found = read(path);
+    if found.as_ref().is_err_and(missing) {
+        // Saving creates the folder, and `new/../file` leads to a file only once `new` exists.
+        // Without it, that file would be replaced without ever having been read.
+        let _ = fs::create_dir_all(folder_of(path));
+        found = read(path);
+    }
+    let bytes = match found {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if missing(&error) => {
             return Loaded {
                 first_run: true,
                 ..loaded(Document::default(), None, false)
@@ -610,6 +732,8 @@ fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 
 /// Moves a file out of the way without reading it.
 fn set_aside(path: &Path) -> io::Result<()> {
+    // As when loading: only then does the path lead to what saving would replace.
+    fs::create_dir_all(folder_of(path))?;
     if fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
         return Ok(());
     }
@@ -620,16 +744,21 @@ fn set_aside(path: &Path) -> io::Result<()> {
     })
 }
 
-/// Writes a sibling file and renames it, so that a crash never leaves half a file. Nothing is
-/// written that [`read`] would refuse.
+/// Writes a file, and the folders to it if they are missing.
 pub fn write(path: &Path, text: &str) -> io::Result<()> {
+    fs::create_dir_all(folder_of(path))?;
+    replace(path, text, || Ok(()))
+}
+
+/// Writes a sibling file and renames it, so that a crash never leaves half a file. Nothing is
+/// written that [`read`] would refuse. `check` can still object right before the old file goes.
+fn replace(path: &Path, text: &str, check: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     if text.len() as u64 > MAX_FILE {
         return Err(io::Error::other(TOO_LARGE));
     }
-    let folder = path.parent().unwrap_or(Path::new(""));
-    fs::create_dir_all(folder)?;
-    let (partial, mut file) = create_partial(folder)?;
+    let (partial, mut file) = create_partial(folder_of(path))?;
     let written = file.write_all(text.as_bytes());
+    let written = written.and_then(|()| check());
     let written = written.and_then(|()| fs::rename(&partial, path));
     if written.is_err() {
         let _ = fs::remove_file(&partial);
@@ -970,7 +1099,7 @@ mod tests {
     #[test]
     fn paths_to_the_same_file_are_recognised() {
         let here = std::env::current_dir().unwrap();
-        let same = |a: &str, b: &Path| is_same_file(Path::new(a), b);
+        let same = |a: &str, b: &Path| is_same_file(Path::new(a), b).unwrap();
         for name in ["Cargo.toml", "not-there.json"] {
             assert!(same(name, &here.join(name)));
             assert!(same(&format!("src/../{name}"), &here.join(name)));
@@ -980,10 +1109,62 @@ mod tests {
         let folder = Folder::new("paths");
         // A link to a file that is still missing, and one that leads to itself.
         std::os::unix::fs::symlink("later.json", folder.file()).unwrap();
-        assert!(is_same_file(&folder.0.join("later.json"), &folder.file()));
+        let later = folder.0.join("later.json");
+        assert!(is_same_file(&later, &folder.file()).unwrap());
         let circle = folder.0.join("circle");
         std::os::unix::fs::symlink("circle", &circle).unwrap();
-        assert!(!is_same_file(&circle, &folder.file()));
+        assert!(is_same_file(&circle, &folder.file()).is_err());
+        // Settings that cannot be read for such a reason do not stand in the way of a new file.
+        assert!(!is_same_file(&later, &circle).unwrap());
+
+        // A folder that is simply missing holds nothing. One behind a broken link may.
+        let missing = folder.0.join("gone/workspace.json");
+        assert!(!is_same_file(&later, &missing).unwrap());
+        assert!(is_same_file(&later, &folder.0.join("gone/../later.json")).is_err());
+        std::os::unix::fs::symlink("gone", folder.0.join("dangling")).unwrap();
+        assert!(is_same_file(&later, &folder.0.join("dangling/later.json")).is_err());
+    }
+
+    #[test]
+    fn a_path_that_changes_after_it_was_opened_leads_nowhere_else() {
+        let folder = Folder::new("swapped");
+        fs::write(folder.file(), "settings").unwrap();
+        fs::create_dir(folder.0.join("sub")).unwrap();
+        let destination = Destination::open(&folder.0.join("sub/workspace.json")).unwrap();
+        // The same path leads to the settings now.
+        fs::rename(folder.0.join("sub"), folder.0.join("moved")).unwrap();
+        std::os::unix::fs::symlink(".", folder.0.join("sub")).unwrap();
+        destination.replace("layout", &folder.file()).unwrap();
+        assert_eq!(fs::read_to_string(folder.file()).unwrap(), "settings");
+        let moved = folder.0.join("moved/workspace.json");
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "layout");
+        // And if the settings are what moved, they are recognised there.
+        let refused = destination.replace("other", &moved);
+        assert!(refused.unwrap_err().to_string().contains("its settings"));
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "layout");
+        assert_eq!(fs::read_dir(folder.0.join("moved")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn settings_behind_a_missing_folder_are_read_before_they_are_replaced() {
+        let folder = Folder::new("missing");
+        let path = folder.0.join("new/../workspace.json");
+        let mut document = Document::default();
+        document.add("Mine", edited());
+        fs::write(folder.file(), document.to_json()).unwrap();
+        let loaded = load(&path);
+        assert!(!loaded.first_run, "it is there");
+        assert_eq!(loaded.document, document);
+
+        // The same when a file that could not be read is set aside.
+        fs::write(folder.file(), "unread").unwrap();
+        fs::remove_dir(folder.0.join("new")).unwrap();
+        let mut saver = Saver::new(path, &document, true, || {});
+        saver.replace();
+        assert!(saver.finish());
+        let kept = fs::read_to_string(folder.0.join("workspace.backup-1.json"));
+        assert_eq!(kept.unwrap(), "unread");
+        assert_eq!(load(&folder.file()).document, document);
     }
 
     #[test]
