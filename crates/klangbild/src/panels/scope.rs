@@ -266,8 +266,15 @@ fn cursor(ui: &Ui, plot: Rect, panel: PanelId, milliseconds: f32, cx: &mut Panel
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
     let pointer = cx.link.pointer(ui, &response);
     let signal = cx.live.seen(cx.link.linked);
+    // The tag at the pointer is above it, so this one gives way to the top.
+    let low = pointer.is_some_and(|at| at.y > plot.center().y);
+    let corner = if low {
+        Align2::RIGHT_TOP
+    } else {
+        Align2::RIGHT_BOTTOM
+    };
+    cx.link.caption(ui, &cx.look, plot, corner);
     let Some(frame) = &signal.scope else {
-        cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_BOTTOM);
         return;
     };
     let (start, length) = span(frame, milliseconds);
@@ -288,7 +295,6 @@ fn cursor(ui: &Ui, plot: Rect, panel: PanelId, milliseconds: f32, cx: &mut Panel
         cx.link.point(panel, Some(moment), None);
     }
     let When::At(sample) = time else {
-        cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_BOTTOM);
         return;
     };
     let x = x(sample);

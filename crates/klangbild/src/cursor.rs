@@ -130,7 +130,7 @@ impl Link {
             .rect_filled(place, 4.0, tokens.panel.gamma_multiply(0.9));
         ui.painter()
             .galley(place.min + vec2(4.0, 2.0), galley, tokens.text_muted);
-        if !matches!(self.mark.time, When::Absent(_)) {
+        if matches!(self.mark.time, When::Newest | When::Unmarked) {
             ui.interact(place, ui.scope_id().with("note"), Sense::hover())
                 .on_hover_text(ONLY_NEWEST);
         }
@@ -1501,6 +1501,28 @@ mod tests {
             assert!(!texts.contains(&"live"), "{x:?}: {texts:?}");
             assert!(texts.contains(&expected.as_str()), "{x:?}: {texts:?}");
         }
+        // Also while the pointer is on the trace itself, or next to it.
+        for (milliseconds, x) in [(20.0, 0.5), (20.0, 0.97), (40.0, 0.9)] {
+            bench.app.document.settings.analysis.scope_ms = milliseconds;
+            let trace = plot(&bench.pass(2, Vec::new()).0, 0);
+            bench.pass(2, vec![Event::PointerMoved(at(trace, x, 0.9))]);
+            let (shapes, _) = bench.pass(2, Vec::new());
+            let texts = texts(&shapes);
+            let reads = texts
+                .iter()
+                .any(|text| text.ends_with(" ms") && text.contains('.'));
+            assert_eq!(reads, milliseconds == 20.0, "{texts:?}");
+            assert!(texts.contains(&expected.as_str()), "{x}: {texts:?}");
+            // Both can be read.
+            let ink = |text: &&str| place(&shapes, text).unwrap();
+            let note = ink(&expected.as_str());
+            let tag = texts.iter().rfind(|text| text.ends_with(" ms"));
+            if let Some(tag) = tag.filter(|_| reads) {
+                assert!(!ink(tag).intersects(note), "{x}: {tag} covers the note");
+            }
+        }
+        bench.pass(2, vec![Event::PointerGone]);
+        bench.app.document.settings.analysis.scope_ms = 20.0;
         // The age stays when the picture is held, although its row is long gone.
         bench.act(Action::Freeze);
         bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.8, 0.5))]);

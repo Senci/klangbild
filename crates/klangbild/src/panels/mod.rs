@@ -104,9 +104,9 @@ pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String
     // An old trace looks like the present, so it says what it is without being asked.
     let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
     match mark.time {
-        When::At(_) => None,
         When::Absent(text) => Some(text.to_owned()),
-        When::Unmarked if !waits => None,
+        // Pointing at an old trace does not make it any younger.
+        When::At(_) | When::Unmarked if !waits => None,
         _ if held => {
             let age = age?;
             let at = match number(-age as f32, 2) {
