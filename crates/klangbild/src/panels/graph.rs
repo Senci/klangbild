@@ -2523,4 +2523,66 @@ mod tests {
         assert!(text.starts_with("10.248 kHz | "), "{text}");
         assert!(text.contains("at 10.242 kHz"), "{text}");
     }
+
+    #[test]
+    fn the_note_of_an_oscilloscope_stays_where_it_is_and_explains_itself() {
+        for (width, height) in [(1280.0, 800.0), (420.0, 330.0), (250.0, 160.0)] {
+            for scale in [1.0, 1.25] {
+                let mut bench = Bench::new("scope-note");
+                bench.scale = scale;
+                bench.arrange(json!({ "windows": [
+                    { "number": 1, "root": tabs("spectrogram") },
+                    { "number": 2, "root": tabs("scope") },
+                ] }));
+                bench.feed(crate::cursor::tests::signal());
+                bench.act(Action::Freeze);
+                bench.feed_lock().live.look_at(200_000.0, 48_000.0);
+                bench.rest();
+                bench.size = Some(vec2(width, height));
+                let find = |shapes: &[ClippedShape]| {
+                    let shown = texts(shapes);
+                    let own = |text: &&str| {
+                        text.starts_with("held at")
+                            || text.starts_with('\u{2212}') && text.ends_with(" s")
+                    };
+                    let note = shown.into_iter().find(own).map(str::to_owned);
+                    note.and_then(|note| place(shapes, &note))
+                };
+                bench.pass(2, Vec::new());
+                let (shapes, _) = bench.pass(2, Vec::new());
+                let note = find(&shapes).unwrap();
+                let case = format!("{width}x{height} at {scale}");
+                // Wherever the pointer is, it stays, and the reading does not cover it.
+                for x in 1..20 {
+                    for y in 1..20 {
+                        let to = pos2(width * x as f32 / 20.0, height * y as f32 / 20.0);
+                        bench.pass(2, vec![Event::PointerMoved(to)]);
+                        let (shapes, _) = bench.pass(2, Vec::new());
+                        assert_eq!(find(&shapes), Some(note), "{case}: {to:?}");
+                        let reading = texts(&shapes)
+                            .into_iter()
+                            .find(|it| it.ends_with(" ms") && it.contains('.'));
+                        let reading = reading.and_then(|it| place(&shapes, it));
+                        let covered = reading.is_some_and(|it| it.intersects(note));
+                        assert!(
+                            !covered || height < 200.0,
+                            "{case}: {to:?} {reading:?} {note:?}"
+                        );
+                    }
+                }
+                // From the middle to the note, and a pause there.
+                let start = pos2(width * 0.4, height * 0.5);
+                for step in 0..=12 {
+                    let to = start + (note.center() - start) * (step as f32 / 12.0);
+                    bench.pass(2, vec![Event::PointerMoved(to)]);
+                }
+                let mut said = false;
+                for _ in 0..120 {
+                    let (shapes, _) = bench.pass(2, Vec::new());
+                    said |= texts(&shapes).contains(&crate::cursor::ONLY_NEWEST);
+                }
+                assert!(said, "{case}");
+            }
+        }
+    }
 }

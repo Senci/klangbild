@@ -56,6 +56,8 @@ pub struct PanelCx<'a> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub mark: Mark,
+    /// Whether the cursor was set in this panel.
+    is_own: bool,
     /// The moment that a spectrum is of.
     spectrum: Option<graph::Shown>,
     /// What to call the channel, if it is not the usual one.
@@ -76,6 +78,7 @@ impl Scene {
         let kinds = Kinds::of(&sources(&panel.view, signal, spectrum.as_ref()), signal);
         Self {
             mark,
+            is_own: cursor.is_some_and(|it| it.panel == panel.id),
             spectrum,
             channel: panel.view.channel().and_then(|it| kinds.name(it)),
             has_one_channel: signal.is_mono() && !kinds.stereo,
@@ -194,7 +197,7 @@ pub fn note(panel: &Panel, live: &Live, scene: &Scene, told: bool) -> Option<Str
     match scene.mark.time {
         When::Absent(text) => Some(text.to_owned()),
         // Pointing at an old trace does not make it any younger.
-        When::At(_) if !waits => None,
+        When::At(_) if !waits && !(looks_back && scene.is_own) => None,
         When::Unmarked if !waits && !looks_back => None,
         _ if held => {
             let age = age?;

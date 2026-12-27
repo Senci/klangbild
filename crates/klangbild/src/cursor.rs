@@ -112,11 +112,9 @@ impl Link {
         self.cursor.is_some_and(steered)
     }
 
-    /// Says quietly in a corner what this view shows instead of the moment.
-    pub fn caption(&self, ui: &Ui, look: &Look, area: Rect, corner: Align2) {
-        let Some(text) = &self.note else {
-            return;
-        };
+    /// Says quietly in a corner what this view shows instead of the moment. Returns where.
+    pub fn caption(&self, ui: &Ui, look: &Look, area: Rect, corner: Align2) -> Option<Rect> {
+        let text = self.note.as_ref()?;
         let area = area.with_min_y(area.top().max(self.clear).min(area.bottom()));
         let tokens = look.tokens;
         let mut job = eframe::egui::text::LayoutJob::simple_singleline(
@@ -129,7 +127,7 @@ impl Link {
         let galley = ui.painter().layout_job(job);
         let size = galley.size() + vec2(8.0, 4.0);
         if width < 40.0 || size.y > area.height() {
-            return;
+            return None;
         }
         let place = corner.align_size_within_rect(size, area.shrink(4.0));
         ui.painter()
@@ -140,6 +138,7 @@ impl Link {
             ui.interact(place, ui.scope_id().with("note"), Sense::hover())
                 .on_hover_text(ONLY_NEWEST);
         }
+        Some(place)
     }
 }
 
