@@ -147,7 +147,9 @@ impl Viewer<'_> {
     pub fn panel(&mut self, ui: &mut Ui, whole: Rect, body: Rect, panel: &mut Panel) {
         let id = panel.id;
         self.animated |= panels::is_animated(panel, self.cx.live);
-        self.shown.add(panels::parts(&panel.view), panel.linked);
+        let trigger = self.cx.settings.analysis.trigger;
+        self.shown
+            .add(panels::parts(&panel.view, trigger), panel.linked);
         self.cx.clock = self.cx.live.clock(panel.linked);
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let on_top = |at: egui::Pos2| ui.ctx().layer_id_at(at) == Some(ui.layer_id());

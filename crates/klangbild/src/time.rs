@@ -399,6 +399,14 @@ impl Timeline {
         known.then(|| (reference - position) / f64::from(self.sample_rate))
     }
 
+    /// Seconds from a moment to the end of the known input, also if it is no longer kept. `None` if
+    /// it is of an earlier source.
+    pub fn behind(&self, moment: Moment) -> Option<f64> {
+        let newest = self.pieces.back().filter(|it| it.era == moment.era)?;
+        let samples = newest.to - newest.offset? - moment.frame as i64;
+        Some(samples.max(0) as f64 / f64::from(self.sample_rate))
+    }
+
     /// The name of the source at a position, unless it is the newest one.
     pub fn earlier_source(&self, position: f64) -> Option<&str> {
         let piece = self.piece_at(position)?;

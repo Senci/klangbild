@@ -1241,6 +1241,51 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_trigger_shows_the_age_of_its_trace() {
+        let mut bench = bench("trigger");
+        bench.act(Action::Freeze);
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": tabs("scope") },
+        ] }));
+        bench.app.document.settings.analysis.trigger = crate::settings::Trigger::Normal;
+        // Far more than the history keeps, and no new trace.
+        for from in (600..5600).step_by(100) {
+            more(&mut bench, from);
+        }
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        // The trace ended at 590 * 512 + 960, and the input at 5601 * 512.
+        let seconds = (5601.0 * 512.0 - (590.0 * 512.0 + 960.0)) / 48_000.0;
+        let expected = format!("waiting for trigger, \u{2212}{seconds:.1} s");
+        for x in [None, Some(0.9)] {
+            let pointer = x.map(|x| Event::PointerMoved(at(picture, x, 0.5)));
+            bench.pass(MAIN, pointer.into_iter().collect());
+            let (shapes, _) = bench.pass(2, Vec::new());
+            let texts = texts(&shapes);
+            assert!(!texts.contains(&"live"), "{x:?}: {texts:?}");
+            assert!(texts.contains(&expected.as_str()), "{x:?}: {texts:?}");
+        }
+        // The age stays when the picture is held, although its row is long gone.
+        bench.act(Action::Freeze);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.8, 0.5))]);
+        let age = format!("\u{2212}{seconds:.2} s");
+        let (shapes, _) = bench.pass(2, Vec::new());
+        let texts = texts(&shapes);
+        assert!(texts.iter().any(|text| text.contains(&age)), "{texts:?}");
+
+        // The window is drawn while the trace gets older, but only for such a trigger.
+        use crate::{
+            layout::{Kind, View},
+            live::Parts,
+            panels::parts,
+            settings::Trigger,
+        };
+        let scope = View::new(Kind::Scope);
+        assert_ne!(parts(&scope, Trigger::Normal), Parts::SCOPE);
+        assert_eq!(parts(&scope, Trigger::Auto), Parts::SCOPE);
+    }
+
+    #[test]
     fn escape_hides_the_cursor_until_the_pointer_moves() {
         let mut bench = bench("cursor-hide");
         bench.app.workspace.focus(MAIN, panel(&bench, MAIN, 0));

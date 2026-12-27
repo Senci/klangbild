@@ -9,7 +9,7 @@ mod stereo;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Theme, Ui, pos2, vec2};
-use klangbild_core::{Stamp, Status};
+use klangbild_core::{ScopeFrame, Stamp, Status};
 
 use crate::{
     action::{Action, Keymap},
@@ -17,9 +17,9 @@ use crate::{
     cursor::{Cursor, Link, Mark, When},
     layout::{Panel, Side, View},
     live::{Live, Parts},
-    settings::Settings,
+    settings::{Settings, Trigger},
     theme::font,
-    time::{Moment, Place},
+    time::Moment,
     widgets::{Look, elided, number, section, setting, toggle},
 };
 
@@ -77,30 +77,41 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
     }
 }
 
-/// What a panel says about the moment of the cursor if it does not show it. A view without a history
-/// tells which moment its reading is from.
+/// Seconds without a new trace after which the oscilloscope is said to wait for its trigger. Traces
+/// come about 30 times a second otherwise.
+const WAITING: f64 = 0.25;
+
+fn end_of_trace(frame: &ScopeFrame) -> Stamp {
+    Stamp {
+        frame: frame.start.frame + frame.samples.len() as u64,
+        ..frame.start
+    }
+}
+
+/// What a panel says about its reading, or about the moment of the cursor if it does not show that.
+/// A view without a history tells which moment its reading is from.
 pub fn note(panel: &Panel, live: &Live, mark: Mark) -> Option<String> {
     let signal = live.seen(panel.linked);
+    let held = live.holds(panel.linked);
+    let end = match &panel.view {
+        View::Scope(_) => signal.scope.as_ref().map(end_of_trace),
+        View::Stereo(_) => signal.stereo_reading().map(|frame| frame.end),
+        View::Meters(_) => signal.meters.as_ref().map(|meters| meters.end),
+        _ => None,
+    };
+    let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
+    // An old trace looks like the present, so it says what it is without being asked.
+    let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
     match mark.time {
-        When::Unmarked | When::At(_) => None,
+        When::At(_) => None,
         When::Absent(text) => Some(text.to_owned()),
-        When::Newest if !live.holds(panel.linked) => Some("live".to_owned()),
-        When::Newest => {
-            let end = match &panel.view {
-                View::Scope(_) => signal.scope.as_ref().map(|frame| Stamp {
-                    frame: frame.start.frame + frame.samples.len() as u64,
-                    ..frame.start
-                }),
-                View::Stereo(_) => signal.stereo_reading().map(|frame| frame.end),
-                View::Meters(_) => signal.meters.as_ref().map(|meters| meters.end),
-                _ => None,
-            };
-            let Place::At(position) = signal.timeline.find(signal.moment(end?)) else {
-                return None;
-            };
-            let age = signal.timeline.age(position, signal.timeline.end())?;
-            Some(format!("held at {} s", number(-age as f32, 2)))
-        }
+        When::Unmarked if !waits => None,
+        _ if held => Some(format!("held at {} s", number(-age? as f32, 2))),
+        _ if waits => Some(format!(
+            "waiting for trigger, {} s",
+            number(-age? as f32, 1)
+        )),
+        _ => Some("live".to_owned()),
     }
 }
 
@@ -201,9 +212,15 @@ pub fn is_animated(panel: &Panel, live: &Live) -> bool {
 }
 
 /// The data that a panel draws.
-pub fn parts(view: &View) -> Parts {
+pub fn parts(view: &View, trigger: Trigger) -> Parts {
     match view {
         View::Spectrogram(_) | View::Mel(_) => Parts::SPECTRA,
+        // A trace that waits for its trigger gets older with everything else that arrives.
+        View::Scope(_) if trigger == Trigger::Normal => {
+            let mut parts = Parts::SCOPE;
+            parts |= Parts::METERS;
+            parts
+        }
         View::Scope(_) => Parts::SCOPE,
         View::Stereo(_) => Parts::STEREO,
         View::Meters(_) => Parts::METERS,
