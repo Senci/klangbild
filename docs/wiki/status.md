@@ -1,7 +1,7 @@
 ---
 title: Status
 type: status
-updated: 2026-12-26
+updated: 2026-12-27
 sources:
   - docs/architecture.md
 ---
@@ -12,7 +12,8 @@ sources:
 
 ## Now
 
-- [ ] Linked cursor, freeze and time zoom: built on `feat/linked-time`, 12 review findings open
+- [ ] Exporting through a folder that does not exist yet, such as `new/../workspace.json`, can still replace the settings; fixed first
+- [ ] Linked cursor, freeze and time zoom: rebuilt on `feat/linked-time`; the second review left 7 findings to fix before release and 5 that can wait
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next

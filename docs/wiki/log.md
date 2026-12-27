@@ -1,7 +1,7 @@
 ---
 title: Log
 type: log
-updated: 2026-12-26
+updated: 2026-12-27
 sources: []
 ---
 
@@ -127,3 +127,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 fixed the three saving faults and saw the main tests fail first; two checks were written together with the fix.
 - The lead ran Astra's five scratch probes for saving and exporting: all pass, four had failed. They were adapted only to changed function signatures. 141 app and 85 engine tests pass.
 - No second model has read these fixes yet.
+
+## 2026-12-27 | verify | Second review of linked time and of the saving fixes: changes required
+
+- Opus 5.6 rebuilt the history on audio time stamps. Astra 6.3 confirmed 11 of the 15 earlier findings as fixed and 4 as partly fixed, and found 13 new points, one of them on `main`.
+- On `main`, the protection of the settings file compared paths before the export created missing folders. Compare the destination after creating its folder, and treat an unknown destination as unsafe.
+- In linked time, the drift is gone. What is left is mostly about pixels that cover a border, a loss or a single loud row.
