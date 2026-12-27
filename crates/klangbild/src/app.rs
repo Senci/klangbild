@@ -1,7 +1,7 @@
 //! Ties everything together: one state, drawn by any number of windows.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -37,6 +37,7 @@ use crate::{
     settings::{Choice as _, Headers, SCALE_RANGE, ThemeChoice},
     theme::{self, Metrics, Tokens},
     transfer::{Transfer, Transfers},
+    wheel::Wheel,
     widgets::Look,
     window::Viewer,
     workspace::{Refused, Workspace},
@@ -118,9 +119,8 @@ pub struct App {
     frozen: bool,
     /// The change of a time span that is under way.
     turn: Option<Turn>,
-    /// Whether something else was done since the wheel was last turned. egui spreads its movement
-    /// over several passes, and what is left of that then belongs to nothing any longer.
-    wheel_done: bool,
+    /// How the wheel moves in each window.
+    wheels: HashMap<u32, Wheel>,
     /// The state that all windows were last drawn with.
     spread: Document,
     /// What each window shows of the cursor since it was last drawn.
@@ -431,7 +431,7 @@ impl App {
             cursor_hidden: false,
             frozen: false,
             turn: None,
-            wheel_done: false,
+            wheels: HashMap::new(),
             spread,
             drawn: Vec::new(),
         }
@@ -593,7 +593,7 @@ impl App {
                 link: Link {
                     cursor: self.cursor,
                     hidden: self.cursor_hidden,
-                    wheel_done: self.wheel_done,
+                    wheel: self.wheels.remove(&number).unwrap_or_default(),
                     window: number,
                     ..Link::default()
                 },
@@ -650,6 +650,12 @@ impl App {
             ..
         } = viewer;
         let hovered = cx.link.hovered;
+        let mut wheel = cx.link.wheel;
+        if wheel.end_pass() {
+            ui.ctx().request_repaint();
+        }
+        self.wheels.retain(|number, _| self.shown.contains(number));
+        self.wheels.insert(number, wheel);
         let dropped = window.check(&before);
         self.explain(dropped);
         self.drag_out(ui.ctx(), dragged);
@@ -1011,16 +1017,15 @@ impl App {
             _ => false,
         };
         let mut ended = false;
+        let options = ctx.options(|options| options.input_options);
         ctx.input(|input| {
             for event in &input.raw.events {
-                match event {
-                    // A touchpad also reports that the fingers were lifted, which moves nothing.
-                    Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO => {
-                        self.wheel_done = false;
-                    }
-                    Event::Zoom(_) => self.wheel_done = false,
-                    event if ends_turn(event) => (self.wheel_done, ended) = (true, true),
-                    _ => {}
+                if ends_turn(event) {
+                    ended = true;
+                    self.wheels.values_mut().for_each(Wheel::stop);
+                } else {
+                    let wheel = self.wheels.entry(number).or_default();
+                    wheel.feed(event, &options, input.viewport_rect().height());
                 }
             }
         });
@@ -1435,7 +1440,9 @@ impl App {
             }
             Action::Undo | Action::Redo => {
                 self.record();
-                (self.turn, self.wheel_done) = (None, true);
+                self.turn = None;
+                // Whatever asked for it, also if that was no key.
+                self.wheels.values_mut().for_each(Wheel::stop);
                 let feed = Arc::clone(&self.feed);
                 let now = feed.lock().expect("never poisoned").live.viewpoint();
                 let step = if action == Action::Undo {

@@ -415,11 +415,12 @@ fn navigate(
     response: &Response,
     cx: &mut PanelCx<'_>,
 ) {
-    let Some(at) = response.hover_pos().filter(|_| !cx.link.wheel_done) else {
+    let Some(at) = response.hover_pos() else {
         return;
     };
-    let (scroll, pinch) = ui.input(|input| (input.smooth_scroll_delta(), input.zoom_delta()));
-    let factor = pinch * (scroll.y / 240.0).exp();
+    let (seconds_passed, touch) = ui.input(|input| (input.stable_dt.min(0.1), input.multi_touch()));
+    let (aside, zoom) = cx.link.wheel.take(panel, seconds_passed);
+    let factor = zoom * touch.map_or(1.0, |touch| touch.zoom_delta);
     let frozen = cx.live.holds(cx.link.linked);
     if factor != 1.0 {
         // The newest moment stays at the edge while the picture runs.
@@ -428,8 +429,8 @@ fn navigate(
         let command = Command::Span(panel, seconds / factor, anchor);
         cx.commands.push(command);
     }
-    if scroll.x != 0.0 && frozen {
-        let samples = f64::from(scroll.x / plot.width()) * projection.span;
+    if aside != 0.0 && frozen {
+        let samples = f64::from(aside / plot.width()) * projection.span;
         cx.commands.push(Command::Pan(-samples));
     }
 }

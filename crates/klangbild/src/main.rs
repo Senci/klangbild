@@ -20,6 +20,7 @@ mod settings;
 mod theme;
 mod time;
 mod transfer;
+mod wheel;
 mod widgets;
 mod window;
 mod workspace;

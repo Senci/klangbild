@@ -9,6 +9,7 @@ use crate::{
     layout::{Panel, PanelId},
     theme::font,
     time::Moment,
+    wheel::Wheel,
     widgets::Look,
 };
 
@@ -66,8 +67,8 @@ pub struct Link {
     pub hovered: Option<Cursor>,
     /// Whether it was hidden, and the pointer has not moved since.
     pub hidden: bool,
-    /// Whether what is left of the last movement of the wheel means nothing any longer.
-    pub wheel_done: bool,
+    /// The movement of the wheel in this window.
+    pub wheel: Wheel,
     /// For the panel being drawn.
     pub mark: Mark,
     /// What that panel says about the moment, if it does not show it.
@@ -770,14 +771,29 @@ mod tests {
         panels.filter_map(|panel| panel.view.span()).collect()
     }
 
+    /// Notches of a wheel, in points.
     fn wheel(delta: Vec2) -> Event {
+        turn(delta, Modifiers::NONE)
+    }
+
+    fn turn(delta: Vec2, modifiers: Modifiers) -> Event {
         Event::MouseWheel {
-            unit: eframe::egui::MouseWheelUnit::Point,
-            delta,
+            unit: eframe::egui::MouseWheelUnit::Line,
+            delta: delta / 40.0,
             phase: eframe::egui::TouchPhase::Move,
             source: eframe::egui::MouseWheelSource::Unknown,
-            modifiers: Modifiers::NONE,
+            modifiers,
         }
+    }
+
+    fn undo() -> Vec<Event> {
+        let mut events = press(Key::Z);
+        for event in &mut events {
+            if let Event::Key { modifiers, .. } = event {
+                *modifiers = Modifiers::CTRL;
+            }
+        }
+        events
     }
 
     /// More of the signal: rows from `from` on.
@@ -1002,15 +1018,6 @@ mod tests {
 
     #[test]
     fn undo_ends_a_wheel_that_is_still_gliding() {
-        let undo = || {
-            let mut events = press(Key::Z);
-            for event in &mut events {
-                if let Event::Key { modifiers, .. } = event {
-                    *modifiers = Modifiers::CTRL;
-                }
-            }
-            events
-        };
         for delay in [0, 1, 5, 10, 50] {
             let mut bench = bench(&format!("link-glide-{delay}"));
             let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
@@ -1045,6 +1052,75 @@ mod tests {
             assert!(bench.rest());
             assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
         }
+    }
+
+    #[test]
+    fn a_cancelled_turn_never_comes_back() {
+        let touchpad = Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -30.0),
+            phase: eframe::egui::TouchPhase::Move,
+            source: eframe::egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        };
+        let next = [
+            ("pan", turn(vec2(0.0, 40.0), Modifiers::SHIFT)),
+            ("back", wheel(vec2(0.0, -40.0))),
+            ("on", wheel(vec2(0.0, 40.0))),
+            ("pinch", Event::Zoom(1.2)),
+            ("touchpad", touchpad),
+        ];
+        // Moves the wheel in a window after an earlier turn there, which was undone in the same or
+        // in another window some passes before.
+        let run = |over: u32, cancelled: Option<(u32, usize)>, event: &Event| {
+            let mut bench = bench("link-cancelled");
+            for number in [1, 2] {
+                let picture = plot(&bench.pass(number, Vec::new()).0, 0);
+                let pointer = Event::PointerMoved(at(picture, 0.7, 0.4));
+                bench.pass(number, vec![pointer]);
+            }
+            let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+            let before = edge(&bench);
+            if let Some((by, delay)) = cancelled {
+                bench.pass(over, vec![wheel(vec2(0.0, 40.0)); 3]);
+                bench.pass(over, Vec::new());
+                bench.pass(by, undo());
+                (0..delay).for_each(|_| drop(bench.pass(over, Vec::new())));
+                assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
+                assert!(bench.app.history.can_redo());
+            }
+            bench.pass(over, vec![event.clone()]);
+            for _ in 0..30 {
+                bench.pass(1, Vec::new());
+                bench.pass(2, Vec::new());
+            }
+            let after = (spans(&bench), edge(&bench), bench.app.history.can_redo());
+            if after.0 != [12.0, 5.0] {
+                // It is a step of its own.
+                bench.act(Action::Undo);
+                assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
+            }
+            after
+        };
+        let mut faults = Vec::new();
+        for (name, event) in &next {
+            for over in [1, 2] {
+                let expected = run(over, None, event);
+                assert!(expected.0 != [12.0, 5.0] || *name == "pan", "{expected:?}");
+                for by in [1, 2] {
+                    for delay in [0, 1, 2, 4, 8, 24] {
+                        let found = run(over, Some((by, delay)), event);
+                        let near = (found.0[0] - expected.0[0]).abs() < 0.001
+                            && (found.1 - expected.1).abs() < 5.0
+                            && (*name != "pan" || found.2);
+                        if !near {
+                            faults.push((name, over, by, delay, found, expected.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{} {faults:?}", faults.len());
     }
 
     #[test]
