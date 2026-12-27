@@ -1371,10 +1371,13 @@ mod tests {
         history.lose(HOP);
         history.push(&[-50.0; 3]);
         history.push(&[-50.0; 3]);
-        assert_eq!(read(&history, 2.0, 1.0, 13.5), "input lost");
+        assert_eq!(
+            read(&history, 2.0, 1.0, 13.5),
+            "analysis gap with input loss"
+        );
         assert_eq!(
             read(&history, 2.0, 2.0, 14.5),
-            "\u{2212}42.0 dBFS, some input lost"
+            "\u{2212}42.0 dBFS, beside a gap with input loss"
         );
     }
 

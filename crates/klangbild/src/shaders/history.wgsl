@@ -108,8 +108,8 @@ fn fragment(in: Vertex) -> @location(0) vec4f {
             // Not analysed yet, no longer kept, or between two sources: calm, but not silence.
             return select(vec4f(0.0), view.gap * 0.5, column.w != 0u);
         }
-        // Faint diagonal lines, clearly not silence: rising where input was lost, the same but
-        // broken where it was only not analysed, falling where the frequency has no data.
+        // Faint diagonal lines, clearly not silence: rising in a gap with input loss, the same
+        // but broken where rows are only missing, falling where the frequency has no data.
         let falling = level == 0.0;
         let slope = select(in.at.x + in.at.y, in.at.x - in.at.y, falling);
         let away = abs(fract(slope / 9.0) - 0.5) * 9.0;

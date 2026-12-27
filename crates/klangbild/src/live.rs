@@ -136,7 +136,7 @@ impl Peak {
                     number(level, 1)
                 };
                 let note = match self.gap {
-                    Some(Gap::Lost) => ", some input lost",
+                    Some(Gap::Lost) => ", beside a gap with input loss",
                     Some(Gap::Unanalysed) => ", some not analysed",
                     _ => "",
                 };
@@ -1533,6 +1533,29 @@ pub mod tests {
             [from, from + 700.0, to].map(gap),
             [None, Some(Gap::Lost), None]
         );
+    }
+
+    #[test]
+    fn a_loss_is_not_said_to_be_where_samples_arrived() {
+        // Two complete windows, and one lost sample between them.
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(Event::Spectrum(row(1, 1024, -10.0)));
+        let mut after = row(1, 1024 + 2049, -10.0);
+        after.gap_before = true;
+        live.apply(Event::Spectrum(after));
+        // Sample 1500 is part of the first window, so it is known to have arrived.
+        let now = live.now();
+        let at = place(now, 1, 1500);
+        let gap = now.timeline.columns(&Strip::new(at + 1.0, 1.0, 1))[0].gap();
+        let peak = |level| Peak {
+            level,
+            gap,
+            unsupported: false,
+        };
+        assert_eq!(peak(None).text("dBFS"), "analysis gap with input loss");
+        let beside = peak(Some(-10.0)).text("dBFS");
+        assert_eq!(beside, "\u{2212}10.0 dBFS, beside a gap with input loss");
     }
 
     #[test]

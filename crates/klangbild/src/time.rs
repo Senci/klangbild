@@ -61,7 +61,8 @@ struct Run {
 /// Why there is no row for a part of the axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gap {
-    /// Samples never arrived.
+    /// Somewhere in here samples were lost. Which ones is not known: the analysis had to start
+    /// over, so the samples around them have no rows either.
     Lost,
     /// The samples are known to have arrived, but there is no row for them.
     Unanalysed,
@@ -90,7 +91,7 @@ impl Gap {
     /// For people.
     pub fn text(self) -> &'static str {
         match self {
-            Self::Lost => "input lost",
+            Self::Lost => "analysis gap with input loss",
             Self::Unanalysed => "not analysed",
             Self::Pending => "not analysed yet",
             Self::Border => "source changed",
