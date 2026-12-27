@@ -973,3 +973,48 @@ fn it_is_usable_at_every_size_and_with_every_header() {
         }
     }
 }
+
+#[test]
+#[ignore = "a measurement"]
+fn how_much_a_bass_view_costs() {
+    for count in [0, 1, 5] {
+        for held in [false, true] {
+            let mut bench = Bench::new("bass-cost");
+            let names = ["stereo", "left", "right", "mid", "side"];
+            let mut views = names.iter().take(count).map(|name| channel("bass", name));
+            let first = views.next().unwrap_or_else(|| tabs("audit"));
+            let root = views.fold(first, |all, view| split("column", all, view));
+            bench.arrange(alone(root));
+            bench.size = Some(vec2(1920.0, 1080.0));
+            bench.pass(MAIN, Vec::new());
+            bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+            let five = Projection::ALL.map(|it| (it, -20.0));
+            let next = |index: u64| {
+                let mut events = rows(1, index * 4..index * 4 + 4, &[]);
+                events.extend(bass(1, index..index + 1, &five[..count]));
+                events
+            };
+            (0..1000).for_each(|index| bench.feed(next(index)));
+            if held {
+                bench.act(Action::Freeze);
+            }
+            bench.rest();
+            let mut times = Vec::new();
+            for index in 1000..1300 {
+                bench.feed(next(index));
+                let start = std::time::Instant::now();
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                std::hint::black_box(bench.ctx.tessellate(shapes, 1.0));
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{count} views, {}: {:.2} ms, 99 % below {:.2} ms, {} kB",
+                if held { "held" } else { "live" },
+                times[150],
+                times[297],
+                memory(&bench.feed_lock().live, Series::Bass) / 1000,
+            );
+        }
+    }
+}
