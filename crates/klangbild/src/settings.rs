@@ -60,6 +60,20 @@ choices!(
 );
 
 impl ChannelMode {
+    fn usual() -> Self {
+        Self::Stereo
+    }
+
+    /// Only another one is saved. That keeps files small, and versions without this choice need no
+    /// copy of a file that has nothing else for them to drop.
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde passes a reference"
+    )]
+    fn is_usual(&self) -> bool {
+        *self == Self::usual()
+    }
+
     pub fn projection(self) -> Projection {
         match self {
             Self::Stereo => Projection::Stereo,
@@ -205,6 +219,10 @@ impl Checked for Settings {
 /// Display settings of a spectrogram or Mel panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spectrum {
+    #[serde(
+        default = "ChannelMode::usual",
+        skip_serializing_if = "ChannelMode::is_usual"
+    )]
     pub channel: ChannelMode,
     /// Not used by the Mel view, whose bands define the scale.
     pub scale: Scale,
@@ -252,6 +270,10 @@ impl Checked for Spectrum {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scope {
+    #[serde(
+        default = "ChannelMode::usual",
+        skip_serializing_if = "ChannelMode::is_usual"
+    )]
     pub channel: ChannelMode,
     /// Only used for both channels together.
     pub lanes: Lanes,

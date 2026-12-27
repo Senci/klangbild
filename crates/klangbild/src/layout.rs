@@ -1383,4 +1383,24 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_usual_channel_is_not_written() {
+        for kind in [Kind::Spectrogram, Kind::Mel, Kind::Scope] {
+            for channel in ChannelMode::ALL {
+                let mut view = View::new(kind);
+                *view.channel_mut().unwrap() = *channel;
+                let saved = serde_json::to_value(&view).unwrap();
+                let written = saved["settings"].get("channel");
+                let usual = *channel == ChannelMode::Stereo;
+                assert_eq!(written.is_none(), usual, "{kind:?} {channel:?}");
+            }
+            // It can still be read.
+            let mut saved = serde_json::to_value(View::new(kind)).unwrap();
+            saved["settings"]["channel"] = "stereo".into();
+            let mut issues = Vec::new();
+            assert_eq!(View::parse(&saved, &mut issues), Some(View::new(kind)));
+            assert!(issues.is_empty());
+        }
+    }
 }
