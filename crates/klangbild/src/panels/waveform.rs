@@ -421,8 +421,10 @@ fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>) -> Readout {
         let gap = column.time.gap();
         return Readout::new(gap.map_or("no data", Gap::text));
     };
+    // The only channel there is the first input, whichever one was chosen.
     let one = [Lane {
         name: "Mono",
+        level: 0,
         ..lanes[0]
     }];
     let lanes = if mono == Some(true) { &one[..] } else { lanes };

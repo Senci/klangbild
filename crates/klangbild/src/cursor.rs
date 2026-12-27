@@ -4295,4 +4295,39 @@ pub mod tests {
         let mut panels = window.dock.iter_all_tabs().map(|(_, panel)| panel.id);
         panels.nth(index).unwrap()
     }
+
+    #[test]
+    fn a_mono_part_names_its_input_whatever_channel_is_chosen() {
+        for name in ["stereo", "left", "right", "mid", "side"] {
+            let mut bench = Bench::new("wave-mono-input");
+            bench.ctx.enable_accesskit();
+            let root = channel("waveform", name);
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            bench.feed(vec![named("Test", 1, Channels::Mono)]);
+            bench.feed(steady(1, 0..102_400, levels([1.06; 4], -9.0)));
+            bench.feed(vec![named("Mix", 2, Channels::Stereo)]);
+            bench.feed(steady(
+                2,
+                0..102_400,
+                levels([1.06, 0.84, 1.34, 0.156], -9.0),
+            ));
+            bench.act(Action::Freeze);
+            bench.rest();
+            let mut read = |x: f32| {
+                bench.pass(MAIN, vec![Event::PointerMoved(pos2(x, 276.0))]);
+                bench.pass(MAIN, Vec::new());
+                let mut values = bench.spoken.iter().map(|(_, value)| value);
+                values
+                    .find(|value| value.contains("peak"))
+                    .cloned()
+                    .unwrap()
+            };
+            let mono = read(920.0);
+            assert!(mono.starts_with("Mono peak 0.5 dBFS"), "{name}: {mono}");
+            assert!(mono.contains(", Input over full scale, "), "{name}: {mono}");
+            let stereo = read(1190.0);
+            let left = stereo.contains("Left input over full scale");
+            assert_eq!(left, name != "right", "{name}: {stereo}");
+        }
+    }
 }
