@@ -17,6 +17,7 @@ sources:
 
 ## Next
 
+- [ ] Review the kept copy of settings, together with the waveform view
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 
