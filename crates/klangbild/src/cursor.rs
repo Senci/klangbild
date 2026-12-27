@@ -1286,41 +1286,25 @@ mod tests {
         bench.arrange(json!({ "windows": [{ "number": 1, "root": channel("mel", "side") }] }));
         bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
         bench.feed(rows(1, 0..1200, &[(Projection::Stereo, -10.0)]));
-        for (fft_size, wanted) in [(2048, "Side was not"), (8192, "at FFT size 8192")] {
-            if fft_size == 8192 {
-                // The left channel has the only place.
-                let mut both = split("row", channel("mel", "left"), channel("mel", "side"));
-                both["ratio"] = json!(0.5);
-                bench.app.document.settings.analysis.fft_size = fft_size;
-                bench.arrange(
-                    json!({ "windows": [{ "number": 1, "root": channel("mel", "left") }] }),
-                );
-                bench.arrange(json!({ "windows": [{ "number": 1, "root": both }] }));
+        for width in [170.0, 230.0, 330.0, 700.0] {
+            bench.size = Some(vec2(width, 400.0));
+            bench.rest();
+            for _ in 0..80 {
+                bench.pass(MAIN, Vec::new());
             }
-            for width in [170.0, 230.0, 330.0, 700.0] {
-                bench.size = Some(vec2(width, 400.0));
-                bench.rest();
-                for _ in 0..80 {
-                    bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let area = plot(&shapes, 0);
+            let hint = shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text().contains("Side was not") => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
                 }
-                let (shapes, _) = bench.pass(MAIN, Vec::new());
-                let index = usize::from(fft_size == 8192);
-                let area = plot(&shapes, index);
-                let hint = shapes.iter().find_map(|shape| match &shape.shape {
-                    Shape::Text(text) if text.galley.text().contains(wanted) => {
-                        Some(text.galley.rect.translate(text.pos.to_vec2()))
-                    }
-                    _ => None,
-                });
-                let Some(hint) = hint else {
-                    assert!(area.width() < 90.0, "{fft_size}, {width}: nothing said");
-                    continue;
-                };
-                assert!(
-                    area.contains_rect(hint),
-                    "{fft_size}, {width}: {hint:?} {area:?}"
-                );
-            }
+                _ => None,
+            });
+            let Some(hint) = hint else {
+                assert!(area.width() < 90.0, "{width}: nothing said");
+                continue;
+            };
+            assert!(area.contains_rect(hint), "{width}: {hint:?} {area:?}");
         }
     }
 
@@ -1440,6 +1424,54 @@ mod tests {
     }
 
     #[test]
+    fn all_channels_fit_at_every_fft_size() {
+        let mut bench = Bench::new("channel-all");
+        let names = ["stereo", "left", "right", "mid", "side"];
+        let all = names.map(|name| channel("spectrogram", name)["tabs"][0].clone());
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": { "tabs": all, "active": 0 } }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        let mut at = 0;
+        for fft_size in crate::settings::FFT_SIZES {
+            bench.app.document.settings.analysis.fft_size = fft_size;
+            bench.rest();
+            assert_eq!(observed(&bench), Projection::ALL, "{fft_size}");
+            let levels = Projection::ALL.map(|it| (it, -20.0));
+            for event in rows(1, at..at + 50, &levels) {
+                let EngineEvent::Spectrum(mut row) = event else {
+                    unreachable!()
+                };
+                for spectrum in &mut row.spectra {
+                    spectrum.stft_db = vec![-20.0; fft_size / 2 + 1].into();
+                }
+                bench.feed(vec![EngineEvent::Spectrum(row)]);
+            }
+            at += 50;
+            for held in [false, true] {
+                if held {
+                    bench.act(Action::Freeze);
+                }
+                for index in 0..5 {
+                    let id = panel(&bench, MAIN, index);
+                    bench.app.workspace.focus(MAIN, id);
+                    let (main, _) = bench.pass(MAIN, Vec::new());
+                    let has = |word: &str| texts(&main).iter().any(|text| text.contains(word));
+                    assert!(
+                        !has("memory") && !has("analysed"),
+                        "{fft_size} {held} {index}"
+                    );
+                    let feed = bench.feed_lock();
+                    let signal = feed.live.view();
+                    let ring = signal.ring(Projection::ALL[index], false).lock().unwrap();
+                    assert_eq!(ring.bins(), fft_size / 2 + 1);
+                    assert!(ring.stored(49, 7) > 1);
+                }
+            }
+            bench.act(Action::Freeze);
+        }
+    }
+
+    #[test]
     fn a_hidden_picture_is_not_drawn() {
         let mut bench = Bench::new("channel-still");
         let mut both = tabs("meters");
@@ -1456,53 +1488,6 @@ mod tests {
             let callback = |shape: &ClippedShape| matches!(shape.shape, Shape::Callback(_));
             assert!(!shapes.iter().any(callback), "and nothing goes to the GPU");
         }
-    }
-
-    #[test]
-    fn a_channel_without_memory_says_so() {
-        use Projection::{Left, Mid, Right, Stereo};
-        let mut bench = Bench::new("channel-limit");
-        let mut hidden = channel("spectrogram", "right");
-        hidden["tabs"]
-            .as_array_mut()
-            .unwrap()
-            .insert(0, tabs("meters")["tabs"][0].clone());
-        bench.arrange(json!({ "windows": [
-            { "number": 1, "root": split("column", channel("spectrogram", "left"), hidden) },
-            { "number": 2, "root": split("column", channel("mel", "left"), channel("mel", "mid")) },
-        ] }));
-        let passes = |bench: &mut Bench| {
-            for _ in 0..80 {
-                bench.pass(MAIN, Vec::new());
-                bench.pass(2, Vec::new());
-            }
-        };
-        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
-        passes(&mut bench);
-        // The one shown twice only once.
-        assert_eq!(observed(&bench), [Left, Right, Mid]);
-
-        // With a larger FFT there is no memory for all of them, and that is said.
-        bench.app.document.settings.analysis.fft_size = 8192;
-        passes(&mut bench);
-        assert_eq!(observed(&bench), [Left]);
-        bench.feed(rows(1, 0..600, &[(Left, -20.0)]));
-        passes(&mut bench);
-        let (other, _) = bench.pass(2, Vec::new());
-        let count = |wanted: &str| {
-            let texts = texts(&other);
-            texts.iter().filter(|text| text.contains(wanted)).count()
-        };
-        assert_eq!(
-            count("No memory for another channel at FFT size 8192"),
-            1,
-            "{:?}",
-            texts(&other)
-        );
-        bench.app.document.settings.analysis.fft_size = 2048;
-        passes(&mut bench);
-        assert!(observed(&bench).contains(&Mid));
-        assert!(!observed(&bench).contains(&Stereo));
     }
 
     /// What a touchscreen reports for two fingers, as winit and egui pass it on: the first one is

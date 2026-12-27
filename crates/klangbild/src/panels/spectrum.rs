@@ -14,9 +14,9 @@ use crate::{
     command::Command,
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
-    live::{STORED_DB, Signal, room_for},
+    live::{STORED_DB, Signal},
     render::{HistoryPaint, HistoryView, palette_row, premultiplied},
-    settings::{ChannelMode, Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
+    settings::{Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
     theme::{self, font},
     time::{Moment, Place, Strip},
     widgets::{
@@ -210,9 +210,9 @@ pub fn show(
 
     let shown = view.channel.projection();
     let ring = cx.live.seen(cx.link.linked).ring(shown, mel);
-    let (bins, total) = {
+    let (bins, total, refused) = {
         let ring = ring.lock().expect("never poisoned");
-        (ring.bins(), ring.total())
+        (ring.bins(), ring.total(), ring.refused)
     };
     let size = pixels(ui, plot);
     let range = view.max_db - view.min_db;
@@ -229,6 +229,8 @@ pub fn show(
         total,
         columns: columns.clone(),
         view: uniforms,
+        refused,
+        window: (ui.ctx().clone(), ui.ctx().viewport_id()),
     };
     ui.painter().add(paint.callback(plot));
 
@@ -333,16 +335,12 @@ pub fn show(
 
     let (from, to) = longest(&missing);
     let [from, to] = [from, to].map(|x| plot.left() + x as f32 / scale);
-    if to - from > 80.0 {
+    if refused {
+        let text = "The graphics card has no memory for this picture";
+        hint(ui, &cx.look, plot, text);
+    } else if to - from > 80.0 {
         // The lines there could also be a loss, or a source that delivered nothing.
-        let signal = cx.live.seen(cx.link.linked);
-        let refused = cx.live.refuses(shown) && !signal.is_mono();
-        let text = if refused && !cx.live.holds(cx.link.linked) {
-            let size = cx.settings.analysis.fft_size;
-            format!("No memory for another channel at FFT size {size}")
-        } else {
-            format!("{} was not analysed", view.channel.label())
-        };
+        let text = format!("{} was not analysed", view.channel.label());
         let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
         hint(ui, &cx.look, area, &text);
     }
@@ -566,17 +564,6 @@ pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: 
     let default = Spectrum::default();
     let mono = cx.live.seen(cx.link.linked).is_mono();
     channel_setting(ui, &look, &mut view.channel, mono);
-    let fft_size = cx.settings.analysis.fft_size;
-    let room = room_for(fft_size);
-    if room < ChannelMode::ALL.len() && !mono {
-        let different = if room == 1 {
-            "one channel".to_owned()
-        } else {
-            format!("{room} different channels")
-        };
-        let text = format!("At FFT size {fft_size} there is memory for {different} at a time.");
-        faint(ui, &look, &text);
-    }
     if !mel {
         setting(
             ui,

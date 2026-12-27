@@ -5,7 +5,7 @@ use std::{
     ops::Range,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
     },
@@ -25,11 +25,12 @@ use crate::{
     widgets::number,
 };
 
-/// Rows in memory per spectrogram, about 43 s at 48 kHz.
+/// Rows in memory per spectrogram, about 43 s at 48 kHz. With the Mel bands, one projection takes
+/// 9 MiB at an FFT size of 2048 and 33 MiB at 8192, on the GPU as well. All five with a held picture
+/// of each take ten times that.
 pub const HISTORY: usize = 4096;
-/// Memory for the histories of one signal, and as much on the GPU. A frozen picture takes the same
-/// again, so all of them together stay below 96 MiB on either side.
-const BUDGET: usize = 48 << 20;
+/// Rows that are kept and copied together.
+const BLOCK: usize = 64;
 /// Calibrated range of stored levels, independent of what a panel displays.
 pub const STORED_DB: (f32, f32) = (-110.0, 20.0);
 /// Rows the display stays behind, so that uneven delivery does not make scrolling stutter.
@@ -38,30 +39,45 @@ const LAG: f64 = 3.0;
 /// Stored for bins that never have data. All greater values are levels.
 pub const UNSUPPORTED: u16 = 1;
 
-/// How many projections there is memory for at an FFT size.
-pub fn room_for(fft_size: usize) -> usize {
-    let bins = fft_size / 2 + 1 + MEL_BANDS;
-    let one = bins * HISTORY * size_of::<u16>();
-    (BUDGET / one).clamp(1, Projection::ALL.len())
-}
-
 /// Ring of quantized rows. The GPU texture has the same layout, so uploads are plain slices.
+///
+/// A copy shares its blocks with the original until one of them writes to a block. So holding a
+/// picture takes no time, and memory only for what arrives afterwards.
 #[derive(Clone)]
 pub struct Ring {
     bins: usize,
-    data: Vec<u16>,
+    blocks: Vec<Arc<[u16]>>,
     /// Rows ever written.
     total: u64,
+    /// The ring that this is a copy of, if any.
+    origin: Weak<Mutex<Ring>>,
+    /// Whether the graphics card had no memory for it.
+    pub refused: bool,
 }
 
 impl Ring {
     /// One that starts empty after `total` rows, which count as written.
     pub fn new(bins: usize, total: u64) -> Self {
+        let empty: Arc<[u16]> = vec![0; bins * BLOCK].into();
         Self {
             bins,
-            data: vec![0; bins * HISTORY],
+            blocks: vec![empty; HISTORY / BLOCK],
             total,
+            origin: Weak::new(),
+            refused: false,
         }
+    }
+
+    /// A copy that later rows of the original do not change.
+    pub fn hold(ring: &Arc<Mutex<Self>>) -> Arc<Mutex<Self>> {
+        let mut copy = ring.lock().expect("never poisoned").clone();
+        copy.origin = Arc::downgrade(ring);
+        copy.refused = false;
+        Arc::new(Mutex::new(copy))
+    }
+
+    pub fn is_copy_of(&self, other: &Weak<Mutex<Self>>) -> bool {
+        self.origin.ptr_eq(other)
     }
 
     pub fn bins(&self) -> usize {
@@ -72,13 +88,22 @@ impl Ring {
         self.total
     }
 
-    pub fn rows(&self, slots: &Range<usize>) -> &[u16] {
-        &self.data[slots.start * self.bins..slots.end * self.bins]
+    /// The first ones of these rows that lie next to each other in memory, and how many they are.
+    pub fn rows(&self, slots: &Range<usize>) -> (&[u16], usize) {
+        let first = slots.start % BLOCK;
+        let count = slots.len().min(BLOCK - first);
+        let block = &self.blocks[slots.start / BLOCK];
+        let rows = &block[first * self.bins..(first + count) * self.bins];
+        (rows, count)
+    }
+
+    fn row_mut(&mut self, slot: usize) -> &mut [u16] {
+        let block = Arc::make_mut(&mut self.blocks[slot / BLOCK]);
+        &mut block[slot % BLOCK * self.bins..][..self.bins]
     }
 
     pub fn push(&mut self, levels: &[f32]) {
-        let slot = slot(self.total);
-        let row = &mut self.data[slot * self.bins..][..self.bins];
+        let row = self.row_mut(slot(self.total));
         for (stored, level) in row.iter_mut().zip(levels) {
             *stored = quantize(*level);
         }
@@ -87,16 +112,14 @@ impl Ring {
 
     /// Adds a row that holds nothing.
     fn skip(&mut self) {
-        let slot = slot(self.total);
-        self.data[slot * self.bins..][..self.bins].fill(0);
+        self.row_mut(slot(self.total)).fill(0);
         self.total += 1;
     }
 
     /// Like [`Self::push`], for a row in which some bins never have data.
     pub fn push_supported(&mut self, levels: &[f32], supported: &[bool]) {
         self.push(levels);
-        let slot = slot(self.total - 1);
-        let row = &mut self.data[slot * self.bins..][..self.bins];
+        let row = self.row_mut(slot(self.total - 1));
         for (stored, supported) in row.iter_mut().zip(supported) {
             if !supported {
                 *stored = UNSUPPORTED;
@@ -116,7 +139,8 @@ impl Ring {
 
     /// What is stored in a slot.
     pub fn stored(&self, slot: u32, bin: usize) -> u16 {
-        self.data[slot as usize * self.bins + bin]
+        let slot = slot as usize;
+        self.blocks[slot / BLOCK][slot % BLOCK * self.bins + bin]
     }
 
     /// Level at a row counted from the first one ever, or `None` if it is gone.
@@ -173,14 +197,10 @@ impl History {
 
     /// A copy that later rows cannot change.
     fn snapshot(&self) -> Self {
-        let copy = |ring: &Mutex<Ring>| {
-            let ring = ring.lock().expect("never poisoned");
-            Arc::new(Mutex::new(ring.clone()))
-        };
         Self {
             projection: self.projection,
-            stft: copy(&self.stft),
-            mel: copy(&self.mel),
+            stft: Ring::hold(&self.stft),
+            mel: Ring::hold(&self.mel),
             known: self.known.clone(),
         }
     }
@@ -257,13 +277,11 @@ pub struct Signal {
     pub status: Status,
     /// The run that all readings below belong to. It outlasts the loss of its source.
     pub stream: Option<Stream>,
-    /// The projections that the engine is asked for, as far as there is memory for them.
+    /// The projections that the engine is asked for.
     wanted: Vec<Projection>,
-    /// At least one, and besides those above others that were shown before, as long as there is
-    /// memory for them.
+    /// At least one, and besides those above others that were shown before, until nothing is left
+    /// of them.
     histories: Vec<History>,
-    /// Number of the first row of the newest source.
-    first: u64,
     /// Where the rows of all rings lie in time, and what the input was. It also knows a source of
     /// which nothing has arrived yet, unlike the rows.
     pub timeline: Timeline,
@@ -290,7 +308,6 @@ impl Signal {
             stream: None,
             wanted: vec![Projection::Stereo],
             histories: vec![History::new(Projection::Stereo, 1025, 0)],
-            first: 0,
             timeline: Timeline::new(512, 2048, 48_000),
             engine: 0,
             edge: 0.0,
@@ -437,7 +454,6 @@ impl Signal {
         };
         let name = self.label().unwrap_or_default().to_owned();
         self.timeline.begin(era, &name);
-        self.first = self.timeline.total();
         if self.is_mono() {
             self.timeline.mark_mono();
         }
@@ -462,22 +478,10 @@ impl Signal {
         histories.find(|history| history.projection == projection)
     }
 
-    /// The history to show for a projection, and the first row that is about it. One without a
-    /// history of its own shows the only channel of a mono source from another one.
-    fn source_of(&self, projection: Projection) -> (&History, u64) {
-        if let Some(own) = self.history(projection) {
-            return (own, 0);
-        }
-        let mut wanted = self.wanted.iter().filter_map(|it| self.history(*it));
-        match wanted.next().filter(|_| self.is_mono()) {
-            Some(other) => (other, self.first),
-            None => (&self.histories[0], u64::MAX),
-        }
-    }
-
-    /// The rows for a projection. Only [`Self::columns`] tells which of them are about it.
+    /// The rows of a projection. If there are none it is the ring of another one, of which
+    /// [`Self::columns`] then shows nothing.
     pub fn ring(&self, projection: Projection, mel: bool) -> &Arc<Mutex<Ring>> {
-        let (history, _) = self.source_of(projection);
+        let history = self.history(projection).unwrap_or(&self.histories[0]);
         if mel { &history.mel } else { &history.stft }
     }
 
@@ -486,10 +490,9 @@ impl Signal {
     pub fn columns(&self, projection: Projection, strip: &Strip) -> (Vec<Column>, Vec<bool>) {
         let all = self.timeline.columns(strip);
         let mut columns = all.clone();
-        let (history, first) = self.source_of(projection);
-        let known = history.known.iter().filter(|range| range.end > first);
-        let known = known.map(|range| range.start.max(first)..range.end);
-        self.timeline.restrict(&mut columns, &known.collect());
+        let none = VecDeque::new();
+        let known = self.history(projection).map_or(&none, |it| &it.known);
+        self.timeline.restrict(&mut columns, known);
         let pairs = all.iter().zip(&columns);
         let missing = pairs.map(|(all, own)| all.count > 0 && own.count == 0);
         let missing = missing.collect();
@@ -507,26 +510,13 @@ impl Signal {
         spectra.find(|spectrum| spectrum.projection == projection)
     }
 
-    /// Makes histories for what is asked for and has arrived. Those that nobody asks for any longer
-    /// give way if there is not enough memory.
+    /// Makes histories for what is asked for and has arrived.
     fn admit(&mut self, row: &SpectrumRow, total: u64) {
         let bins = self.bins();
-        let room = room_for(2 * bins.saturating_sub(1));
         for projection in self.wanted.clone() {
-            if self.history(projection).is_some() || self.part(row, projection).is_none() {
-                continue;
+            if self.history(projection).is_none() && self.part(row, projection).is_some() {
+                self.histories.push(History::new(projection, bins, total));
             }
-            if self.histories.len() >= room {
-                let histories = self.histories.iter().enumerate();
-                let spare = histories
-                    .filter(|(_, history)| !self.wanted.contains(&history.projection))
-                    .min_by_key(|(_, history)| history.known.back().map(|range| range.end));
-                let Some((spare, _)) = spare else {
-                    return;
-                };
-                self.histories.remove(spare);
-            }
-            self.histories.push(History::new(projection, bins, total));
         }
     }
 
@@ -636,8 +626,6 @@ pub struct Live {
     /// Length of the oscilloscope in milliseconds.
     pub scope_ms: f32,
     pub audit: Audit,
-    /// Projections on screen that there is no memory for.
-    refused: Vec<Projection>,
 }
 
 /// The file audit. It belongs to an engine of its own, so it does not depend on the source: a
@@ -727,7 +715,6 @@ impl Live {
             clock: 0.0,
             scope_ms: AnalysisConfig::default().scope_ms,
             audit: Audit::default(),
-            refused: Vec::new(),
         }
     }
 
@@ -741,21 +728,9 @@ impl Live {
         self.held.as_ref().map_or(&self.signal, |held| &held.signal)
     }
 
-    /// Notes which projections are on screen. Returns those that the engine should compute: as many
-    /// as there is memory for, and first the ones that it computes already.
-    pub fn want(&mut self, shown: &[Projection], fft_size: usize) -> &[Projection] {
-        let old = std::mem::take(&mut self.signal.wanted);
-        let known = old.iter().filter(|it| shown.contains(it));
-        let new = shown.iter().filter(|it| !old.contains(it));
-        let (room, all) = (room_for(fft_size), known.chain(new));
-        self.signal.wanted = all.clone().take(room).copied().collect();
-        self.refused = all.skip(room).copied().collect();
-        &self.signal.wanted
-    }
-
-    /// Whether there is no memory for a projection that is on screen.
-    pub fn refuses(&self, projection: Projection) -> bool {
-        self.refused.contains(&projection)
+    /// Notes which projections the engine is asked for.
+    pub fn want(&mut self, projections: &[Projection]) {
+        projections.clone_into(&mut self.signal.wanted);
     }
 
     pub fn is_frozen(&self) -> bool {
@@ -1030,12 +1005,11 @@ impl Feed {
     }
 
     /// Asks the engine for what the open panels need, if that is something else than before.
-    pub fn observe(&mut self, needed: &[Projection], fft_size: usize) {
-        let wanted = self.live.want(needed, fft_size);
-        if self.observed.as_deref() != Some(wanted) {
-            let wanted = wanted.to_vec();
-            self.observed = Some(wanted.clone());
-            self.send(Command::Observe(wanted));
+    pub fn observe(&mut self, needed: &[Projection]) {
+        if self.observed.as_deref() != Some(needed) {
+            self.live.want(needed);
+            self.observed = Some(needed.to_vec());
+            self.send(Command::Observe(needed.to_vec()));
         }
     }
 
@@ -1157,6 +1131,8 @@ pub fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 
 #[cfg(test)]
 pub mod tests {
+    use std::collections::HashMap;
+
     use klangbild_core::{Reading, SourceKind};
 
     use super::*;
@@ -1796,7 +1772,7 @@ pub mod tests {
         live.apply(running("output:1.5", 1, Channels::Stereo));
         let mut frame = 1024;
         let mut play = |live: &mut Live, wanted: &[Projection], levels: &[_], rows: usize| {
-            live.want(wanted, 2048);
+            live.want(wanted);
             for _ in 0..rows {
                 live.apply(Event::Spectrum(row_of(1, frame, levels)));
                 frame += 512;
@@ -1858,7 +1834,7 @@ pub mod tests {
     fn a_projection_goes_on_through_a_mono_source() {
         use Projection::{Side, Stereo};
         let mut live = Live::new();
-        live.want(&[Side], 2048);
+        live.want(&[Side]);
         live.apply(running("output:1.5", 1, Channels::Stereo));
         live.apply(Event::Spectrum(row_of(1, 1024, &[(Side, -10.0)])));
         live.apply(running("input:1.5", 2, Channels::Mono));
@@ -1872,92 +1848,93 @@ pub mod tests {
     }
 
     #[test]
-    fn a_mono_source_needs_only_one_place() {
-        use Projection::{Left, Side, Stereo};
+    fn holding_a_picture_copies_nothing_and_later_rows_do_not_change_it() {
+        use Projection::Stereo;
         let mut live = Live::new();
         live.apply(running("output:1.5", 1, Channels::Stereo));
-        // Something that was shown before still has its history, but no part in what follows.
-        live.apply(Event::Spectrum(row_of(1, 1024, &[(Stereo, -10.0)])));
-        assert_eq!(live.want(&[Left, Side], 8192), [Left]);
-        let both = [(Left, -30.0), (Side, -40.0)];
-        live.apply(Event::Spectrum(row_of(1, 1536, &both[..1])));
-        live.apply(running("input:1.5", 2, Channels::Mono));
-        for index in 0..4 {
-            let mono = row_of(2, 1024 + index * 512, &[(Stereo, -20.0)]);
-            live.apply(Event::Spectrum(mono));
-        }
-        assert!(live.refuses(Side));
-        assert!(live.freeze());
-        for signal in [live.now(), live.view()] {
-            for projection in [Left, Side] {
-                let mono = picture(signal, projection, 4);
-                assert_eq!(mono, [Some(-20.0); 4], "{projection:?}");
+        let mut frame = 1024;
+        let mut play = |live: &mut Live, level: f32, rows: usize| {
+            for _ in 0..rows {
+                live.apply(Event::Spectrum(row(1, frame, level)));
+                frame += 512;
             }
-            // What came before was another source, whose side nobody knows.
-            let strip = Strip::new(place(signal, 1, 1536) + 256.0, 512.0, 1);
-            assert_eq!(
-                signal.columns(Side, &strip).0[0].gap(),
-                Some(Gap::Unanalysed)
-            );
-            assert_eq!(signal.columns(Left, &strip).0[0].count, 1);
+        };
+        // The ring is full and in the middle of its next round.
+        play(&mut live, -20.0, HISTORY + 1000);
+        assert!(live.freeze());
+        let place = |signal: &Signal, slot: usize| {
+            let ring = signal.ring(Stereo, false).lock().unwrap();
+            ring.rows(&(slot..slot + 1)).0.as_ptr()
+        };
+        let shared = |live: &Live| {
+            let slots = 0..HISTORY;
+            let same = slots.filter(|at| place(live.now(), *at) == place(live.view(), *at));
+            same.count()
+        };
+        assert_eq!(shared(&live), HISTORY, "both have the same memory");
+        for (rows, left) in [(1, HISTORY - 64), (200, HISTORY - 4 * 64), (HISTORY, 0)] {
+            play(&mut live, -60.0, rows);
+            assert!(shared(&live) >= left, "only what changes is copied");
+            let held = live.view().ring(Stereo, false).lock().unwrap();
+            let level = |ring: &Ring, slot| dequantize(f32::from(ring.stored(slot, 9))).round();
+            assert!((0..HISTORY as u32).all(|slot| level(&held, slot) == -20.0));
+            let now = live.now().ring(Stereo, false).lock().unwrap();
+            let newest = slot(now.total() - 1) as u32;
+            assert_eq!(level(&now, newest), -60.0);
         }
-        // With two channels again there is none for it.
-        live.resume();
-        live.apply(running("output:1.5", 3, Channels::Stereo));
-        live.apply(Event::Spectrum(row_of(3, 1024, &both[..1])));
-        assert_eq!(picture(live.now(), Side, 1), [None]);
+        assert_eq!(shared(&live), 0);
     }
 
-    /// Memory of all histories, held ones included.
-    fn memory(live: &Live) -> usize {
+    /// Memory of all histories in bytes, held ones included. What they share counts once.
+    pub fn memory(live: &Live) -> usize {
         let held = live.held.iter().map(|held| &held.signal);
         let histories = held.chain([&live.signal]).flat_map(|it| &it.histories);
-        let bytes = |ring: &Mutex<Ring>| ring.lock().unwrap().data.len() * size_of::<u16>();
-        histories.map(|it| bytes(&it.stft) + bytes(&it.mel)).sum()
+        let rings = histories.flat_map(|it| [&it.stft, &it.mel]);
+        let blocks = rings.flat_map(|ring| ring.lock().unwrap().blocks.clone());
+        let sizes = blocks.map(|block| (block.as_ptr(), size_of_val(&block[..])));
+        sizes.collect::<HashMap<_, _>>().values().sum()
     }
 
     #[test]
-    fn all_histories_together_stay_within_their_memory() {
-        let sized = |frame, wanted: &[Projection], fft_size: usize| {
-            let mut row = row_of(
-                1,
-                frame,
-                &wanted.iter().map(|it| (*it, -20.0)).collect::<Vec<_>>(),
-            );
-            for spectrum in &mut row.spectra {
-                spectrum.stft_db = vec![-20.0; fft_size / 2 + 1].into();
-            }
-            row
-        };
+    fn memory_grows_with_what_is_kept_and_no_further() {
+        let bins = 4097 + MEL_BANDS;
+        let one = bins * HISTORY * size_of::<u16>();
         let mut live = Live::new();
+        live.want(&Projection::ALL);
         live.apply(running("output:1.5", 1, Channels::Stereo));
         let mut frame = 100_000;
-        for (fft_size, room) in [(8192, 1), (1024, 5), (4096, 2), (2048, 5), (8192, 1)] {
-            assert_eq!(room_for(fft_size), room);
-            // One after the other, as when somebody tries them all, and then all at once.
-            let mut all: Vec<_> = Projection::ALL.map(|it| vec![it]).into();
-            all.push(Projection::ALL.to_vec());
-            for (index, shown) in all.iter().enumerate() {
-                let before = live.now().wanted.clone();
-                let wanted = live.want(shown, fft_size).to_vec();
-                assert_eq!(wanted.len(), room.min(shown.len()));
-                let refused = shown.iter().filter(|it| live.refuses(**it)).count();
-                assert_eq!(wanted.len() + refused, shown.len());
-                // Whoever had a place keeps it.
-                let stays = before.iter().filter(|it| shown.contains(it)).take(room);
-                assert!(stays.into_iter().all(|it| wanted.contains(it)));
-                // Rows of the last FFT size can still be on their way.
-                let late = (index == 0).then_some(2048);
-                for size in late.into_iter().chain([fft_size]) {
-                    live.apply(Event::Spectrum(sized(frame, &wanted, size)));
-                    frame += 512;
-                    assert!(memory(&live) <= 2 * BUDGET, "{}", memory(&live));
+        let mut play = |live: &mut Live, rows: usize| {
+            for _ in 0..rows {
+                // As the engine does it: only what it was asked for.
+                let wanted = live.now().wanted.iter().map(|it| (*it, -20.0));
+                let mut row = row_of(1, frame, &wanted.collect::<Vec<_>>());
+                for spectrum in &mut row.spectra {
+                    spectrum.stft_db = vec![-20.0; 4097].into();
                 }
-                assert!(wanted.iter().all(|it| live.now().history(*it).is_some()));
-                assert!(live.freeze());
-                assert!(memory(&live) <= 2 * BUDGET, "{}", memory(&live));
+                live.apply(Event::Spectrum(row));
+                frame += 512;
             }
+        };
+        // Blocks that were never written are shared as well.
+        let spare = one / (HISTORY / BLOCK) * 5;
+        play(&mut live, BLOCK);
+        assert!(memory(&live) <= 2 * spare);
+        play(&mut live, HISTORY);
+        assert_eq!(memory(&live), 5 * one);
+        for _ in 0..3 {
+            assert!(live.freeze());
+            assert_eq!(memory(&live), 5 * one, "holding takes nothing yet");
+            play(&mut live, 1000);
+            assert!(memory(&live) <= 5 * one + 17 * spare);
         }
+        play(&mut live, HISTORY);
+        assert_eq!(memory(&live), 10 * one, "nothing is shared any longer");
+        live.resume();
+        assert_eq!(memory(&live), 5 * one);
+        // What nobody asks for goes when nothing is left of it.
+        live.want(&Projection::ALL[..1]);
+        play(&mut live, HISTORY + 5);
+        assert_eq!(memory(&live), one);
     }
 
     #[test]
@@ -1965,8 +1942,8 @@ pub mod tests {
         use Projection::{Left, Side, Stereo};
         let source = Fake::default();
         let mut feed = Feed::new(Box::new(source.clone()));
-        let asked = |feed: &mut Feed, needed: &[Projection], fft_size| {
-            feed.observe(needed, fft_size);
+        let asked = |feed: &mut Feed, needed: &[Projection]| {
+            feed.observe(needed);
             let sent = source.sent.lock().unwrap().drain(..).collect::<Vec<_>>();
             let observed = sent.into_iter().map(|command| match command {
                 Command::Observe(projections) => projections,
@@ -1974,15 +1951,14 @@ pub mod tests {
             });
             observed.collect::<Vec<_>>()
         };
-        assert_eq!(asked(&mut feed, &[Stereo], 2048), [[Stereo]]);
-        assert!(asked(&mut feed, &[Stereo], 2048).is_empty());
-        assert_eq!(asked(&mut feed, &[Left, Side], 2048), [[Left, Side]]);
-        assert_eq!(asked(&mut feed, &[Left, Side], 8192), [[Left]]);
-        assert_eq!(asked(&mut feed, &[], 8192), [[]; 1]);
+        assert_eq!(asked(&mut feed, &[Stereo]), [[Stereo]]);
+        assert!(asked(&mut feed, &[Stereo]).is_empty());
+        assert_eq!(asked(&mut feed, &[Left, Side]), [[Left, Side]]);
+        assert_eq!(asked(&mut feed, &[]), [[]; 1]);
         // Another engine knows nothing of that.
         let demo = Fake::default();
         feed.replace(Box::new(demo.clone()));
-        feed.observe(&[], 8192);
+        feed.observe(&[]);
         assert!(matches!(&demo.sent.lock().unwrap()[..], [Command::Observe(it)] if it.is_empty()));
     }
 

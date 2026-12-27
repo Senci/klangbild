@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{Receiver, TryRecvError, sync_channel},
     },
     time::{Duration, Instant},
@@ -83,6 +84,8 @@ pub struct App {
     portal: Portal,
     /// Missing only in tests.
     gpu: Option<RenderState>,
+    /// Set once the card has failed, until that has been told.
+    gpu_failed: Option<Arc<AtomicBool>>,
     pub demo: bool,
     start: StartEngine,
     waker: Waker,
@@ -167,6 +170,7 @@ enum About {
     Start,
     /// Settings and layouts that cannot be saved.
     Changes,
+    Graphics,
     File(u64, PathBuf),
 }
 
@@ -339,13 +343,11 @@ impl App {
             .wgpu_render_state
             .clone()
             .ok_or("No Vulkan graphics device is available")?;
-        Gpu::install(&gpu);
-        Ok(Self::assemble(
-            ctx,
-            Some(gpu),
-            Portal::watch(ctx.clone()),
-            launch,
-        ))
+        let failed = Gpu::install(&gpu, ctx);
+        let portal = Portal::watch(ctx.clone());
+        let mut app = Self::assemble(ctx, Some(gpu), portal, launch);
+        app.gpu_failed = Some(failed);
+        Ok(app)
     }
 
     fn assemble(ctx: &Context, gpu: Option<RenderState>, portal: Portal, launch: Launch) -> Self {
@@ -410,6 +412,7 @@ impl App {
             retired: Retired::default(),
             portal,
             gpu,
+            gpu_failed: None,
             demo,
             start,
             waker,
@@ -473,6 +476,12 @@ impl App {
         self.poll_dialog();
         self.poll_transfers();
         self.poll_saver();
+        let failed = |it: &mut Arc<AtomicBool>| it.load(Relaxed);
+        if self.gpu_failed.take_if(failed).is_some() {
+            let text = "The graphics card failed or has no memory left. Pictures can be missing \
+                        until Klangbild is started again.";
+            self.report(About::Graphics, text.to_owned(), None);
+        }
         // The main window may be hidden and get no passes.
         self.keep_quitting(&ctx);
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
@@ -1778,7 +1787,7 @@ impl App {
         let mut all = Projection::ALL.to_vec();
         all.retain(|projection| needed.contains(projection));
         let mut feed = self.feed.lock().expect("never poisoned");
-        feed.observe(&all, config.fft_size);
+        feed.observe(&all);
         drop(feed);
         let input = ctx.input(|input| {
             let moved = |event: &Event| matches!(event, Event::PointerMoved(_));
@@ -2137,6 +2146,21 @@ pub mod tests {
             self.app.shut_down();
             let _ = std::fs::remove_dir_all(&self.folder);
         }
+    }
+
+    #[test]
+    fn a_failed_graphics_card_is_told_once() {
+        let mut bench = Bench::new("graphics");
+        let failed = Arc::new(AtomicBool::new(false));
+        bench.app.gpu_failed = Some(Arc::clone(&failed));
+        bench.pass(MAIN, Vec::new());
+        assert!(bench.app.problems.is_empty());
+        failed.store(true, Relaxed);
+        bench.pass(MAIN, Vec::new());
+        assert!(bench.app.problems[0].text.contains("graphics card"));
+        bench.app.problems.clear();
+        bench.pass(MAIN, Vec::new());
+        assert!(bench.app.problems.is_empty());
     }
 
     #[test]
