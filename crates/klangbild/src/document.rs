@@ -889,11 +889,35 @@ fn free_backup(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> io::Res
     unreachable!("numbers do not run out")
 }
 
+/// Keeps a copy of what is in the file, unless one is there from an earlier start.
 fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    if let Some(kept) = copy_of(path, bytes) {
+        return Ok(kept);
+    }
     free_backup(path, |free| {
         let mut file = File::create_new(free)?;
         file.write_all(bytes)
     })
+}
+
+/// A backup of this file that holds exactly this.
+fn copy_of(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let prefix = path.with_extension("backup-");
+    let prefix = prefix.file_name()?.as_bytes();
+    let own = node(path).ok()?;
+    let mut entries = fs::read_dir(folder_of(path)).ok()?.filter_map(Result::ok);
+    let found = entries.find(|entry| {
+        let name = entry.file_name();
+        let number = name.as_bytes().strip_prefix(prefix);
+        let number = number.and_then(|rest| rest.strip_suffix(b".json"));
+        number.is_some_and(|number| number.iter().all(u8::is_ascii_digit))
+            // A link or another name of the file itself would be replaced along with it.
+            && entry.metadata().is_ok_and(|data| {
+                data.is_file() && data.len() == bytes.len() as u64 && Some(identity(&data)) != own
+            })
+            && read(&entry.path()).is_ok_and(|kept| kept == bytes)
+    });
+    found.map(|entry| entry.path())
 }
 
 /// Moves a file out of the way without reading it, and says where to.

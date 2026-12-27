@@ -2932,6 +2932,44 @@ pub mod tests {
     }
 
     #[test]
+    fn an_unusable_file_is_copied_once_however_often_it_is_started_with() {
+        use std::os::unix::fs::symlink;
+        let mut bench = Bench::new("copies");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        let copies = || {
+            let names = std::fs::read_dir(&folder).unwrap();
+            let mut names: Vec<_> = names
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.contains("backup"))
+                .collect();
+            names.sort();
+            names
+        };
+        // Neither is a copy, although both read the same as the file.
+        symlink("workspace.json", folder.join("workspace.backup-1.json")).unwrap();
+        std::fs::write(&file, "{ broken").unwrap();
+        std::fs::hard_link(&file, folder.join("workspace.backup-2.json")).unwrap();
+        for _ in 0..3 {
+            restart(&mut bench, file.clone());
+            let said = bench.notice();
+            assert!(said.contains("workspace.backup-3.json"), "{said}");
+            assert!(bench.quits());
+        }
+        assert_eq!(copies().len(), 3, "{:?}", copies());
+
+        // Another content is another copy, and an earlier one is found behind a gap.
+        std::fs::write(&file, "{ broken again").unwrap();
+        restart(&mut bench, file.clone());
+        assert!(bench.notice().contains("workspace.backup-4.json"));
+        std::fs::remove_file(folder.join("workspace.backup-1.json")).unwrap();
+        for _ in 0..2 {
+            restart(&mut bench, file.clone());
+            assert!(bench.notice().contains("workspace.backup-4.json"));
+        }
+        assert_eq!(copies().len(), 3, "{:?}", copies());
+    }
+
+    #[test]
     fn quitting_waits_for_the_last_change_and_for_exports() {
         let mut bench = Bench::new("quit");
         let export = bench.folder.join("export.json");
