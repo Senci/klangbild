@@ -1281,6 +1281,50 @@ mod tests {
     }
 
     #[test]
+    fn hints_about_a_channel_fit_into_narrow_panels() {
+        let mut bench = Bench::new("channel-narrow");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": channel("mel", "side") }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..1200, &[(Projection::Stereo, -10.0)]));
+        for (fft_size, wanted) in [(2048, "Side was not"), (8192, "at FFT size 8192")] {
+            if fft_size == 8192 {
+                // The left channel has the only place.
+                let mut both = split("row", channel("mel", "left"), channel("mel", "side"));
+                both["ratio"] = json!(0.5);
+                bench.app.document.settings.analysis.fft_size = fft_size;
+                bench.arrange(
+                    json!({ "windows": [{ "number": 1, "root": channel("mel", "left") }] }),
+                );
+                bench.arrange(json!({ "windows": [{ "number": 1, "root": both }] }));
+            }
+            for width in [170.0, 230.0, 330.0, 700.0] {
+                bench.size = Some(vec2(width, 400.0));
+                bench.rest();
+                for _ in 0..80 {
+                    bench.pass(MAIN, Vec::new());
+                }
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                let index = usize::from(fft_size == 8192);
+                let area = plot(&shapes, index);
+                let hint = shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text().contains(wanted) => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
+                    }
+                    _ => None,
+                });
+                let Some(hint) = hint else {
+                    assert!(area.width() < 90.0, "{fft_size}, {width}: nothing said");
+                    continue;
+                };
+                assert!(
+                    area.contains_rect(hint),
+                    "{fft_size}, {width}: {hint:?} {area:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_mono_source_offers_no_other_channel() {
         use Projection::{Side, Stereo};
         let mut bench = Bench::new("channel-mono");
@@ -1379,9 +1423,12 @@ mod tests {
         bench.feed(rows(1, 0..600, &[(Left, -20.0)]));
         passes(&mut bench);
         let (other, _) = bench.pass(2, Vec::new());
-        let count = |wanted: &str| texts(&other).iter().filter(|text| **text == wanted).count();
+        let count = |wanted: &str| {
+            let texts = texts(&other);
+            texts.iter().filter(|text| text.contains(wanted)).count()
+        };
         assert_eq!(
-            count("No memory for another channel"),
+            count("No memory for another channel at FFT size 8192"),
             1,
             "{:?}",
             texts(&other)

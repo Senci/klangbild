@@ -394,6 +394,32 @@ fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds:
         // One reading below the other.
         galley = layout(text.replace("   ", "\n"));
     }
+    boxed(ui, look, at, anchor, galley, bounds);
+}
+
+/// Says something in the middle of an area, in several lines if it is narrow.
+fn hint(ui: &Ui, look: &Look, area: Rect, text: &str) {
+    let color = look.tokens.text;
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        font::label(),
+        color,
+        (area.width() - 22.0).max(1.0),
+    );
+    job.halign = egui::Align::Center;
+    let galley = ui.painter().layout_job(job);
+    boxed(ui, look, area.center(), Align2::CENTER_CENTER, galley, area);
+}
+
+fn boxed(
+    ui: &Ui,
+    look: &Look,
+    at: egui::Pos2,
+    anchor: Align2,
+    galley: std::sync::Arc<egui::Galley>,
+    bounds: Rect,
+) {
+    let tokens = look.tokens;
     let size = galley.size() + vec2(14.0, 8.0);
     let mut rect = anchor.anchor_size(at, size);
     // Keep it inside the panel.
@@ -420,7 +446,8 @@ fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds:
         Stroke::new(1.0, tokens.hairline),
         egui::StrokeKind::Inside,
     );
-    let at = rect.min + vec2(7.0, 4.0);
+    // Centred text begins left of its origin.
+    let at = rect.min + vec2(7.0, 4.0) - galley.rect.min.to_vec2();
     ui.painter().galley(at, galley, Color32::PLACEHOLDER);
 }
 

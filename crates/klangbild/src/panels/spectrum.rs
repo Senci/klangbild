@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use klangbild_core::MEL_BANDS;
 
-use super::{PanelCx, channel_setting, faint, name_channel, notice, pixel_at, pixels, tag};
+use super::{PanelCx, channel_setting, faint, hint, name_channel, notice, pixel_at, pixels, tag};
 use crate::{
     axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
     command::Command,
@@ -333,16 +333,16 @@ pub fn show(
 
     let (from, to) = longest(&missing);
     let [from, to] = [from, to].map(|x| plot.left() + x as f32 / scale);
-    if to - from > 110.0 {
+    if to - from > 80.0 {
         // The lines there could also be a loss, or a source that delivered nothing.
         let text = if cx.live.refuses(shown) && !cx.live.holds(cx.link.linked) {
-            "No memory for another channel".to_owned()
+            let size = cx.settings.analysis.fft_size;
+            format!("No memory for another channel at FFT size {size}")
         } else {
             format!("{} was not analysed", view.channel.label())
         };
         let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
-        let centre = Align2::CENTER_CENTER;
-        tag(ui, &cx.look, area.center(), centre, &text, area);
+        hint(ui, &cx.look, area, &text);
     }
     name_channel(ui, plot, view.channel, cx);
 
