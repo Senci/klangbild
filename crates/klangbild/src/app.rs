@@ -1985,6 +1985,188 @@ pub mod tests {
         bench.settle();
     }
 
+    /// Whether the app offers to set the settings file aside.
+    fn offers_to_set_aside(bench: &Bench) -> bool {
+        let mut problems = bench.app.problems.iter();
+        problems.any(|problem| matches!(problem.action, Some(("Set aside", _))))
+    }
+
+    /// Changes something and asks to quit, which saves. Returns whether the app may end.
+    fn change_and_quit(bench: &mut Bench, name: &str) -> bool {
+        bench.app.question = None;
+        bench.run(Command::SaveAs(name.to_owned()));
+        bench.quits()
+    }
+
+    #[test]
+    fn settings_behind_a_path_that_leads_nowhere_are_not_a_first_start() {
+        use std::os::unix::fs::symlink;
+        let cases = [
+            ("profile", "sub/..", "profile/workspace.json"),
+            ("alias", "sub", "alias/../workspace.json"),
+        ];
+        // Whether the user asks to set the file aside while the path leads nowhere, and once it
+        // leads to the settings.
+        for (early, late, (link, target, config)) in [false, true]
+            .into_iter()
+            .flat_map(|early| [false, true].map(|late| (early, late)))
+            .flat_map(|(early, late)| cases.map(|case| (early, late, case)))
+        {
+            let mut bench = Bench::new(&format!("unreached-{link}-{early}-{late}"));
+            assert!(change_and_quit(&mut bench, "Personal"));
+            let folder = bench.folder.clone();
+            let file = bench.file();
+            let original = std::fs::read(&file).unwrap();
+            let backup = folder.join("workspace.backup-1.json");
+            symlink(target, folder.join(link)).unwrap();
+            restart(&mut bench, folder.join(config));
+            let said = bench.notice();
+            assert!(said.contains("cannot be reached"), "{config}: {said}");
+            assert!(offers_to_set_aside(&bench), "{config}: {said}");
+
+            let set_aside = |bench: &mut Bench| {
+                bench.app.question = None;
+                bench.act(Action::SaveSettings);
+                bench.quits()
+            };
+            if early {
+                assert!(!set_aside(&mut bench), "there is nowhere to save to");
+                assert_eq!(std::fs::read(&file).unwrap(), original);
+            }
+            // The export creates the folder, and now the path leads to the settings.
+            let rescue = folder.join("sub/layout.json");
+            let said = export_to(&mut bench, &rescue);
+            assert!(said.contains("Exported to"), "{config}: {said}");
+            assert!(folder.join(config).exists());
+            // The answer from before was about a path that led nowhere, not about this file.
+            assert!(!change_and_quit(&mut bench, "After"), "{config} {early}");
+            assert_eq!(std::fs::read(&file).unwrap(), original, "{config}");
+            assert!(!backup.exists());
+
+            let wanted = if late {
+                assert!(set_aside(&mut bench), "{config}: {}", bench.notice());
+                assert_eq!(std::fs::read(&backup).unwrap(), original);
+                "After"
+            } else {
+                "Personal"
+            };
+            restart(&mut bench, file.clone());
+            assert_eq!(bench.app.document.current().name, wanted);
+        }
+    }
+
+    #[test]
+    fn a_settings_link_that_leads_nowhere_is_not_a_first_start() {
+        use std::os::unix::fs::symlink;
+        // Into a folder that is missing, and to a file that is.
+        for target in ["dots/settings.json", "settings.json"] {
+            let name = format!("dangling-{}", target.len());
+            let mut bench = Bench::new(&name);
+            let (folder, file) = (bench.folder.clone(), bench.file());
+            symlink(target, &file).unwrap();
+            restart(&mut bench, file.clone());
+            let said = bench.notice();
+            assert!(said.contains("leads nowhere"), "{target}: {said}");
+            assert!(offers_to_set_aside(&bench), "{said}");
+            assert!(!change_and_quit(&mut bench, "Mine"), "{target}");
+            assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+
+            // What the link leads to shows up, as when a drive is mounted.
+            let theirs = folder.join(target);
+            std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+            std::fs::write(&theirs, "theirs").unwrap();
+            assert!(!change_and_quit(&mut bench, "More"), "{target}");
+            assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+            assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+
+            // Only the answer moves the link, and what it leads to stays.
+            bench.app.question = None;
+            bench.act(Action::SaveSettings);
+            assert!(bench.quits(), "{}", bench.notice());
+            let backup = folder.join("workspace.backup-1.json");
+            assert!(std::fs::symlink_metadata(backup).unwrap().is_symlink());
+            assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+            assert_eq!(document::load(&file).document, bench.app.document);
+        }
+    }
+
+    #[test]
+    fn a_file_that_appears_or_changes_during_a_session_is_not_replaced() {
+        let mut bench = Bench::new("appears");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        // After a first start, and again after the app has saved itself.
+        for (round, name) in ["Mine", "More"].into_iter().enumerate() {
+            let theirs = format!("theirs {round}");
+            std::fs::write(&file, &theirs).unwrap();
+            assert!(!change_and_quit(&mut bench, name), "{round}");
+            let said = bench.notice();
+            assert!(said.contains("has not read"), "{said}");
+            assert!(offers_to_set_aside(&bench), "{said}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+            // Nor later.
+            assert!(!change_and_quit(&mut bench, "Later"), "{round}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+
+            bench.app.question = None;
+            bench.act(Action::SaveSettings);
+            assert!(bench.quits(), "{}", bench.notice());
+            let backup = folder.join(format!("workspace.backup-{}.json", round + 1));
+            assert_eq!(std::fs::read_to_string(backup).unwrap(), theirs);
+            assert_eq!(document::load(&file).document, bench.app.document);
+        }
+    }
+
+    #[test]
+    fn a_path_that_starts_to_lead_elsewhere_replaces_nothing_there() {
+        use std::os::unix::fs::symlink;
+        let mut bench = Bench::new("retargeted");
+        assert!(change_and_quit(&mut bench, "Here"));
+        let folder = bench.folder.clone();
+        let other = folder.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let theirs = document::Document::default().to_json();
+        std::fs::write(other.join("workspace.json"), &theirs).unwrap();
+        let current = folder.join("current");
+        symlink(".", &current).unwrap();
+        restart(&mut bench, current.join("workspace.json"));
+        std::fs::remove_file(&current).unwrap();
+        symlink("other", &current).unwrap();
+        assert!(!change_and_quit(&mut bench, "Mine"));
+        let there = std::fs::read_to_string(other.join("workspace.json")).unwrap();
+        assert_eq!(there, theirs);
+    }
+
+    #[test]
+    fn a_first_start_and_settings_behind_a_link_keep_working() {
+        use std::os::unix::fs::symlink;
+        let mut bench = Bench::new("usual");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        let welcomed = |bench: &Bench| bench.notice().contains("Right-click any panel");
+        // A first start, also where the folder is missing.
+        for config in [file.clone(), folder.join("new/deeper/workspace.json")] {
+            restart(&mut bench, config.clone());
+            assert!(welcomed(&bench), "{}", bench.notice());
+            assert!(!offers_to_set_aside(&bench));
+            for name in ["One", "Two"] {
+                assert!(change_and_quit(&mut bench, name), "{}", bench.notice());
+            }
+            restart(&mut bench, config);
+            assert!(!welcomed(&bench));
+            assert_eq!(bench.app.document.current().name, "Two");
+        }
+
+        std::fs::create_dir(folder.join("dots")).unwrap();
+        std::fs::rename(&file, folder.join("dots/settings.json")).unwrap();
+        symlink("dots/settings.json", &file).unwrap();
+        for name in ["Three", "Four"] {
+            restart(&mut bench, file.clone());
+            assert!(change_and_quit(&mut bench, name), "{}", bench.notice());
+            assert!(change_and_quit(&mut bench, name), "{}", bench.notice());
+        }
+        restart(&mut bench, file);
+        assert_eq!(bench.app.document.current().name, "Four 2");
+    }
+
     #[test]
     fn quitting_waits_for_the_last_change_and_for_exports() {
         let mut bench = Bench::new("quit");
