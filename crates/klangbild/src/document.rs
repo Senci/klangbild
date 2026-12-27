@@ -936,11 +936,20 @@ pub fn load(path: &Path) -> Loaded {
 
 const PROTECTED: &str = "Changes are not saved until you set that file aside.";
 
+/// Names a copy where the name of the file leaves no room for more.
+const SHORT: &str = "klangbild";
+
 /// The first unused name for a copy, tried by `create`.
 fn free_backup(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
     for number in 1.. {
-        let free = path.with_extension(format!("backup-{number}.json"));
-        match create(&free) {
+        let suffix = format!("backup-{number}.json");
+        let mut free = path.with_extension(&suffix);
+        let mut created = create(&free);
+        if matches!(&created, Err(error) if error.kind() == io::ErrorKind::InvalidFilename) {
+            free = path.with_file_name(format!("{SHORT}.{suffix}"));
+            created = create(&free);
+        }
+        match created {
             Ok(()) => return Ok(free),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -972,12 +981,14 @@ fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 /// A backup of this file that holds exactly this.
 fn copy_of(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
     let prefix = path.with_extension("backup-");
-    let prefix = prefix.file_name()?.as_bytes();
+    let short = format!("{SHORT}.backup-");
+    let prefixes = [prefix.file_name()?.as_bytes(), short.as_bytes()];
     let own = node(path).ok()?;
     let mut entries = fs::read_dir(folder_of(path)).ok()?.filter_map(Result::ok);
     let found = entries.find(|entry| {
         let name = entry.file_name();
-        let number = name.as_bytes().strip_prefix(prefix);
+        let mut prefixes = prefixes.iter();
+        let number = prefixes.find_map(|prefix| name.as_bytes().strip_prefix(*prefix));
         let number = number.and_then(|rest| rest.strip_suffix(b".json"));
         number.is_some_and(|number| number.iter().all(u8::is_ascii_digit))
             // A link or another name of the file itself would be replaced along with it.
@@ -2151,12 +2162,42 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_backup_protects_the_original() {
-        let folder = Folder::new("nobackup");
+    fn a_name_without_room_for_a_copy_gets_a_short_one() {
+        let folder = Folder::new("long");
         // Too long for a file name once the backup number is added.
         let path = folder.0.join(format!("{}.json", "x".repeat(245)));
-        fs::write(&path, settings_with(r#"{ "notes": "mine" }"#)).unwrap();
-        let loaded = load(&path);
+        let [first, second] = [1, 2].map(|it| folder.0.join(format!("klangbild.backup-{it}.json")));
+        fs::write(&path, LOSSY).unwrap();
+        for _ in 0..3 {
+            let loaded = load(&path);
+            assert!(!loaded.protected, "{:?}", loaded.notice);
+            let said = loaded.notice.unwrap();
+            assert!(said.contains(first.to_str().unwrap()), "{said}");
+        }
+        assert!(is_copy(&first, LOSSY));
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 2);
+
+        // Setting aside finds a name too, and takes no existing one.
+        fs::write(&path, "theirs").unwrap();
+        let mut saver = Saver::new(path.clone(), &Document::default(), true, || {});
+        saver.set_aside();
+        assert!(saver.finish(), "{:?}", saver.take_error());
+        let kept = fs::canonicalize(&second).unwrap();
+        assert_eq!(saver.take_moved(), Some(kept));
+        assert!(is_copy(&second, "theirs") && is_copy(&first, LOSSY));
+    }
+
+    #[test]
+    fn a_missing_backup_protects_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("nobackup");
+        fs::write(folder.file(), LOSSY).unwrap();
+        let allow = |mode| {
+            fs::set_permissions(&folder.0, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        let loaded = load(&folder.file());
+        allow(0o700);
         assert!(loaded.protected);
         assert!(loaded.notice.unwrap().ends_with(PROTECTED));
     }
