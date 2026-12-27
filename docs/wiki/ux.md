@@ -49,7 +49,7 @@ Mel bands without data are hatched, and the pointer says so. Commands that need 
 
 Klangbild never replaces a file whose content it does not know: exports only replace exported layouts or empty files, and settings changed from outside stay until the user chooses "Set aside".
 
-A settings file is read only if it holds `version`, `settings`, `current` and `layouts`, as every released version wrote them. Broken, partial and foreign files stay where they are, and the app says what is missing. If saving would drop or change anything in one of our own files, a checked copy is made first and its path is shown.
+A settings file is read only if it holds `version`, `settings`, `current` and `layouts`, as every released version wrote them. Broken, partial and foreign files stay where they are, and the app says what is missing. If saving would drop or change anything in one of our own files, a checked copy is made first and its path is shown. The copy has to exist right before the first replacement; if it is gone, it is made again, and without one nothing is replaced.
 
 "Save settings now" writes or compares the file and never moves it. Only "Set aside the settings file" moves a file away, and it says where to. A settings file that is a link stays one, and its target follows the same rules. If the target of a link is missing, only "Set aside" creates it.
 
@@ -68,7 +68,7 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 
 - Spectrogram, Mel and oscilloscope each show stereo, left, right, mid or side, chosen in the options, the menu or the palette, with undo. Stereo is the default and looks as before.
 - The channel leads the title and every reading, except for stereo. Time for which a channel was not computed says so, for example "Side was not analysed"; it is never filled in.
-- Titles and names in the plot follow what is in view, not the newest source: "Mono", or "Side, Mono" for a mixed picture. The name of an earlier source stays readable while its end is out of view, and the toolbar names the source of a frozen picture.
+- Titles and names in the plot follow what is in view, not the newest source: "Mono", or "Side, Mono" for a mixed picture. The name of an earlier source stays readable while its end is out of view, and the toolbar names a frozen source only if that holds for every linked panel on screen. Otherwise it tells the picture and its end apart, for example "Frozen: Mic, end: DAW".
 - Mono audio belongs to every channel choice, so changing it never hides mono audio. The choice is disabled only if the newest source is mono and no stereo part is in view.
 - While pictures look back, meters, stereo field and oscilloscope say from when their reading is.
 - Panels behind a tab or a maximized panel keep their history.

@@ -12,11 +12,11 @@ sources:
 
 ## Now
 
-- [ ] Independent review of the channel choice, touch zoom and the released saving fixes
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
+- [ ] Review the kept copy of settings and the toolbar's source names, together with the waveform view
 - [ ] Accessibility text for the plots: what is shown, from when, and the reading at the cursor
 - [ ] Stereo field: the label "Side energy by band" is cut off in a narrow panel
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load

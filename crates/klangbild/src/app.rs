@@ -3187,6 +3187,24 @@ pub mod tests {
     }
 
     #[test]
+    fn a_copy_moved_back_before_the_first_save_is_not_lost_with_it() {
+        let own = own_settings("own-before-restore");
+        let lossy = own.replacen('{', r#"{ "notes": "mine","#, 1);
+        for link in [false, true] {
+            let mut bench = Bench::new(&format!("restored-{link}"));
+            let file = bench.file();
+            let theirs = place(&bench, link, lossy.as_bytes());
+            restart(&mut bench, file);
+            let copy = bench.folder.join("workspace.backup-1.json");
+            std::fs::rename(&copy, &theirs).unwrap();
+            assert!(change_and_quit(&mut bench, "More"), "{}", bench.notice());
+            assert_ne!(std::fs::read_to_string(&theirs).unwrap(), lossy);
+            let kept = std::fs::read_to_string(&copy).ok();
+            assert_eq!(kept.as_ref(), Some(&lossy), "link {link}");
+        }
+    }
+
+    #[test]
     fn what_the_app_wrote_itself_needs_no_copy() {
         let mut bench = Bench::new("own-windows");
         let numbers = |bench: &Bench| {

@@ -96,11 +96,16 @@ pub struct Document {
 /// What the settings file held when the document was loaded, so that saving knows what it may
 /// replace. It is not part of what the document says and never makes two documents differ.
 #[derive(Clone, Default)]
-struct Source(Option<Arc<[u8]>>);
+struct Source {
+    bytes: Option<Arc<[u8]>>,
+    /// Where the user was told that these bytes are copied, because writing loses some of what
+    /// they hold. Until they are first replaced, such a copy has to be there.
+    copy: Option<PathBuf>,
+}
 
 impl fmt::Debug for Source {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let size = self.0.as_ref().map(|bytes| bytes.len());
+        let size = self.bytes.as_ref().map(|bytes| bytes.len());
         write!(formatter, "Source({size:?})")
     }
 }
@@ -891,6 +896,7 @@ pub fn load(path: &Path) -> Loaded {
             return loaded(Document::default(), Some(notice), true);
         }
     };
+    let mut copy = None;
     let mut result = if issues.is_empty() && keeps(&document.to_json(), &bytes) {
         loaded(document, None, false)
     } else {
@@ -908,9 +914,11 @@ pub fn load(path: &Path) -> Loaded {
         };
         let (notice, protected) = match backup(path, &bytes) {
             Ok(kept) => {
-                let kept = kept.display();
-                eprintln!("klangbild: {reason} Original: {kept}");
-                (format!("{reason} The original is kept as {kept}."), false)
+                let shown = kept.display();
+                eprintln!("klangbild: {reason} Original: {shown}");
+                let notice = format!("{reason} The original is kept as {shown}.");
+                copy = Some(kept);
+                (notice, false)
             }
             Err(error) => {
                 let notice = format!("{reason} A copy could not be made: {error}. {PROTECTED}");
@@ -919,17 +927,29 @@ pub fn load(path: &Path) -> Loaded {
         };
         loaded(document, Some(notice), protected)
     };
-    result.document.source = Source(Some(bytes.into()));
+    result.document.source = Source {
+        bytes: Some(bytes.into()),
+        copy,
+    };
     result
 }
 
 const PROTECTED: &str = "Changes are not saved until you set that file aside.";
 
+/// Names a copy where the name of the file leaves no room for more.
+const SHORT: &str = "klangbild";
+
 /// The first unused name for a copy, tried by `create`.
 fn free_backup(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
     for number in 1.. {
-        let free = path.with_extension(format!("backup-{number}.json"));
-        match create(&free) {
+        let suffix = format!("backup-{number}.json");
+        let mut free = path.with_extension(&suffix);
+        let mut created = create(&free);
+        if matches!(&created, Err(error) if error.kind() == io::ErrorKind::InvalidFilename) {
+            free = path.with_file_name(format!("{SHORT}.{suffix}"));
+            created = create(&free);
+        }
+        match created {
             Ok(()) => return Ok(free),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -961,12 +981,14 @@ fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 /// A backup of this file that holds exactly this.
 fn copy_of(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
     let prefix = path.with_extension("backup-");
-    let prefix = prefix.file_name()?.as_bytes();
+    let short = format!("{SHORT}.backup-");
+    let prefixes = [prefix.file_name()?.as_bytes(), short.as_bytes()];
     let own = node(path).ok()?;
     let mut entries = fs::read_dir(folder_of(path)).ok()?.filter_map(Result::ok);
     let found = entries.find(|entry| {
         let name = entry.file_name();
-        let number = name.as_bytes().strip_prefix(prefix);
+        let mut prefixes = prefixes.iter();
+        let number = prefixes.find_map(|prefix| name.as_bytes().strip_prefix(*prefix));
         let number = number.and_then(|rest| rest.strip_suffix(b".json"));
         number.is_some_and(|number| number.iter().all(u8::is_ascii_digit))
             // A link or another name of the file itself would be replaced along with it.
@@ -1000,16 +1022,20 @@ const UNSEEN: &str = "the settings file holds something that Klangbild has not r
 
 const NOWHERE: &str = "the settings file is a link that leads nowhere. \
                        It stays until you set it aside";
+const UNCOPIED: &str = "there is no copy of what the settings file holds. \
+                        It stays as it is until you set it aside";
 
 /// Writes the settings, but only where there is nothing, or in place of `known`, which is what was
 /// read or written there. A link stays one: the same holds for the file that it leads to. Anything
 /// else stays, and `unseen` says why the file is protected. With `aside` the user has asked for
-/// that to be moved away first; `moved` says where to.
+/// that to be moved away first; `moved` says where to. `keep` is asked right before the file is
+/// replaced and can still object; it is told what was moved away.
 fn save(
     path: &Path,
     text: &str,
     known: Option<&[u8]>,
     aside: bool,
+    keep: impl FnOnce(Option<&Path>) -> io::Result<()>,
     moved: &mut Option<PathBuf>,
     unseen: &mut Option<&'static str>,
 ) -> io::Result<()> {
@@ -1053,18 +1079,23 @@ fn save(
     destination.replace_if(text, |file| {
         still_leads_there()?;
         match fs::symlink_metadata(file) {
-            Err(error) if is_missing(&error) && !is_lost(file) => return Ok(()),
+            Err(error) if is_missing(&error) && !is_lost(file) => {}
             Err(error) => return Err(error),
             // The rename fails and says why.
             Ok(data) if data.is_dir() => return Ok(()),
-            Ok(_) => {}
+            Ok(_) if read(file).is_ok_and(|bytes| Some(&bytes[..]) == known) => {}
+            Ok(_) => {
+                *unseen = Some(UNSEEN);
+                return Err(io::Error::other(UNSEEN));
+            }
         }
-        if read(file).is_ok_and(|bytes| Some(&bytes[..]) == known) {
-            Ok(())
-        } else {
-            *unseen = Some(UNSEEN);
-            Err(io::Error::other(UNSEEN))
-        }
+        keep(moved.as_deref()).map_err(|error| {
+            *unseen = Some(UNCOPIED);
+            io::Error::other(format!(
+                "the copy of the original settings is gone and could not be made again: {error}. \
+                 {PROTECTED}"
+            ))
+        })
     })
 }
 
@@ -1200,10 +1231,11 @@ impl Saver {
         };
         let shared = Arc::new((Mutex::new(queue), Condvar::new()));
         // A protected file is nothing that may be replaced, even if it was read.
-        let known = document.source.0.clone().filter(|_| !protected);
+        let known = document.source.bytes.clone().filter(|_| !protected);
+        let copy = document.source.copy.clone();
         let worker = std::thread::spawn({
             let shared = Arc::clone(&shared);
-            move || save_all(&path, &shared, known, wake)
+            move || save_all(&path, &shared, known, copy, wake)
         });
         Self {
             shared,
@@ -1261,7 +1293,8 @@ impl Saver {
         });
     }
 
-    /// Takes the name under which a file was set aside.
+    /// Takes the name under which a file was set aside, or under which the original is kept now
+    /// that its announced copy was gone.
     pub fn take_moved(&self) -> Option<PathBuf> {
         self.queue().moved.take()
     }
@@ -1321,6 +1354,8 @@ fn save_all(
     shared: &(Mutex<Queue>, Condvar),
     // What the file held when it was last read or written.
     mut known: Option<Arc<[u8]>>,
+    // Where a copy of that was announced, as long as there has to be one.
+    mut copy: Option<PathBuf>,
     wake: impl Fn(),
 ) {
     let (queue, changed) = shared;
@@ -1353,25 +1388,43 @@ fn save_all(
         drop(guard);
 
         // Slow writing does not hold up anyone who has something new.
-        let (mut moved, mut unseen) = (None, None);
+        let (mut moved, mut unseen, mut recopied) = (None, None, None);
         let known_now = known.as_deref();
-        let result = save(path, &text, known_now, aside, &mut moved, &mut unseen);
+        // The copy may be gone by now, moved back over the file for one.
+        let keep = |moved: Option<&Path>| {
+            let (Some(told), Some(original)) = (&copy, known_now) else {
+                return Ok(());
+            };
+            // Setting aside may just have kept the original itself.
+            if moved.is_some_and(|file| read(file).is_ok_and(|bytes| bytes == original)) {
+                return Ok(());
+            }
+            let kept = backup(path, original)?;
+            recopied = (kept != *told).then_some(kept);
+            Ok(())
+        };
+        let result = save(path, &text, known_now, aside, keep, &mut moved, &mut unseen);
+        if let Some(kept) = &recopied {
+            eprintln!("klangbild: the original is now kept as {}", kept.display());
+            copy = Some(kept.clone());
+        }
 
         failing = result.is_err();
         let mut guard = queue.lock().expect("never poisoned");
         // Somebody may have started to wait in the meantime.
-        news |= failing || guard.hurry;
+        news |= failing || guard.hurry || recopied.is_some();
         guard.tried = number;
         // Nothing is in the way any longer.
         if result.is_ok() || moved.is_some() {
             guard.protected = None;
         }
         guard.protected = unseen.or(guard.protected);
-        guard.moved = moved.or(guard.moved.take());
+        guard.moved = moved.or(recopied).or(guard.moved.take());
         match result {
             Ok(()) => {
                 guard.written = number;
                 known = Some(text.into_bytes().into());
+                copy = None;
             }
             Err(error) => {
                 eprintln!("klangbild: cannot save {}: {error}", path.display());
@@ -1995,13 +2048,156 @@ mod tests {
         assert_eq!(fs::metadata(kept).unwrap().len(), MAX_FILE + 1);
     }
 
+    /// Ours, with an entry that saving drops.
+    const LOSSY: &str =
+        r#"{"settings":{},"version":2,"layouts":[],"current":"Overview","notes":"mine"}"#;
+
+    /// Whether a numbered copy, a file of its own, holds exactly these bytes.
+    fn is_copy(path: &Path, bytes: &str) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|data| data.is_file() && data.nlink() == 1)
+            && fs::read(path).is_ok_and(|kept| kept == bytes.as_bytes())
+    }
+
     #[test]
-    fn a_missing_backup_protects_the_original() {
-        let folder = Folder::new("nobackup");
+    fn a_copy_that_is_gone_by_the_first_save_is_made_again() {
+        use std::os::unix::fs::symlink;
+        type Disturb = fn(&Path, &Path);
+        // Whether the first name is free again for the new copy.
+        let cases: [(&str, bool, Disturb); 5] = [
+            ("moved-back", true, |copy, file| {
+                fs::rename(copy, file).unwrap();
+            }),
+            ("removed", true, |copy, _| fs::remove_file(copy).unwrap()),
+            ("changed", false, |copy, _| {
+                fs::write(copy, "other").unwrap()
+            }),
+            ("another-name", false, |copy, file| {
+                fs::remove_file(copy).unwrap();
+                fs::hard_link(file, copy).unwrap();
+            }),
+            ("a-link", false, |copy, file| {
+                fs::remove_file(copy).unwrap();
+                symlink(file, copy).unwrap();
+            }),
+        ];
+        for ((name, same, disturb), link) in cases
+            .into_iter()
+            .flat_map(|case| [false, true].map(|link| (case, link)))
+        {
+            let folder = Folder::new(&format!("gone-{name}-{link}"));
+            let mut file = folder.file();
+            if link {
+                symlink("theirs.json", &file).unwrap();
+                file = folder.0.join("theirs.json");
+            }
+            fs::write(&file, LOSSY).unwrap();
+            let loaded = load(&folder.file());
+            let [first, second] =
+                [1, 2].map(|it| folder.0.join(format!("workspace.backup-{it}.json")));
+            assert!(is_copy(&first, LOSSY), "{name}, link {link}");
+            let mut saver = folder.saver(&loaded.document, loaded.protected);
+            disturb(&first, &file);
+
+            let mut changed = loaded.document.clone();
+            changed.settings.appearance.scale = 1.2;
+            saver.record(&mut History::new(loaded.document), &changed);
+            assert!(saver.finish(), "{name}, link {link}");
+            assert_eq!(load(&folder.file()).document, changed);
+            let kept = if same { &first } else { &second };
+            assert!(is_copy(kept, LOSSY), "{name}, link {link}");
+            // Only a name that was not told at the start is news.
+            let told = (!same).then(|| second.clone());
+            assert_eq!(saver.take_moved(), told, "{name}, link {link}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_replaced_while_no_copy_can_be_made() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for aside in [false, true] {
+            // Copies go next to the link, settings are written where it leads.
+            let folder = Folder::new(&format!("no-room-{aside}"));
+            let dots = folder.0.join("dots");
+            fs::create_dir(&dots).unwrap();
+            let theirs = dots.join("theirs.json");
+            fs::write(&theirs, LOSSY).unwrap();
+            symlink("dots/theirs.json", folder.file()).unwrap();
+            let loaded = load(&folder.file());
+            let mut saver = folder.saver(&loaded.document, loaded.protected);
+            let copy = folder.0.join("workspace.backup-1.json");
+            fs::remove_file(&copy).unwrap();
+            let allow = |mode| {
+                fs::set_permissions(&folder.0, fs::Permissions::from_mode(mode)).unwrap();
+            };
+
+            allow(0o500);
+            saver.save_now();
+            let error = wait_for(|| {
+                let saved = saver.is_clean().then(|| "it was saved".to_owned());
+                saver.take_error().or(saved)
+            });
+            assert!(error.contains("copy"), "{error}");
+            assert!(saver.is_protected());
+            assert_eq!(fs::read_to_string(&theirs).unwrap(), LOSSY);
+
+            let kept = if aside {
+                // Moving the file away keeps the original, so nothing else is needed.
+                saver.set_aside();
+                dots.join("theirs.backup-1.json")
+            } else {
+                allow(0o700);
+                saver.save_now();
+                copy
+            };
+            wait_for(|| saver.is_clean().then_some(()));
+            allow(0o700);
+            assert!(is_copy(&kept, LOSSY), "aside {aside}");
+
+            // The duty ended with that.
+            fs::remove_file(&kept).unwrap();
+            saver.save_now();
+            assert!(saver.finish());
+            assert!(!kept.exists());
+        }
+    }
+
+    #[test]
+    fn a_name_without_room_for_a_copy_gets_a_short_one() {
+        let folder = Folder::new("long");
         // Too long for a file name once the backup number is added.
         let path = folder.0.join(format!("{}.json", "x".repeat(245)));
-        fs::write(&path, settings_with(r#"{ "notes": "mine" }"#)).unwrap();
-        let loaded = load(&path);
+        let [first, second] = [1, 2].map(|it| folder.0.join(format!("klangbild.backup-{it}.json")));
+        fs::write(&path, LOSSY).unwrap();
+        for _ in 0..3 {
+            let loaded = load(&path);
+            assert!(!loaded.protected, "{:?}", loaded.notice);
+            let said = loaded.notice.unwrap();
+            assert!(said.contains(first.to_str().unwrap()), "{said}");
+        }
+        assert!(is_copy(&first, LOSSY));
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 2);
+
+        // Setting aside finds a name too, and takes no existing one.
+        fs::write(&path, "theirs").unwrap();
+        let mut saver = Saver::new(path.clone(), &Document::default(), true, || {});
+        saver.set_aside();
+        assert!(saver.finish(), "{:?}", saver.take_error());
+        let kept = fs::canonicalize(&second).unwrap();
+        assert_eq!(saver.take_moved(), Some(kept));
+        assert!(is_copy(&second, "theirs") && is_copy(&first, LOSSY));
+    }
+
+    #[test]
+    fn a_missing_backup_protects_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("nobackup");
+        fs::write(folder.file(), LOSSY).unwrap();
+        let allow = |mode| {
+            fs::set_permissions(&folder.0, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        let loaded = load(&folder.file());
+        allow(0o700);
         assert!(loaded.protected);
         assert!(loaded.notice.unwrap().ends_with(PROTECTED));
     }
