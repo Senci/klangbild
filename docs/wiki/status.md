@@ -12,12 +12,11 @@ sources:
 
 ## Now
 
+- [ ] Independent review of the bass view and of the last spectrum graph fixes
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
-- [ ] Second reading of the last spectrum graph fixes, together with the bass view
-- [ ] Oscilloscope: its note moves away from the pointer, so the help on it cannot be reached
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 
@@ -25,8 +24,7 @@ sources:
 
 Order and acceptance checks: [product design](../research/product-design.md).
 
-- [ ] Contract additions: channel modes, waveform blocks, bass stream, reference profiles, RMS
-- [ ] Bass view with higher frequency resolution
+- [ ] Contract addition: reference profiles
 - [ ] Reference curves captured from live audio or a file
 - [ ] Layouts by task: mix, bass, master, file audit, small tile
 - [ ] Contrast and tilt controls, attack detection, local beat grid
@@ -40,6 +38,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Bass view with an analysis of its own, and a layout for it
 - [x] Spectrum graph with 500 ms mean and 1 s maximum, linked to moment and frequency
 - [x] Waveform panel with running RMS on the shared time axis; texts for screen readers on every plot
 - [x] Only files that Klangbild wrote are read and replaced as settings; a copy is kept if saving would drop anything

@@ -8,7 +8,7 @@ A Linux desktop app, written in Rust, for seeing and auditing audio signals. Des
 
 ## What it does
 
-- **Views:** spectrogram, Mel spectrogram, waveform with running RMS, spectrum graph, oscilloscope, stereo field with correlation and width by band
+- **Views:** spectrogram, Mel spectrogram, waveform with running RMS, spectrum graph, finer bass view, oscilloscope, stereo field with correlation and width by band
 - **Meters:** loudness (LUFS), true peak, sample peak, clipping, DC offset and quiet-block level
 - **Sources:** system output, single applications, microphones, or a built-in demo signal
 - **File audit:** measures a whole audio file and shows evidence such as a high-frequency cutoff

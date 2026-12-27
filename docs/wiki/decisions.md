@@ -53,5 +53,7 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 38 | 2026-12-27 | Waveform RMS is mean power in dBFS without the 3.01 dB that some meters add for sines | The design asks for it, and it matches the spectra's power | Other tools can read 3 dB higher |
 | 39 | 2026-12-27 | The spectrum graph has no data of its own; it reads the stored rows | A second source could disagree with the spectrogram, and looking back works for free | Levels under -110 dBFS count as -110 in the mean |
 | 40 | 2026-12-27 | Each panel decides once per frame what it shows (moment, source, channel, availability), before its title is drawn | Title, legend, reading and screen reader text each worked it out and contradicted each other | New panels read the `Scene` and never ask the timeline on their own |
+| 41 | 2026-12-27 | Every spectrum row names its series; both share the time axis and nothing else | Rows of different length and delay must not be mixed in one picture | Each view reads one series |
+| 42 | 2026-12-27 | Built-in layouts that are added later come after the user's, and are saved only once changed | An update must not reorder or replace layouts, or push a full settings file over its limit | A user layout of the same name hides the built-in one |
 
 Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).
