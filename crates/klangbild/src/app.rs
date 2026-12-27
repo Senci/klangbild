@@ -58,7 +58,7 @@ pub enum Overlay {
 pub struct App {
     pub document: Document,
     pub history: History,
-    saver: Saver,
+    pub saver: Saver,
     /// The settings file, which nothing else may replace.
     settings_file: PathBuf,
     /// Whether the last attempt to save failed.
@@ -383,7 +383,7 @@ impl App {
                 About::Start
             },
             text,
-            action: protected.then_some(("Set aside", Action::SaveSettings)),
+            action: protected.then_some(("Set aside", Action::SetAside)),
         });
         let problems = Vec::from_iter(problem);
         let notice = first_run.then(|| Notice::welcome(welcome));
@@ -798,13 +798,12 @@ impl App {
             self.announce = None;
             self.unsaved = true;
             let text = format!("Not saved: {error}");
-            let label = if self.saver.is_protected() {
-                "Set aside"
+            let action = if self.saver.is_protected() {
+                ("Set aside", Action::SetAside)
             } else {
-                "Try again"
+                ("Try again", Action::SaveSettings)
             };
-            let action = Some((label, Action::SaveSettings));
-            self.report(About::Changes, text, action);
+            self.report(About::Changes, text, Some(action));
         } else if self.saver.is_clean() {
             let unsaved = std::mem::take(&mut self.unsaved);
             let open = |problem: &Problem| problem.about != About::Changes;
@@ -822,6 +821,10 @@ impl App {
             } else if unsaved {
                 self.notice = Some(Notice::brief("Everything is saved"));
             }
+        }
+        if let Some(kept) = self.saver.take_moved() {
+            let text = format!("Set aside: the old file is kept as {}", kept.display());
+            self.notice = Some(Notice::brief(text));
         }
     }
 
@@ -1663,8 +1666,9 @@ impl App {
                 self.document.settings = Default::default();
                 self.offer_undo("All settings reset");
             }
-            Action::SaveSettings => {
-                self.saver.replace();
+            Action::SaveSettings => self.announce("Settings saved".to_owned(), false),
+            Action::SetAside => {
+                self.saver.set_aside();
                 self.announce("Settings saved".to_owned(), false);
             }
             Action::Quit => ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close),
@@ -2490,7 +2494,7 @@ pub mod tests {
 
             let set_aside = |bench: &mut Bench| {
                 bench.app.question = None;
-                bench.act(Action::SaveSettings);
+                bench.act(Action::SetAside);
                 bench.quits()
             };
             if early {
@@ -2545,7 +2549,7 @@ pub mod tests {
 
             // Only the answer moves the link, and what it leads to stays.
             bench.app.question = None;
-            bench.act(Action::SaveSettings);
+            bench.act(Action::SetAside);
             assert!(bench.quits(), "{}", bench.notice());
             let backup = folder.join("workspace.backup-1.json");
             assert!(std::fs::symlink_metadata(backup).unwrap().is_symlink());
@@ -2572,7 +2576,7 @@ pub mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
 
             bench.app.question = None;
-            bench.act(Action::SaveSettings);
+            bench.act(Action::SetAside);
             assert!(bench.quits(), "{}", bench.notice());
             let backup = folder.join(format!("workspace.backup-{}.json", round + 1));
             assert_eq!(std::fs::read_to_string(backup).unwrap(), theirs);
@@ -2629,6 +2633,46 @@ pub mod tests {
         }
         restart(&mut bench, file);
         assert_eq!(bench.app.document.current().name, "Four 2");
+    }
+
+    #[test]
+    fn a_save_never_moves_a_file() {
+        let mut bench = Bench::new("kept-by-save");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        assert!(change_and_quit(&mut bench, "Mine"));
+        std::fs::write(&file, "theirs").unwrap();
+        assert!(!change_and_quit(&mut bench, "More"));
+
+        // What "Save settings now" and "Try again" run, again and again.
+        for _ in 0..2 {
+            bench.app.question = None;
+            bench.act(Action::SaveSettings);
+            assert!(!bench.quits(), "{}", bench.notice());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+            assert!(!folder.join("workspace.backup-1.json").exists());
+        }
+
+        // Its own command does, and says where the file is now.
+        let action = bench.app.problems.iter().find_map(|problem| problem.action);
+        assert_eq!(action, Some(("Set aside", Action::SetAside)));
+        bench.app.question = None;
+        bench.act(Action::SetAside);
+        assert!(bench.quits(), "{}", bench.notice());
+        let backup = folder.join("workspace.backup-1.json");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "theirs");
+        bench.frame();
+        assert!(
+            bench.notice().contains("workspace.backup-1.json"),
+            "{}",
+            bench.notice()
+        );
+
+        // With nothing in the way it does nothing, also from a key or the palette.
+        let saved = std::fs::read(&file).unwrap();
+        bench.act(Action::SetAside);
+        assert!(bench.quits());
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        assert!(!folder.join("workspace.backup-2.json").exists());
     }
 
     #[test]

@@ -818,18 +818,19 @@ fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     })
 }
 
-/// Moves a file out of the way without reading it.
-fn set_aside(path: &Path) -> io::Result<()> {
+/// Moves a file out of the way without reading it, and says where to.
+fn set_aside(path: &Path) -> io::Result<Option<PathBuf>> {
     // As when loading: only then does the path lead to what saving would replace.
     reach(folder_of(path))?;
     if fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-        return Ok(());
+        return Ok(None);
     }
     // The empty file reserves the name.
     let kept = free_backup(path, |free| File::create_new(free).map(drop))?;
     fs::rename(path, &kept).inspect_err(|_| {
         let _ = fs::remove_file(&kept);
-    })
+    })?;
+    Ok(Some(kept))
 }
 
 /// Creates the folder if it is missing. An error says that the path to it leads nowhere.
@@ -924,6 +925,8 @@ struct Queue {
     stuck: bool,
     /// Why the file must not be replaced until the user says so.
     protected: Option<&'static str>,
+    /// Where a file was set aside, not told yet.
+    moved: Option<PathBuf>,
     hurry: bool,
     closing: bool,
 }
@@ -997,16 +1000,24 @@ impl Saver {
         queue.written == queue.newest
     }
 
-    /// Lets a protected file be moved aside, and saves.
-    pub fn replace(&self) {
+    /// Lets a protected file be moved aside, and saves. Only the user's own answer asks for this.
+    pub fn set_aside(&self) {
         self.update(|queue| {
-            if queue.pending.is_none() && queue.protected.is_some() {
+            if queue.protected.is_none() {
+                return;
+            }
+            if queue.pending.is_none() {
                 queue.pending = Some(self.last.to_json());
                 queue.newest += 1;
             }
             queue.protected = None;
             queue.hurry = true;
         });
+    }
+
+    /// Takes the name under which a file was set aside.
+    pub fn take_moved(&self) -> Option<PathBuf> {
+        self.queue().moved.take()
     }
 
     /// Whether a file that nobody has read is in the way.
@@ -1097,7 +1108,11 @@ fn save_all(
         drop(guard);
 
         // Slow writing does not hold up anyone who has something new.
-        let result = if unread { set_aside(path) } else { Ok(()) };
+        let moved = if unread { set_aside(path) } else { Ok(None) };
+        let (moved, result) = match moved {
+            Ok(moved) => (moved, Ok(())),
+            Err(error) => (None, Err(error)),
+        };
         if unread && result.is_ok() {
             (unread, known) = (false, None);
         }
@@ -1108,6 +1123,7 @@ fn save_all(
         let mut guard = queue.lock().expect("never poisoned");
         // Somebody may have started to wait in the meantime.
         news |= failing || guard.hurry;
+        guard.moved = moved.or(guard.moved.take());
         match result {
             Ok(()) => {
                 guard.written = number;
@@ -1298,7 +1314,7 @@ mod tests {
         fs::write(folder.file(), "unread").unwrap();
         fs::remove_dir(folder.0.join("new")).unwrap();
         let mut saver = Saver::new(path, &document, true, || {});
-        saver.replace();
+        saver.set_aside();
         assert!(saver.finish());
         let kept = fs::read_to_string(folder.0.join("workspace.backup-1.json"));
         assert_eq!(kept.unwrap(), "unread");
@@ -1634,7 +1650,7 @@ mod tests {
         // Only an explicit answer moves it, and even then nothing is lost.
         let mut saver = folder.saver(&Document::default(), true);
         saver.record(&mut history, &document);
-        saver.replace();
+        saver.set_aside();
         saver.finish();
         assert_eq!(load(&folder.file()).document, document);
         let kept = folder.0.join("workspace.backup-1.json");
