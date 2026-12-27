@@ -1472,6 +1472,127 @@ mod tests {
     }
 
     #[test]
+    fn quick_changes_leave_no_wrong_label_and_no_memory() {
+        use crate::settings::Choice as _;
+
+        // One level for each channel, so that a wrong one gives itself away.
+        let level = |it: Projection| -20.0 - 10.0 * it as u8 as f32;
+        let name = |it: ChannelMode| it.name(false).map(|name| format!("{name}   "));
+        let layouts = [
+            split("column", tabs("spectrogram"), tabs("mel")),
+            split(
+                "row",
+                tabs("spectrogram"),
+                split("column", tabs("scope"), tabs("spectrogram")),
+            ),
+            json!({ "tabs": [tabs("mel")["tabs"][0], tabs("spectrogram")["tabs"][0]], "active": 1 }),
+        ];
+        let mut bench = Bench::new("channel-storm");
+        let arrange = |bench: &mut Bench, index: usize| {
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": layouts[index] }] }));
+        };
+        arrange(&mut bench, 0);
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        let (mut at, mut seed, mut read) = (0, 7_u32, 0);
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % below
+        };
+        let sizes = crate::settings::FFT_SIZES;
+        for step in 0..250 {
+            let before = bench.app.document.settings.analysis.fft_size;
+            let asked = observed(&bench);
+            match random(8) {
+                0 => arrange(&mut bench, random(3) as usize),
+                1 => {
+                    let size = sizes[random(sizes.len() as u32) as usize];
+                    bench.app.document.settings.analysis.fft_size = size;
+                }
+                2 => bench.act(Action::Freeze),
+                3 => bench.act(Action::Undo),
+                _ => {
+                    let count = bench.app.workspace.panels().count() as u32;
+                    let id = panel(&bench, MAIN, random(count) as usize);
+                    bench.app.workspace.focus(MAIN, id);
+                    let channel = ChannelMode::ALL[random(5) as usize];
+                    bench.act(Action::Channel(channel));
+                }
+            }
+            bench.pass(MAIN, Vec::new());
+            // First what the engine had already computed before it knew, then what is wanted now.
+            let after = bench.app.document.settings.analysis.fft_size;
+            let now = observed(&bench);
+            for (size, projections, count) in [(before, asked, 2), (after, now, 40)] {
+                let levels: Vec<_> = projections.iter().map(|it| (*it, level(*it))).collect();
+                let mut events = rows(1, at..at + count, &levels);
+                at += count;
+                for event in &mut events {
+                    let EngineEvent::Spectrum(row) = event else {
+                        unreachable!()
+                    };
+                    for spectrum in &mut row.spectra {
+                        let level = spectrum.stft_db[0];
+                        spectrum.stft_db = vec![level; size / 2 + 1].into();
+                    }
+                }
+                bench.feed(events);
+            }
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let callbacks = shapes.iter();
+            let callbacks = callbacks.filter(|it| matches!(it.shape, Shape::Callback(_)));
+            for index in 0..callbacks.count() {
+                let area = plot(&shapes, index);
+                bench.pass(MAIN, vec![Event::PointerMoved(at_edge(area))]);
+                let (main, _) = bench.pass(MAIN, Vec::new());
+                let texts = texts(&main);
+                let is_reading = |text: &&&str| {
+                    text.contains("dBFS")
+                        || text.contains("dB in band")
+                        || text.ends_with("analysed") && text.contains("Hz")
+                };
+                // The oscilloscope has none.
+                let Some(reading) = texts.iter().find(is_reading) else {
+                    continue;
+                };
+                let known = |it: &&ChannelMode| match name(**it) {
+                    Some(name) => reading.starts_with(&name),
+                    None => ChannelMode::ALL[1..]
+                        .iter()
+                        .all(|other| !reading.starts_with(&name(*other).unwrap())),
+                };
+                let channel = *ChannelMode::ALL.iter().find(known).unwrap();
+                let shown = bench
+                    .app
+                    .workspace
+                    .panels()
+                    .map(|panel| panel.view.channel());
+                assert!(
+                    shown.into_iter().any(|it| it == Some(channel)),
+                    "{step}: {reading}"
+                );
+                let text = format!("\u{2212}{:.1} dB", -level(channel.projection()));
+                let held = bench.app.is_frozen();
+                assert!(
+                    reading.contains(&text) || held && reading.contains("not analysed"),
+                    "{step}, {after}: {reading}, not {text}"
+                );
+                read += 1;
+            }
+            bench.pass(MAIN, vec![Event::PointerGone]);
+            let feed = bench.feed_lock();
+            // At most every channel once for the running and once for the held picture.
+            let one = (sizes.iter().max().unwrap() / 2 + 1 + klangbild_core::MEL_BANDS) * 2 * 4096;
+            assert!(crate::live::tests::memory(&feed.live) <= 10 * one);
+        }
+        assert!(read > 250, "{read}");
+    }
+
+    /// Just inside the newest moment of a picture.
+    fn at_edge(area: Rect) -> Pos2 {
+        at(area, 0.995, 0.5)
+    }
+
+    #[test]
     fn a_hidden_picture_is_not_drawn() {
         let mut bench = Bench::new("channel-still");
         let mut both = tabs("meters");

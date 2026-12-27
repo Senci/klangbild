@@ -1307,6 +1307,81 @@ mod tests {
         assert!(!refused(&history));
     }
 
+    #[test]
+    fn quick_changes_leave_nothing_of_the_past_on_the_card() {
+        use klangbild_core::{Channels, Event, Projection};
+
+        use crate::{
+            live::{
+                Live,
+                tests::{row_of, running},
+            },
+            panels::tests::Script,
+        };
+
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let mut live = Live::new();
+        live.want(&Projection::ALL);
+        live.drain(&mut Script(
+            [running("output:1.5", 1, Channels::Stereo)].into(),
+        ));
+        let (mut frame, mut size, mut seed) = (100_000, 2048, 3_u32);
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % below
+        };
+        let mut shown = [Projection::Stereo; 3];
+        for step in 0..120 {
+            match random(6) {
+                0 => size = [1024, 2048, 4096, 8192][random(4) as usize],
+                1 if live.is_frozen() => live.resume(),
+                // Refused before the first row.
+                1 => drop(live.freeze()),
+                _ => shown[random(3) as usize] = Projection::ALL[random(5) as usize],
+            }
+            live.want(&shown);
+            for _ in 0..random(60) + 1 {
+                let levels = shown.map(|it| (it, -80.0 + 15.0 * it as u8 as f32));
+                let mut row = row_of(1, frame, &levels);
+                for spectrum in &mut row.spectra {
+                    let level = spectrum.stft_db[0];
+                    spectrum.stft_db = vec![level; size / 2 + 1].into();
+                }
+                live.drain(&mut Script([Event::Spectrum(row)].into()));
+                frame += 512;
+            }
+            let mut fresh = Screen::new().unwrap();
+            // The last panel has a time of its own and goes on while the others are held.
+            for (panel, projection) in shown.into_iter().enumerate() {
+                let signal = live.seen(panel < 2);
+                let strip = Strip::new(signal.timeline.end(), 48_000.0, WIDTH);
+                let ring = Arc::clone(signal.ring(projection, false));
+                let total = ring.lock().unwrap().total();
+                let paint = HistoryPaint {
+                    panel: panel as PanelId + 1,
+                    ring,
+                    total,
+                    columns: signal.columns(projection, &strip).0,
+                    view: view(),
+                    refused: false,
+                    window: (Context::default(), ViewportId::ROOT),
+                };
+                assert_eq!(
+                    screen.draw(&paint),
+                    fresh.draw(&paint),
+                    "{step}, {projection:?}"
+                );
+            }
+            let gpu: &Gpu = screen.resources.get().unwrap();
+            let gone = |it: &&HistoryTexture| it.ring.strong_count() == 0;
+            assert_eq!(gpu.histories.iter().filter(gone).count(), 0, "{step}");
+            assert!(gpu.histories.len() <= 10 && gpu.panels.len() <= 3);
+        }
+    }
+
     /// The device that computes on the processor. It knows how much memory there is, and may use only
     /// so many percent of it.
     fn limited_device(percent: u8) -> Option<(wgpu::Device, wgpu::Queue)> {
