@@ -2737,9 +2737,87 @@ mod tests {
         assert!(over[0].center().y < over[1].center().y);
         assert_eq!(marks("stereo", [1.0, 0.5, 0.9, 0.5]).len(), 2);
         assert_eq!(marks("stereo", [1.0, 1.0, 0.9, 0.5]).len(), 4);
-        // Mid and side can be higher than 1 without clipping. Then it is about the channels.
-        assert!(marks("mid", [0.95, 0.9, 1.3, 0.1]).is_empty());
-        assert_eq!(marks("mid", [1.1, 0.9, 1.3, 0.1]).len(), 1);
+        // Mid and side can be higher than 1 without clipping, and have no full scale of their own.
+        for name in ["mid", "side"] {
+            for peaks in [[0.95, 0.9, 1.3, 1.2], [1.0, 1.1, 1.3, 1.2]] {
+                assert!(marks(name, peaks).is_empty(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reading_says_which_input_reached_full_scale() {
+        let read = |name: &str, channels: Channels, peaks: [f32; 4]| {
+            let mut bench = Bench::new("wave-input");
+            let root = channel("waveform", name);
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            bench.feed(vec![running("output:1.1", 1, channels)]);
+            bench.feed(steady(1, 0..480_256, levels(peaks, -30.0)));
+            bench.act(Action::Freeze);
+            let frame = 300_000;
+            bench.app.cursor = Some(Cursor {
+                moment: Some(Moment {
+                    era: Era {
+                        engine: 0,
+                        epoch: 1,
+                    },
+                    frame,
+                }),
+                hz: None,
+                panel: panel(&bench, MAIN, 0),
+                window: MAIN,
+                linked: true,
+                by_key: true,
+            });
+            bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes);
+            let reading = texts.into_iter().find(|text| text.contains("RMS"));
+            let reading = reading.unwrap().replace('\n', "   ");
+            let parts = reading
+                .split("   ")
+                .filter(|part| part.contains("full scale"));
+            parts.map(str::to_owned).collect::<Vec<_>>()
+        };
+        use Channels::{Mono, Stereo};
+        let none: [&str; 0] = [];
+        let left = "Left input over full scale";
+        for name in ["stereo", "left", "mid", "side"] {
+            assert_eq!(read(name, Stereo, [1.06, 0.86, 0.3, 0.2]), [left], "{name}");
+            assert_eq!(read(name, Stereo, [0.9, 0.8, 1.3, 1.2]), none, "{name}");
+        }
+        // A panel for one channel is only about that one.
+        assert_eq!(read("right", Stereo, [1.06, 0.86, 0.3, 0.2]), none);
+        assert_eq!(read("left", Stereo, [0.9, 1.0, 0.3, 0.2]), none);
+        for name in ["stereo", "right", "side"] {
+            let right = "Right input at full scale";
+            assert_eq!(read(name, Stereo, [0.9, 1.0, 0.3, 0.2]), [right], "{name}");
+        }
+        let both = "Both inputs at full scale";
+        assert_eq!(read("mid", Stereo, [1.0, 1.0, 1.4, 0.0]), [both]);
+        let each = [left, "Right input at full scale"];
+        assert_eq!(read("side", Stereo, [1.1, 1.0, 1.4, 0.1]), each);
+        // The only channel of a mono source is its input, whatever is chosen.
+        for name in ["stereo", "side"] {
+            let expected = ["Input over full scale"];
+            assert_eq!(read(name, Mono, [1.1; 4]), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_mono_source_has_the_same_scale_whatever_channel_is_chosen() {
+        let heights = ["left", "mid", "side"].map(|name| {
+            let mut bench = Bench::new("wave-mono-scale");
+            let root = channel("waveform", name);
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            bench.feed(vec![running("output:1.1", 1, Channels::Mono)]);
+            bench.feed(steady(1, 0..480_256, levels([0.9; 4], -30.0)));
+            let shapes = draw_until_calm(&mut bench);
+            let bars = bars(&shapes, peak_colors()[0], 0.0, 1.0);
+            let [top, bottom] = bars.values().next().unwrap();
+            bottom - top
+        });
+        assert_eq!(heights, [heights[0]; 3]);
     }
 
     #[test]

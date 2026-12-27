@@ -82,10 +82,12 @@ struct Scale {
 }
 
 impl Scale {
-    fn new(view: &Wave) -> Self {
+    /// `mono` says that there is only one channel in the picture.
+    fn new(view: &Wave, mono: bool) -> Self {
         Self {
             vertical: view.scale,
             full: match view.channel {
+                _ if mono => 1.0,
                 ChannelMode::Mid | ChannelMode::Side => SQRT_2,
                 _ => 1.0,
             },
@@ -183,13 +185,35 @@ impl Clip {
 }
 
 /// What the marks at the edges of a lane say. Mid and side can be higher than 1 without clipping,
-/// so there they are about the two channels behind them.
+/// so they have none.
 fn clips(levels: &[WaveLevel; 4], lane: usize) -> [Clip; 2] {
-    if lane < 2 {
-        return Clip::of(&levels[lane]);
+    match lane {
+        0 | 1 => Clip::of(&levels[lane]),
+        _ => [Clip::None; 2],
     }
-    let both = levels[..2].iter().flat_map(Clip::of);
-    [both.max().unwrap_or_default(), Clip::None]
+}
+
+/// Which inputs reached full scale, in words. With mid or side that can be either of the two
+/// channels behind them, and it is never said about mid or side.
+fn inputs_at_full_scale(levels: &[WaveLevel; 4], lanes: &[Lane], mono: bool) -> Vec<String> {
+    let [left, right] = [0, 1].map(|input| {
+        let is_behind = |lane: &Lane| lane.level == input || lane.level > 1;
+        match Clip::of(&levels[input]).into_iter().max() {
+            Some(clip) if lanes.iter().any(is_behind) => clip,
+            _ => Clip::None,
+        }
+    });
+    let inputs = match (left, right) {
+        _ if mono => vec![("Input", left)],
+        _ if left == right => vec![("Both inputs", left)],
+        _ => vec![("Left input", left), ("Right input", right)],
+    };
+    let texts = inputs.into_iter().filter_map(|(input, clip)| match clip {
+        Clip::None => None,
+        Clip::Full => Some(format!("{input} at full scale")),
+        Clip::Over => Some(format!("{input} over full scale")),
+    });
+    texts.collect()
 }
 
 /// How a column without a complete trace is drawn.
@@ -266,7 +290,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
         _ => parts.iter().all(|part| part.is_mono),
     };
     let lanes = lanes(plot, view, mono, cx);
-    let scale = Scale::new(view);
+    let scale = Scale::new(view, mono);
 
     for (index, lane) in lanes.iter().enumerate() {
         guides(ui, plot, lane, scale, view.grid, cx);
@@ -397,12 +421,7 @@ fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>) -> String {
         };
         texts.push(format!("{} peak {peak} dBFS, {rms}", lane.name));
     }
-    let clip = lanes.iter().flat_map(|lane| clips(levels, lane.level));
-    match clip.max().unwrap_or_default() {
-        Clip::None => {}
-        Clip::Full => texts.push("reaches full scale".to_owned()),
-        Clip::Over => texts.push("over full scale".to_owned()),
-    }
+    texts.extend(inputs_at_full_scale(levels, lanes, mono == Some(true)));
     if column.time.has(Gap::Lost) {
         texts.push("beside a gap with input loss".to_owned());
     } else if column.time.has(Gap::Unanalysed) {
