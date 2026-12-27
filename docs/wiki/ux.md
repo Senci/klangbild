@@ -49,6 +49,8 @@ Mel bands without data are hatched, and the pointer says so. Commands that need 
 
 Klangbild never replaces a file whose content it does not know: exports only replace exported layouts or empty files, and settings changed from outside stay until the user chooses "Set aside".
 
+A settings file is read only if it holds `version`, `settings`, `current` and `layouts`, as every released version wrote them. Broken, partial and foreign files stay where they are, and the app says what is missing. If saving would drop or change anything in one of our own files, a checked copy is made first and its path is shown.
+
 "Save settings now" writes or compares the file and never moves it. Only "Set aside the settings file" moves a file away, and it says where to. A settings file that is a link stays one, and its target follows the same rules. If the target of a link is missing, only "Set aside" creates it.
 
 Settings are readable, versioned files. Unknown or invalid values fall back one by one, never by discarding the whole file.

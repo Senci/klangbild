@@ -163,3 +163,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Sonnet 5.6 fixed them and saw every new test fail on the old code first.
 - The lead ran Astra's probes: links stay links, and 50 simultaneous saves lost no layout. The probe for "Save settings now" was rewritten, because it demanded the old behaviour. 227 app and 86 engine tests pass.
 - Not verified: network drives. No second model has read this change yet.
+
+## 2026-12-27 | verify | Files of other programs are no longer taken for settings
+
+- Astra 6.3 confirmed the four earlier saving fixes and found that a file with a key such as `settings` was replaced without a copy. Sonnet 5.6 fixed this and two rare cases around "Set aside" and the lock file.
+- The lead ran Astra's three probes unchanged: every original survives. A copy of the owner's settings loads and saves without a notice or an extra file. 232 app and 86 engine tests pass.
+- No second model has read this change yet.
