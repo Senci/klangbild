@@ -1701,6 +1701,56 @@ mod tests {
     }
 
     #[test]
+    fn names_below_a_picture_leave_room_for_the_time() {
+        let mut faults = Vec::new();
+        for newest in [20, 60, 100, 200, 400] {
+            let mut bench = Bench::new("ruler-room");
+            let root = tabs("spectrogram");
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            let levels = [(Projection::Stereo, -17.0)];
+            bench.feed(vec![named("Demo microphone (mono)", 1, Channels::Mono)]);
+            bench.feed(rows(1, 0..500, &levels));
+            bench.feed(vec![named("Player", 2, Channels::Stereo)]);
+            bench.feed(rows(2, 0..newest, &levels));
+            for frozen in [false, true] {
+                if frozen {
+                    bench.act(Action::Freeze);
+                }
+                for width in (180..900).step_by(30) {
+                    bench.size = Some(vec2(width as f32, 400.0));
+                    for _ in 0..40 {
+                        bench.pass(MAIN, Vec::new());
+                    }
+                    let (shapes, _) = bench.pass(MAIN, Vec::new());
+                    let area = plot(&shapes, 0);
+                    let ruler = Rect::from_x_y_ranges(
+                        area.left()..=area.right(),
+                        area.bottom() + 1.0..=area.bottom() + 21.0,
+                    );
+                    let places = shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Text(text) => {
+                            let place = text.galley.rect.translate(text.pos.to_vec2());
+                            let below = ruler.contains(place.center());
+                            below.then(|| (place, text.galley.text().to_owned()))
+                        }
+                        _ => None,
+                    });
+                    let places: Vec<_> = places.collect();
+                    for (index, (place, text)) in places.iter().enumerate() {
+                        let clash = |(other, _): &&(Rect, String)| {
+                            place.expand2(vec2(2.0, 0.0)).intersects(*other)
+                        };
+                        if let Some((_, other)) = places[index + 1..].iter().find(clash) {
+                            faults.push((newest, width, text.clone(), other.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{}: {:?}", faults.len(), &faults[..3]);
+    }
+
+    #[test]
     fn a_gap_and_a_border_are_not_named_after_another_source() {
         use Projection::Side;
         let mut bench = Bench::new("channel-gap");

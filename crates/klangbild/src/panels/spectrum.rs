@@ -277,10 +277,10 @@ pub fn show(
                 "end"
             },
         };
-        time_labels(ui, plot, &times, tokens.text_faint);
+        let taken = time_labels(ui, plot, &times, tokens.text_faint);
         // Before that there are only names.
         for (index, part) in parts.iter().enumerate().filter(|(_, it)| !it.is_newest) {
-            let x = projection.x(plot, part.to) - 6.0;
+            let x = (projection.x(plot, part.to) - 6.0).min(taken - 8.0);
             // Before the first one is nothing that could need the room.
             let from = match index {
                 0 => plot.left(),
@@ -579,7 +579,9 @@ struct Times {
     newest: &'static str,
 }
 
-fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) {
+/// Returns where the leftmost label begins.
+fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) -> f32 {
+    let mut taken = plot.right() + 8.0;
     let end = times.back + times.seconds;
     let ticks = round_values(times.back, end, plot.width(), 70.0);
     let decimals = ticks.decimals();
@@ -600,9 +602,12 @@ fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) {
                 format!("{} s", number(-age, decimals)),
             )
         };
-        ui.painter()
+        let place = ui
+            .painter()
             .text(pos2(x, y), anchor, text, font::small(), color);
+        taken = taken.min(place.left());
     }
+    taken
 }
 
 /// The palette as a strip, loud at the top or at the right.
