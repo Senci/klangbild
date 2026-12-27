@@ -112,12 +112,12 @@ impl Ring {
         self.total += 1;
     }
 
-    /// A copy that has nothing but these rows, which are in order. It shares whole blocks of them.
+    /// A copy that has nothing but these rows, which are in order and still there. It shares whole
+    /// blocks of them.
     fn only(&self, rows: &VecDeque<Range<u64>>) -> Self {
         let mut copy = Self::new(self.bins, self.total);
-        let oldest = self.total.saturating_sub(HISTORY as u64);
         let mut slots = vec![Vec::new(); self.blocks.len()];
-        for row in rows.iter().cloned().flatten().filter(|row| *row >= oldest) {
+        for row in rows.iter().cloned().flatten() {
             slots[slot(row) / BLOCK].push(slot(row));
         }
         for (index, slots) in slots.into_iter().enumerate() {
@@ -196,6 +196,9 @@ fn note_row(rows: &mut VecDeque<Range<u64>>, row: Option<u64>, total: u64) {
     }
     let oldest = total.saturating_sub(HISTORY as u64);
     while rows.pop_front_if(|range| range.end <= oldest).is_some() {}
+    if let Some(range) = rows.front_mut() {
+        range.start = range.start.max(oldest);
+    }
 }
 
 impl History {
@@ -1979,6 +1982,35 @@ pub mod tests {
         let now = live.now();
         assert_eq!(level(now, Left, 5, 1), Some(-50.0));
         assert_eq!(level(now, Side, 5, 1), None);
+    }
+
+    #[test]
+    fn rows_that_are_gone_are_not_noted_any_longer() {
+        use Projection::{Side, Stereo};
+        let mut live = Live::new();
+        live.want(&[Stereo, Side]);
+        let check = |live: &Live| {
+            let signal = live.now();
+            let oldest = signal.timeline.total().saturating_sub(HISTORY as u64);
+            let known = signal.histories.iter().map(|history| &history.known);
+            for range in known.chain([&signal.mono]).flatten() {
+                assert!(range.start >= oldest, "{range:?} of {oldest}");
+            }
+        };
+        let rows = HISTORY as u64 + 500;
+        for (epoch, channels) in [(1, Channels::Mono), (2, Channels::Stereo)] {
+            live.apply(running("output:1.5", epoch, channels));
+            for index in 0..rows {
+                let mut levels = vec![(Stereo, -20.0)];
+                if channels == Channels::Stereo {
+                    levels.push((Side, -30.0));
+                }
+                live.apply(Event::Spectrum(row_of(epoch, 1024 + index * 512, &levels)));
+                if index % 100 == 0 || index + 1 == rows {
+                    check(&live);
+                }
+            }
+        }
     }
 
     #[test]
