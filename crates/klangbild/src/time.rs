@@ -199,6 +199,8 @@ pub struct Timeline {
     /// Oldest first. There are never more of them than rows.
     runs: VecDeque<Run>,
     pieces: VecDeque<Piece>,
+    /// Where the kept history begins, once something before it was dropped.
+    kept_from: Option<i64>,
 }
 
 impl Timeline {
@@ -210,6 +212,7 @@ impl Timeline {
             total: 0,
             runs: VecDeque::new(),
             pieces: VecDeque::new(),
+            kept_from: None,
         }
     }
 
@@ -242,6 +245,10 @@ impl Timeline {
         });
         if self.pieces.len() > MAX_PIECES {
             self.pieces.pop_front();
+            // Rows without a source would have no time.
+            let from = self.pieces[0].from;
+            while self.runs.pop_front_if(|run| run.start < from).is_some() {}
+            self.kept_from = Some(from);
         }
     }
 
@@ -305,6 +312,8 @@ impl Timeline {
             if run.rows == 0 {
                 self.runs.pop_front();
             }
+            let first = self.runs.front().map(|run| run.start - self.hop / 2);
+            self.kept_from = first.max(self.kept_from);
         }
         let oldest = self.oldest();
         while self.pieces.len() > 1 && self.pieces[0].to < oldest {
@@ -333,7 +342,7 @@ impl Timeline {
 
     /// Where older history was dropped, if it was.
     pub fn forgotten(&self) -> Option<f64> {
-        (self.total > KEPT).then(|| self.oldest() as f64)
+        self.kept_from.map(|from| from as f64)
     }
 
     /// Position up to which the input is known.
@@ -343,10 +352,8 @@ impl Timeline {
 
     /// First position that is still kept.
     pub fn oldest(&self) -> i64 {
-        match self.runs.front() {
-            Some(run) if self.total > KEPT => run.start - self.hop / 2,
-            _ => self.pieces.front().map_or(0, |piece| piece.from),
-        }
+        let first = self.pieces.front().map_or(0, |piece| piece.from);
+        self.kept_from.unwrap_or(first)
     }
 
     /// Where the newest source starts. Time is not known to reach further back.
@@ -461,12 +468,10 @@ impl Timeline {
     fn gaps(&self) -> Vec<(i64, i64, Gap)> {
         let mut gaps = Vec::new();
         let oldest = self.oldest();
-        if self.total > KEPT {
+        if self.kept_from.is_some() {
             gaps.push((i64::MIN, oldest, Gap::Forgotten));
         }
-        let first = self.pieces.front().map_or(0, |piece| piece.from);
-        let known = |run: &&Run| run.start < first - self.hop;
-        let mut runs = self.runs.iter().skip_while(known).peekable();
+        let mut runs = self.runs.iter().peekable();
         let mut before: Option<&Piece> = None;
         for piece in &self.pieces {
             if let Some(before) = before {
@@ -926,6 +931,25 @@ pub mod tests {
         }
         assert!(timeline.pieces.len() <= MAX_PIECES);
         assert!(!timeline.gaps().is_empty());
+    }
+
+    #[test]
+    fn a_source_that_is_forgotten_takes_its_rows_along() {
+        let mut timeline = timeline(&[(1, 1024), (1, 1536)]);
+        let old = place(&timeline, at(1, 1024));
+        for epoch in 2..2 + MAX_PIECES as u64 {
+            timeline.heard(at(epoch, 1600));
+        }
+        assert_eq!(timeline.moment(old), None);
+        let column = timeline.columns(&Strip::new(old + 1.0, 2.0, 1))[0];
+        assert_eq!((column.count, column.gap()), (0, Some(Gap::Forgotten)));
+        assert_eq!(timeline.forgotten(), Some(timeline.oldest() as f64));
+        // What comes afterwards is where it belongs.
+        let next = at(2 + MAX_PIECES as u64, 1024);
+        timeline.push(next, false);
+        let position = place(&timeline, next);
+        let column = timeline.columns(&Strip::new(position + 1.0, 2.0, 1))[0];
+        assert_eq!((column.first, column.count), (2, 1));
     }
 
     #[test]
