@@ -44,6 +44,8 @@ struct Piece {
     to: i64,
     /// Position of its sample 0, known once anything arrived.
     offset: Option<i64>,
+    /// Whether it has only one channel.
+    mono: bool,
 }
 
 /// Rows that follow each other exactly one hop apart.
@@ -242,6 +244,7 @@ impl Timeline {
             from,
             to: from,
             offset: None,
+            mono: false,
         });
         if self.pieces.len() > MAX_PIECES {
             self.pieces.pop_front();
@@ -321,6 +324,22 @@ impl Timeline {
         while self.pieces.len() > 1 && self.pieces[0].to < oldest {
             self.pieces.pop_front();
         }
+    }
+
+    /// Notes that the newest source has only one channel.
+    pub fn mark_mono(&mut self) {
+        if let Some(piece) = self.pieces.back_mut() {
+            piece.mono = true;
+        }
+    }
+
+    pub fn is_mono_at(&self, position: f64) -> bool {
+        self.piece_at(position).is_some_and(|piece| piece.mono)
+    }
+
+    /// Rows ever written.
+    pub fn total(&self) -> u64 {
+        self.total
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -534,6 +553,37 @@ impl Timeline {
             columns.push(column);
         }
         columns
+    }
+
+    /// Leaves only the rows whose numbers are in one of these ranges, which are in order. For the
+    /// others there was no analysis of what the picture is about.
+    pub fn restrict(&self, columns: &mut [Column], known: &VecDeque<Range<u64>>) {
+        let slots = HISTORY as u64;
+        let last = self.total.saturating_sub(1);
+        for column in columns.iter_mut().filter(|column| column.count > 0) {
+            let back = (last % slots + slots - u64::from(column.first)) % slots;
+            let first = last.saturating_sub(back);
+            let end = first + u64::from(column.count);
+            let from = known.partition_point(|range| range.end <= first);
+            let parts = known.range(from..).take_while(|range| range.start < end);
+            let parts = parts.map(|range| range.start.max(first)..range.end.min(end));
+            let (mut whole, mut rows) = (None::<Range<u64>>, 0);
+            for part in parts {
+                rows += part.end - part.start;
+                whole = Some(whole.map_or(part.start, |whole| whole.start)..part.end);
+            }
+            if rows == end - first {
+                continue;
+            }
+            column.gaps |= Gap::Unanalysed.bit();
+            if let Some(whole) = whole {
+                // Rows between two parts are empty in the ring.
+                column.first = slot(whole.start);
+                column.count = (whole.end - whole.start) as u32;
+            } else {
+                (column.first, column.count, column.toward) = (0, 0, 0.0);
+            }
+        }
     }
 
     /// The sample that a column stands for, or `None` if there is no time in it.

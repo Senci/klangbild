@@ -999,7 +999,7 @@ mod tests {
     impl History {
         fn new(bins: usize) -> Self {
             Self {
-                ring: Arc::new(Mutex::new(Ring::new(bins))),
+                ring: Arc::new(Mutex::new(Ring::new(bins, 0))),
                 timeline: Timeline::new(HOP as usize, HOP as usize, 48_000),
                 next: 0,
                 lost: false,

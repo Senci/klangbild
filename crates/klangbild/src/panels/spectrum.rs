@@ -208,11 +208,8 @@ pub fn show(
     let axis = projection.axis;
     let palette = view.palette.unwrap_or(cx.settings.appearance.palette);
 
-    let ring = if mel {
-        &cx.live.seen(cx.link.linked).mel
-    } else {
-        &cx.live.seen(cx.link.linked).stft
-    };
+    let shown = klangbild_core::Projection::Stereo;
+    let ring = cx.live.seen(cx.link.linked).ring(shown, mel);
     let (bins, total) = {
         let ring = ring.lock().expect("never poisoned");
         (ring.bins(), ring.total())
@@ -224,9 +221,8 @@ pub fn show(
         gap: premultiplied(tokens.text_faint.gamma_multiply(0.35)),
         ..projection.picture(view, size, bins, rate)
     };
-    let timeline = &cx.live.seen(cx.link.linked).timeline;
     let strip = projection.strip(size[0]);
-    let columns = timeline.columns(&strip);
+    let (columns, _) = cx.live.seen(cx.link.linked).columns(shown, &strip);
     let paint = HistoryPaint {
         panel,
         ring: Arc::clone(ring),
@@ -403,8 +399,7 @@ pub fn show(
         },
         None => String::new(),
     };
-    let ring = if mel { &signal.mel } else { &signal.stft };
-    let ring = ring.lock().expect("never poisoned");
+    let ring = signal.ring(shown, mel).lock().expect("never poisoned");
     let peak = uniforms.read(&ring, &columns, pixel);
     drop(ring);
     let level = peak.text(if mel { "dB in band" } else { "dBFS" });
@@ -732,8 +727,7 @@ mod tests {
                     };
                     let projection = Projection::new(&view, mel, signal);
                     let plot = Rect::from_min_size(pos2(50.0, 20.0), vec2(width, 200.0));
-                    let ring = if mel { &signal.mel } else { &signal.stft };
-                    let ring = ring.lock().unwrap();
+                    let ring = signal.ring(Default::default(), mel).lock().unwrap();
                     let size = [width, 200.0];
                     let picture = projection.picture(&view, size, ring.bins(), 48_000);
                     let strip = projection.strip(width);

@@ -494,6 +494,7 @@ impl App {
         }
         let (animated, shown) = self.panels(ui, area, number, &look, theme, &mut feed.live);
         feed.set_shown(viewport_id(number), shown);
+        feed.observe(self.document.settings.analysis.fft_size);
         // A source that sends nothing causes no redraws, so its silence needs one.
         if (!self.frozen || shown.own != Parts::NONE)
             && let Some(wait) = feed.live.now().silent_in(Instant::now())

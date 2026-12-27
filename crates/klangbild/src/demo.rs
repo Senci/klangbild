@@ -16,8 +16,8 @@ use std::{
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{
     AnalysisConfig, ChannelMeter, Channels, Command, Edge, Engine, Event, FLOOR_DB, Format,
-    Loudness, MEL_BANDS, Meters, Reading, ScopeFrame, SourceId, SourceInfo, SourceKind,
-    SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WIDTH_BAND_EDGES, Waker,
+    Loudness, MEL_BANDS, Meters, Projection, Reading, ScopeFrame, SourceId, SourceInfo, SourceKind,
+    Spectrum, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WIDTH_BAND_EDGES, Waker,
 };
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
@@ -129,6 +129,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
     send(Event::Sources(sources.to_vec()));
 
     let mut config = AnalysisConfig::default();
+    let mut wanted = vec![Projection::Stereo];
     let mut epoch = 0;
     let connect = |source: usize| {
         let delay = if source == 3 {
@@ -142,7 +143,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
             until: Instant::now() + delay,
         }
     };
-    let mut play = |source: usize, config: AnalysisConfig| {
+    let mut play = |source: usize, config: AnalysisConfig, wanted: &[Projection]| {
         epoch += 1;
         let channels = if source == 1 {
             Channels::Mono
@@ -158,9 +159,11 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                 channels,
             },
         }));
+        let mut analyzer = Analyzer::new(epoch, config, source == 1);
+        analyzer.observe(wanted);
         Job::Play {
             source,
-            analyzer: Box::new(Analyzer::new(epoch, config, source == 1)),
+            analyzer: Box::new(analyzer),
             start: Instant::now(),
             frame: 0,
             skipped: 0,
@@ -180,7 +183,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                 match commands.recv_timeout(left) {
                     Ok(command) => Some(command),
                     Err(RecvTimeoutError::Timeout) => {
-                        job = play(*source, config);
+                        job = play(*source, config, &wanted);
                         None
                     }
                     Err(RecvTimeoutError::Disconnected) => return,
@@ -221,6 +224,12 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                 if let Job::Play { analyzer, .. } = &mut job {
                     analyzer.configure(new);
                 }
+            }
+            Some(Command::Observe(new)) => {
+                if let Job::Play { analyzer, .. } = &mut job {
+                    analyzer.observe(&new);
+                }
+                wanted = new;
             }
             Some(Command::AuditFile { id, path }) => {
                 // Generated numbers must never stand next to the name of a real file.
@@ -408,6 +417,7 @@ struct ChannelState {
 struct Analyzer {
     epoch: u64,
     config: AnalysisConfig,
+    wanted: Vec<Projection>,
     mono: bool,
     frame: u64,
     /// Most recent samples; long enough for every window.
@@ -432,6 +442,7 @@ impl Analyzer {
         let mut analyzer = Self {
             epoch,
             config,
+            wanted: vec![Projection::Stereo],
             mono,
             frame: 0,
             recent: Vec::new(),
@@ -481,6 +492,15 @@ impl Analyzer {
                 (first, (first..=last).map(weight).collect())
             })
             .collect();
+    }
+
+    /// The same rules as in the engine.
+    fn observe(&mut self, spectra: &[Projection]) {
+        let has = |projection: &Projection| match self.mono {
+            true => *projection == Projection::Stereo && !spectra.is_empty(),
+            false => spectra.contains(projection),
+        };
+        self.wanted = Projection::ALL.into_iter().filter(has).collect();
     }
 
     fn reset_meters(&mut self) {
@@ -600,27 +620,37 @@ impl Analyzer {
         let square_sum: f32 = self.window.iter().map(|window| window * window).sum();
         let last = size / 2;
         let sides = |bin: usize| if bin == 0 || bin == last { 1.0f32 } else { 2.0 };
-        let mean_square =
-            |bin: usize| (spectra[0][bin].norm_sqr() + spectra[1][bin].norm_sqr()) / 2.0;
-        let stft: Vec<f32> = (0..=last)
-            .map(|bin| {
-                let amplitude = sides(bin) / sum;
-                (10.0 * (mean_square(bin) * amplitude * amplitude).log10()).max(FLOOR_DB)
-            })
-            .collect();
         let power = |square: f32, bin: usize| sides(bin) * square / (size as f32 * square_sum);
-        let mel: Vec<f32> = self
-            .mel
-            .iter()
-            .map(|(first, weights)| {
+        let measure = |projection: &Projection| {
+            let square = |bin: usize| {
+                let (left, right) = (spectra[0][bin], spectra[1][bin]);
+                match projection {
+                    Projection::Stereo => (left.norm_sqr() + right.norm_sqr()) / 2.0,
+                    Projection::Left => left.norm_sqr(),
+                    Projection::Right => right.norm_sqr(),
+                    Projection::Mid => (left + right).norm_sqr() / 2.0,
+                    Projection::Side => (left - right).norm_sqr() / 2.0,
+                }
+            };
+            let tone = |bin: usize| {
+                let amplitude = sides(bin) / sum;
+                (10.0 * (square(bin) * amplitude * amplitude).log10()).max(FLOOR_DB)
+            };
+            let band = |(first, weights): &(usize, Vec<f32>)| {
                 let bins = weights.iter().zip(*first..);
                 let band: f32 = bins
                     .filter(|(_, bin)| *bin <= last)
-                    .map(|(weight, bin)| weight * power(mean_square(bin), bin))
+                    .map(|(weight, bin)| weight * power(square(bin), bin))
                     .sum();
                 (10.0 * band.log10()).max(FLOOR_DB)
-            })
-            .collect();
+            };
+            Spectrum {
+                projection: *projection,
+                stft_db: (0..=last).map(tone).collect(),
+                mel_db: self.mel.iter().map(band).collect(),
+            }
+        };
+        let measured = self.wanted.iter().map(measure).collect();
 
         // Smoothed mid and side power per band.
         for (band, [mid, side]) in self.width.iter_mut().enumerate() {
@@ -644,8 +674,7 @@ impl Analyzer {
             sample_rate: RATE as u32,
             hop: self.config.hop,
             gap_before: std::mem::take(&mut self.gap_before),
-            stft_db: stft.into(),
-            mel_db: mel.into(),
+            spectra: measured,
             mel_supported: self
                 .mel
                 .iter()
@@ -816,12 +845,44 @@ mod tests {
             [tone, -tone]
         });
         let row = analyzer.spectrum();
-        assert!((row.stft_db[64] + 6.02).abs() < 0.05);
-        assert!((row.mel_db[26] + 9.627).abs() < 0.1);
+        assert!((row.spectra[0].stft_db[64] + 6.02).abs() < 0.05);
+        assert!((row.spectra[0].mel_db[26] + 9.627).abs() < 0.1);
         let Reading::Valid(correlation) = analyzer.stereo().correlation else {
             panic!("a tone has a correlation");
         };
         assert!((correlation + 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_demo_computes_what_is_asked_for() {
+        use Projection::{Left, Mid, Right, Side, Stereo};
+        let mut analyzer = analyzed(0.5, |t| [0.5 * (TAU * 1500.0 * t).sin(), 0.0]);
+        for (mono, asked, expected) in [
+            (
+                false,
+                vec![Side, Left, Left],
+                vec![(Left, -6.02), (Side, -9.03)],
+            ),
+            (
+                false,
+                vec![Right, Mid, Stereo],
+                vec![(Stereo, -9.03), (Right, FLOOR_DB), (Mid, -9.03)],
+            ),
+            (false, vec![], vec![]),
+            (true, vec![Side, Mid], vec![(Stereo, -9.03)]),
+        ] {
+            analyzer.mono = mono;
+            analyzer.observe(&asked);
+            let row = analyzer.spectrum();
+            assert_eq!(row.spectra.len(), expected.len());
+            for (spectrum, (projection, level)) in row.spectra.iter().zip(expected) {
+                assert_eq!(spectrum.projection, projection);
+                assert!(
+                    (spectrum.stft_db[64] - level).abs() < 0.05,
+                    "{projection:?}"
+                );
+            }
+        }
     }
 
     #[test]

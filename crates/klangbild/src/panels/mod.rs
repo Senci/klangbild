@@ -9,7 +9,7 @@ mod stereo;
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Theme, Ui, pos2, vec2};
-use klangbild_core::{ScopeFrame, Stamp, Status};
+use klangbild_core::{Projection, ScopeFrame, Stamp, Status};
 
 use crate::{
     action::{Action, Keymap},
@@ -241,6 +241,14 @@ pub fn parts(view: &View, trigger: Trigger) -> Parts {
         View::Stereo(_) => Parts::STEREO,
         View::Meters(_) => Parts::METERS,
         View::Audit => Parts::AUDIT,
+    }
+}
+
+/// The spectra that a panel needs from the engine.
+pub fn projection(view: &View) -> Option<Projection> {
+    match view {
+        View::Spectrogram(_) | View::Mel(_) => Some(Projection::Stereo),
+        _ => None,
     }
 }
 

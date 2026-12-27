@@ -884,7 +884,14 @@ mod tests {
         let edge = |bench: &Bench, linked: bool| {
             let feed = bench.feed_lock();
             let signal = feed.live.seen(linked);
-            (signal.edge, signal.stft.lock().unwrap().total())
+            (
+                signal.edge,
+                signal
+                    .ring(Default::default(), false)
+                    .lock()
+                    .unwrap()
+                    .total(),
+            )
         };
         let own = panel(&bench, 2, 0);
         let held = edge(&bench, true);
