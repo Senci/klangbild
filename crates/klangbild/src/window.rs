@@ -324,9 +324,10 @@ impl Viewer<'_> {
         let help = icon_button(ui, &self.cx.look, Icon::Help, "Gestures and keys", false);
         Popup::menu(&help).show(|ui| {
             menu_body(ui, 300.0, |ui| {
-                egui::Frame::new()
-                    .inner_margin(8.0)
-                    .show(ui, |ui| self.gestures(ui, view));
+                egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
+                    panels::legend(ui, &self.cx.look, view);
+                    self.gestures(ui, view);
+                });
             });
         });
         help
@@ -429,6 +430,7 @@ impl Viewer<'_> {
                             // Keeps controls clear of the scroll bar.
                             ui.set_max_width(ui.available_width() - 10.0);
                             panels::options(ui, panel, &mut self.cx);
+                            panels::legend(ui, &look, &panel.view);
                             section(ui, &look, "Gestures and keys", "");
                             self.gestures(ui, &panel.view);
                         });

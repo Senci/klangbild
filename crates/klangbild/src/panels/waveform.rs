@@ -2,7 +2,7 @@
 
 use std::f32::consts::SQRT_2;
 
-use eframe::egui::{Align2, Color32, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+use eframe::egui::{Align2, Color32, Mesh, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use klangbild_core::{Reading, WaveLevel};
 
 use super::{
@@ -22,7 +22,7 @@ use crate::{
     theme::font,
     time::{Gap, Moment, Part},
     wave::WaveColumn,
-    widgets::{choose, number, setting, slider, toggle},
+    widgets::{Look, choose, number, section, setting, slider, toggle},
 };
 
 /// How far a lane reaches beyond full scale, so that peaks above it still differ.
@@ -164,6 +164,10 @@ impl Pixels {
     }
 }
 
+fn peak_color(look: &Look, lane: Color32) -> Color32 {
+    look.tokens.panel.lerp_to_gamma(lane, 0.5)
+}
+
 /// How samples of one channel relate to full scale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Clip {
@@ -183,6 +187,15 @@ impl Clip {
             _ if peak >= 1.0 => Self::Full,
             _ => Self::None,
         })
+    }
+
+    /// Height of its mark if there is so much room for it. The two kinds differ without a colour.
+    fn height(self, room: f32) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Full => (room / 3.0).round().max(1.0),
+            Self::Over => room - 1.0,
+        }
     }
 }
 
@@ -529,7 +542,7 @@ fn draw_lane(
         scale: points,
     };
     let tokens = cx.look.tokens;
-    let peaks = tokens.panel.lerp_to_gamma(lane.color, 0.5);
+    let peaks = peak_color(&cx.look, lane.color);
     // Whole pixels, so that nothing gets too faint to see.
     let bar = |high: f32, low: f32| [y(high).floor(), y(low).ceil().max(y(high).floor() + 1.0)];
     for (x, column) in columns.iter().enumerate() {
@@ -568,10 +581,7 @@ fn draw_lane(
     for side in 0..2 {
         for (from, to) in stretches(&clips, |clip| clip[side] != Clip::None) {
             let kind = clips[from..to].iter().map(|clip| clip[side]).max();
-            let height = match kind {
-                Some(Clip::Over) => edge - 1.0,
-                _ => (edge / 3.0).round().max(1.0),
-            };
+            let height = kind.unwrap_or_default().height(edge);
             // A single sample must be visible.
             let more = ((wide - (to - from) as f32) / 2.0).max(0.0).round();
             let left = (from as f32 - more).max(0.0);
@@ -662,6 +672,30 @@ fn diagonals(area: Rect, broken: bool, color: Color32) -> Mesh {
         sum += spacing;
     }
     mesh
+}
+
+/// Explains the picture with a piece of each thing in it.
+pub fn legend(ui: &mut Ui, look: &Look) {
+    let tokens = look.tokens;
+    let accent = tokens.accent;
+    let note = "Mid and side have no marks. Their reading names the input that is too high.";
+    section(ui, look, "What it shows", note);
+    let mark = |clip: Clip| (clip.height(7.0), tokens.warning);
+    for ((height, color), text) in [
+        ((9.0, peak_color(look, accent)), "Lowest and highest sample"),
+        ((9.0, accent), "Level of the last 300 ms (RMS)"),
+        (mark(Clip::Full), "A sample at full scale"),
+        (mark(Clip::Over), "A sample above full scale"),
+    ] {
+        ui.horizontal(|ui| {
+            let (place, _) = ui.allocate_exact_size(vec2(14.0, 12.0), Sense::hover());
+            let piece = Rect::from_center_size(place.center(), vec2(12.0, height));
+            ui.painter().rect_filled(piece, 0.0, color);
+            let text = RichText::new(text).font(font::label());
+            ui.label(text.color(tokens.text_muted));
+        });
+    }
+    ui.add_space(6.0);
 }
 
 pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Wave, cx: &mut PanelCx<'_>) {

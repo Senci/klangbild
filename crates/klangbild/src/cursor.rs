@@ -3010,6 +3010,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_options_of_a_waveform_explain_what_it_shows() {
+        let explained = [
+            "Lowest and highest sample",
+            "Level of the last 300 ms (RMS)",
+            "A sample at full scale",
+            "A sample above full scale",
+        ];
+        for (kind, expected) in [("waveform", 4), ("spectrogram", 0)] {
+            let mut bench = Bench::new("wave-legend");
+            bench.ctx.enable_accesskit();
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs(kind) }] }));
+            let id = panel(&bench, MAIN, 0);
+            bench.app.workspace.focus(MAIN, id);
+            // It is no permanent part of the picture.
+            let count = |bench: &mut Bench| {
+                draw_until_calm(bench);
+                // Also what has to be scrolled to.
+                let said = |text: &&&str| {
+                    let is_text =
+                        |(label, value): &(String, String)| label == **text || value == **text;
+                    bench.spoken.iter().any(is_text)
+                };
+                explained.iter().filter(said).count()
+            };
+            assert_eq!(count(&mut bench), 0);
+            bench.act(Action::PanelOptions);
+            assert_eq!(count(&mut bench), expected, "{kind}");
+        }
+    }
+
     /// Presses an arrow until the cursor stays where it is, and returns where it was.
     fn walk(bench: &mut Bench, key: Key) -> Vec<Moment> {
         let mut moments = Vec::new();

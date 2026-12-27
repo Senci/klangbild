@@ -260,6 +260,14 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     }
 }
 
+/// Explains the colours and marks of a view that has more than one meaning in them. The scale says
+/// it all for the others.
+pub fn legend(ui: &mut Ui, look: &Look, view: &View) {
+    if let View::Waveform(_) = view {
+        waveform::legend(ui, look);
+    }
+}
+
 pub fn has_options(view: &View) -> bool {
     !matches!(view, View::Audit)
 }
