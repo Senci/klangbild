@@ -75,7 +75,7 @@ pub struct Link {
     pub note: Option<String>,
     /// Whether that panel shares its time with others.
     pub linked: bool,
-    /// What that panel reads at the cursor, for screen readers.
+    /// What can be read in that panel, for screen readers. It is set where that is drawn.
     pub reading: Option<String>,
     pub window: u32,
 }
@@ -2033,6 +2033,185 @@ mod tests {
             "{before}, {after}"
         );
         assert_ne!(before, after);
+    }
+
+    /// Name and value of a plot for screen readers, and what is on screen.
+    fn heard(bench: &mut Bench, window: u32, name: &str) -> (String, String, Vec<String>) {
+        let (shapes, _) = bench.pass(window, Vec::new());
+        let start = format!("{name}: ");
+        let mut all = bench.spoken.iter();
+        let found = all.find(|(label, _)| label.starts_with(&start)).cloned();
+        let (label, value) = found.unwrap_or_else(|| panic!("{name}: {:?}", bench.spoken));
+        let shown = texts(&shapes).into_iter().map(str::to_owned).collect();
+        (label, value, shown)
+    }
+
+    #[test]
+    fn screen_readers_hear_that_an_old_trace_is_old() {
+        let mut bench = Bench::new("spoken-trigger");
+        bench.ctx.enable_accesskit();
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("scope") }] }));
+        // Before the first trace, both say what it waits for.
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        let (label, _, shown) = heard(&mut bench, MAIN, "Oscilloscope");
+        assert!(
+            shown.contains(&"Waiting for signal".to_owned()),
+            "{shown:?}"
+        );
+        assert_eq!(label, "Oscilloscope: 20 ms, waiting for signal");
+
+        bench.feed(signal());
+        let (label, value, _) = heard(&mut bench, MAIN, "Oscilloscope");
+        assert_eq!((&label[..], &value[..]), ("Oscilloscope: 20 ms, now", ""));
+        // The signal goes on, but the trigger finds nothing.
+        bench.feed(rows(1, 602..1100, &[(Projection::Stereo, -20.0)]));
+        let (label, value, shown) = heard(&mut bench, MAIN, "Oscilloscope");
+        let wait = shown
+            .iter()
+            .find(|text| text.starts_with("waiting for trigger"));
+        assert_eq!(label, format!("Oscilloscope: 20 ms, {}", wait.unwrap()));
+        assert_eq!(value, "", "the name says it already");
+        // Pointing at it makes it no younger.
+        bench.pass(MAIN, vec![Event::PointerMoved(pos2(591.0, 213.0))]);
+        let (label, value, shown) = heard(&mut bench, MAIN, "Oscilloscope");
+        assert!(label.ends_with(wait.unwrap()), "{label}");
+        assert!(
+            value.contains(" ms, left 0.50, right \u{2212}0.50"),
+            "{value}"
+        );
+        assert!(shown.contains(wait.unwrap()), "{shown:?}");
+        bench.act(Action::Freeze);
+        let (label, ..) = heard(&mut bench, MAIN, "Oscilloscope");
+        assert!(label.contains("ms, frozen 5.4"), "{label}");
+        assert!(label.ends_with(" s before the end"), "{label}");
+    }
+
+    #[test]
+    fn screen_readers_hear_no_time_across_two_sources() {
+        for kind in ["Waveform", "Spectrogram", "Mel"] {
+            let mut bench = Bench::new("spoken-sources");
+            bench.ctx.enable_accesskit();
+            let mut root = tabs(&kind.to_lowercase());
+            root["tabs"][0]["settings"] = json!({ "seconds": 1.0 });
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            for (epoch, name) in [(1, "Mic"), (2, "Music")] {
+                bench.feed(vec![named(name, epoch, Channels::Stereo)]);
+                bench.feed(steady(epoch, 0..102_400, levels([0.5; 4], -9.0)));
+                bench.feed(rows(epoch, 0..196, &[(Projection::Stereo, -20.0)]));
+            }
+            bench.act(Action::Freeze);
+            let mut label = |edge: f64| {
+                bench.feed_lock().live.look_at(edge, 48_000.0);
+                bench.rest();
+                let label = heard(&mut bench, MAIN, kind).0;
+                label[kind.len() + 2..].to_owned()
+            };
+            assert_eq!(label(f64::MAX), "1 s up to the end, frozen");
+            assert_eq!(label(90_000.0), "1 s from Mic, frozen");
+            // The border itself is no time at all.
+            assert_eq!(label(104_000.0), "from Mic, frozen");
+            let both = label(130_000.0);
+            let end = "s before the end, frozen";
+            assert!(both.starts_with("Mic, then Music, up to 1."), "{both}");
+            assert!(both.ends_with(end), "{both}");
+            let last = label(180_000.0);
+            assert!(
+                last.starts_with("1 s up to 0.") && last.ends_with(end),
+                "{last}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_readers_hear_only_readings_that_are_shown() {
+        let mut bench = Bench::new("spoken-shown");
+        bench.ctx.enable_accesskit();
+        let mut value = |kind: &str, name: &str, settings: serde_json::Value, hz| {
+            let mut root = tabs(kind);
+            root["tabs"][0]["settings"] = settings;
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            let mut events = signal();
+            for event in &mut events {
+                if let EngineEvent::Meters(meters) = event {
+                    meters.channels[0].peak_dbfs = -12.0;
+                    meters.channels[0].dc_offset = Reading::Valid(0.02);
+                    meters.loudness.integrated = Reading::Valid(-20.0);
+                    meters.loudness.momentary = Reading::Partial(-18.5);
+                }
+            }
+            bench.feed(events);
+            bench.app.cursor = Some(Cursor {
+                moment: None,
+                hz,
+                panel: panel(&bench, MAIN, 0),
+                window: MAIN,
+                linked: true,
+                by_key: true,
+            });
+            bench.pass(MAIN, Vec::new());
+            heard(&mut bench, MAIN, name).1
+        };
+        let mut meters = |items: &[&str]| {
+            let settings = json!({ "items": items, "target_lufs": -23.0 });
+            value("meters", "Meters", settings, None)
+        };
+        assert_eq!(meters(&[]), "All readings are hidden.");
+        let loudness = meters(&["loudness"]);
+        let parts = [
+            "Integrated loudness: \u{2212}20.0 LUFS",
+            "3.0 LU above target",
+            "Momentary: \u{2212}18.5 LUFS, some samples were missing or invalid",
+            "Short-term: not enough signal yet",
+        ];
+        for part in parts {
+            assert!(loudness.contains(part), "{part} in {loudness}");
+        }
+        assert!(!loudness.contains("dBFS"), "{loudness}");
+        let levels = meters(&["levels"]);
+        assert!(levels.contains("Left: peak \u{2212}12.0 dBFS"), "{levels}");
+        assert!(!levels.contains("LUFS"), "{levels}");
+        let offset = meters(&["dc-offset"]);
+        assert_eq!(
+            offset,
+            "DC offset: left 2.00 %, right not enough signal yet"
+        );
+
+        let band = Some([600.0, 700.0]);
+        let mut stereo = |correlation: bool, bands: bool, hz| {
+            let settings = json!({ "correlation": correlation, "bands": bands });
+            value("stereo", "Stereo field", settings, hz)
+        };
+        assert_eq!(stereo(true, true, None), "Correlation +0.50");
+        assert_eq!(stereo(false, true, None), "");
+        assert_eq!(stereo(false, false, band), "");
+        assert_eq!(stereo(true, false, band), "Correlation +0.50");
+        let chosen = "Side energy from 500 Hz to 1 kHz: 10 %";
+        assert_eq!(stereo(false, true, band), chosen);
+        assert_eq!(
+            stereo(true, true, band),
+            format!("Correlation +0.50, {chosen}")
+        );
+    }
+
+    #[test]
+    fn screen_readers_hear_what_covers_a_picture() {
+        let mut bench = bench("spoken-gone");
+        bench.ctx.enable_accesskit();
+        bench.act(Action::Freeze);
+        bench.feed(vec![EngineEvent::Status(klangbild_core::Status::Lost {
+            label: "Player".to_owned(),
+        })]);
+        for (window, name) in [
+            (MAIN, "Spectrogram"),
+            (MAIN, "Oscilloscope"),
+            (2, "Mel"),
+            (2, "Meters"),
+            (4, "Stereo field"),
+        ] {
+            let (_, value, shown) = heard(&mut bench, window, name);
+            assert!(value.ends_with("is gone"), "{name}: {value}");
+            assert!(shown.contains(&value), "{name}: {value} {shown:?}");
+        }
     }
 
     #[test]

@@ -109,6 +109,16 @@ pub fn step(
     Some((Some(moment(signal, frame, sample)), None))
 }
 
+/// What there is to say about the trigger, if the picture has none.
+pub fn trigger_text(signal: &Signal, trigger: Trigger) -> Option<&'static str> {
+    match &signal.scope {
+        _ if !signal.is_running() => None,
+        Some(frame) => frame.trigger.is_none().then_some("No trigger"),
+        None if trigger == Trigger::Normal => Some("Waiting for the trigger"),
+        None => Some("Waiting for signal"),
+    }
+}
+
 pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut PanelCx<'_>) {
     let tokens = cx.look.tokens;
     let labels = view.labels && rect.width() > 220.0 && rect.height() > 110.0;
@@ -224,7 +234,9 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
         }
     }
 
-    if let Some(frame) = &cx.live.seen(cx.link.linked).scope {
+    let signal = cx.live.seen(cx.link.linked);
+    let trigger_text = trigger_text(signal, cx.settings.analysis.trigger);
+    if let Some(frame) = &signal.scope {
         let size = pixels(ui, plot);
         let scale = size[0] / plot.width();
         let mut segments = Vec::new();
@@ -261,11 +273,11 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
             let points = vec![tip - vec2(4.5, 6.0), tip + vec2(4.5, -6.0), tip];
             let mark = Shape::convex_polygon(points, tokens.text_muted, Stroke::NONE);
             ui.painter().add(mark);
-        } else if labels && cx.live.seen(cx.link.linked).is_running() {
+        } else if let Some(text) = trigger_text.filter(|_| labels) {
             let at = plot.right_top() + vec2(-8.0, 12.0);
             let color = tokens.text_faint;
             ui.painter()
-                .text(at, Align2::RIGHT_CENTER, "No trigger", font::label(), color);
+                .text(at, Align2::RIGHT_CENTER, text, font::label(), color);
         }
         let level = cx.settings.analysis.trigger_level;
         let channel = cx.settings.analysis.trigger_channel;
@@ -288,17 +300,12 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
             ui.painter()
                 .extend(Shape::dashed_line(&points, line, 4.0, 4.0));
         }
-    } else if cx.live.seen(cx.link.linked).is_running() {
-        let waiting = if cx.settings.analysis.trigger == Trigger::Normal {
-            "Waiting for the trigger"
-        } else {
-            "Waiting for signal"
-        };
+    } else if let Some(text) = trigger_text {
         let color: Color32 = tokens.text_faint;
         ui.painter().text(
             plot.center(),
             Align2::CENTER_CENTER,
-            waiting,
+            text,
             font::body(),
             color,
         );

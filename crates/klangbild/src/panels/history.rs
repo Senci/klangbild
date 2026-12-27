@@ -11,7 +11,7 @@ use crate::{
     command::Command,
     cursor::When,
     layout::PanelId,
-    live::Signal,
+    live::{Live, Signal},
     settings::{ChannelMode, SPAN_RANGE},
     theme::font,
     time::{Moment, Part, Place, Strip, Timeline},
@@ -121,7 +121,8 @@ pub fn layout(ui: &Ui, rect: Rect, labels: bool) -> (Rect, bool, bool) {
     )
 }
 
-/// Time on screen, in seconds before the newest part of the picture.
+/// Time on screen, in seconds before the newest part of the picture. The ruler and screen readers
+/// say the same about it.
 struct Times {
     /// At the right edge.
     back: f32,
@@ -132,26 +133,75 @@ struct Times {
     newest: &'static str,
 }
 
+impl Times {
+    fn new(axis: &TimeAxis, live: &Live, linked: bool) -> Self {
+        // Before the current source started, nobody knows how long ago something was.
+        let signal = live.seen(linked);
+        let rate = f64::from(signal.sample_rate());
+        let newest = live.newest_edge(linked);
+        Self {
+            back: ((newest - axis.edge) / rate) as f32,
+            seconds: (axis.span / rate) as f32,
+            known: ((newest - signal.timeline.era_start()) / rate) as f32,
+            newest: if live.holds(linked) {
+                "frozen"
+            } else if signal.is_running() {
+                "now"
+            } else {
+                "end"
+            },
+        }
+    }
+}
+
+/// The time and the earlier sources of a picture in words. There is no duration for more than one
+/// source, because nobody knows how long the change took.
+pub fn describe(seconds: f32, live: &Live, linked: bool) -> String {
+    let timeline = &live.seen(linked).timeline;
+    let axis = TimeAxis::new(seconds, live.seen(linked));
+    let times = Times::new(&axis, live, linked);
+    let parts = timeline.parts(&axis.strip(1.0));
+    let duration = format!("{} s", number(seconds, usize::from(seconds.fract() != 0.0)));
+    let name = |part: &Part<'_>| match part.name {
+        "" => "an earlier source".to_owned(),
+        name => name.to_owned(),
+    };
+    let mut texts = Vec::new();
+    let is_newest = parts.last().is_none_or(|part| part.is_newest);
+    match &parts[..] {
+        [] => texts.push(duration),
+        [part] => {
+            // A part of the picture can be the border beside it.
+            let start = (axis.edge - axis.span).max(timeline.oldest() as f64);
+            let whole = part.from < start + 1.0 && (is_newest || part.to > axis.edge - 1.0);
+            texts.extend(whole.then_some(duration));
+            texts.extend((!is_newest).then(|| format!("from {}", name(part))));
+        }
+        several => texts.push(several.iter().map(name).collect::<Vec<_>>().join(", then ") + ","),
+    }
+    if is_newest {
+        texts.push(match times.newest {
+            _ if times.back >= 0.005 => format!("up to {}", before_the_end(times.back)),
+            "now" => "up to now".to_owned(),
+            _ => "up to the end".to_owned(),
+        });
+    }
+    let held = if live.holds(linked) { ", frozen" } else { "" };
+    texts.join(" ") + held
+}
+
+/// A time that is some seconds back from the newest one, in words.
+pub fn before_the_end(seconds: f32) -> String {
+    match seconds {
+        ..0.005 => "at the end".to_owned(),
+        _ => format!("{} s before the end", number(seconds, 2)),
+    }
+}
+
 /// Times and the names of earlier sources below a picture.
 pub fn ruler(ui: &Ui, plot: Rect, axis: &TimeAxis, parts: &[Part<'_>], cx: &PanelCx<'_>) {
     let color = cx.look.tokens.text_faint;
-    // Before the current source started, nobody knows how long ago something was.
-    let linked = cx.link.linked;
-    let signal = cx.live.seen(linked);
-    let rate = f64::from(signal.sample_rate());
-    let newest = cx.live.newest_edge(linked);
-    let times = Times {
-        back: ((newest - axis.edge) / rate) as f32,
-        seconds: (axis.span / rate) as f32,
-        known: ((newest - signal.timeline.era_start()) / rate) as f32,
-        newest: if cx.live.holds(linked) {
-            "frozen"
-        } else if signal.is_running() {
-            "now"
-        } else {
-            "end"
-        },
-    };
+    let times = Times::new(axis, cx.live, cx.link.linked);
     let taken = time_labels(ui, plot, &times, color);
     // Before that there are only names.
     for (index, part) in parts.iter().enumerate().filter(|(_, it)| !it.is_newest) {

@@ -117,17 +117,30 @@ fn end_of_reading(view: &View, signal: &Signal) -> Option<Stamp> {
     }
 }
 
+/// How many seconds old the reading of a view without a history is, if there is one, and whether it
+/// is an old trace that waits for its trigger.
+fn age_of_reading(panel: &Panel, live: &Live) -> (Option<f64>, bool) {
+    let signal = live.seen(panel.linked);
+    let end = end_of_reading(&panel.view, signal);
+    let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
+    // An old trace looks like the present, so it says what it is without being asked.
+    let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
+    (age, waits)
+}
+
+/// Of a trace that is so many seconds old.
+fn waiting_text(age: f64) -> String {
+    format!("waiting for trigger, {} s", number(-age as f32, 1))
+}
+
 /// What a panel says about its reading, or about the moment of the cursor if it does not show that.
 /// A view without a history tells which moment its reading is from. `told` says that the header
 /// calls it held already.
 pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String> {
     let signal = live.seen(panel.linked);
     let held = live.holds(panel.linked);
-    let end = end_of_reading(&panel.view, signal);
-    let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
-    // An old trace looks like the present, so it says what it is without being asked.
-    let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
-    // So does any reading beside pictures that look back.
+    let (age, waits) = age_of_reading(panel, live);
+    // Any reading beside pictures that look back has to say it as well.
     let looks_back = held && signal.edge < signal.timeline.end();
     match mark.time {
         When::Absent(text) => Some(text.to_owned()),
@@ -146,13 +159,10 @@ pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String
                 true => at,
             })
         }
-        _ if waits => Some(format!(
-            "waiting for trigger, {} s",
-            number(-age? as f32, 1)
-        )),
+        _ if waits => age.map(waiting_text),
         // Without a reading there is nothing that could be of any moment, and without a source the
         // last one is not of this one.
-        _ => end
+        _ => age
             .filter(|_| signal.is_running())
             .map(|_| "live".to_owned()),
     }
@@ -472,6 +482,7 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
             tokens.text_faint
         },
     );
+    cx.link.reading = Some(title);
     if !roomy {
         return true;
     }
