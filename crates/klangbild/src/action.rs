@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use eframe::egui::{Key, Modifiers};
 
-use crate::layout::{Kind, Side};
+use crate::{
+    layout::{Kind, Side},
+    settings::ChannelMode,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -20,6 +23,7 @@ pub enum Action {
     /// Moves a frozen picture, left to earlier and right to later.
     Pan(Side),
     LinkPanel,
+    Channel(ChannelMode),
     OpenFile,
     FollowDefault,
     PlayDemo,
@@ -105,6 +109,11 @@ pub const ACTIONS: &[Entry] = &[
     entry(Action::Pan(Side::Left), "pan-earlier", "Time: look further back", "Signal", Some("Shift+Left")),
     entry(Action::Pan(Side::Right), "pan-later", "Time: look further ahead", "Signal", Some("Shift+Right")),
     entry(Action::LinkPanel, "link", "Link or unlink panel", "Panels", Some("L")),
+    entry(Action::Channel(ChannelMode::Stereo), "channel-stereo", "Channel: stereo", "Panels", None),
+    entry(Action::Channel(ChannelMode::Left), "channel-left", "Channel: left", "Panels", None),
+    entry(Action::Channel(ChannelMode::Right), "channel-right", "Channel: right", "Panels", None),
+    entry(Action::Channel(ChannelMode::Mid), "channel-mid", "Channel: mid", "Panels", None),
+    entry(Action::Channel(ChannelMode::Side), "channel-side", "Channel: side", "Panels", None),
     entry(Action::OpenFile, "open-file", "Audit an audio file…", "Signal", Some("Ctrl+O")),
     entry(Action::FollowDefault, "follow-default", "Source: default output", "Signal", None),
     entry(Action::PlayDemo, "demo", "Source: demo signal", "Signal", None),
@@ -215,6 +224,11 @@ impl Action {
             Self::DefaultTime => "zoom reset seconds span",
             Self::Pan(_) => "scroll history move past",
             Self::LinkPanel => "independent own time sync follow",
+            Self::Channel(ChannelMode::Stereo) => "both l r default",
+            Self::Channel(ChannelMode::Left) => "l only solo",
+            Self::Channel(ChannelMode::Right) => "r only solo",
+            Self::Channel(ChannelMode::Mid) => "m sum centre center",
+            Self::Channel(ChannelMode::Side) => "s difference width",
             Self::OpenFile => "analyse analyze measure check",
             Self::FollowDefault => "system live real listen",
             Self::PlayDemo => "example test",
@@ -253,6 +267,7 @@ impl Action {
                 | Self::DefaultTime
                 | Self::Pan(_)
                 | Self::LinkPanel
+                | Self::Channel(_)
                 | Self::PanelOptions
                 | Self::Maximize
                 | Self::DuplicatePanel

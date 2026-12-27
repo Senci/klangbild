@@ -588,14 +588,20 @@ impl App {
             action if action.needs_panel() => {
                 let target = window.and_then(Window::target);
                 let mut panels = self.workspace.panels();
-                let view = panels.find(|panel| Some(panel.id) == target);
-                let view = view.map(|panel| &panel.view);
+                let panel = panels.find(|panel| Some(panel.id) == target);
+                let view = panel.map(|panel| &panel.view);
                 let timed = self.timed_panel(number);
                 if view.is_none() {
                     (false, "Open or focus a panel first")
                 } else if action == Action::LinkPanel {
                     let audit = view == Some(&View::Audit);
                     (!audit, "A file audit has no time to share")
+                } else if matches!(action, Action::Channel(_)) {
+                    if view.is_some_and(|view| view.channel().is_none()) {
+                        (false, "Focus a spectrogram or the oscilloscope first")
+                    } else {
+                        (!self.is_mono(panel), "This source has only one channel")
+                    }
                 } else if matches!(
                     action,
                     Action::LessTime | Action::MoreTime | Action::DefaultTime

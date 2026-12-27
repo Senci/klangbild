@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     lenient,
-    settings::{Choice as _, Meters, Scale, Scope, Spectrum, Stereo, choices},
+    settings::{ChannelMode, Choice as _, Meters, Scale, Scope, Spectrum, Stereo, choices},
 };
 
 // These limits hold for every layout, loaded or edited, so that what is saved can be read again.
@@ -108,6 +108,23 @@ impl View {
     pub fn span_mut(&mut self) -> Option<&mut f32> {
         match self {
             Self::Spectrogram(view) | Self::Mel(view) => Some(&mut view.seconds),
+            _ => None,
+        }
+    }
+
+    /// Which channel it shows, if that can be chosen.
+    pub fn channel(&self) -> Option<ChannelMode> {
+        match self {
+            Self::Spectrogram(view) | Self::Mel(view) => Some(view.channel),
+            Self::Scope(view) => Some(view.channel),
+            _ => None,
+        }
+    }
+
+    pub fn channel_mut(&mut self) -> Option<&mut ChannelMode> {
+        match self {
+            Self::Spectrogram(view) | Self::Mel(view) => Some(&mut view.channel),
+            Self::Scope(view) => Some(&mut view.channel),
             _ => None,
         }
     }
@@ -1337,5 +1354,32 @@ mod tests {
         }
         assert_ne!(layout, other);
         assert_eq!(layout.arrangement(), other.arrangement());
+    }
+
+    #[test]
+    fn a_channel_is_kept_and_older_files_mean_both() {
+        let parse = |settings: Value| {
+            let mut issues = Vec::new();
+            let view = serde_json::json!({ "kind": "mel", "settings": settings });
+            let view = View::parse(&view, &mut issues).unwrap();
+            (view, issues.len())
+        };
+        let seconds = |view: &View| view.span().unwrap();
+        // Written before there was a choice.
+        let (old, issues) = parse(serde_json::json!({ "seconds": 5.0 }));
+        assert_eq!((old.channel(), issues), (Some(ChannelMode::Stereo), 0));
+        // One that this version does not know costs nothing but itself.
+        let odd = serde_json::json!({ "seconds": 5.0, "channel": "rear" });
+        let (odd, issues) = parse(odd);
+        assert_eq!((odd.channel(), issues), (Some(ChannelMode::Stereo), 1));
+        assert_eq!((seconds(&old), seconds(&odd)), (5.0, 5.0));
+        for kind in [Kind::Spectrogram, Kind::Mel, Kind::Scope] {
+            for channel in ChannelMode::ALL {
+                let mut view = View::new(kind);
+                *view.channel_mut().unwrap() = *channel;
+                let saved = serde_json::to_value(&view).unwrap();
+                assert_eq!(View::parse(&saved, &mut Vec::new()), Some(view));
+            }
+        }
     }
 }

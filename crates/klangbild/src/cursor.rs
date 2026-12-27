@@ -145,7 +145,9 @@ mod tests {
         Event, Key, Modifiers, PointerButton, Pos2, Shape, TouchDeviceId, TouchId, TouchPhase,
         epaint::ClippedShape, pos2,
     };
-    use klangbild_core::{Channels, Event as EngineEvent, Meters, ScopeFrame, Stamp, StereoFrame};
+    use klangbild_core::{
+        Channels, Event as EngineEvent, Meters, Projection, ScopeFrame, Stamp, StereoFrame,
+    };
     use serde_json::json;
 
     use super::*;
@@ -154,8 +156,8 @@ mod tests {
         app::tests::Bench,
         command::Command,
         layout::{MAIN, Side},
-        live::tests::{row, running, stereo},
-        settings::Headers,
+        live::tests::{row, row_of, running, stereo},
+        settings::{ChannelMode, Headers},
         time::Era,
     };
 
@@ -1115,6 +1117,279 @@ mod tests {
             assert!(bench.rest());
             assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
         }
+    }
+
+    /// A picture with that channel, one row for each hop.
+    fn channel(kind: &str, channel: &str) -> serde_json::Value {
+        let settings = json!({ "channel": channel });
+        json!({ "tabs": [{ "kind": kind, "settings": settings }], "active": 0 })
+    }
+
+    /// What the engine was asked for, in a fixed order.
+    fn observed(bench: &Bench) -> Vec<Projection> {
+        let feed = bench.feed_lock();
+        let asked = feed.observed();
+        let all = Projection::ALL.into_iter();
+        all.filter(|it| asked.contains(it)).collect()
+    }
+
+    fn rows(
+        epoch: u64,
+        rows: std::ops::Range<u64>,
+        levels: &[(Projection, f32)],
+    ) -> Vec<EngineEvent> {
+        let row = |index| EngineEvent::Spectrum(row_of(epoch, 1024 + index * 512, levels));
+        rows.map(row).collect()
+    }
+
+    #[test]
+    fn a_picture_says_which_channel_it_is() {
+        use Projection::{Left, Side, Stereo};
+        let names = ["Stereo", "Left", "Right", "Mid", "Side", "Mono"];
+        let mut bench = Bench::new("channel-names");
+        let levels = [(Stereo, -10.0), (Left, -20.0), (Side, -30.0)];
+        for headers in [Headers::Shown, Headers::Hover, Headers::Hidden] {
+            bench.app.document.settings.appearance.headers = headers;
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": split("column", channel("spectrogram", "side"), tabs("mel")) },
+                { "number": 2, "root": split("column", channel("mel", "left"), channel("scope", "mid")) },
+            ] }));
+            bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+            bench.feed(rows(1, 0..600, &levels));
+            for _ in 0..80 {
+                bench.pass(MAIN, Vec::new());
+                bench.pass(2, Vec::new());
+            }
+            assert_eq!(observed(&bench), [Stereo, Left, Side]);
+            let shown = headers == Headers::Shown;
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let (other, _) = bench.pass(2, Vec::new());
+            let (main_texts, other_texts) = (texts(&main), texts(&other));
+            // Once and not twice, in the header or else in the picture. The dock draws a header that
+            // nobody can see as well.
+            if shown {
+                assert!(main_texts.contains(&"Side \u{b7} Spectrogram"));
+                assert!(other_texts.contains(&"Left \u{b7} Mel"));
+                assert!(other_texts.contains(&"Mid \u{b7} Oscilloscope"));
+            }
+            assert_eq!(
+                main_texts.contains(&"Side"),
+                !shown,
+                "{headers:?} {main_texts:?}"
+            );
+            assert_eq!(other_texts.contains(&"Left"), !shown);
+            // The oscilloscope names its trace anyway.
+            assert!(other_texts.contains(&"Mid"), "{other_texts:?}");
+
+            // The reading at the pointer, and the one at the linked cursor in the same way.
+            let side = plot(&main, 0);
+            bench.pass(MAIN, vec![Event::PointerMoved(at(side, 0.6, 0.5))]);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let is_side =
+                |text: &&str| text.starts_with("Side   ") && text.contains("\u{2212}30.0 dBFS");
+            assert!(texts(&main).iter().any(is_side), "{:?}", texts(&main));
+            bench.pass(MAIN, press(Key::ArrowLeft));
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            assert!(texts(&main).iter().any(is_side));
+            // The usual one looks as it always did.
+            let mel = plot(&main, 1);
+            bench.pass(MAIN, vec![Event::PointerMoved(at(mel, 0.6, 0.5))]);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let reading = texts(&main)
+                .into_iter()
+                .find(|text| text.contains("dB in band"));
+            let reading = reading.unwrap();
+            assert!(reading.contains("\u{2212}10.0 dB"), "{reading}");
+            assert!(
+                !names.iter().any(|name| reading.contains(name)),
+                "{reading}"
+            );
+            assert!(!texts(&main).contains(&"Stereo"));
+            bench.pass(MAIN, vec![Event::PointerGone]);
+        }
+    }
+
+    #[test]
+    fn time_without_an_analysis_of_a_channel_says_so() {
+        use Projection::{Side, Stereo};
+        let mut bench = Bench::new("channel-late");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..600, &[(Stereo, -10.0)]));
+        let run = |bench: &mut Bench| (0..80).for_each(|_| drop(bench.pass(MAIN, Vec::new())));
+        run(&mut bench);
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        let read = |bench: &mut Bench, x: f32| {
+            let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            bench.pass(MAIN, vec![Event::PointerMoved(at(area, x, 0.5))]);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&main).into_iter().map(str::to_owned);
+            texts.collect::<Vec<_>>()
+        };
+        let has = |texts: &[String], wanted: &str| texts.iter().any(|text| text.contains(wanted));
+        assert!(!has(&read(&mut bench, 0.9), "analysed"));
+
+        bench.act(Action::Channel(ChannelMode::Side));
+        assert_eq!(observed(&bench), [Side]);
+        let texts = read(&mut bench, 0.9);
+        assert!(has(&texts, "Side was not analysed"), "{texts:?}");
+        assert!(has(&texts, "   not analysed"), "{texts:?}");
+        assert!(!has(&texts, "dBFS"), "no level is made up: {texts:?}");
+        // From now on it is there, next to the part that never was.
+        bench.feed(rows(1, 600..1000, &[(Side, -40.0)]));
+        run(&mut bench);
+        assert!(has(&read(&mut bench, 0.9), "\u{2212}40.0 dBFS"));
+        let texts = read(&mut bench, 0.3);
+        assert!(has(&texts, "Side was not analysed") && has(&texts, "   not analysed"));
+
+        // Undo brings the channel back, and with it what is known of it.
+        bench.rest();
+        bench.act(Action::Undo);
+        run(&mut bench);
+        assert_eq!(
+            bench
+                .app
+                .workspace
+                .panel_mut(picture)
+                .unwrap()
+                .view
+                .channel(),
+            Some(ChannelMode::Stereo)
+        );
+        assert_eq!(observed(&bench), [Stereo]);
+        assert!(has(&read(&mut bench, 0.3), "\u{2212}10.0 dBFS"));
+        assert!(has(&read(&mut bench, 0.9), "Stereo was not analysed"));
+        bench.act(Action::Redo);
+        assert_eq!(
+            bench
+                .app
+                .workspace
+                .panel_mut(picture)
+                .unwrap()
+                .view
+                .channel(),
+            Some(ChannelMode::Side)
+        );
+
+        // The same in a held picture: what was not analysed before stays so.
+        bench.act(Action::Freeze);
+        bench.feed(rows(1, 1000..1400, &[(Projection::Mid, -50.0)]));
+        bench.act(Action::Channel(ChannelMode::Mid));
+        assert_eq!(observed(&bench), [Projection::Mid]);
+        assert!(has(&read(&mut bench, 0.5), "Mid was not analysed"));
+    }
+
+    #[test]
+    fn a_mono_source_offers_no_other_channel() {
+        use Projection::{Side, Stereo};
+        let mut bench = Bench::new("channel-mono");
+        let window = |tabs| json!({ "windows": [{ "number": 1, "root": tabs }] });
+        bench.arrange(window(channel("spectrogram", "side")));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..300, &[(Side, -30.0)]));
+        bench.feed(vec![running("input:1.5", 2, Channels::Mono)]);
+        bench.feed(rows(2, 0..300, &[(Stereo, -10.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        assert!(texts(&main).contains(&"Mono \u{b7} Spectrogram"));
+        // Each moment is named after its own source.
+        let area = plot(&main, 0);
+        for (x, name, level) in [(0.9, "Mono   ", "10.0"), (0.6, "Side   ", "30.0")] {
+            bench.pass(MAIN, vec![Event::PointerMoved(at(area, x, 0.5))]);
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let reading = texts(&main).into_iter().find(|text| text.contains("dBFS"));
+            let reading = reading.unwrap();
+            assert!(
+                reading.starts_with(name) && reading.contains(level),
+                "{reading}"
+            );
+        }
+        let reason = Some("This source has only one channel");
+        for entry in crate::action::ACTIONS {
+            if matches!(entry.action, Action::Channel(_)) {
+                assert_eq!(bench.app.obstacle(entry.action, MAIN), reason);
+                bench.act(entry.action);
+            }
+        }
+        // The choice waits for a source with two channels.
+        let own = |bench: &mut Bench| {
+            bench
+                .app
+                .workspace
+                .panel_mut(picture)
+                .unwrap()
+                .view
+                .channel()
+        };
+        assert_eq!(own(&mut bench), Some(ChannelMode::Side));
+        bench.feed(vec![running("output:1.5", 3, Channels::Stereo)]);
+        bench.pass(MAIN, Vec::new());
+        assert_eq!(
+            bench.app.obstacle(Action::Channel(ChannelMode::Mid), MAIN),
+            None
+        );
+        assert!(texts(&bench.pass(MAIN, Vec::new()).0).contains(&"Side \u{b7} Spectrogram"));
+    }
+
+    #[test]
+    fn only_what_is_on_screen_is_computed_and_the_limit_is_shown() {
+        use Projection::{Left, Mid, Right, Stereo};
+        let mut bench = Bench::new("channel-limit");
+        let mut hidden = channel("spectrogram", "right");
+        hidden["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, tabs("meters")["tabs"][0].clone());
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": split("column", channel("spectrogram", "left"), hidden) },
+            { "number": 2, "root": split("column", channel("mel", "left"), channel("mel", "mid")) },
+        ] }));
+        let passes = |bench: &mut Bench| {
+            for _ in 0..80 {
+                bench.pass(MAIN, Vec::new());
+                bench.pass(2, Vec::new());
+            }
+        };
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        passes(&mut bench);
+        // Not the one behind another tab, and the one shown twice only once.
+        assert_eq!(observed(&bench), [Left, Mid]);
+        let maximized = panel(&bench, MAIN, 0);
+        let tab = |bench: &mut Bench, index| {
+            let meters = panel(bench, MAIN, index);
+            bench.app.workspace.focus(MAIN, meters);
+            passes(bench);
+        };
+        tab(&mut bench, 2);
+        assert_eq!(observed(&bench), [Left, Right, Mid]);
+        bench.app.workspace.focus(MAIN, maximized);
+        bench.act(Action::Maximize);
+        assert_eq!(observed(&bench), [Left, Mid]);
+        bench.act(Action::Maximize);
+
+        // With a larger FFT there is no memory for all of them, and that is said.
+        bench.app.document.settings.analysis.fft_size = 8192;
+        passes(&mut bench);
+        assert_eq!(observed(&bench), [Left]);
+        bench.feed(rows(1, 0..600, &[(Left, -20.0)]));
+        passes(&mut bench);
+        let (other, _) = bench.pass(2, Vec::new());
+        let count = |wanted: &str| texts(&other).iter().filter(|text| **text == wanted).count();
+        assert_eq!(
+            count("No memory for another channel"),
+            1,
+            "{:?}",
+            texts(&other)
+        );
+        bench.app.document.settings.analysis.fft_size = 2048;
+        passes(&mut bench);
+        assert!(observed(&bench).contains(&Mid));
+        assert!(!observed(&bench).contains(&Stereo));
     }
 
     /// What a touchscreen reports for two fingers, as winit and egui pass it on: the first one is

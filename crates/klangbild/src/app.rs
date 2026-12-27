@@ -117,6 +117,8 @@ pub struct App {
     cursor_hidden: bool,
     /// Whether the linked panels stand still.
     frozen: bool,
+    /// Whether the signal of unlinked and of linked panels has only one channel.
+    mono: [bool; 2],
     /// The change of a time span that is under way.
     turn: Option<Turn>,
     /// How the wheel moves in each window.
@@ -430,6 +432,7 @@ impl App {
             cursor: None,
             cursor_hidden: false,
             frozen: false,
+            mono: [false; 2],
             turn: None,
             wheels: HashMap::new(),
             spread,
@@ -481,6 +484,7 @@ impl App {
         let mut feed = feed.lock().expect("never poisoned");
         feed.live.advance(ctx.input(|input| input.time));
         self.frozen = feed.live.is_frozen();
+        self.mono = [false, true].map(|linked| feed.live.seen(linked).is_mono());
 
         let bare = self
             .workspace
@@ -588,6 +592,7 @@ impl App {
                 commands: &mut self.commands,
                 demo: self.demo,
                 in_use: false,
+                titled: false,
                 target: &self.target,
                 clock,
                 audit_path: &mut self.audit_path,
@@ -1274,6 +1279,11 @@ impl App {
         self.frozen
     }
 
+    /// Whether what a panel shows has only one channel.
+    pub fn is_mono(&self, panel: Option<&Panel>) -> bool {
+        self.mono[usize::from(panel.is_none_or(|panel| panel.linked))]
+    }
+
     /// Switches between the live engine and the demo.
     fn connect(&mut self, demo: bool) {
         let (engine, demo) = (self.start)(demo, Arc::clone(&self.waker));
@@ -1406,6 +1416,13 @@ impl App {
                 } else {
                     "Panel unlinked: it keeps its own time and does not freeze"
                 });
+            }
+            Action::Channel(channel) => {
+                let panel = focused.and_then(|id| self.workspace.panel_mut(id));
+                if let Some(own) = panel.and_then(|panel| panel.view.channel_mut()) {
+                    *own = channel;
+                    self.changed();
+                }
             }
             Action::ResetMeters => self.send(EngineCommand::ResetMeters),
             Action::OpenFile => self.choose(ctx, Then::Audit),
@@ -2045,6 +2062,8 @@ pub mod tests {
             assert!(issues.is_empty(), "{issues:?}");
             self.app.workspace.apply(&layout);
             self.app.shown = layout.windows.iter().map(|window| window.number).collect();
+            let windows = self.app.shown.iter().map(|number| viewport_id(*number));
+            self.feed_lock().set_windows(windows);
             self.app.changed();
             self.rest();
         }

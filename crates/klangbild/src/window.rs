@@ -11,7 +11,7 @@ use crate::{
     command::Command,
     cursor::Mark,
     layout::{Axis, MAIN, Panel, PanelId, View},
-    live::Shown,
+    live::{Live, Shown},
     panels::{self, PanelCx},
     settings::{Choice as _, Headers, Scale},
     theme::font,
@@ -58,13 +58,15 @@ enum Room {
     Word,
 }
 
-fn title(panel: &Panel) -> String {
-    match &panel.view {
-        View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => {
-            "Spectrogram (linear)".to_owned()
-        }
-        view => view.kind().label().to_owned(),
-    }
+/// The channel comes first, because a title without enough room loses its end.
+fn title(panel: &Panel, live: &Live) -> String {
+    let title = match &panel.view {
+        View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => "Spectrogram (linear)",
+        view => view.kind().label(),
+    };
+    let mono = live.seen(panel.linked).is_mono();
+    let channel = panel.view.channel().and_then(|it| it.name(mono));
+    channel.map_or(title.to_owned(), |name| format!("{name} \u{b7} {title}"))
 }
 
 impl TabViewer for Viewer<'_> {
@@ -75,7 +77,8 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn title(&mut self, panel: &mut Panel) -> WidgetText {
-        RichText::new(title(panel)).font(font::strong()).into()
+        let title = title(panel, self.cx.live);
+        RichText::new(title).font(font::strong()).into()
     }
 
     fn ui(&mut self, ui: &mut Ui, panel: &mut Panel) {
@@ -88,9 +91,10 @@ impl TabViewer for Viewer<'_> {
         let whole = body.with_min_y(body.top() - header);
         let left = self.titles.iter().find(|(id, _)| *id == panel.id);
         let left = left.map_or(whole.left() + 8.0, |(_, left)| *left);
-        let end = left + title_width(ui, panel) + 4.0;
+        let end = left + title_width(ui, panel, self.cx.live) + 4.0;
         let room = self.room(ui, panel, whole.right() - 4.0 - end).0;
         let told = self.headers == Headers::Shown && room == Room::Word;
+        self.cx.titled = self.headers == Headers::Shown;
         self.panel(ui, whole, body, panel, room, told);
     }
 
@@ -148,8 +152,8 @@ impl TabViewer for Viewer<'_> {
     }
 }
 
-fn title_width(ui: &Ui, panel: &Panel) -> f32 {
-    text_width(ui, title(panel), font::strong())
+fn title_width(ui: &Ui, panel: &Panel, live: &Live) -> f32 {
+    text_width(ui, title(panel, live), font::strong())
 }
 
 fn text_width(ui: &Ui, text: String, font: egui::FontId) -> f32 {
@@ -409,7 +413,7 @@ impl Viewer<'_> {
                 let width = 372.0f32.min(available.width() - 40.0);
                 ui.set_width(width);
                 egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
-                    let heading = RichText::new(title(panel)).font(font::title());
+                    let heading = RichText::new(title(panel, self.cx.live)).font(font::title());
                     let heading = heading.color(look.tokens.text);
                     let mut reset = |ui: &mut Ui| {
                         ui.add_enabled_ui(!panel.is_default(), |ui| {
@@ -456,6 +460,20 @@ impl Viewer<'_> {
     }
 
     fn menu_items(&mut self, ui: &mut Ui, look: crate::widgets::Look, id: PanelId, panel: &Panel) {
+        if let Some(old) = panel.view.channel() {
+            let mono = self.cx.live.seen(panel.linked).is_mono();
+            let mut channel = old;
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(9, 0))
+                .show(ui, |ui| {
+                    panels::channel_setting(ui, &look, &mut channel, mono);
+                });
+            if channel != old {
+                self.cx
+                    .commands
+                    .push(Command::On(id, Action::Channel(channel)));
+            }
+        }
         let mut item = |ui: &mut Ui, icon, label: &str, action: Action, enabled: bool| {
             let keys = self.keymap.text(action);
             ui.add_enabled_ui(enabled, |ui| {
@@ -576,7 +594,7 @@ impl Viewer<'_> {
         let (strip, body) = whole.split_top_bottom_at_y(whole.top() + header);
         // What fits next to the title, the most important first.
         let control = look.metrics.control;
-        let mut free = strip.width() - 16.0 - title_width(ui, panel) - 4.0 - control;
+        let mut free = strip.width() - 16.0 - title_width(ui, panel, self.cx.live) - 4.0 - control;
         let has_options = panels::has_options(&panel.view) && free >= control;
         if has_options {
             free -= control;
@@ -584,6 +602,7 @@ impl Viewer<'_> {
         let (room, used) = self.room(ui, panel, free);
         let has_help = panels::has_cursor(&panel.view) && free - used >= control;
         let told = header > 0.0 && room == Room::Word;
+        self.cx.titled = header > 0.0;
         let headers = std::mem::replace(&mut self.headers, Headers::Hidden);
         self.panel(ui, body, body, panel, Room::None, told);
         self.headers = headers;
@@ -593,7 +612,7 @@ impl Viewer<'_> {
         ui.painter()
             .rect_filled(strip, CornerRadius::ZERO, look.tokens.panel);
         let inner = strip.shrink2(vec2(8.0, 0.0));
-        let text = RichText::new(title(panel)).font(font::strong());
+        let text = RichText::new(title(panel, self.cx.live)).font(font::strong());
         let text = text.color(look.tokens.text);
         // The way back always has its place, so a title that is too long ends before it.
         let place = inner.with_max_x((inner.right() - control - 4.0).max(inner.left()));

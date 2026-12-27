@@ -1,22 +1,43 @@
 //! Oscilloscope.
 
+use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
+
 use eframe::egui::{
     Align2, Color32, Rect, Sense, Shape, Stroke, Ui, emath::GuiRounding as _, pos2, vec2,
 };
 use klangbild_core::ScopeFrame;
 
-use super::{PanelCx, notice, pixels, tag};
+use super::{PanelCx, channel_setting, name_channel, notice, pixels, tag};
 use crate::{
     axis::round_values,
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
     live::Signal,
     render::{self, Segment, premultiplied},
-    settings::{Analysis, Lanes, Scope, Trigger},
+    settings::{Analysis, Channel, ChannelMode, Choice as _, Lanes, Scope, Trigger},
     theme::font,
     time::Moment,
     widgets::{choose, number, section, setting, slider, toggle},
 };
+
+/// The value of one trace. The factor is the same as in the spectra, so that mid and side together
+/// have the power of left and right.
+fn value(channel: ChannelMode, [left, right]: [f32; 2]) -> f32 {
+    match channel {
+        ChannelMode::Stereo | ChannelMode::Left => left,
+        ChannelMode::Right => right,
+        ChannelMode::Mid => (left + right) * FRAC_1_SQRT_2,
+        ChannelMode::Side => (left - right) * FRAC_1_SQRT_2,
+    }
+}
+
+/// The highest value that a trace can have without any sample above full scale.
+fn full_scale(channel: ChannelMode) -> f32 {
+    match channel {
+        ChannelMode::Mid | ChannelMode::Side => SQRT_2,
+        _ => 1.0,
+    }
+}
 
 /// Where the trigger sits, as a share of the width; matches the engine's pre-trigger.
 const TRIGGER_AT: f32 = 0.25;
@@ -101,21 +122,26 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
     // The GPU draws whole pixels, so ruler and cursor have to start there as well.
     let plot = plot.round_to_pixels(ui.ctx().pixels_per_point());
     let mono = cx.live.seen(cx.link.linked).is_mono();
-    let split = view.lanes == Lanes::Split && !mono && plot.height() > 60.0;
-    let lanes: Vec<(Rect, Vec<usize>)> = if split {
+    use ChannelMode::{Left, Right, Stereo};
+    let single = mono || view.channel != Stereo;
+    let split = view.lanes == Lanes::Split && !single && plot.height() > 60.0;
+    let lanes: Vec<(Rect, Vec<ChannelMode>)> = if split {
         let (top, bottom) = plot.split_top_bottom_at_fraction(0.5);
-        vec![(top, vec![0]), (bottom, vec![1])]
+        vec![(top, vec![Left]), (bottom, vec![Right])]
     } else if mono {
-        vec![(plot, vec![0])]
+        vec![(plot, vec![Left])]
+    } else if single {
+        vec![(plot, vec![view.channel])]
     } else {
-        vec![(plot, vec![1, 0])]
+        vec![(plot, vec![Right, Left])]
     };
+    let full = if mono { 1.0 } else { full_scale(view.channel) };
     let milliseconds = cx.settings.analysis.scope_ms;
-    let color = |channel: usize| {
-        if channel == 0 {
-            tokens.accent
-        } else {
+    let color = |channel: ChannelMode| {
+        if channel == Right {
             tokens.trace
+        } else {
+            tokens.accent
         }
     };
 
@@ -152,11 +178,11 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
             ui.painter().hline(lane.x_range(), lane.top(), line);
         }
         if labels {
-            let top = 1.0 / view.gain;
+            let top = full / view.gain;
             let decimals = if view.gain > 4.0 {
                 2
             } else {
-                usize::from(view.gain > 1.0)
+                usize::from(view.gain > 1.0 || full > 1.0)
             };
             for level in [top, 0.0, -top] {
                 let y = lane.center().y - level / top * (half - 5.0);
@@ -168,7 +194,12 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
             }
             let mut x = lane.left() + 8.0;
             for channel in channels.iter().rev() {
-                let name = if mono { "Mono" } else { ["L", "R"][*channel] };
+                let name = match channel {
+                    _ if mono => "Mono",
+                    channel if single => channel.label(),
+                    Left => "L",
+                    _ => "R",
+                };
                 let at = pos2(x, lane.top() + 12.0);
                 let text = ui.painter().text(
                     at,
@@ -206,10 +237,10 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
             for channel in channels {
                 let x = |index: f32| (index - start) * dx;
                 let y = |value: f32| {
-                    let value = (value * view.gain).clamp(-1.2, 1.2);
+                    let value = (value / full * view.gain).clamp(-1.2, 1.2);
                     centre - value * half
                 };
-                let samples = frame.samples.iter().map(|sample| sample[*channel]);
+                let samples = frame.samples.iter().map(|sample| value(*channel, *sample));
                 let points = reduce(samples, dx, &x, &y);
                 let color = premultiplied(color(*channel));
                 segments.extend(points.windows(2).map(|pair| Segment {
@@ -237,10 +268,21 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
                 .text(at, Align2::RIGHT_CENTER, "No trigger", font::label(), color);
         }
         let level = cx.settings.analysis.trigger_level;
-        let channel = cx.settings.analysis.trigger_channel as usize;
-        let lane = if split { lanes[channel].0 } else { plot };
+        let channel = cx.settings.analysis.trigger_channel;
+        let lane = if split {
+            lanes[channel as usize].0
+        } else {
+            plot
+        };
+        // The level is about one of the two channels, so other traces have no place for it.
+        let own = if channel == Channel::Left {
+            Left
+        } else {
+            Right
+        };
+        let belongs = mono || !single || view.channel == own;
         let y = lane.center().y - level * view.gain * (lane.height() / 2.0 - 3.0);
-        if level != 0.0 && lane.y_range().contains(y) {
+        if belongs && level != 0.0 && lane.y_range().contains(y) {
             let points = [pos2(lane.left(), y), pos2(lane.right(), y)];
             let line = Stroke::new(1.0, tokens.text_faint);
             ui.painter()
@@ -261,12 +303,22 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
             color,
         );
     }
+    if !labels {
+        name_channel(ui, plot, view.channel, cx);
+    }
     if !notice(ui, plot, cx) {
-        cursor(ui, plot, panel, milliseconds, cx);
+        cursor(ui, plot, panel, milliseconds, view.channel, cx);
     }
 }
 
-fn cursor(ui: &Ui, plot: Rect, panel: PanelId, milliseconds: f32, cx: &mut PanelCx<'_>) {
+fn cursor(
+    ui: &Ui,
+    plot: Rect,
+    panel: PanelId,
+    milliseconds: f32,
+    channel: ChannelMode,
+    cx: &mut PanelCx<'_>,
+) {
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
     let pointer = cx.link.pointer(ui, &response);
     let signal = cx.live.seen(cx.link.linked);
@@ -305,7 +357,9 @@ fn cursor(ui: &Ui, plot: Rect, panel: PanelId, milliseconds: f32, cx: &mut Panel
     ui.painter().vline(x, plot.y_range(), line);
     if own {
         let after = (sample - start) / length - f64::from(TRIGGER_AT);
-        let text = format!("{} ms", number(after as f32 * milliseconds, 2));
+        let channel = channel.name(signal.is_mono());
+        let channel = channel.map(|name| format!("{name}   ")).unwrap_or_default();
+        let text = format!("{channel}{} ms", number(after as f32 * milliseconds, 2));
         let left = x > plot.center().x;
         let (anchor, offset) = if left {
             (Align2::RIGHT_BOTTOM, -8.0)
@@ -354,16 +408,21 @@ fn reduce(
 pub fn options(ui: &mut Ui, view: &mut Scope, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let default = Scope::default();
-    setting(
-        ui,
-        &look,
-        "Channels",
-        &mut view.lanes,
-        &default.lanes,
-        |ui, value| {
-            choose(ui, &look, value);
-        },
-    );
+    let mono = cx.live.seen(cx.link.linked).is_mono();
+    channel_setting(ui, &look, &mut view.channel, mono);
+    if view.channel == ChannelMode::Stereo {
+        let lanes = &mut view.lanes;
+        setting(
+            ui,
+            &look,
+            "Left and right",
+            lanes,
+            &default.lanes,
+            |ui, value| {
+                choose(ui, &look, value);
+            },
+        );
+    }
     setting(
         ui,
         &look,
@@ -478,5 +537,37 @@ mod tests {
         assert!(points.iter().any(|point| point[1] == 1.0));
         assert!(points.iter().any(|point| point[1] == -1.0));
         assert!(points.windows(2).all(|pair| pair[0][0] <= pair[1][0]));
+    }
+
+    #[test]
+    fn traces_have_the_levels_of_the_spectra() {
+        use ChannelMode::{Left, Mid, Right, Side, Stereo};
+        let half = 0.5 * FRAC_1_SQRT_2;
+        for (sample, expected) in [
+            ([0.5, 0.0], [0.5, 0.0, half, half]),
+            ([0.5, 0.5], [0.5, 0.5, 2.0 * half, 0.0]),
+            ([0.5, -0.5], [0.5, -0.5, 0.0, 2.0 * half]),
+            (
+                [0.5, 0.25],
+                [0.5, 0.25, 0.75 * FRAC_1_SQRT_2, 0.25 * FRAC_1_SQRT_2],
+            ),
+        ] {
+            for (channel, expected) in [Left, Right, Mid, Side].into_iter().zip(expected) {
+                let found = value(channel, sample);
+                assert!(
+                    (found - expected).abs() < 1e-6,
+                    "{channel:?} {sample:?}: {found}"
+                );
+            }
+        }
+        // Nothing within full scale leaves the picture.
+        for channel in [Stereo, Left, Right, Mid, Side] {
+            let corners = [[1.0, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]];
+            let highest = corners
+                .map(|it| value(channel, it).abs())
+                .into_iter()
+                .fold(0.0, f32::max);
+            assert!((highest - full_scale(channel)).abs() < 1e-6, "{channel:?}");
+        }
     }
 }

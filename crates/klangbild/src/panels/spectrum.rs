@@ -3,20 +3,20 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    Align2, Color32, Mesh, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, Ui,
-    emath::GuiRounding as _, pos2, vec2,
+    Align2, Color32, Mesh, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, emath::GuiRounding as _,
+    pos2, vec2,
 };
 use klangbild_core::MEL_BANDS;
 
-use super::{PanelCx, notice, pixel_at, pixels, tag};
+use super::{PanelCx, channel_setting, faint, name_channel, notice, pixel_at, pixels, tag};
 use crate::{
     axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
     command::Command,
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
-    live::{STORED_DB, Signal},
+    live::{STORED_DB, Signal, room_for},
     render::{HistoryPaint, HistoryView, palette_row, premultiplied},
-    settings::{Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
+    settings::{ChannelMode, Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
     theme::{self, font},
     time::{Moment, Place, Strip},
     widgets::{
@@ -208,7 +208,7 @@ pub fn show(
     let axis = projection.axis;
     let palette = view.palette.unwrap_or(cx.settings.appearance.palette);
 
-    let shown = klangbild_core::Projection::Stereo;
+    let shown = view.channel.projection();
     let ring = cx.live.seen(cx.link.linked).ring(shown, mel);
     let (bins, total) = {
         let ring = ring.lock().expect("never poisoned");
@@ -222,7 +222,7 @@ pub fn show(
         ..projection.picture(view, size, bins, rate)
     };
     let strip = projection.strip(size[0]);
-    let (columns, _) = cx.live.seen(cx.link.linked).columns(shown, &strip);
+    let (columns, missing) = cx.live.seen(cx.link.linked).columns(shown, &strip);
     let paint = HistoryPaint {
         panel,
         ring: Arc::clone(ring),
@@ -331,6 +331,21 @@ pub fn show(
         }
     }
 
+    let (from, to) = longest(&missing);
+    let [from, to] = [from, to].map(|x| plot.left() + x as f32 / scale);
+    if to - from > 110.0 {
+        // The lines there could also be a loss, or a source that delivered nothing.
+        let text = if cx.live.refuses(shown) && !cx.live.holds(cx.link.linked) {
+            "No memory for another channel".to_owned()
+        } else {
+            format!("{} was not analysed", view.channel.label())
+        };
+        let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
+        let centre = Align2::CENTER_CENTER;
+        tag(ui, &cx.look, area.center(), centre, &text, area);
+    }
+    name_channel(ui, plot, view.channel, cx);
+
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
     if stopped {
@@ -403,7 +418,11 @@ pub fn show(
     let peak = uniforms.read(&ring, &columns, pixel);
     drop(ring);
     let level = peak.text(if mel { "dB in band" } else { "dBFS" });
-    let text = format!("{}   {level}{when}", hertz(hz));
+    // The channel at that moment, which can be of another source than the newest one.
+    let mono = position.map_or(signal.is_mono(), |at| timeline.is_mono_at(at));
+    let channel = view.channel.name(mono).map(|name| format!("{name}   "));
+    let channel = channel.unwrap_or_default();
+    let text = format!("{channel}{}   {level}{when}", hertz(hz));
     let left = at.x > plot.center().x;
     let anchor = if left {
         Align2::RIGHT_BOTTOM
@@ -412,6 +431,20 @@ pub fn show(
     };
     let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
     tag(ui, &cx.look, at + offset, anchor, &text, plot);
+}
+
+/// Where the longest stretch of columns begins and ends.
+fn longest(columns: &[bool]) -> (usize, usize) {
+    let mut best = (0, 0);
+    let mut from = 0;
+    for (x, on) in columns.iter().enumerate() {
+        if !on {
+            from = x + 1;
+        } else if x + 1 - from > best.1 - best.0 {
+            best = (from, x + 1);
+        }
+    }
+    best
 }
 
 /// The wheel over the picture and two fingers on it change the time span. Sideways the wheel moves a
@@ -529,6 +562,19 @@ pub fn gradient(rect: Rect, palette: Palette, theme: eframe::egui::Theme, vertic
 pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let default = Spectrum::default();
+    let mono = cx.live.seen(cx.link.linked).is_mono();
+    channel_setting(ui, &look, &mut view.channel, mono);
+    let fft_size = cx.settings.analysis.fft_size;
+    let room = room_for(fft_size);
+    if room < ChannelMode::ALL.len() && !mono {
+        let different = if room == 1 {
+            "one channel".to_owned()
+        } else {
+            format!("{room} different channels")
+        };
+        let text = format!("At FFT size {fft_size} there is memory for {different} at a time.");
+        faint(ui, &look, &text);
+    }
     if !mel {
         setting(
             ui,
@@ -606,8 +652,7 @@ pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: 
             hertz(timeline.sample_rate() as f32),
             number(timeline.horizon() as f32, 0)
         );
-        let text = RichText::new(text).font(font::small());
-        ui.label(text.color(look.tokens.text_faint));
+        faint(ui, &look, &text);
     }
     if seconds != view.seconds {
         // It also belongs to the other linked panels.

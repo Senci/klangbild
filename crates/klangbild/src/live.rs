@@ -1013,6 +1013,12 @@ impl Feed {
         }
     }
 
+    /// What the engine was asked for last.
+    #[cfg(test)]
+    pub fn observed(&self) -> &[Projection] {
+        self.observed.as_deref().unwrap_or_default()
+    }
+
     /// Asks the engine for what all windows show together, if that is something else than before.
     pub fn observe(&mut self, fft_size: usize) {
         let shown = self.windows.iter().map(|(_, shown)| shown.projections);
@@ -1918,7 +1924,7 @@ pub mod tests {
         let mut feed = Feed::new(Box::new(source.clone()));
         let [main, other] = [0, 1].map(|n: u32| ViewportId::from_hash_of(n));
         feed.set_windows([main, other].into_iter());
-        let mut asked = |feed: &mut Feed, windows: [&[Projection]; 2], fft_size| {
+        let asked = |feed: &mut Feed, windows: [&[Projection]; 2], fft_size| {
             for (window, projections) in [main, other].into_iter().zip(windows) {
                 let mut shown = Shown::default();
                 projections.iter().for_each(|it| shown.ask(*it));

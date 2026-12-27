@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use klangbild_core::{AnalysisConfig, Edge, FLOOR_DB, TriggerMode};
+use klangbild_core::{AnalysisConfig, Edge, FLOOR_DB, Projection, TriggerMode};
 use serde::{Deserialize, Serialize};
 
 use crate::{action::Chord, lenient::Checked};
@@ -48,6 +48,38 @@ choices!(OnClose { ReturnPanels = "Return panels", ClosePanels = "Close panels" 
 choices!(Scale { Linear = "Linear", Log = "Log" });
 choices!(Lanes { Split = "Split", Overlay = "Overlay" });
 choices!(Channel { Left = "Left", Right = "Right" });
+choices!(
+    /// Which channel a panel shows. Stereo is both of them, in the way of the view.
+    ChannelMode {
+        Stereo = "Stereo",
+        Left = "Left",
+        Right = "Right",
+        Mid = "Mid",
+        Side = "Side",
+    }
+);
+
+impl ChannelMode {
+    pub fn projection(self) -> Projection {
+        match self {
+            Self::Stereo => Projection::Stereo,
+            Self::Left => Projection::Left,
+            Self::Right => Projection::Right,
+            Self::Mid => Projection::Mid,
+            Self::Side => Projection::Side,
+        }
+    }
+
+    /// What to call the channel on screen, if it is not the usual one. A mono source has only one.
+    pub fn name(self, mono: bool) -> Option<&'static str> {
+        match self {
+            Self::Stereo => None,
+            _ if mono => Some("Mono"),
+            channel => Some(channel.label()),
+        }
+    }
+}
+
 choices!(Slope { Rising = "Rising", Falling = "Falling" });
 choices!(Trigger { Auto = "Auto", Normal = "Normal" });
 choices!(MeterItem {
@@ -172,6 +204,7 @@ impl Checked for Settings {
 /// Display settings of a spectrogram or Mel panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spectrum {
+    pub channel: ChannelMode,
     /// Not used by the Mel view, whose bands define the scale.
     pub scale: Scale,
     pub min_hz: f32,
@@ -189,6 +222,7 @@ pub struct Spectrum {
 impl Default for Spectrum {
     fn default() -> Self {
         Self {
+            channel: ChannelMode::Stereo,
             scale: Scale::Log,
             min_hz: 30.0,
             max_hz: 20_000.0,
@@ -217,6 +251,8 @@ impl Checked for Spectrum {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scope {
+    pub channel: ChannelMode,
+    /// Only used for both channels together.
     pub lanes: Lanes,
     /// Vertical magnification; 1 shows full scale.
     pub gain: f32,
@@ -228,6 +264,7 @@ pub struct Scope {
 impl Default for Scope {
     fn default() -> Self {
         Self {
+            channel: ChannelMode::Stereo,
             lanes: Lanes::Split,
             gain: 1.0,
             width: 1.5,

@@ -509,6 +509,7 @@ fn analysis(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App, live: &
         commands: &mut app.commands,
         demo: app.demo,
         in_use: false,
+        titled: true,
         target: "",
         clock,
         audit_path: &mut String::new(),

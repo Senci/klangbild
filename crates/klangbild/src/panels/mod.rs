@@ -17,10 +17,10 @@ use crate::{
     cursor::{Cursor, Link, Mark, When},
     layout::{Panel, Side, View},
     live::{Live, Parts},
-    settings::{Settings, Trigger},
+    settings::{ChannelMode, Settings, Trigger},
     theme::font,
     time::Moment,
-    widgets::{Look, elided, number, section, setting, toggle},
+    widgets::{Look, choose, elided, number, section, setting, toggle},
 };
 
 /// What a panel may read and change while it draws.
@@ -36,6 +36,8 @@ pub struct PanelCx<'a> {
     /// Whether the panel being drawn is the one in use. Only that one offers a way out when the
     /// source is missing; the others just say so.
     pub in_use: bool,
+    /// Whether the header always shows the title of the panel, which names the channel.
+    pub titled: bool,
     /// Seconds of display time, standing still while the panel does.
     pub clock: f64,
     /// Text of the path field in the file audit.
@@ -247,9 +249,38 @@ pub fn parts(view: &View, trigger: Trigger) -> Parts {
 /// The spectra that a panel needs from the engine.
 pub fn projection(view: &View) -> Option<Projection> {
     match view {
-        View::Spectrogram(_) | View::Mel(_) => Some(Projection::Stereo),
+        View::Spectrogram(view) | View::Mel(view) => Some(view.channel.projection()),
+        // The oscilloscope gets the samples of both channels.
         _ => None,
     }
+}
+
+/// Names the channel in the picture, if it is not the usual one and no header does it.
+fn name_channel(ui: &Ui, plot: Rect, channel: ChannelMode, cx: &PanelCx<'_>) {
+    let mono = cx.live.seen(cx.link.linked).is_mono();
+    if let Some(name) = channel.name(mono).filter(|_| !cx.titled) {
+        let at = plot.min + vec2(6.0, 6.0);
+        tag(ui, &cx.look, at, Align2::LEFT_TOP, name, plot);
+    }
+}
+
+/// The choice of the channel, in the options and in the menu of a panel.
+pub fn channel_setting(ui: &mut Ui, look: &Look, channel: &mut ChannelMode, mono: bool) {
+    ui.add_enabled_ui(!mono, |ui| {
+        let default = ChannelMode::Stereo;
+        setting(ui, look, "Channel", channel, &default, |ui, value| {
+            choose(ui, look, value);
+        });
+    });
+    if mono {
+        faint(ui, look, "This source has only one channel.");
+    }
+}
+
+/// A line of explanation below a setting.
+fn faint(ui: &mut Ui, look: &Look, text: &str) {
+    let text = egui::RichText::new(text).font(font::small());
+    ui.label(text.color(look.tokens.text_faint));
 }
 
 /// Explains why nothing moves and offers a way on. Returns whether it covers the picture.
@@ -542,6 +573,7 @@ pub mod tests {
                 demo: false,
                 target: "",
                 in_use: true,
+                titled: true,
                 clock: 0.0,
                 audit_path: &mut String::new(),
                 link: Link {
@@ -575,6 +607,7 @@ pub mod tests {
                         demo: false,
                         target: "",
                         in_use: true,
+                        titled: true,
                         clock: 0.0,
                         audit_path: &mut String::new(),
                         link: Link::default(),
