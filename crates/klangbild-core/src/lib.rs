@@ -10,6 +10,8 @@ pub const FLOOR_DB: f32 = -110.0;
 pub const MEL_BANDS: usize = 80;
 /// Lower edges in Hz of the stereo width bands; the last one ends at Nyquist.
 pub const WIDTH_BAND_EDGES: [f32; 6] = [20.0, 125.0, 500.0, 1000.0, 4000.0, 8000.0];
+/// Samples in a whole [`WaveBlock`].
+pub const WAVE_BLOCK: usize = 32;
 
 /// A measurement that may not exist or may not be fully trustworthy.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -88,6 +90,26 @@ impl Projection {
     pub const ALL: [Self; 5] = [Self::Stereo, Self::Left, Self::Right, Self::Mid, Self::Side];
 }
 
+/// What is published besides readings that cost next to nothing. The union of
+/// what all views need.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Demand {
+    /// Each one is computed once, however often it is named. Without any the
+    /// rows go on empty, so that the time axis has no hole.
+    pub spectra: Vec<Projection>,
+    /// Whether to publish [`Event::Wave`].
+    pub wave: bool,
+}
+
+impl Default for Demand {
+    fn default() -> Self {
+        Self {
+            spectra: vec![Projection::Stereo],
+            wave: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
     Rising,
@@ -147,11 +169,9 @@ pub enum Command {
     Stop,
     ResetMeters,
     Configure(AnalysisConfig),
-    /// The spectra to publish from now on, instead of only
-    /// [`Projection::Stereo`]. Each one is computed once, however often it is
-    /// named. Without any the rows go on empty, so that the time axis has no
-    /// hole. Holds for every later source. All other events are not affected.
-    Observe(Vec<Projection>),
+    /// What to publish from now on, instead of [`Demand::default`]. Holds for
+    /// every later source. All other events are not affected.
+    Observe(Demand),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -211,6 +231,41 @@ pub struct SpectrumRow {
     /// For each Mel band, whether any FFT bin falls inside it. Where none does
     /// there is no data: its `mel_db` entry is not a level and not silence.
     pub mel_supported: Arc<[bool]>,
+}
+
+/// What one channel did during a [`WaveBlock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WaveLevel {
+    /// Lowest and highest sample; 1 is full scale. Zero is only between them if
+    /// the signal was there.
+    pub min: f32,
+    pub max: f32,
+    /// `10 log10(Σx² / W)` over the `W = round(0.3 · rate)` samples up to the
+    /// end of the block, DC included and without the 3.01 dB that some meters
+    /// add for sines. Silence is −∞. Pending until there are `W` samples without
+    /// a loss since the start of this computation.
+    pub rms_dbfs: Reading<f32>,
+}
+
+/// A few samples in a row, reduced without losing a peak.
+///
+/// Blocks end at multiples of [`WAVE_BLOCK`], counted from sample 0 of the epoch.
+/// Only a loss, or the start of this computation, makes one shorter. So no block
+/// ever spans a loss, and it does not matter how the input was split.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaveBlock {
+    pub start: Stamp,
+    /// How many samples it stands for, from `start` on. At least one.
+    pub frames: u32,
+    /// Samples were lost right before `start`. Where a block does not begin at
+    /// the end of the one before it and this is not set, there was no
+    /// publication, and nothing is known about a loss.
+    pub gap_before: bool,
+    /// Left, right, mid and side. The last two are computed from the samples as
+    /// in [`Projection`], never from the extremes of left and right. They can
+    /// exceed 1 without a sample above full scale, so only left and right say
+    /// something about clipping. All four of a mono source are its only channel.
+    pub levels: [WaveLevel; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +347,11 @@ pub enum Event {
     Sources(Vec<SourceInfo>),
     Status(Status),
     Spectrum(SpectrumRow),
+    /// Blocks in order of time, about 512 samples at once.
+    Wave {
+        sample_rate: u32,
+        blocks: Arc<[WaveBlock]>,
+    },
     Scope(ScopeFrame),
     Stereo(StereoFrame),
     Meters(Meters),

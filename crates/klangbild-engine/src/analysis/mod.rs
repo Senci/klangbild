@@ -7,14 +7,18 @@ pub(crate) mod loudness;
 pub(crate) mod scope;
 pub(crate) mod spectrum;
 pub(crate) mod stereo;
+pub(crate) mod wave;
 
 use std::ops::RangeInclusive;
 
-use klangbild_core::{AnalysisConfig, Event, Meters, Projection, Reading, Stamp, StereoFrame};
+use klangbild_core::{
+    AnalysisConfig, Demand, Event, Meters, Projection, Reading, Stamp, StereoFrame,
+};
 
 use levels::{Meter, Span};
 use scope::Scope;
 use spectrum::Spectrum;
+use wave::Wave;
 
 /// Sample rates the engine accepts, live and from files. Below this the analysis
 /// bands run out; above it lies no real PCM, while a forged header could make
@@ -125,6 +129,8 @@ pub(crate) struct Analyzer {
     /// The spectra to compute, without repetition and in a fixed order.
     wanted: Vec<Projection>,
     scope: Scope,
+    /// Only while somebody needs it.
+    wave: Option<Wave>,
     /// Display publications happen every `tick` frames, about 30 Hz.
     tick: usize,
     until_tick: usize,
@@ -148,6 +154,7 @@ impl Analyzer {
             spectrum: Spectrum::new(rate, channels, &config),
             wanted: vec![Projection::Stereo],
             scope: Scope::new(rate, &config, tick),
+            wave: None,
             tick,
             until_tick: tick,
             unpublished_loss: false,
@@ -167,6 +174,9 @@ impl Analyzer {
         self.meter.gap();
         self.spectrum.gap();
         self.scope.gap();
+        if let Some(wave) = &mut self.wave {
+            wave.gap();
+        }
     }
 
     /// Audio is known to be missing, but where is only known once more arrives.
@@ -205,8 +215,15 @@ impl Analyzer {
         self.config = config;
     }
 
-    /// Changes which spectra the next rows have. Everything else goes on.
-    pub fn observe(&mut self, spectra: &[Projection]) {
+    /// Changes which spectra the next rows have, and whether there is a
+    /// waveform. Everything else goes on.
+    pub fn observe(&mut self, demand: &Demand) {
+        let Demand { spectra, wave } = demand;
+        if !wave {
+            self.wave = None;
+        } else if self.wave.is_none() {
+            self.wave = Some(Wave::new(self.rate));
+        }
         self.wanted.clear();
         if self.channels == 2 {
             let asked = Projection::ALL.into_iter().filter(|p| spectra.contains(p));
@@ -249,6 +266,12 @@ impl Analyzer {
                     out(Event::Spectrum(row));
                 }
                 self.scope.push(self.frame, lr);
+                let at = self.end();
+                if let Some(wave) = &mut self.wave
+                    && let Some(event) = wave.push(at, lr, ch == 1)
+                {
+                    out(event);
+                }
                 self.frame += 1;
             }
             self.until_tick -= n;

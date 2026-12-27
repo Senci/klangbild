@@ -1,0 +1,69 @@
+//! What screen readers say about a plot, which is nothing but colours to them.
+//!
+//! Nothing is measured or worked out here. The name of a plot comes from the same functions as its
+//! ruler and its header, and its value is what the panel has just drawn.
+
+use eframe::egui::{Role, Ui};
+
+use super::{OLD, PanelCx, age_of_reading, history, scope, title, waiting_text};
+use crate::{
+    layout::{Panel, View},
+    widgets::number,
+};
+
+/// Whether anybody listens. Nothing has to be put into words otherwise.
+pub fn is_heard(ui: &Ui) -> bool {
+    let node = ui.ctx().accesskit_node_builder(ui.unique_id(), |_| ());
+    node.is_some()
+}
+
+/// Names what a panel shows and from when, and tells the reading at the cursor.
+pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
+    // A file has no plot, only text.
+    if panel.view == View::Audit || !is_heard(ui) {
+        return;
+    }
+    let link = &cx.link;
+    let (time, reading) = match panel.view.span() {
+        // It says why there is no reading, if the moment of the cursor is somewhere else.
+        Some(seconds) => (
+            history::describe(seconds, cx.live, panel.linked),
+            link.reading.as_ref().or(link.note.as_ref()),
+        ),
+        // Its age is in the name already.
+        None => (time_of_reading(panel, cx), link.reading.as_ref()),
+    };
+    let name = format!("{}: {time}", title(panel, cx.live));
+    ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+        node.set_role(Role::Figure);
+        node.set_label(name);
+        if let Some(reading) = reading {
+            // They pause at a comma.
+            node.set_value(reading.replace("   ", ", ").replace('\n', ", "));
+        }
+    });
+}
+
+/// Of which moment the reading of a view without a history is.
+fn time_of_reading(panel: &Panel, cx: &PanelCx<'_>) -> String {
+    let live = &cx.live;
+    let signal = live.seen(panel.linked);
+    let time = match age_of_reading(panel, live) {
+        (None, _) => None,
+        (Some(age), _) if live.holds(panel.linked) => {
+            Some(format!("frozen {}", history::before_the_end(age as f32)))
+        }
+        (Some(age), true) => Some(waiting_text(age)),
+        (Some(..=OLD), _) if signal.is_running() => Some("now".to_owned()),
+        (Some(age), _) if signal.is_running() => Some(history::before_the_end(age as f32)),
+        (Some(_), _) => Some("last reading".to_owned()),
+    };
+    if !matches!(panel.view, View::Scope(_)) {
+        return time.unwrap_or_else(|| "no signal yet".to_owned());
+    }
+    let trigger = scope::trigger_text(signal, cx.settings.analysis.trigger);
+    let mut texts = vec![format!("{} ms", number(live.scope_ms, 0))];
+    texts.extend(time);
+    texts.extend(trigger.map(str::to_lowercase));
+    texts.join(", ")
+}

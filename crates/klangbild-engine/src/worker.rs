@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use klangbild_core::{AnalysisConfig, AuditId, Projection};
+use klangbild_core::{AnalysisConfig, AuditId, Demand};
 
 use crate::{
     analysis::Analyzer,
@@ -34,18 +34,10 @@ pub(crate) enum Job {
 }
 
 /// What streams are analysed for, now and later.
+#[derive(Default)]
 pub(crate) struct Wishes {
     config: AnalysisConfig,
-    spectra: Vec<Projection>,
-}
-
-impl Default for Wishes {
-    fn default() -> Self {
-        Self {
-            config: AnalysisConfig::default(),
-            spectra: vec![Projection::Stereo],
-        }
-    }
+    demand: Demand,
 }
 
 /// Turns ring blocks into analyzer input, keeping track of what is missing.
@@ -88,7 +80,7 @@ impl Live {
             let rate = self.shared.rate.load(Ordering::Acquire);
             let channels = self.shared.channels.load(Ordering::Acquire) as usize;
             let mut analyzer = Analyzer::new(rate, channels, self.epoch, wishes.config);
-            analyzer.observe(&wishes.spectra);
+            analyzer.observe(&wishes.demand);
             analyzer
         });
         analyzer.dropped_frames = self
@@ -154,7 +146,7 @@ pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
             if let Some(analyzer) = live.as_mut().and_then(|l| l.analyzer.as_mut()) {
                 analyzer.observe(&new);
             }
-            wishes.spectra = new;
+            wishes.demand = new;
         }
         match pending.source {
             Some(Job::Stream {
@@ -182,7 +174,7 @@ pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
 
 #[cfg(test)]
 mod tests {
-    use klangbild_core::{Event, Meters, Reading};
+    use klangbild_core::{Event, Meters, Projection, Reading};
 
     use super::*;
     use crate::capture::rt::{BLOCK, Broken, RING_BLOCKS, RtWriter};
@@ -367,9 +359,12 @@ mod tests {
     }
 
     #[test]
-    fn a_request_for_spectra_holds_for_later_streams() {
+    fn a_demand_holds_for_later_streams() {
         let wishes = Wishes {
-            spectra: vec![Projection::Side, Projection::Left],
+            demand: Demand {
+                spectra: vec![Projection::Side, Projection::Left],
+                wave: true,
+            },
             ..Wishes::default()
         };
         // Also one that has begun before anything was known about its format.
@@ -388,8 +383,13 @@ mod tests {
                 );
             }
             live.drain(&wishes, &events);
+            let mut frames = 0;
             let rows = std::iter::from_fn(|| events.pop()).filter_map(|event| match event {
                 Event::Spectrum(row) => Some(row),
+                Event::Wave { blocks, .. } => {
+                    frames += blocks.iter().map(|it| it.frames as usize).sum::<usize>();
+                    None
+                }
                 _ => None,
             });
             let expected = match channels {
@@ -403,6 +403,7 @@ mod tests {
                 count += 1;
             }
             assert!(count > 0);
+            assert_eq!(frames, 16 * BLOCK / 512 * 512);
         }
     }
 }

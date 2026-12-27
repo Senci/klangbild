@@ -8,13 +8,13 @@ use std::{
     time::Duration,
 };
 
-use klangbild_core::{AnalysisConfig, Projection};
+use klangbild_core::{AnalysisConfig, Demand};
 
 pub(crate) struct Pending<T> {
     /// The newest request that changes what is being measured.
     pub source: Option<T>,
     pub configure: Option<AnalysisConfig>,
-    pub observe: Option<Vec<Projection>>,
+    pub observe: Option<Demand>,
     pub reset_meters: bool,
     pub shutdown: bool,
 }

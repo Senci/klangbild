@@ -75,6 +75,8 @@ pub struct Link {
     pub note: Option<String>,
     /// Whether that panel shares its time with others.
     pub linked: bool,
+    /// What can be read in that panel, for screen readers. It is set where that is drawn.
+    pub reading: Option<String>,
     pub window: u32,
 }
 
@@ -139,14 +141,15 @@ impl Link {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use eframe::egui::{
-        Event, Key, Modifiers, PointerButton, Pos2, Shape, TouchDeviceId, TouchId, TouchPhase,
-        epaint::ClippedShape, pos2,
+        Color32, Event, Key, Modifiers, PointerButton, Pos2, Shape, TouchDeviceId, TouchId,
+        TouchPhase, epaint::ClippedShape, pos2,
     };
     use klangbild_core::{
-        Channels, Event as EngineEvent, Meters, Projection, ScopeFrame, Stamp, StereoFrame,
+        Channels, Event as EngineEvent, Meters, Projection, Reading, ScopeFrame, Stamp,
+        StereoFrame, WaveBlock, WaveLevel,
     };
     use serde_json::json;
 
@@ -155,10 +158,11 @@ mod tests {
         action::Action,
         app::tests::Bench,
         command::Command,
-        layout::{MAIN, Side},
+        layout::{Kind, MAIN, Side, View},
         live::tests::{row, row_of, running, stereo},
-        settings::{ChannelMode, Headers},
+        settings::{ChannelMode, Headers, Vertical, Wave},
         time::{Era, Strip},
+        wave::WaveColumn,
     };
 
     /// End of the signal in samples: the last row is centred at 599 * 512.
@@ -236,8 +240,7 @@ mod tests {
 
     /// Lines of the cursor inside an area: places of the vertical and of the horizontal ones.
     fn lines(shapes: &[ClippedShape], area: Rect) -> (Vec<f32>, Vec<f32>) {
-        let look = crate::widgets::tests::look();
-        let color = look.tokens.text.gamma_multiply(0.35);
+        let color = cursor_color();
         let (mut vertical, mut horizontal) = (Vec::new(), Vec::new());
         for shape in shapes {
             if let Shape::LineSegment {
@@ -527,6 +530,233 @@ mod tests {
         }
         assert!(checked > 600, "{checked}");
         assert!(faults.is_empty(), "{faults:?} of {checked}");
+    }
+
+    /// Bars that are one pixel wide, by their column in a picture: first row and the one after the
+    /// last, in pixels.
+    fn bars(
+        shapes: &[ClippedShape],
+        color: Color32,
+        left: f32,
+        scale: f32,
+    ) -> std::collections::BTreeMap<usize, [i32; 2]> {
+        let mut bars = std::collections::BTreeMap::new();
+        for shape in shapes {
+            let Shape::Mesh(mesh) = &shape.shape else {
+                continue;
+            };
+            let bar = |corners: &&[eframe::egui::epaint::Vertex]| corners[0].color == color;
+            for corners in mesh.vertices.chunks(4).filter(bar) {
+                let area = Rect::from_points(&[corners[0].pos, corners[3].pos]);
+                let pixel = |at: f32| (at * scale).round() as i32;
+                let x = pixel(area.left()) - (left * scale).round() as i32;
+                assert_eq!(pixel(area.right()) - pixel(area.left()), 1);
+                let y = [pixel(area.top()), pixel(area.bottom())];
+                assert_eq!(bars.insert(x as usize, y), None, "one bar in a column");
+            }
+        }
+        bars
+    }
+
+    /// Colour of the peaks in the lanes of a waveform.
+    fn peak_colors() -> [Color32; 2] {
+        let tokens = crate::widgets::tests::look().tokens;
+        [tokens.accent, tokens.trace].map(|it| tokens.panel.lerp_to_gamma(it, 0.5))
+    }
+
+    /// The scene of the waveform with rows for a spectrogram.
+    fn waves(scene: &crate::wave::tests::Scene, rms: Reading<f32>) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        let batches = scene.batches(|_| rms);
+        for (source, parts) in [
+            (1, vec![(0, 40_010, false), (40_087, 100_000, true)]),
+            (2, vec![(0, 30_000, false), (35_000, 60_000, true)]),
+        ] {
+            let id = format!("output:{source}.1");
+            events.push(running(&id, source, Channels::Stereo));
+            let blocks = batches.iter().filter(|it| it[0].start.epoch == source);
+            events.extend(blocks.map(|blocks| EngineEvent::Wave {
+                sample_rate: 48_000,
+                blocks: Arc::clone(blocks),
+            }));
+            for (start, end, lost) in parts {
+                for centre in (start + 1024..=end - 1024).step_by(512) {
+                    let mut row = row(source, centre, -40.0);
+                    row.gap_before = lost && centre == start + 1024;
+                    events.push(EngineEvent::Spectrum(row));
+                }
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn a_waveform_its_pointer_and_the_samples_agree_at_every_size_and_scale() {
+        let scene = crate::wave::tests::Scene::new();
+        let mut bench = Bench::new("wave-pixels");
+        let root = split("column", tabs("spectrogram"), tabs("waveform"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        let panels = [0, 1].map(|index| panel(&bench, MAIN, index));
+        bench.feed(waves(&scene, Reading::Pending));
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        assert_eq!(
+            bench.feed_lock().live.view().timeline.end() as i64,
+            scene.end
+        );
+
+        let (mut drawn, mut read) = (0, 0);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            bench.scale = scale;
+            for points in [200.0, 411.0, 733.0] {
+                bench.size = Some(vec2(points, 500.0));
+                let mut full = 0.0;
+                // The highest peak is in the first one.
+                for seconds in [3.5f32, 1.9, 1.0] {
+                    for id in panels {
+                        bench.app.workspace.set_span(id, seconds);
+                    }
+                    bench.rest();
+                    let (shapes, _) = bench.pass(MAIN, Vec::new());
+                    let rect = plot(&shapes, 0);
+                    let left = (rect.left() * scale).round();
+                    let width = ((rect.right() * scale).round() - left) as usize;
+                    let span = (f64::from(seconds) * 48_000.0).round() as i64;
+                    let case = format!("{points} * {scale}, {seconds} s");
+                    let [bars, others] =
+                        peak_colors().map(|color| bars(&shapes, color, rect.left(), scale));
+                    // One pixel where the signal is silent.
+                    let silence = |bars: &std::collections::BTreeMap<usize, [i32; 2]>| {
+                        let thin = bars.values().find(|bar| bar[1] - bar[0] == 1);
+                        thin.expect("silence")[0]
+                    };
+                    let (middle, other) = (silence(&bars), silence(&others));
+                    let mut special = Vec::new();
+                    for x in 0..width {
+                        let samples = scene.column(scene.end, span, width, x);
+                        let around = samples.start - 31..samples.end + 31;
+                        let border = scene.border[0]..scene.border[1];
+                        let is_border = samples.start < border.end && border.start < samples.end;
+                        let Some([top, bottom]) = bars.get(&x) else {
+                            let least = scene.reach(&samples, 1.0) + scene.reach(&samples, -1.0);
+                            assert!(is_border || least == 0.0, "{x} is empty, {case}");
+                            // Where the trace ends.
+                            if x == 0 || bars.contains_key(&(x - 1)) {
+                                special.push(x);
+                            }
+                            continue;
+                        };
+                        assert!(!is_border, "a trace on the border, {x}, {case}");
+                        let sides = [(1.0, middle - top), (-1.0, bottom - middle - 1)];
+                        if full == 0.0 && scene.reach(&samples, 1.0) == 1.0 {
+                            full = sides[0].1 as f32;
+                            assert!(full > 20.0, "{full}");
+                        }
+                        for (sign, shown) in sides {
+                            let least = scene.reach(&samples, sign) * full;
+                            let most = scene.reach(&around, sign) * full;
+                            let shown = shown as f32;
+                            let fits = shown >= least - 1.5 && shown <= most + 1.5;
+                            assert!(fits, "{shown} for {least} to {most} at {x}, {case}");
+                            if least > 0.0 {
+                                special.push(x);
+                                drawn += 1;
+                                // The other channel is turned around and half as high.
+                                let [top, bottom] = others[&x];
+                                let half = if sign > 0.0 {
+                                    bottom - other - 1
+                                } else {
+                                    other - top
+                                };
+                                let half = 2.0 * half as f32;
+                                assert!(
+                                    half >= least - 3.0 && half <= most + 3.0,
+                                    "{half}, {case}"
+                                );
+                            }
+                        }
+                    }
+
+                    let mut asked: Vec<_> = special
+                        .iter()
+                        .flat_map(|x| [x.saturating_sub(1), *x, *x + 1])
+                        .filter(|x| *x < width)
+                        .collect();
+                    asked.sort_unstable();
+                    asked.dedup();
+                    // Some of them each time, in the end all.
+                    let step = asked.len() / 12 + 1;
+                    let lower = pos2(
+                        rect.left(),
+                        bars[bars.keys().next().unwrap()][0] as f32 / scale,
+                    );
+                    let area = Rect::from_min_size(lower, vec2(rect.width(), 1.0));
+                    for x in asked.into_iter().skip(points as usize % step).step_by(step) {
+                        let samples = scene.column(scene.end, span, width, x);
+                        let around = samples.start - 31..samples.end + 31;
+                        let centre = (left + x as f32 + 0.5) / scale;
+                        let place = |line: f32| ((line - rect.left()) * scale).floor() as usize;
+                        for y in [rect.center().y, middle as f32 / scale] {
+                            bench.pass(MAIN, vec![Event::PointerMoved(pos2(centre, y))]);
+                            let (shapes, _) = bench.pass(MAIN, Vec::new());
+                            // One moment is in the same column of both pictures.
+                            let moment = bench.app.cursor.and_then(|cursor| cursor.moment);
+                            let lines = [rect, area].map(|area| {
+                                let lines = shapes.iter().filter_map(|shape| match &shape.shape {
+                                    Shape::LineSegment {
+                                        points: [a, b],
+                                        stroke,
+                                    } if a.x == b.x
+                                        && stroke.color == cursor_color()
+                                        && a.y < area.bottom()
+                                        && b.y > area.top() =>
+                                    {
+                                        Some(place(a.x))
+                                    }
+                                    _ => None,
+                                });
+                                lines.collect::<Vec<_>>()
+                            });
+                            let known = usize::from(moment.is_some());
+                            let here = y == rect.center().y;
+                            let expected = [
+                                [x].repeat(known.max(usize::from(here))),
+                                [x].repeat(known.max(usize::from(!here))),
+                            ];
+                            assert_eq!(lines, expected, "{x}, {case}");
+                            if here {
+                                continue;
+                            }
+                            let texts = texts(&shapes);
+                            let start = "Left peak ";
+                            let reading = texts.iter().find(|text| text.starts_with(start));
+                            let Some(reading) = reading else {
+                                assert!(!bars.contains_key(&x), "{texts:?} at {x}, {case}");
+                                continue;
+                            };
+                            let shown = &reading[start.len()..];
+                            let shown = shown.split(' ').next().unwrap().replace('\u{2212}', "-");
+                            let shown = match shown.parse::<f32>() {
+                                Ok(level) => 10f32.powf(level / 20.0),
+                                // Silence.
+                                Err(_) => 0.0,
+                            };
+                            let [least, most] = [&samples, &around]
+                                .map(|range| scene.reach(range, 1.0).max(scene.reach(range, -1.0)));
+                            let fits = shown >= least - 0.01 && shown <= most + 0.01;
+                            assert!(fits, "{reading} for {least} to {most} at {x}, {case}");
+                            read += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(drawn > 1500 && read > 300, "{drawn} {read}");
+    }
+
+    fn cursor_color() -> Color32 {
+        let look = crate::widgets::tests::look();
+        look.tokens.text.gamma_multiply(0.35)
     }
 
     #[test]
@@ -1128,9 +1358,8 @@ mod tests {
     /// What the engine was asked for, in a fixed order.
     fn observed(bench: &Bench) -> Vec<Projection> {
         let feed = bench.feed_lock();
-        let asked = feed.observed();
-        let all = Projection::ALL.into_iter();
-        all.filter(|it| asked.contains(it)).collect()
+        let asked = feed.observed().map(|it| it.spectra.clone());
+        asked.unwrap_or_default()
     }
 
     fn rows(
@@ -1751,6 +1980,283 @@ mod tests {
     }
 
     #[test]
+    fn screen_readers_hear_what_a_plot_shows_from_when_and_at_the_cursor() {
+        let mut bench = bench("spoken");
+        bench.ctx.enable_accesskit();
+        let hear = |bench: &mut Bench, window: u32, name: &str| {
+            bench.pass(window, Vec::new());
+            // The tab has the same name, but tells nothing else.
+            let start = format!("{name}: ");
+            let mut all = bench.spoken.iter();
+            let found = all.find(|(label, _)| label.starts_with(&start)).cloned();
+            found.unwrap_or_else(|| panic!("{name}: {:?}", bench.spoken))
+        };
+        let (label, value) = hear(&mut bench, MAIN, "Spectrogram");
+        assert_eq!(label, "Spectrogram: 12 s up to the end, frozen");
+        assert_eq!(value, "");
+        assert_eq!(
+            hear(&mut bench, 2, "Mel").0,
+            "Mel: 5 s up to the end, frozen"
+        );
+        let scope = hear(&mut bench, MAIN, "Oscilloscope").0;
+        assert_eq!(scope, "Oscilloscope: 20 ms, frozen 0.10 s before the end");
+        let (label, value) = hear(&mut bench, 4, "Stereo field");
+        assert_eq!(label, "Stereo field: frozen 0.01 s before the end");
+        assert!(value.starts_with("Correlation "), "{value}");
+        let (label, value) = hear(&mut bench, 2, "Meters");
+        assert_eq!(label, "Meters: frozen 0.01 s before the end");
+        assert!(
+            value.contains("Integrated loudness: not enough signal"),
+            "{value}"
+        );
+
+        // The reading is the one at the cursor, also if the keyboard moves it.
+        let shown = reading(&mut bench, MAIN, 0, [0.5, 0.5]);
+        let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(area, 0.5, 0.5))]);
+        assert!(shown.contains("dBFS"), "{shown}");
+        assert_eq!(
+            hear(&mut bench, MAIN, "Spectrogram").1,
+            shown.replace("   ", ", ")
+        );
+        bench.pass(MAIN, vec![Event::PointerGone]);
+        let id = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, id);
+        for _ in 0..3 {
+            bench.pass(MAIN, press(Key::ArrowLeft));
+        }
+        let before = hear(&mut bench, MAIN, "Spectrogram").1;
+        bench.pass(MAIN, press(Key::ArrowLeft));
+        let after = hear(&mut bench, MAIN, "Spectrogram").1;
+        assert!(
+            before.contains("dBFS") && after.contains("dBFS"),
+            "{before}, {after}"
+        );
+        assert_ne!(before, after);
+    }
+
+    /// Name and value of a plot for screen readers, and what is on screen.
+    fn heard(bench: &mut Bench, window: u32, name: &str) -> (String, String, Vec<String>) {
+        let (shapes, _) = bench.pass(window, Vec::new());
+        let start = format!("{name}: ");
+        let mut all = bench.spoken.iter();
+        let found = all.find(|(label, _)| label.starts_with(&start)).cloned();
+        let (label, value) = found.unwrap_or_else(|| panic!("{name}: {:?}", bench.spoken));
+        let shown = texts(&shapes).into_iter().map(str::to_owned).collect();
+        (label, value, shown)
+    }
+
+    #[test]
+    fn screen_readers_hear_that_an_old_trace_is_old() {
+        let mut bench = Bench::new("spoken-trigger");
+        bench.ctx.enable_accesskit();
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("scope") }] }));
+        // Before the first trace, both say what it waits for.
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        let (label, _, shown) = heard(&mut bench, MAIN, "Oscilloscope");
+        assert!(
+            shown.contains(&"Waiting for signal".to_owned()),
+            "{shown:?}"
+        );
+        assert_eq!(label, "Oscilloscope: 20 ms, waiting for signal");
+
+        bench.feed(signal());
+        let (label, value, _) = heard(&mut bench, MAIN, "Oscilloscope");
+        assert_eq!((&label[..], &value[..]), ("Oscilloscope: 20 ms, now", ""));
+        // The signal goes on, but the trigger finds nothing.
+        bench.feed(rows(1, 602..1100, &[(Projection::Stereo, -20.0)]));
+        let (label, value, shown) = heard(&mut bench, MAIN, "Oscilloscope");
+        let wait = shown
+            .iter()
+            .find(|text| text.starts_with("waiting for trigger"));
+        assert_eq!(label, format!("Oscilloscope: 20 ms, {}", wait.unwrap()));
+        assert_eq!(value, "", "the name says it already");
+        // Pointing at it makes it no younger.
+        bench.pass(MAIN, vec![Event::PointerMoved(pos2(591.0, 213.0))]);
+        let (label, value, shown) = heard(&mut bench, MAIN, "Oscilloscope");
+        assert!(label.ends_with(wait.unwrap()), "{label}");
+        assert!(
+            value.contains(" ms, left 0.50, right \u{2212}0.50"),
+            "{value}"
+        );
+        assert!(shown.contains(wait.unwrap()), "{shown:?}");
+        bench.act(Action::Freeze);
+        let (label, ..) = heard(&mut bench, MAIN, "Oscilloscope");
+        assert!(label.contains("ms, frozen 5.4"), "{label}");
+        assert!(label.ends_with(" s before the end"), "{label}");
+    }
+
+    #[test]
+    fn a_reading_that_stayed_behind_is_not_of_now() {
+        let mut bench = Bench::new("spoken-behind");
+        bench.ctx.enable_accesskit();
+        let root = split("column", tabs("meters"), tabs("stereo"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        bench.feed(signal());
+        for name in ["Meters", "Stereo field"] {
+            let (label, ..) = heard(&mut bench, MAIN, name);
+            assert_eq!(label, format!("{name}: now"));
+        }
+        // Only the spectrum goes on.
+        bench.feed(rows(1, 602..1100, &[(Projection::Stereo, -20.0)]));
+        // Somebody asks for another moment, so both have to say which one they show.
+        bench.app.cursor = Some(Cursor {
+            moment: Some(Moment {
+                era: Era {
+                    engine: 0,
+                    epoch: 1,
+                },
+                frame: 48_000,
+            }),
+            hz: None,
+            panel: panel(&bench, MAIN, 0),
+            window: MAIN,
+            linked: true,
+            by_key: true,
+        });
+        bench.pass(MAIN, Vec::new());
+        for name in ["Meters", "Stereo field"] {
+            let (label, _, shown) = heard(&mut bench, MAIN, name);
+            assert_eq!(label, format!("{name}: 5.37 s before the end"));
+            assert!(!shown.contains(&"live".to_owned()), "{shown:?}");
+            let age = "\u{2212}5.4 s".to_owned();
+            assert_eq!(
+                shown.iter().filter(|text| **text == age).count(),
+                2,
+                "{shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_readers_hear_no_time_across_two_sources() {
+        for kind in ["Waveform", "Spectrogram", "Mel"] {
+            let mut bench = Bench::new("spoken-sources");
+            bench.ctx.enable_accesskit();
+            let mut root = tabs(&kind.to_lowercase());
+            root["tabs"][0]["settings"] = json!({ "seconds": 1.0 });
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            for (epoch, name) in [(1, "Mic"), (2, "Music")] {
+                bench.feed(vec![named(name, epoch, Channels::Stereo)]);
+                bench.feed(steady(epoch, 0..102_400, levels([0.5; 4], -9.0)));
+                bench.feed(rows(epoch, 0..196, &[(Projection::Stereo, -20.0)]));
+            }
+            bench.act(Action::Freeze);
+            let mut label = |edge: f64| {
+                bench.feed_lock().live.look_at(edge, 48_000.0);
+                bench.rest();
+                let label = heard(&mut bench, MAIN, kind).0;
+                label[kind.len() + 2..].to_owned()
+            };
+            assert_eq!(label(f64::MAX), "1 s up to the end, frozen");
+            assert_eq!(label(90_000.0), "1 s from Mic, frozen");
+            // The border itself is no time at all.
+            assert_eq!(label(104_000.0), "from Mic, frozen");
+            let both = label(130_000.0);
+            let end = "s before the end, frozen";
+            assert!(both.starts_with("Mic, then Music, up to 1."), "{both}");
+            assert!(both.ends_with(end), "{both}");
+            let last = label(180_000.0);
+            assert!(
+                last.starts_with("1 s up to 0.") && last.ends_with(end),
+                "{last}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_readers_hear_only_readings_that_are_shown() {
+        let mut bench = Bench::new("spoken-shown");
+        bench.ctx.enable_accesskit();
+        let mut value = |kind: &str, name: &str, settings: serde_json::Value, hz| {
+            let mut root = tabs(kind);
+            root["tabs"][0]["settings"] = settings;
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            let mut events = signal();
+            for event in &mut events {
+                if let EngineEvent::Meters(meters) = event {
+                    meters.channels[0].peak_dbfs = -12.0;
+                    meters.channels[0].dc_offset = Reading::Valid(0.02);
+                    meters.loudness.integrated = Reading::Valid(-20.0);
+                    meters.loudness.momentary = Reading::Partial(-18.5);
+                }
+            }
+            bench.feed(events);
+            bench.app.cursor = Some(Cursor {
+                moment: None,
+                hz,
+                panel: panel(&bench, MAIN, 0),
+                window: MAIN,
+                linked: true,
+                by_key: true,
+            });
+            bench.pass(MAIN, Vec::new());
+            heard(&mut bench, MAIN, name).1
+        };
+        let mut meters = |items: &[&str]| {
+            let settings = json!({ "items": items, "target_lufs": -23.0 });
+            value("meters", "Meters", settings, None)
+        };
+        assert_eq!(meters(&[]), "All readings are hidden.");
+        let loudness = meters(&["loudness"]);
+        let parts = [
+            "Integrated loudness: \u{2212}20.0 LUFS",
+            "3.0 LU above target",
+            "Momentary: \u{2212}18.5 LUFS, some samples were missing or invalid",
+            "Short-term: not enough signal yet",
+        ];
+        for part in parts {
+            assert!(loudness.contains(part), "{part} in {loudness}");
+        }
+        assert!(!loudness.contains("dBFS"), "{loudness}");
+        let levels = meters(&["levels"]);
+        assert!(levels.contains("Left: peak \u{2212}12.0 dBFS"), "{levels}");
+        assert!(!levels.contains("LUFS"), "{levels}");
+        let offset = meters(&["dc-offset"]);
+        assert_eq!(
+            offset,
+            "DC offset: left 2.00 %, right not enough signal yet"
+        );
+
+        let band = Some([600.0, 700.0]);
+        let mut stereo = |correlation: bool, bands: bool, hz| {
+            let settings = json!({ "correlation": correlation, "bands": bands });
+            value("stereo", "Stereo field", settings, hz)
+        };
+        assert_eq!(stereo(true, true, None), "Correlation +0.50");
+        assert_eq!(stereo(false, true, None), "");
+        assert_eq!(stereo(false, false, band), "");
+        assert_eq!(stereo(true, false, band), "Correlation +0.50");
+        let chosen = "Side energy from 500 Hz to 1 kHz: 10 %";
+        assert_eq!(stereo(false, true, band), chosen);
+        assert_eq!(
+            stereo(true, true, band),
+            format!("Correlation +0.50, {chosen}")
+        );
+    }
+
+    #[test]
+    fn screen_readers_hear_what_covers_a_picture() {
+        let mut bench = bench("spoken-gone");
+        bench.ctx.enable_accesskit();
+        bench.act(Action::Freeze);
+        bench.feed(vec![EngineEvent::Status(klangbild_core::Status::Lost {
+            label: "Player".to_owned(),
+        })]);
+        for (window, name) in [
+            (MAIN, "Spectrogram"),
+            (MAIN, "Oscilloscope"),
+            (2, "Mel"),
+            (2, "Meters"),
+            (4, "Stereo field"),
+        ] {
+            let (_, value, shown) = heard(&mut bench, window, name);
+            assert!(value.ends_with("is gone"), "{name}: {value}");
+            assert!(shown.contains(&value), "{name}: {value} {shown:?}");
+        }
+    }
+
+    #[test]
     fn a_gap_and_a_border_are_not_named_after_another_source() {
         use Projection::Side;
         let mut bench = Bench::new("channel-gap");
@@ -2120,6 +2626,763 @@ mod tests {
     /// Just inside the newest moment of a picture.
     fn at_edge(area: Rect) -> Pos2 {
         at(area, 0.995, 0.5)
+    }
+
+    /// Blocks of a steady signal from one sample to another, all with the same levels.
+    fn steady(
+        epoch: u64,
+        frames: std::ops::Range<u64>,
+        levels: [WaveLevel; 4],
+    ) -> Vec<EngineEvent> {
+        let block = |frame| WaveBlock {
+            start: Stamp { epoch, frame },
+            frames: 32,
+            gap_before: false,
+            levels,
+        };
+        let batch = |start: u64| EngineEvent::Wave {
+            sample_rate: 48_000,
+            blocks: (start..start + 512).step_by(32).map(block).collect(),
+        };
+        frames.step_by(512).map(batch).collect()
+    }
+
+    /// Peaks of the four levels and one RMS for all.
+    fn levels(peaks: [f32; 4], rms: f32) -> [WaveLevel; 4] {
+        peaks.map(|peak| WaveLevel {
+            min: -peak,
+            max: peak,
+            rms_dbfs: Reading::Valid(rms),
+        })
+    }
+
+    fn draw_until_calm(bench: &mut Bench) -> Vec<ClippedShape> {
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        bench.pass(MAIN, Vec::new()).0
+    }
+
+    fn wants_wave(bench: &Bench) -> bool {
+        bench.feed_lock().observed().is_some_and(|it| it.wave)
+    }
+
+    /// Whether every column of the last seconds has a trace.
+    fn is_complete(bench: &Bench, seconds: f64) -> bool {
+        let feed = bench.feed_lock();
+        let signal = feed.live.view();
+        let strip = Strip::new(signal.timeline.end(), seconds * 48_000.0, 500);
+        let columns = signal.wave.columns(&signal.timeline, &strip);
+        let whole = |it: &WaveColumn| it.levels.is_some() && it.time.gap().is_none();
+        columns.iter().all(whole)
+    }
+
+    #[test]
+    fn one_stamp_is_in_one_column_of_all_pictures_whatever_their_height_and_labels() {
+        let peak = 153_600;
+        let mut data = steady(1, 0..614_400, levels([0.01; 4], -40.0));
+        for event in &mut data {
+            if let EngineEvent::Wave { blocks, .. } = event {
+                for block in Arc::make_mut(blocks) {
+                    if block.start.frame == peak {
+                        block.levels[0].max = 0.9;
+                    }
+                }
+            }
+        }
+        let mut bench = Bench::new("same-columns");
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(data);
+        bench.feed(rows(1, 0..1197, &[(Projection::Stereo, -25.0)]));
+        let (mut seen, mut low) = (0, 0);
+        for switches in 0..8 {
+            let picture = |index: usize| {
+                let kind = ["spectrogram", "mel", "waveform"][index];
+                let labels = switches & (1 << index) != 0;
+                json!({ "tabs": [{ "kind": kind, "settings": { "labels": labels } }], "active": 0 })
+            };
+            // All three below each other in different heights, and one in a window of its own.
+            let below = split("column", picture(1), picture(2));
+            let mut root = split("column", picture(0), below);
+            root["ratio"] = json!([0.6, 0.2][switches % 2]);
+            root["second"]["ratio"] = json!([0.7, 0.35][switches / 2 % 2]);
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": root },
+                { "number": 2, "root": picture(switches % 3) },
+            ] }));
+            bench.app.cursor = Some(Cursor {
+                moment: Some(Moment {
+                    era: Era {
+                        engine: 0,
+                        epoch: 1,
+                    },
+                    frame: peak + 16,
+                }),
+                hz: None,
+                panel: panel(&bench, MAIN, 0),
+                window: MAIN,
+                linked: true,
+                by_key: true,
+            });
+            if !bench.feed_lock().live.is_frozen() {
+                bench.act(Action::Freeze);
+            }
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                bench.scale = scale;
+                for width in [230.0, 300.0, 511.0, 840.0] {
+                    let mut columns = Vec::new();
+                    let mut peaks = Vec::new();
+                    let mut edges = Vec::new();
+                    for height in [230.0, 415.0, 900.0] {
+                        bench.size = Some(vec2(width, height));
+                        for window in [MAIN, 2] {
+                            bench.pass(window, Vec::new());
+                            let (shapes, _) = bench.pass(window, Vec::new());
+                            for shape in &shapes {
+                                let pixel = |x: f32| (x * scale).round() as i32;
+                                match &shape.shape {
+                                    Shape::LineSegment {
+                                        points: [a, b],
+                                        stroke,
+                                    } if a.x == b.x && stroke.color == cursor_color() => {
+                                        columns.push((a.x * scale).floor() as i32);
+                                        low += usize::from(b.y - a.y < 110.0);
+                                    }
+                                    Shape::Callback(it) => {
+                                        edges.push([it.rect.left(), it.rect.right()].map(pixel));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let bars = bars(&shapes, peak_colors()[0], 0.0, scale);
+                            let Some(tall) = bars.values().map(|bar| bar[1] - bar[0]).max() else {
+                                continue;
+                            };
+                            let ends = [bars.keys().next(), bars.keys().last()];
+                            let [first, last] = ends.map(|x| *x.unwrap() as i32);
+                            edges.push([first, last + 1]);
+                            let is_peak = |it: &(&usize, &[i32; 2])| it.1[1] - it.1[0] == tall;
+                            let found = bars.iter().filter(is_peak).map(|(x, _)| *x as i32);
+                            peaks.push(found.collect::<Vec<_>>());
+                        }
+                    }
+                    let case = format!("{switches:03b}, {width} * {scale}");
+                    let same = |it: &[i32; 2]| *it == edges[0];
+                    assert!(edges.iter().all(same), "{case}: {edges:?}");
+                    assert!(columns.len() >= 9, "{case}: {columns:?}");
+                    let line = columns[0];
+                    assert!(columns.iter().all(|x| *x == line), "{case}: {columns:?}");
+                    let holds = |peak: &Vec<i32>| peak.contains(&line);
+                    assert!(peaks.iter().all(holds), "{case}: {line} {peaks:?}");
+                    seen += columns.len();
+                }
+            }
+        }
+        assert!(seen > 1500 && low > 400, "{seen} {low}");
+    }
+
+    #[test]
+    fn a_hidden_waveform_goes_on_without_being_drawn() {
+        let mut bench = Bench::new("wave-hidden");
+        assert!(!wants_wave(&bench), "the usual layout needs none");
+        let mut both = tabs("meters");
+        let hidden = tabs("waveform")["tabs"][0].clone();
+        both["tabs"].as_array_mut().unwrap().push(hidden);
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": both }] }));
+        assert!(wants_wave(&bench) && observed(&bench).is_empty());
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        let signal = levels([0.5, 0.25, 0.5, 0.2], -20.0);
+        let is_drawn = |shapes: &[ClippedShape]| {
+            let mut meshes = shapes.iter().filter_map(|it| match &it.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            });
+            meshes.any(|it| it.vertices.iter().any(|at| at.color == peak_colors()[0]))
+        };
+        for part in 0..5 {
+            bench.feed(steady(1, part * 51_200..(part + 1) * 51_200, signal));
+            assert!(bench.rest(), "its blocks ask for no redraw");
+            assert!(!is_drawn(&bench.pass(MAIN, Vec::new()).0));
+        }
+        let waveform = panel(&bench, MAIN, 1);
+        bench.app.workspace.focus(MAIN, waveform);
+        assert!(is_drawn(&draw_until_calm(&mut bench)));
+        assert!(is_complete(&bench, 5.0));
+        // All channels are there from the beginning, whichever is chosen.
+        bench.act(Action::Channel(ChannelMode::Side));
+        assert!(is_complete(&bench, 5.0) && wants_wave(&bench));
+        bench.act(Action::ClosePanel);
+        assert!(!wants_wave(&bench));
+        bench.act(Action::Undo);
+        assert!(wants_wave(&bench));
+    }
+
+    #[test]
+    fn a_frozen_waveform_stands_still_and_goes_on_behind() {
+        let mut bench = Bench::new("wave-frozen");
+        let root = split("column", tabs("spectrogram"), tabs("waveform"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(steady(1, 0..102_400, levels([0.5; 4], -20.0)));
+        draw_until_calm(&mut bench);
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+        let shown = |bench: &mut Bench| {
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let left = plot(&shapes, 0).left();
+            bars(&shapes, peak_colors()[0], left, 1.0)
+        };
+        let held = shown(&mut bench);
+        assert!(held.len() > 100);
+        bench.feed(steady(1, 102_400..204_800, levels([0.9; 4], -10.0)));
+        assert!(bench.rest(), "nothing changes on screen");
+        assert_eq!(shown(&mut bench), held);
+        // Blocks of an older source, or with another rate, belong nowhere.
+        let end = |bench: &Bench| bench.feed_lock().live.now().timeline.end();
+        let before = end(&bench);
+        bench.feed(steady(0, 0..5120, levels([1.0; 4], 0.0)));
+        let mut wrong = steady(1, 204_800..209_920, levels([1.0; 4], 0.0));
+        for event in &mut wrong {
+            if let EngineEvent::Wave { sample_rate, .. } = event {
+                *sample_rate = 44_100;
+            }
+        }
+        bench.feed(wrong);
+        assert_eq!(end(&bench), before);
+        bench.act(Action::Freeze);
+        draw_until_calm(&mut bench);
+        assert!(is_complete(&bench, 4.2));
+        assert_ne!(shown(&mut bench), held);
+    }
+
+    #[test]
+    fn a_waveform_says_what_it_shows_and_what_it_does_not_know() {
+        let mut bench = Bench::new("wave-names");
+        bench.app.document.settings.appearance.headers = Headers::Hidden;
+        let root = split("column", tabs("spectrogram"), tabs("waveform"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        let waveform = panel(&bench, MAIN, 1);
+        bench.app.workspace.focus(MAIN, waveform);
+        bench.feed(vec![named("Microphone", 1, Channels::Mono)]);
+        bench.feed(steady(1, 0..102_400, levels([0.5; 4], -20.0)));
+        let shapes = draw_until_calm(&mut bench);
+        let count = |shapes: &[ClippedShape], color| {
+            let left = plot(shapes, 0).left();
+            bars(shapes, color, left, 1.0).len()
+        };
+        let [first, second] = peak_colors();
+        // One lane.
+        assert!(count(&shapes, first) > 100 && count(&shapes, second) == 0);
+        assert!(!texts(&shapes).contains(&"R"));
+
+        bench.feed(vec![named("Player", 2, Channels::Stereo)]);
+        let signal = levels([0.5, 0.25, 0.5, 0.2], -20.0);
+        bench.feed(steady(2, 0..102_400, signal));
+        let shapes = draw_until_calm(&mut bench);
+        assert!(count(&shapes, first) > 100 && count(&shapes, second) > 100);
+        let said = texts(&shapes);
+        assert!(
+            said.contains(&"Mono") && said.contains(&"Microphone"),
+            "{said:?}"
+        );
+        bench.act(Action::Channel(ChannelMode::Side));
+        let shapes = draw_until_calm(&mut bench);
+        assert!(texts(&shapes).contains(&"Side") && count(&shapes, second) == 0);
+
+        // A reading names the only channel of the first source, and the chosen one of the second.
+        let mut read = |x: f32| {
+            let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            let below = at(area, x, 0.5) + vec2(0.0, 380.0);
+            bench.pass(MAIN, vec![Event::PointerMoved(below)]);
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes);
+            let reading = texts.into_iter().find(|text| text.contains("RMS"));
+            reading.map(str::to_owned).unwrap_or_default()
+        };
+        let old = read(0.75);
+        let expected = "Mono peak \u{2212}6.0 dBFS, RMS \u{2212}20.0 dBFS";
+        assert!(old.starts_with(expected), "{old}");
+        let new = read(0.95);
+        assert!(new.starts_with("Side peak \u{2212}14.0 dBFS"), "{new}");
+
+        // Opened late, it does not make up what was before.
+        let mut bench = Bench::new("wave-late");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..600, &[(Projection::Stereo, -10.0)]));
+        bench.act(Action::Add(Kind::Waveform));
+        let shapes = draw_until_calm(&mut bench);
+        let hint = "The waveform was not analysed";
+        let said = texts(&shapes);
+        assert!(said.iter().any(|text| text.contains(hint)), "{said:?}");
+        for color in peak_colors() {
+            assert!(bars(&shapes, color, 0.0, 1.0).is_empty());
+        }
+    }
+
+    #[test]
+    fn clipping_is_marked_beside_the_trace_and_not_only_by_colour() {
+        let warning = crate::widgets::tests::look().tokens.warning;
+        let marks = |name: &str, peaks: [f32; 4]| {
+            let mut bench = Bench::new("wave-clip");
+            let root = channel("waveform", name);
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            bench.feed(vec![running("output:1.1", 1, Channels::Stereo)]);
+            let mut events = steady(1, 0..480_256, levels([0.1; 4], -30.0));
+            // One block in the middle.
+            if let EngineEvent::Wave { blocks, .. } = &mut events[600] {
+                Arc::make_mut(blocks)[5].levels = levels(peaks, -30.0);
+            }
+            bench.feed(events);
+            let mut found = Vec::new();
+            for shape in &draw_until_calm(&mut bench) {
+                if let Shape::Mesh(mesh) = &shape.shape {
+                    let corners = mesh.vertices.chunks(4);
+                    let marks = corners.filter(|it| it[0].color == warning);
+                    found.extend(marks.map(|it| Rect::from_points(&[it[0].pos, it[3].pos])));
+                }
+            }
+            found
+        };
+        // Nothing below full scale, however little.
+        assert!(marks("left", [0.9999, 0.5, 0.9, 0.5]).is_empty());
+        let full = marks("left", [1.0, 0.5, 0.9, 0.5]);
+        let over = marks("left", [1.25, 0.5, 0.9, 0.5]);
+        // At both edges, wide enough to be seen, and of two heights.
+        assert_eq!((full.len(), over.len()), (2, 2));
+        assert!(full.iter().chain(&over).all(|mark| mark.width() >= 3.0));
+        assert!(
+            over[0].height() > full[0].height() + 1.0,
+            "{full:?} {over:?}"
+        );
+        assert!(over[0].center().y < over[1].center().y);
+        assert_eq!(marks("stereo", [1.0, 0.5, 0.9, 0.5]).len(), 2);
+        assert_eq!(marks("stereo", [1.0, 1.0, 0.9, 0.5]).len(), 4);
+        // Mid and side can be higher than 1 without clipping, and have no full scale of their own.
+        for name in ["mid", "side"] {
+            for peaks in [[0.95, 0.9, 1.3, 1.2], [1.0, 1.1, 1.3, 1.2]] {
+                assert!(marks(name, peaks).is_empty(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_value_or_unit_of_a_reading_is_cut_off_in_a_narrow_panel() {
+        let mut faults = Vec::new();
+        for (kind, name) in [
+            ("waveform", "stereo"),
+            ("waveform", "side"),
+            ("spectrogram", "side"),
+            ("mel", "stereo"),
+            ("scope", "mid"),
+        ] {
+            let mut bench = Bench::new("narrow-reading");
+            bench.app.document.settings.appearance.headers = Headers::Hidden;
+            let root = channel(kind, name);
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("audit") },
+                { "number": 2, "root": root },
+            ] }));
+            let mut events = signal();
+            events.retain(|event| !matches!(event, EngineEvent::Spectrum(_)));
+            bench.feed(events);
+            let peaks = levels([1.06, 0.86, 0.3, 0.2], -18.8);
+            bench.feed(steady(1, 0..614_400, peaks));
+            let projections = [Projection::Side, Projection::Stereo].map(|it| (it, -20.0));
+            bench.feed(rows(1, 0..1197, &projections));
+            bench.act(Action::Freeze);
+            let mut checks = 0;
+            for width in (110..460).step_by(7) {
+                for height in [112.0, 155.0, 222.0] {
+                    for scale in [1.0, 1.25, 2.0] {
+                        bench.scale = scale;
+                        bench.size = Some(vec2(width as f32, height));
+                        bench.pass(2, vec![Event::PointerGone]);
+                        for x in [0.55, 0.8] {
+                            let at = pos2(width as f32 * x, height * 0.6);
+                            bench.pass(2, vec![Event::PointerMoved(at)]);
+                            let (shapes, _) = bench.pass(2, Vec::new());
+                            let is_reading = |text: &str| {
+                                [" ms", "dBFS", "dB in band"]
+                                    .iter()
+                                    .any(|it| text.contains(it))
+                                    && (kind != "scope" || text.starts_with("Mid"))
+                            };
+                            let mut readings =
+                                shapes.iter().filter_map(|shape| match &shape.shape {
+                                    Shape::Text(text) => {
+                                        let plain = text.galley.text().replace('\u{a0}', " ");
+                                        is_reading(&plain).then_some((shape.clip_rect, text, plain))
+                                    }
+                                    _ => None,
+                                });
+                            let Some((clip, text, plain)) = readings.next() else {
+                                continue;
+                            };
+                            checks += 1;
+                            let place = text.galley.rect.translate(text.pos.to_vec2());
+                            let window = Rect::from_min_size(Pos2::ZERO, bench.size.unwrap());
+                            let area = clip.intersect(window);
+                            // The longest one has too many lines for the smallest windows.
+                            let fits = width >= 145 || height >= 200.0;
+                            let whole = area.x_range().contains(place.left())
+                                && area.x_range().contains(place.right())
+                                && (!fits || area.contains_rect(place));
+                            // A unit stays with its number.
+                            let torn = text.galley.rows.iter().skip(1).any(|row| {
+                                let row = row.text();
+                                ["dBFS", "dB", "ms", "Hz", "kHz", "s"]
+                                    .contains(&row.split_whitespace().next().unwrap_or("s"))
+                            });
+                            if !whole || torn || text.galley.elided {
+                                faults.push(format!("{kind} {name} {width}x{height}: {plain:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(checks > 800, "{kind} {name}: {checks}");
+        }
+        faults.dedup();
+        assert!(
+            faults.is_empty(),
+            "{}: {:#?}",
+            faults.len(),
+            &faults[..faults.len().min(12)]
+        );
+    }
+
+    #[test]
+    fn the_options_of_a_waveform_explain_what_it_shows() {
+        let explained = [
+            "Lowest and highest sample",
+            "Level of the last 300 ms (RMS)",
+            "A sample at full scale",
+            "A sample above full scale",
+        ];
+        for (kind, expected) in [("waveform", 4), ("spectrogram", 0)] {
+            let mut bench = Bench::new("wave-legend");
+            bench.ctx.enable_accesskit();
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs(kind) }] }));
+            let id = panel(&bench, MAIN, 0);
+            bench.app.workspace.focus(MAIN, id);
+            // It is no permanent part of the picture.
+            let count = |bench: &mut Bench| {
+                draw_until_calm(bench);
+                // Also what has to be scrolled to.
+                let said = |text: &&&str| {
+                    let is_text =
+                        |(label, value): &(String, String)| label == **text || value == **text;
+                    bench.spoken.iter().any(is_text)
+                };
+                explained.iter().filter(said).count()
+            };
+            assert_eq!(count(&mut bench), 0);
+            bench.act(Action::PanelOptions);
+            assert_eq!(count(&mut bench), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn what_is_kept_does_not_depend_on_where_one_looks() {
+        let mut bench = Bench::new("kept");
+        let mut root = tabs("spectrogram");
+        root["tabs"][0]["settings"] = json!({ "seconds": 40.0 });
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        let levels = [(Projection::Stereo, -20.0)];
+        bench.feed(vec![named("Mic", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..4500, &levels));
+        bench.act(Action::Freeze);
+        let kept = |bench: &mut Bench, back: f64| {
+            let [end, oldest] = {
+                let mut feed = bench.feed_lock();
+                let end = feed.live.view().timeline.end();
+                feed.live.look_at(end - back * 48_000.0, 40.0 * 48_000.0);
+                [end, feed.live.view().timeline.forgotten().unwrap()]
+            };
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes);
+            let text = texts.iter().find(|text| text.contains("kept"));
+            let text = text.expect("the picture begins before that");
+            ((*text).to_owned(), (end - oldest) / 48_000.0)
+        };
+        for back in [8.0, 14.0, 20.0] {
+            let (text, seconds) = kept(&mut bench, back);
+            assert_eq!(text, format!("Only {seconds:.1} s are kept"), "{back}");
+        }
+        // Nobody knows how long ago it was before another source.
+        bench.act(Action::Freeze);
+        bench.feed(vec![named("Music", 2, Channels::Stereo)]);
+        bench.feed(rows(2, 0..500, &levels));
+        bench.act(Action::Freeze);
+        assert_eq!(kept(&mut bench, 12.0).0, "Older time is not kept");
+    }
+
+    /// Presses an arrow until the cursor stays where it is, and returns where it was.
+    fn walk(bench: &mut Bench, key: Key) -> Vec<Moment> {
+        let mut moments = Vec::new();
+        for _ in 0..400 {
+            bench.pass(MAIN, press(key));
+            let moment = bench.app.cursor.and_then(|cursor| cursor.moment);
+            let moment = moment.expect("the cursor has a moment");
+            if moments.last() == Some(&moment) {
+                return moments;
+            }
+            moments.push(moment);
+        }
+        panic!("it never ends: {moments:?}");
+    }
+
+    #[test]
+    fn arrows_reach_both_ends_of_a_waveform_without_any_spectrum() {
+        // The first row needs 8192 samples.
+        for end in [512, 7168, 49_152] {
+            let mut bench = Bench::new("wave-keys-short");
+            let mut root = tabs("waveform");
+            root["tabs"][0]["settings"] = json!({ "seconds": 1.0 });
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            let id = panel(&bench, MAIN, 0);
+            bench.app.workspace.focus(MAIN, id);
+            bench.app.document.settings.analysis.fft_size = 8192;
+            bench.rest();
+            bench.feed(vec![named("Synth", 1, Channels::Stereo)]);
+            for start in (0..end).step_by(512) {
+                if start + 512 >= 8192 {
+                    let mut row = row(1, start + 512 - 4096, -25.0);
+                    row.spectra.clear();
+                    bench.feed(vec![EngineEvent::Spectrum(row)]);
+                }
+                bench.feed(steady(1, start..start + 512, levels([0.4; 4], -20.0)));
+            }
+            bench.act(Action::Freeze);
+            bench.rest();
+            let right = walk(&mut bench, Key::ArrowRight);
+            let left = walk(&mut bench, Key::ArrowLeft);
+            let first = end.saturating_sub(48_000);
+            assert_eq!(right.last().unwrap().frame, end - 1);
+            assert_eq!(left.last().unwrap().frame, first);
+            // By the same coarse steps as in a spectrogram, and never on the spot.
+            let frames: Vec<_> = left.iter().rev().map(|moment| moment.frame).collect();
+            let steps: Vec<_> = frames.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert!(steps.iter().skip(1).all(|step| *step == 512), "{steps:?}");
+            let texts = texts(&bench.pass(MAIN, Vec::new()).0).join(" ");
+            assert!(texts.contains("Left peak \u{2212}8.0 dBFS"), "{texts}");
+        }
+    }
+
+    #[test]
+    fn arrows_in_a_waveform_skip_what_it_does_not_hold() {
+        let scene = crate::wave::tests::Scene::new();
+        let mut bench = Bench::new("wave-keys-gaps");
+        let root = split("column", tabs("waveform"), tabs("spectrogram"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        let panels = [0, 1].map(|index| panel(&bench, MAIN, index));
+        bench.feed(waves(&scene, Reading::Pending));
+        bench.act(Action::Freeze);
+        for id in panels {
+            bench.app.workspace.set_span(id, 3.5);
+        }
+        bench.app.workspace.focus(MAIN, panels[0]);
+        bench.rest();
+        walk(&mut bench, Key::ArrowLeft);
+        let right = walk(&mut bench, Key::ArrowRight);
+        let mut left = walk(&mut bench, Key::ArrowLeft);
+        left.reverse();
+        let mut ends = Vec::new();
+        for moments in [right, left] {
+            let mut visited = std::collections::HashSet::new();
+            let places = moments.iter().map(|moment| {
+                let holds = |part: &(u64, std::ops::Range<u64>, bool)| {
+                    part.0 == moment.era.epoch && part.1.contains(&moment.frame)
+                };
+                visited.insert(scene.parts.iter().position(holds).expect("a gap"));
+                scene.at(moment.era.epoch, moment.frame)
+            });
+            let places: Vec<_> = places.collect();
+            assert!(places.is_sorted_by(|a, b| a < b), "{places:?}");
+            assert_eq!(visited.len(), scene.parts.len(), "{visited:?}");
+            ends.push([places[0], places[places.len() - 1]]);
+        }
+        // The first press of each walk is one step away from where the other one ended.
+        let last = scene.end - 1;
+        assert_eq!(ends, [[1680, last], [0, last - 1680]]);
+        // Both pictures show the moment, also if only one has anything there.
+        bench.pass(MAIN, Vec::new());
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let whole = Rect::EVERYTHING;
+        let lines = lines(&shapes, whole).0;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], lines[1]);
+    }
+
+    #[test]
+    fn a_reading_says_which_input_reached_full_scale() {
+        let read = |name: &str, channels: Channels, peaks: [f32; 4]| {
+            let mut bench = Bench::new("wave-input");
+            let root = channel("waveform", name);
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            bench.feed(vec![running("output:1.1", 1, channels)]);
+            bench.feed(steady(1, 0..480_256, levels(peaks, -30.0)));
+            bench.act(Action::Freeze);
+            let frame = 300_000;
+            bench.app.cursor = Some(Cursor {
+                moment: Some(Moment {
+                    era: Era {
+                        engine: 0,
+                        epoch: 1,
+                    },
+                    frame,
+                }),
+                hz: None,
+                panel: panel(&bench, MAIN, 0),
+                window: MAIN,
+                linked: true,
+                by_key: true,
+            });
+            bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes);
+            let reading = texts.into_iter().find(|text| text.contains("RMS"));
+            let reading = reading.unwrap().replace('\n', "   ");
+            let parts = reading
+                .split("   ")
+                .filter(|part| part.contains("full scale"));
+            parts.map(str::to_owned).collect::<Vec<_>>()
+        };
+        use Channels::{Mono, Stereo};
+        let none: [&str; 0] = [];
+        let left = "Left input over full scale";
+        for name in ["stereo", "left", "mid", "side"] {
+            assert_eq!(read(name, Stereo, [1.06, 0.86, 0.3, 0.2]), [left], "{name}");
+            assert_eq!(read(name, Stereo, [0.9, 0.8, 1.3, 1.2]), none, "{name}");
+        }
+        // A panel for one channel is only about that one.
+        assert_eq!(read("right", Stereo, [1.06, 0.86, 0.3, 0.2]), none);
+        assert_eq!(read("left", Stereo, [0.9, 1.0, 0.3, 0.2]), none);
+        for name in ["stereo", "right", "side"] {
+            let right = "Right input at full scale";
+            assert_eq!(read(name, Stereo, [0.9, 1.0, 0.3, 0.2]), [right], "{name}");
+        }
+        let both = "Both inputs at full scale";
+        assert_eq!(read("mid", Stereo, [1.0, 1.0, 1.4, 0.0]), [both]);
+        let each = [left, "Right input at full scale"];
+        assert_eq!(read("side", Stereo, [1.1, 1.0, 1.4, 0.1]), each);
+        // The only channel of a mono source is its input, whatever is chosen.
+        for name in ["stereo", "side"] {
+            let expected = ["Input over full scale"];
+            assert_eq!(read(name, Mono, [1.1; 4]), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_mono_source_has_the_same_scale_whatever_channel_is_chosen() {
+        let heights = ["left", "mid", "side"].map(|name| {
+            let mut bench = Bench::new("wave-mono-scale");
+            let root = channel("waveform", name);
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            bench.feed(vec![running("output:1.1", 1, Channels::Mono)]);
+            bench.feed(steady(1, 0..480_256, levels([0.9; 4], -30.0)));
+            let shapes = draw_until_calm(&mut bench);
+            let bars = bars(&shapes, peak_colors()[0], 0.0, 1.0);
+            let [top, bottom] = bars.values().next().unwrap();
+            bottom - top
+        });
+        assert_eq!(heights, [heights[0]; 3]);
+    }
+
+    #[test]
+    fn scale_and_gain_of_a_waveform_change_the_picture_and_can_be_undone() {
+        let mut bench = Bench::new("wave-scale");
+        let root = split("column", tabs("spectrogram"), channel("waveform", "left"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        let waveform = panel(&bench, MAIN, 1);
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(steady(1, 0..512_000, levels([0.25; 4], -30.0)));
+        draw_until_calm(&mut bench);
+        bench.act(Action::Freeze);
+        bench.rest();
+        let height = |bench: &mut Bench| {
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let left = plot(&shapes, 0).left();
+            let bars = bars(&shapes, peak_colors()[0], left, 1.0);
+            let [top, bottom] = bars.values().next().unwrap();
+            (bottom - top) as f32
+        };
+        let change = |bench: &mut Bench, change: &dyn Fn(&mut Wave)| {
+            let panel = bench.app.workspace.panel_mut(waveform).unwrap();
+            let View::Waveform(view) = &mut panel.view else {
+                unreachable!()
+            };
+            change(view);
+            bench.record();
+        };
+        let usual = height(&mut bench);
+        change(&mut bench, &|view| view.gain_db = 6.0206);
+        let louder = height(&mut bench);
+        assert!((louder / usual - 2.0).abs() < 0.05, "{usual} {louder}");
+        change(&mut bench, &|view| view.scale = Vertical::Decibels);
+        let logarithmic = height(&mut bench);
+        assert!(logarithmic > louder * 1.3, "{louder} {logarithmic}");
+        bench.act(Action::Undo);
+        assert_eq!(height(&mut bench), louder);
+        bench.act(Action::Undo);
+        assert_eq!(height(&mut bench), usual);
+    }
+
+    #[test]
+    fn the_waveform_is_easy_to_find_and_changes_no_layout() {
+        use crate::{
+            action::ACTIONS,
+            layout::{BUILTIN, builtin},
+        };
+        for name in BUILTIN {
+            let layout = serde_json::to_string(&builtin(name).unwrap()).unwrap();
+            assert!(!layout.contains("waveform"), "{name}");
+        }
+        let add = |it: &&crate::action::Entry| it.action == Action::Add(Kind::Waveform);
+        let entry = ACTIONS.iter().find(add).unwrap();
+        for wanted in ["waveform", "add wave", "peaks", "rms", "amplitude"] {
+            assert!(entry.score(wanted, "", "").is_some(), "{wanted}");
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_much_a_waveform_costs() {
+        let mut bench = Bench::new("wave-cost");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("waveform") }] }));
+        let id = panel(&bench, MAIN, 0);
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(steady(1, 0..2_457_600, levels([0.5; 4], -20.0)));
+        draw_until_calm(&mut bench);
+        for (width, seconds) in [
+            (1280.0, 12.0),
+            (1280.0, 40.0),
+            (3840.0, 12.0),
+            (3840.0, 40.0),
+        ] {
+            bench.size = Some(vec2(width, 800.0));
+            bench.app.workspace.set_span(id, seconds);
+            bench.pass(MAIN, Vec::new());
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                let feed = bench.feed_lock();
+                let signal = feed.live.view();
+                let span = f64::from(seconds) * 48_000.0;
+                let strip = Strip::new(signal.edge, span, width as usize);
+                std::hint::black_box(signal.wave.columns(&signal.timeline, &strip));
+            }
+            let columns = start.elapsed().as_secs_f64() * 10.0;
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                bench.pass(MAIN, Vec::new());
+            }
+            let pass = start.elapsed().as_secs_f64() * 10.0;
+            println!("{width} px, {seconds} s: columns {columns:.2} ms, whole pass {pass:.2} ms");
+        }
+        let bytes = size_of::<WaveBlock>();
+        let size = 40.0 * 1500.0 * bytes as f64 / (1024.0 * 1024.0);
+        println!("{size:.1} MiB for 40 s, {bytes} bytes each");
     }
 
     #[test]
@@ -2783,12 +4046,7 @@ mod tests {
         assert!(texts.iter().any(|text| text.contains(&age)), "{texts:?}");
 
         // The window is drawn while the trace gets older, but only for such a trigger.
-        use crate::{
-            layout::{Kind, View},
-            live::Parts,
-            panels::parts,
-            settings::Trigger,
-        };
+        use crate::{live::Parts, panels::parts, settings::Trigger};
         let scope = View::new(Kind::Scope);
         assert_ne!(parts(&scope, Trigger::Normal), Parts::SCOPE);
         assert_eq!(parts(&scope, Trigger::Auto), Parts::SCOPE);
@@ -2999,11 +4257,7 @@ mod tests {
 
     #[test]
     fn help_names_the_keys_that_work() {
-        use crate::{
-            action::Keymap,
-            layout::{Kind, View},
-            panels::gestures,
-        };
+        use crate::{action::Keymap, panels::gestures};
         let mut own = std::collections::BTreeMap::new();
         own.insert("freeze".to_owned(), Some("F".to_owned()));
         own.insert("link".to_owned(), None);

@@ -1,15 +1,18 @@
 //! What the panels show, and the options each of them has.
 
 mod audit;
+mod history;
 mod meters;
 pub mod scope;
 pub mod spectrum;
+mod spoken;
 mod stereo;
+mod waveform;
 
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Theme, Ui, pos2, vec2};
-use klangbild_core::{Projection, ScopeFrame, Stamp, Status};
+use klangbild_core::{Demand, Projection, ScopeFrame, Stamp, Status};
 
 use crate::{
     action::{Action, Keymap},
@@ -17,7 +20,7 @@ use crate::{
     cursor::{Cursor, Link, Mark, When},
     layout::{Panel, Side, View},
     live::{Live, Parts, Signal},
-    settings::{ChannelMode, Settings, Trigger},
+    settings::{ChannelMode, Choice as _, Scale, Settings, Trigger},
     theme::font,
     time::{Moment, Part},
     widgets::{Look, choose, elided, number, section, setting, toggle},
@@ -45,6 +48,16 @@ pub struct PanelCx<'a> {
     pub link: Link,
 }
 
+/// The channel comes first, because a title without enough room loses its end.
+pub fn title(panel: &Panel, live: &Live) -> String {
+    let title = match &panel.view {
+        View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => "Spectrogram (linear)",
+        view => view.kind().label(),
+    };
+    let channel = channel_name(panel, live);
+    channel.map_or(title.to_owned(), |name| format!("{name} \u{b7} {title}"))
+}
+
 /// Draws a panel into `rect`. The ui may be clipped to less when a header covers the top.
 pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let id = panel.id;
@@ -52,14 +65,17 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     if !rect.is_finite() || rect.width() < 1.0 || rect.height() < 1.0 {
         return;
     }
+    cx.link.reading = None;
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::show(ui, rect, id, view, false, cx),
         View::Mel(view) => spectrum::show(ui, rect, id, view, true, cx),
+        View::Waveform(view) => waveform::show(ui, rect, id, view, cx),
         View::Scope(view) => scope::show(ui, rect, id, view, cx),
         View::Stereo(view) => stereo::show(ui, rect, id, view, cx),
         View::Meters(view) => meters::show(ui, rect, view, cx),
         View::Audit => audit::show(ui, rect, cx),
     }
+    spoken::tell(ui, panel, cx);
 }
 
 /// What a panel shows of the cursor.
@@ -71,6 +87,7 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
     match &panel.view {
         View::Spectrogram(view) => spectrum::mark(view, false, signal, cursor),
         View::Mel(view) => spectrum::mark(view, true, signal, cursor),
+        View::Waveform(view) => waveform::mark(view, signal, cursor),
         View::Scope(_) => scope::mark(live.scope_ms, signal, cursor),
         View::Stereo(_) => stereo::mark(signal, cursor),
         View::Meters(_) => meters::mark(signal, cursor),
@@ -79,9 +96,9 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
     }
 }
 
-/// Seconds without a new trace after which the oscilloscope is said to wait for its trigger. Traces
-/// come about 30 times a second otherwise.
-const WAITING: f64 = 0.25;
+/// Seconds after which a reading is an old one, and the oscilloscope is said to wait for its trigger.
+/// Readings come about 30 times a second otherwise.
+const OLD: f64 = 0.25;
 
 fn end_of_trace(frame: &ScopeFrame) -> Stamp {
     Stamp {
@@ -100,17 +117,30 @@ fn end_of_reading(view: &View, signal: &Signal) -> Option<Stamp> {
     }
 }
 
+/// How many seconds old the reading of a view without a history is, if there is one, and whether it
+/// is an old trace that waits for its trigger.
+fn age_of_reading(panel: &Panel, live: &Live) -> (Option<f64>, bool) {
+    let signal = live.seen(panel.linked);
+    let end = end_of_reading(&panel.view, signal);
+    let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
+    // An old trace looks like the present, so it says what it is without being asked.
+    let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > OLD);
+    (age, waits)
+}
+
+/// Of a trace that is so many seconds old.
+fn waiting_text(age: f64) -> String {
+    format!("waiting for trigger, {} s", number(-age as f32, 1))
+}
+
 /// What a panel says about its reading, or about the moment of the cursor if it does not show that.
 /// A view without a history tells which moment its reading is from. `told` says that the header
 /// calls it held already.
 pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String> {
     let signal = live.seen(panel.linked);
     let held = live.holds(panel.linked);
-    let end = end_of_reading(&panel.view, signal);
-    let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
-    // An old trace looks like the present, so it says what it is without being asked.
-    let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
-    // So does any reading beside pictures that look back.
+    let (age, waits) = age_of_reading(panel, live);
+    // Any reading beside pictures that look back has to say it as well.
     let looks_back = held && signal.edge < signal.timeline.end();
     match mark.time {
         When::Absent(text) => Some(text.to_owned()),
@@ -129,15 +159,13 @@ pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String
                 true => at,
             })
         }
-        _ if waits => Some(format!(
-            "waiting for trigger, {} s",
-            number(-age? as f32, 1)
-        )),
+        _ if waits => age.map(waiting_text),
         // Without a reading there is nothing that could be of any moment, and without a source the
         // last one is not of this one.
-        _ => end
-            .filter(|_| signal.is_running())
-            .map(|_| "live".to_owned()),
+        _ => age.filter(|_| signal.is_running()).map(|age| match age {
+            ..=OLD => "live".to_owned(),
+            _ => format!("{} s", number(-age as f32, 1)),
+        }),
     }
 }
 
@@ -156,8 +184,10 @@ pub fn gestures(view: &View, keymap: &Keymap) -> Vec<(String, &'static str)> {
         let pan = "Look back and forth in a frozen picture, as with a wheel to the side.";
         all.push((sides(Action::Pan), pan));
         all.push((sides(Action::Cursor), "Move the cursor in time."));
-        let frequency = [Side::Above, Side::Below].map(Action::Cursor);
-        all.push((keys(&frequency), "Move the cursor in frequency."));
+        if matches!(view, View::Spectrogram(_) | View::Mel(_)) {
+            let frequency = [Side::Above, Side::Below].map(Action::Cursor);
+            all.push((keys(&frequency), "Move the cursor in frequency."));
+        }
     } else if has_cursor(view) {
         all.push((sides(Action::Cursor), "Move the cursor in time."));
     }
@@ -188,6 +218,7 @@ pub fn step(
     match &panel.view {
         View::Spectrogram(view) => Some(spectrum::step(view, false, signal, from, side)),
         View::Mel(view) => Some(spectrum::step(view, true, signal, from, side)),
+        View::Waveform(view) => Some((waveform::step(view, signal, from, side), None)),
         View::Scope(_) => scope::step(live.scope_ms, signal, from, side),
         _ => None,
     }
@@ -195,7 +226,10 @@ pub fn step(
 
 /// Whether the keyboard can move the cursor in this view.
 pub fn has_cursor(view: &View) -> bool {
-    matches!(view, View::Spectrogram(_) | View::Mel(_) | View::Scope(_))
+    match view {
+        View::Spectrogram(_) | View::Mel(_) | View::Waveform(_) | View::Scope(_) => true,
+        View::Stereo(_) | View::Meters(_) | View::Audit => false,
+    }
 }
 
 /// Settings of one panel, for its options menu.
@@ -209,6 +243,7 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
         View::Mel(view) => spectrum::options(ui, id, view, true, cx),
+        View::Waveform(view) => waveform::options(ui, id, view, cx),
         View::Scope(view) => scope::options(ui, view, cx),
         View::Stereo(view) => stereo::options(ui, &look, view),
         View::Meters(view) => meters::options(ui, &look, view),
@@ -226,6 +261,14 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     }
 }
 
+/// Explains the colours and marks of a view that has more than one meaning in them. The scale says
+/// it all for the others.
+pub fn legend(ui: &mut Ui, look: &Look, view: &View) {
+    if let View::Waveform(_) = view {
+        waveform::legend(ui, look);
+    }
+}
+
 pub fn has_options(view: &View) -> bool {
     !matches!(view, View::Audit)
 }
@@ -234,7 +277,7 @@ pub fn has_options(view: &View) -> bool {
 pub fn is_animated(panel: &Panel, live: &Live) -> bool {
     let scrolling = live.is_scrolling(panel.linked);
     match panel.view {
-        View::Spectrogram(_) | View::Mel(_) => scrolling,
+        View::Spectrogram(_) | View::Mel(_) | View::Waveform(_) => scrolling,
         // The light also has to fade.
         View::Stereo(_) => scrolling && live.seen(panel.linked).stereo_reading().is_some(),
         _ => false,
@@ -245,6 +288,7 @@ pub fn is_animated(panel: &Panel, live: &Live) -> bool {
 pub fn parts(view: &View, trigger: Trigger) -> Parts {
     match view {
         View::Spectrogram(_) | View::Mel(_) => Parts::SPECTRA,
+        View::Waveform(_) => Parts::WAVE,
         // A trace that waits for its trigger gets older with everything else that arrives.
         View::Scope(_) if trigger == Trigger::Normal => {
             let mut parts = Parts::SCOPE;
@@ -258,13 +302,27 @@ pub fn parts(view: &View, trigger: Trigger) -> Parts {
     }
 }
 
-/// The spectra that a panel needs from the engine.
-pub fn projection(view: &View) -> Option<Projection> {
-    match view {
-        View::Spectrogram(view) | View::Mel(view) => Some(view.channel.projection()),
-        // The oscilloscope gets the samples of both channels.
-        _ => None,
+/// What the open panels need from the engine together.
+pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
+    let mut demand = Demand {
+        spectra: Vec::new(),
+        wave: false,
+    };
+    for panel in panels {
+        match &panel.view {
+            View::Spectrogram(view) | View::Mel(view) => {
+                demand.spectra.push(view.channel.projection());
+            }
+            // It has all channels, so another choice shows no gap.
+            View::Waveform(_) => demand.wave = true,
+            // The oscilloscope gets the samples of both channels.
+            _ => {}
+        }
     }
+    let asked = std::mem::take(&mut demand.spectra);
+    let all = Projection::ALL.into_iter();
+    demand.spectra = all.filter(|it| asked.contains(it)).collect();
+    demand
 }
 
 /// The kinds of sources that a panel shows. It can still be about an earlier source while another one
@@ -305,6 +363,7 @@ fn sources<'a>(view: &View, signal: &'a Signal) -> Vec<Part<'a>> {
     match view {
         View::Spectrogram(view) => spectrum::parts(view, false, signal),
         View::Mel(view) => spectrum::parts(view, true, signal),
+        View::Waveform(view) => waveform::parts(view, signal),
         _ => Vec::new(),
     }
 }
@@ -432,6 +491,7 @@ fn notice(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) -> bool {
             tokens.text_faint
         },
     );
+    cx.link.reading = Some(title);
     if !roomy {
         return true;
     }
@@ -478,17 +538,33 @@ fn link(ui: &mut Ui, look: &Look, at: Rect, text: &str) -> bool {
     response.clicked()
 }
 
-/// Label on the picture itself, readable on any colour.
+/// Label on the picture itself, readable on any colour. It takes as many lines as it needs, so that
+/// nothing of it is cut off: one for each reading, then one for each part of a reading, and in the
+/// end wherever there is a space, but never between a number and its unit.
 fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds: Rect) {
-    let tokens = look.tokens;
-    let layout = |text: String| {
-        ui.painter()
-            .layout_no_wrap(text, font::label(), tokens.text)
+    let color = look.tokens.text;
+    let room = (bounds.width() - 22.0).max(1.0);
+    let layout = |text: &str| {
+        let painter = ui.painter();
+        painter.layout_no_wrap(text.to_owned(), font::label(), color)
     };
-    let mut galley = layout(text.to_owned());
-    if galley.size().x + 22.0 > bounds.width() {
-        // One reading below the other.
-        galley = layout(text.replace("   ", "\n"));
+    let mut text = text.to_owned();
+    let mut galley = layout(&text);
+    for separator in ["   ", ", "] {
+        if galley.size().x > room {
+            text = text.replace(separator, "\n");
+            galley = layout(&text);
+        }
+    }
+    if galley.size().x > room {
+        let mut last = ' ';
+        let joined = text.chars().map(|letter| {
+            let is_unit = letter == ' ' && last.is_ascii_digit();
+            last = letter;
+            if is_unit { '\u{a0}' } else { letter }
+        });
+        let painter = ui.painter();
+        galley = painter.layout(joined.collect(), font::label(), color, room);
     }
     boxed(ui, look, at, anchor, galley, bounds);
 }
@@ -601,7 +677,7 @@ pub mod tests {
     use super::*;
     use crate::{
         layout::Kind,
-        settings::{Accent, Choice as _, Density, Scale},
+        settings::{Accent, Density, Scale},
         theme::{self, Metrics, Tokens},
         widgets::tests::{assert_reachable, look},
     };
@@ -886,6 +962,33 @@ pub mod tests {
                 .any(|text| text == "missing.wav was not audited")
         );
         assert!(texts.iter().all(|text| text != "Previous result"));
+    }
+
+    #[test]
+    fn the_name_of_the_width_bands_is_never_cut_off() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let mut live = live(2);
+        let view = View::new(Kind::Stereo);
+        let mut names = std::collections::HashSet::new();
+        for width in 100..500 {
+            for height in [240.0, 330.0, 700.0] {
+                let rect = Rect::from_min_size(pos2(5.0, 5.0), vec2(width as f32, height));
+                for shape in draw(&ctx, rect, &view, &mut live, look()) {
+                    let Shape::Text(text) = &shape.shape else {
+                        continue;
+                    };
+                    let name = text.galley.text();
+                    if name.starts_with("Side") {
+                        names.insert(name.to_owned());
+                        let place = text.galley.rect.translate(text.pos.to_vec2());
+                        let inside = rect.contains_rect(place) && !text.galley.elided;
+                        assert!(inside, "{name}, {width}x{height}");
+                    }
+                }
+            }
+        }
+        assert!(names.contains("Side energy by band"), "{names:?}");
     }
 
     #[test]

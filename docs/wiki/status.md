@@ -16,9 +16,8 @@ sources:
 
 ## Next
 
-- [ ] Review the kept copy of settings and the toolbar's source names, together with the waveform view
-- [ ] Accessibility text for the plots: what is shown, from when, and the reading at the cursor
-- [ ] Stereo field: the label "Side energy by band" is cut off in a narrow panel
+- [ ] Second reading of the last waveform fixes, together with the spectrum graph
+- [ ] Waveform in a tile under about 145 x 200 points: the longest reading loses its last lines
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 
@@ -27,7 +26,6 @@ sources:
 Order and acceptance checks: [product design](../research/product-design.md).
 
 - [ ] Contract additions: channel modes, waveform blocks, bass stream, reference profiles, RMS
-- [ ] Scrolling waveform and running RMS
 - [ ] Spectrum graph with average and peak hold
 - [ ] Bass view with higher frequency resolution
 - [ ] Reference curves captured from live audio or a file
@@ -43,6 +41,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Waveform panel with running RMS on the shared time axis; texts for screen readers on every plot
 - [x] Only files that Klangbild wrote are read and replaced as settings; a copy is kept if saving would drop anything
 - [x] Channel choice per panel: stereo, left, right, mid or side, also for hidden panels; two-finger zoom
 - [x] "Save settings now" reports only what it did, "Set aside" is its own command, Klangbild's own writers take turns, and a linked settings file stays a link

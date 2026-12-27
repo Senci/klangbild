@@ -1168,6 +1168,15 @@ pub struct Saver {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Where the settings file that was there before is now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kept {
+    /// The user had it moved away.
+    SetAside(PathBuf),
+    /// Its announced copy was gone, so there is another one under this name.
+    CopiedAgain(PathBuf),
+}
+
 #[derive(Default)]
 struct Queue {
     /// The newest state that is not on disk yet. Older ones are not worth writing.
@@ -1181,7 +1190,7 @@ struct Queue {
     /// Why the file must not be replaced until the user says so.
     protected: Option<&'static str>,
     /// Where a file was set aside, not told yet.
-    moved: Option<PathBuf>,
+    moved: Option<Kept>,
     hurry: bool,
     closing: bool,
     /// Number of the newest state that the user asked to have written or compared with the file,
@@ -1293,9 +1302,8 @@ impl Saver {
         });
     }
 
-    /// Takes the name under which a file was set aside, or under which the original is kept now
-    /// that its announced copy was gone.
-    pub fn take_moved(&self) -> Option<PathBuf> {
+    /// Takes what became of the file that was there before, if that is news.
+    pub fn take_moved(&self) -> Option<Kept> {
         self.queue().moved.take()
     }
 
@@ -1419,7 +1427,9 @@ fn save_all(
             guard.protected = None;
         }
         guard.protected = unseen.or(guard.protected);
-        guard.moved = moved.or(recopied).or(guard.moved.take());
+        let recopied = recopied.map(Kept::CopiedAgain);
+        let latest = moved.map(Kept::SetAside).or(recopied);
+        guard.moved = latest.or(guard.moved.take());
         match result {
             Ok(()) => {
                 guard.written = number;
@@ -1663,7 +1673,7 @@ mod tests {
         let kept = fs::canonicalize(&real)
             .unwrap()
             .join("workspace.backup-1.json");
-        assert_eq!(saver.take_moved(), Some(kept.clone()));
+        assert_eq!(saver.take_moved(), Some(Kept::SetAside(kept.clone())));
         assert_eq!(fs::read_to_string(kept).unwrap(), "theirs");
     }
 
@@ -2106,7 +2116,7 @@ mod tests {
             let kept = if same { &first } else { &second };
             assert!(is_copy(kept, LOSSY), "{name}, link {link}");
             // Only a name that was not told at the start is news.
-            let told = (!same).then(|| second.clone());
+            let told = (!same).then(|| Kept::CopiedAgain(second.clone()));
             assert_eq!(saver.take_moved(), told, "{name}, link {link}");
         }
     }
@@ -2183,7 +2193,7 @@ mod tests {
         saver.set_aside();
         assert!(saver.finish(), "{:?}", saver.take_error());
         let kept = fs::canonicalize(&second).unwrap();
-        assert_eq!(saver.take_moved(), Some(kept));
+        assert_eq!(saver.take_moved(), Some(Kept::SetAside(kept)));
         assert!(is_copy(&second, "theirs") && is_copy(&first, LOSSY));
     }
 

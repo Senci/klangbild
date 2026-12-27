@@ -3,7 +3,7 @@
 use eframe::egui::{Align2, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use klangbild_core::{Reading, StereoFrame, WIDTH_BAND_EDGES};
 
-use super::{PanelCx, notice, pixels};
+use super::{PanelCx, meters::shown, notice, pixels};
 use crate::{
     cursor::{Cursor, Link, Mark, When},
     layout::PanelId,
@@ -11,7 +11,7 @@ use crate::{
     render::{PhosphorPaint, Segment},
     settings::Stereo,
     theme::font,
-    widgets::{Look, number, setting, slider, toggle},
+    widgets::{Look, hertz, number, setting, slider, toggle},
 };
 
 /// Length of the point history in one frame, in seconds.
@@ -148,15 +148,21 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut
     let latest = latest
         .filter(|_| cx.live.seen(cx.link.linked).is_running() || cx.live.holds(cx.link.linked));
     let mut top = info.top();
+    let mut said = Vec::new();
+    if mono && cx.live.seen(cx.link.linked).is_running() {
+        said.push("Mono source".to_owned());
+    }
     if info.width() > 90.0 {
         if view.correlation && info.bottom() - top >= correlation - 1.0 {
             let at = Rect::from_min_size(pos2(info.left(), top), vec2(info.width(), correlation));
-            draw_correlation(ui, &look, at, latest.as_ref());
+            let shown = draw_correlation(ui, &look, at, latest.as_ref());
+            said.push(format!("Correlation {shown}"));
             top += correlation + 10.0;
         }
         if view.bands && info.bottom() - top >= bands - 1.0 {
             let at = Rect::from_min_size(pos2(info.left(), top), vec2(info.width(), bands));
             let hovered = draw_bands(ui, &look, at, latest.as_ref(), &cx.link);
+            said.extend(describe_band(latest.as_ref(), &cx.link));
             if let Some(index) = hovered.filter(|_| latest.is_some()) {
                 cx.link.point(panel, None, Some(band_range(index)));
             }
@@ -164,7 +170,25 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Stereo, cx: &mut
     }
     if !notice(ui, rect, cx) {
         cx.link.caption(ui, &look, rect, Align2::RIGHT_TOP);
+        cx.link.reading = Some(said.join(", "));
     }
+}
+
+/// The band that is outlined, which is at the cursor.
+fn chosen_band(link: &Link) -> Option<usize> {
+    (0..BANDS.len()).find(|index| link.mark.hz == Some(band_range(*index)))
+}
+
+/// The height of the bar at the cursor, for screen readers.
+fn describe_band(frame: Option<&StereoFrame>, link: &Link) -> Option<String> {
+    let index = chosen_band(link)?;
+    let reading = frame.map(|frame| frame.width[index]).unwrap_or_default();
+    let share = shown(reading, |value| number(value * 100.0, 0)).spoken("%");
+    let [low, high] = band_range(index).map(hertz);
+    Some(match index + 1 < BANDS.len() {
+        true => format!("Side energy from {low} to {high}: {share}"),
+        false => format!("Side energy from {low}: {share}"),
+    })
 }
 
 fn phosphor(
@@ -277,7 +301,8 @@ fn phosphor(
     ui.data_mut(|data| data.insert_temp(id, progress));
 }
 
-fn draw_correlation(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame>) {
+/// Returns the value as it is on screen.
+fn draw_correlation(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame>) -> String {
     let tokens = look.tokens;
     let painter = ui.painter();
     let reading = frame.map(|frame| frame.correlation).unwrap_or_default();
@@ -303,7 +328,8 @@ fn draw_correlation(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame
         Some(value) => (number(value, 2), tokens.text),
         None => ("undefined".to_owned(), tokens.text_faint),
     };
-    text(pos2(rect.right(), y), Align2::RIGHT_CENTER, shown, color);
+    let at = pos2(rect.right(), y);
+    text(at, Align2::RIGHT_CENTER, shown.clone(), color);
 
     let bar = Rect::from_min_max(
         pos2(rect.left(), rect.top() + 19.0),
@@ -323,6 +349,7 @@ fn draw_correlation(ui: &Ui, look: &Look, rect: Rect, frame: Option<&StereoFrame
         let knob = Rect::from_center_size(pos2(x, bar.center().y), vec2(3.0, 11.0));
         painter.rect_filled(knob, 1.5, tokens.accent);
     }
+    shown
 }
 
 /// Returns the band under the pointer.
@@ -336,20 +363,20 @@ fn draw_bands(
     let tokens = look.tokens;
     let painter = ui.painter();
     let color = tokens.text_muted;
-    painter.text(
-        rect.left_top() + vec2(0.0, 6.0),
-        Align2::LEFT_CENTER,
-        "Side energy by band",
-        font::label(),
-        color,
-    );
+    // Fewer words where there is no room for all of them.
+    let names = ["Side energy by band", "Side by band", "Side"];
+    let names = names.map(|name| painter.layout_no_wrap(name.to_owned(), font::label(), color));
+    if let Some(name) = names.into_iter().find(|it| it.size().x <= rect.width()) {
+        let at = rect.left_top() + vec2(0.0, 6.0 - name.size().y / 2.0);
+        painter.galley(at, name, color);
+    }
     let column = rect.width() / 6.0;
     let bars = Rect::from_min_max(rect.min + vec2(0.0, 18.0), rect.max - vec2(0.0, 14.0));
     for (index, name) in BANDS.iter().enumerate() {
         let left = rect.left() + index as f32 * column;
         let slot = Rect::from_x_y_ranges(left..=left + column - 4.0, bars.y_range());
         painter.rect_filled(slot, 2.0, tokens.control);
-        if link.mark.hz == Some(band_range(index)) {
+        if chosen_band(link) == Some(index) {
             let line = Stroke::new(1.0, tokens.text_muted);
             painter.rect_stroke(slot, 2.0, line, StrokeKind::Outside);
         }

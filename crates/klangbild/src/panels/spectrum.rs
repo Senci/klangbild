@@ -2,34 +2,33 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{
-    Align2, Color32, Mesh, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, emath::GuiRounding as _,
-    pos2, vec2,
-};
+use eframe::egui::{Align2, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use klangbild_core::MEL_BANDS;
 
-use super::{Kinds, PanelCx, faint, hint, label, name_channel, notice, pixel_at, pixels, tag};
+use super::{
+    PanelCx, hint,
+    history::{
+        TimeAxis, age_text, layout, longest, name_parts, navigate, ruler, span_setting,
+        tell_forgotten,
+    },
+    notice, pixel_at, pixels, tag,
+};
 use crate::{
     axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
-    command::Command,
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
     live::{STORED_DB, Signal},
     render::{HistoryPaint, HistoryView, palette_row, premultiplied},
-    settings::{ChannelMode, Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
+    settings::{Choice as _, FFT_SIZES, Palette, Spectrum},
     theme::{self, font},
-    time::{Moment, Part, Place, Strip},
-    widgets::{
-        choose, elided, hertz, hertz_short, number, section, segmented, setting, slider, toggle,
-    },
+    time::{Moment, Part},
+    widgets::{choose, hertz, hertz_short, number, section, segmented, setting, slider, toggle},
 };
 
 /// Where time and frequency lie in a picture.
 struct Projection {
     axis: FrequencyAxis,
-    /// Right edge and width in whole samples, on the axis of the timeline.
-    edge: f64,
-    span: f64,
+    time: TimeAxis,
 }
 
 impl Projection {
@@ -50,8 +49,7 @@ impl Projection {
             } else {
                 FrequencyAxis::new(view.scale, min, max)
             },
-            edge: signal.edge,
-            span: (f64::from(view.seconds) * f64::from(rate)).round(),
+            time: TimeAxis::new(view.seconds, signal),
         }
     }
 
@@ -75,20 +73,6 @@ impl Projection {
         }
     }
 
-    /// Whether a picture of this shows a position, however wide it is.
-    fn holds(&self, position: f64) -> bool {
-        self.strip(1.0).column(position).is_some()
-    }
-
-    fn x(&self, plot: Rect, position: f64) -> f32 {
-        plot.right() - ((self.edge - position) / self.span) as f32 * plot.width()
-    }
-
-    /// The columns of a picture that is so many pixels wide.
-    fn strip(&self, width: f32) -> Strip {
-        Strip::new(self.edge, self.span, width as usize)
-    }
-
     fn y(&self, plot: Rect, hz: f32) -> f32 {
         plot.bottom() - self.axis.position(hz) * plot.height()
     }
@@ -101,20 +85,13 @@ impl Projection {
 /// The sources in the picture, oldest first.
 pub fn parts<'a>(view: &Spectrum, mel: bool, signal: &'a Signal) -> Vec<Part<'a>> {
     let projection = Projection::new(view, mel, signal);
-    signal.timeline.parts(&projection.strip(1.0))
+    signal.timeline.parts(&projection.time.strip(1.0))
 }
 
 pub fn mark(view: &Spectrum, mel: bool, signal: &Signal, cursor: &Cursor) -> Mark {
     let projection = Projection::new(view, mel, signal);
-    let start = projection.edge - projection.span;
-    let time = cursor
-        .moment
-        .map(|moment| match signal.timeline.find(moment) {
-            Place::At(position) if projection.holds(position) => When::At(position),
-            Place::At(position) if position < start => When::Absent("Cursor is earlier"),
-            Place::At(_) | Place::Later => When::Absent("Cursor is later"),
-            Place::Earlier => When::Absent("Cursor is earlier"),
-        });
+    let when = |moment| projection.time.when(&signal.timeline, moment);
+    let time = cursor.moment.map(when);
     let unit = |hz: f32| projection.axis.position(hz);
     // A range that is only partly on screen is cut off at the edge.
     let hz = cursor
@@ -151,35 +128,8 @@ pub fn step(
     // The first step only brings the cursor to the middle.
     let (towards, up) = if is_set { (towards, up) } else { (0.0, 0.0) };
 
-    let first = (projection.edge - projection.span).max(timeline.oldest() as f64);
-    let start = known.unwrap_or((first + projection.edge) / 2.0);
-    let far = (projection.span / 100.0).max(timeline.hop());
-    let shown = |row: &f64| *row >= first && projection.holds(*row);
-    let row = |forward| {
-        let row = timeline.row_from(start + towards * far, forward);
-        row.filter(shown)
-    };
-    // The last row on screen in a direction, for a step that is too long for what is left.
-    let last = |forward: bool| {
-        let (edge, back) = if forward {
-            (projection.edge - 1.0, -timeline.hop())
-        } else {
-            (first, timeline.hop())
-        };
-        let nearest = timeline.row_from(edge, !forward)?;
-        // The nearest one can be just outside.
-        let row = Some(nearest).filter(shown);
-        let row = row.or_else(|| timeline.row_from(nearest + back, !forward));
-        row.filter(|row| shown(row) && (*row > start) == forward)
-    };
-    let found = if known.is_some() && towards == 0.0 {
-        None
-    } else if towards != 0.0 {
-        row(towards > 0.0).or_else(|| last(towards > 0.0))
-    } else {
-        row(false).or_else(|| row(true))
-    };
-    let moment = timeline.moment(found.unwrap_or(start));
+    let rows = |position, forward| timeline.row_from(position, forward);
+    let moment = projection.time.step(timeline, rows, known, towards);
 
     let unit = from.hz.map_or(0.5, |[low, high]| {
         let axis = projection.axis;
@@ -198,16 +148,8 @@ pub fn show(
     cx: &mut PanelCx<'_>,
 ) {
     let tokens = cx.look.tokens;
-    let labels = view.labels && rect.width() > 240.0 && rect.height() > 110.0;
-    let scale_bar = labels && rect.width() > 420.0;
-    let mut plot = rect;
-    if labels {
-        plot.min += vec2(38.0, 6.0);
-        plot.max -= vec2(if scale_bar { 48.0 } else { 6.0 }, 20.0);
-    }
-    // The GPU draws whole pixels, so everything on top of the picture has to start there as well.
+    let (plot, labels, scale_bar) = layout(ui, rect, view.labels);
     let scale = ui.ctx().pixels_per_point();
-    let plot = plot.round_to_pixels(scale);
 
     let rate = cx.live.seen(cx.link.linked).sample_rate();
     let projection = Projection::new(view, mel, cx.live.seen(cx.link.linked));
@@ -227,7 +169,7 @@ pub fn show(
         gap: premultiplied(tokens.text_faint.gamma_multiply(0.35)),
         ..projection.picture(view, size, bins, rate)
     };
-    let strip = projection.strip(size[0]);
+    let strip = projection.time.strip(size[0]);
     let (columns, missing) = cx.live.seen(cx.link.linked).columns(shown, &strip);
     let paint = HistoryPaint {
         panel,
@@ -260,46 +202,7 @@ pub fn show(
                     .text(at, Align2::RIGHT_CENTER, text, font::small(), color);
             }
         }
-        // Before the current source started, nobody knows how long ago something was.
-        let linked = cx.link.linked;
-        let signal = cx.live.seen(linked);
-        let rate = f64::from(rate);
-        let newest = cx.live.newest_edge(linked);
-        let times = Times {
-            back: ((newest - projection.edge) / rate) as f32,
-            seconds: (projection.span / rate) as f32,
-            known: ((newest - signal.timeline.era_start()) / rate) as f32,
-            newest: if cx.live.holds(linked) {
-                "frozen"
-            } else if signal.is_running() {
-                "now"
-            } else {
-                "end"
-            },
-        };
-        let taken = time_labels(ui, plot, &times, tokens.text_faint);
-        // Before that there are only names.
-        for (index, part) in parts.iter().enumerate().filter(|(_, it)| !it.is_newest) {
-            let x = (projection.x(plot, part.to) - 6.0).min(taken - 8.0);
-            // Before the first one is nothing that could need the room.
-            let from = match index {
-                0 => plot.left(),
-                _ => projection.x(plot, part.from),
-            };
-            let room = x - from;
-            if part.name.is_empty() || room < 40.0 {
-                continue;
-            }
-            elided(
-                ui.painter(),
-                pos2(x, plot.bottom() + 11.0),
-                Align2::RIGHT_CENTER,
-                room.min(160.0),
-                part.name,
-                font::small(),
-                tokens.text_faint,
-            );
-        }
+        ruler(ui, plot, &projection.time, &parts, cx);
     }
     if scale_bar {
         let bar = Rect::from_min_max(
@@ -324,23 +227,8 @@ pub fn show(
         }
     }
 
+    tell_forgotten(ui, plot, &projection.time, cx);
     let timeline = &cx.live.seen(cx.link.linked).timeline;
-    if let Some(end) = timeline.forgotten() {
-        // It would look as if nothing had been there.
-        let room = projection.x(plot, end) - plot.left() - 16.0;
-        let kept = (projection.edge - end) / f64::from(rate);
-        if room > 60.0 {
-            elided(
-                ui.painter(),
-                pos2(plot.left() + 8.0 + room / 2.0, plot.center().y),
-                Align2::CENTER_CENTER,
-                room,
-                &format!("Only {} s are kept", number(kept as f32, 1)),
-                font::small(),
-                tokens.text_faint,
-            );
-        }
-    }
 
     let (from, to) = longest(&missing);
     let mono = timeline.is_mono_at(strip.centre((from + to) / 2));
@@ -358,14 +246,22 @@ pub fn show(
         let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
         hint(ui, &cx.look, area, &text);
     }
-    name_parts(ui, plot, &projection, view.channel, &parts, labels, cx);
+    name_parts(ui, plot, &projection.time, view.channel, &parts, labels, cx);
 
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
     if stopped {
         return;
     }
-    navigate(ui, plot, panel, view.seconds, &projection, &response, cx);
+    navigate(
+        ui,
+        plot,
+        panel,
+        view.seconds,
+        &projection.time,
+        &response,
+        cx,
+    );
     // From here on the pointer is a pixel, and points at what that shows.
     let pointer = cx.link.pointer(ui, &response);
     let pointer = pointer.map(|at| pixel_at(ui, plot, at));
@@ -415,19 +311,10 @@ pub fn show(
     ui.painter().vline(at.x, plot.y_range(), line);
     let hz = projection.hz(plot, at.y);
     let signal = cx.live.seen(cx.link.linked);
-    let newest = cx.live.newest_edge(cx.link.linked);
     let timeline = &signal.timeline;
     // On a border the level is of neither source, so there is no time to go with it either.
     let position = position.filter(|_| !columns[pixel[0]].is_border());
-    let when = match position.map(|position| (timeline.age(position, newest), position)) {
-        Some((Some(age), _)) => format!("   {} s", number(-age as f32, 2)),
-        Some((None, position)) => match timeline.earlier_source(position) {
-            Some("") => "   earlier source".to_owned(),
-            Some(name) => format!("   from {name}"),
-            None => String::new(),
-        },
-        None => String::new(),
-    };
+    let when = age_text(cx, position);
     let ring = signal.ring(shown, mel).lock().expect("never poisoned");
     let peak = uniforms.read(&ring, &columns, pixel);
     drop(ring);
@@ -439,6 +326,7 @@ pub fn show(
     let channel = channel.map(|name| format!("{name}   "));
     let channel = channel.unwrap_or_default();
     let text = format!("{channel}{}   {level}{when}", hertz(hz));
+    cx.link.reading = Some(text.clone());
     let left = at.x > plot.center().x;
     let anchor = if left {
         Align2::RIGHT_BOTTOM
@@ -447,112 +335,6 @@ pub fn show(
     };
     let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
     tag(ui, &cx.look, at + offset, anchor, &text, plot);
-}
-
-/// Says in the picture which part of it is from which channel and source, as far as nothing else
-/// does.
-fn name_parts(
-    ui: &Ui,
-    plot: Rect,
-    projection: &Projection,
-    channel: ChannelMode,
-    parts: &[Part<'_>],
-    ruler: bool,
-    cx: &PanelCx<'_>,
-) {
-    let area = |part: &Part<'_>| {
-        let [from, to] = [part.from, part.to].map(|at| projection.x(plot, at));
-        Rect::from_x_y_ranges(from.max(plot.left())..=to.min(plot.right()), plot.y_range())
-    };
-    // Neighbours of the same kind need one name only.
-    let mut kinds: Vec<(Rect, bool)> = Vec::new();
-    for part in parts {
-        match kinds.last_mut() {
-            Some((place, mono)) if *mono == part.is_mono => *place = place.union(area(part)),
-            _ => kinds.push((area(part), part.is_mono)),
-        }
-    }
-    if let [(_, mono)] = kinds[..] {
-        name_channel(ui, plot, channel.name(mono), cx);
-    } else if kinds.is_empty() {
-        let mono = cx.live.seen(cx.link.linked).is_mono();
-        name_channel(ui, plot, channel.name(mono), cx);
-    } else {
-        let fits = |(place, _): &(Rect, bool)| place.width() >= 56.0;
-        if cx.titled || kinds.iter().all(fits) {
-            for (place, mono) in kinds.iter().filter(|it| fits(it)) {
-                if let Some(name) = channel.name(*mono) {
-                    let at = place.min + vec2(6.0, 6.0);
-                    tag(ui, &cx.look, at, Align2::LEFT_TOP, name, *place);
-                }
-            }
-        } else {
-            let both = Kinds {
-                stereo: true,
-                mono: true,
-            };
-            name_channel(ui, plot, both.name(channel).as_deref(), cx);
-        }
-    }
-    if ruler {
-        return;
-    }
-    for part in parts
-        .iter()
-        .filter(|it| !it.is_newest && !it.name.is_empty())
-    {
-        label(ui, &cx.look, area(part), Align2::RIGHT_BOTTOM, part.name);
-    }
-}
-
-/// Where the longest stretch of columns begins and ends.
-fn longest(columns: &[bool]) -> (usize, usize) {
-    let mut best = (0, 0);
-    let mut from = 0;
-    for (x, on) in columns.iter().enumerate() {
-        if !on {
-            from = x + 1;
-        } else if x + 1 - from > best.1 - best.0 {
-            best = (from, x + 1);
-        }
-    }
-    best
-}
-
-/// The wheel over the picture and two fingers on it change the time span. Sideways the wheel moves a
-/// frozen picture.
-fn navigate(
-    ui: &Ui,
-    plot: Rect,
-    panel: PanelId,
-    seconds: f32,
-    projection: &Projection,
-    response: &Response,
-    cx: &mut PanelCx<'_>,
-) {
-    let frozen = cx.live.holds(cx.link.linked);
-    let zoom = |factor: f32, at: Pos2| {
-        // The newest moment stays at the edge while the picture runs.
-        let strip = projection.strip(pixels(ui, plot)[0]);
-        let anchor = frozen.then(|| strip.centre(pixel_at(ui, plot, at)[0]));
-        (factor != 1.0).then(|| Command::Span(panel, seconds / factor, anchor))
-    };
-    // The first finger counts as a button that is held down, so nothing is hovered meanwhile.
-    let shows = |at| plot.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
-    if let Some((factor, centre)) = cx.link.wheel.pinch(panel, shows) {
-        cx.commands.extend(zoom(factor, centre));
-        return;
-    }
-    let Some(at) = response.hover_pos() else {
-        return;
-    };
-    let seconds_passed = ui.input(|input| input.stable_dt.min(0.1));
-    let (aside, factor) = cx.link.wheel.take(panel, seconds_passed);
-    cx.commands.extend(zoom(factor, at));
-    if aside != 0.0 && frozen {
-        let samples = f64::from(aside / plot.width()) * projection.span;
-        cx.commands.push(Command::Pan(-samples));
-    }
 }
 
 /// Range of an axis for the shader, and the factor and offset from its values to bins.
@@ -566,48 +348,6 @@ fn mapping(axis: FrequencyAxis, bins: usize, rate: u32) -> ([f32; 2], f32, f32) 
             ([hz_to_mel(min), hz_to_mel(max)], bands, -low * bands - 1.0)
         }
     }
-}
-
-/// Time on screen, in seconds before the newest part of the picture.
-struct Times {
-    /// At the right edge.
-    back: f32,
-    seconds: f32,
-    /// How far back it is known.
-    known: f32,
-    /// What to call the newest moment.
-    newest: &'static str,
-}
-
-/// Returns where the leftmost label begins.
-fn time_labels(ui: &Ui, plot: Rect, times: &Times, color: Color32) -> f32 {
-    let mut taken = plot.right() + 8.0;
-    let end = times.back + times.seconds;
-    let ticks = round_values(times.back, end, plot.width(), 70.0);
-    let decimals = ticks.decimals();
-    let y = plot.bottom() + 11.0;
-    for age in ticks.values {
-        let x = plot.right() - (age - times.back) / times.seconds * plot.width();
-        if x < plot.left() + 12.0 || (age > 0.0 && age > times.known) {
-            break;
-        }
-        let (anchor, text) = if age <= 0.0 {
-            (Align2::RIGHT_CENTER, times.newest.to_owned())
-        } else if x > plot.right() - 14.0 {
-            // It would be cut off.
-            continue;
-        } else {
-            (
-                Align2::CENTER_CENTER,
-                format!("{} s", number(-age, decimals)),
-            )
-        };
-        let place = ui
-            .painter()
-            .text(pos2(x, y), anchor, text, font::small(), color);
-        taken = taken.min(place.left());
-    }
-    taken
 }
 
 /// The palette as a strip, loud at the top or at the right.
@@ -696,32 +436,7 @@ pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: 
             slider(ui, value, (bottom + 10.0)..=10.0, false, decibels);
         },
     );
-    let mut seconds = view.seconds;
-    setting(
-        ui,
-        &look,
-        "Time shown",
-        &mut seconds,
-        &default.seconds,
-        |ui, value| {
-            slider(ui, value, SPAN_RANGE, true, |value| {
-                format!("{} s", number(value, 1))
-            });
-        },
-    );
-    let timeline = &cx.live.seen(cx.link.linked).timeline;
-    if timeline.horizon() < f64::from(*SPAN_RANGE.end()) {
-        let text = format!(
-            "At {} the last {} s are kept.",
-            hertz(timeline.sample_rate() as f32),
-            number(timeline.horizon() as f32, 0)
-        );
-        faint(ui, &look, &text);
-    }
-    if seconds != view.seconds {
-        // It also belongs to the other linked panels.
-        cx.commands.push(Command::Span(panel, seconds, None));
-    }
+    span_setting(ui, panel, view.seconds, default.seconds, cx);
     let theme = cx.theme;
     let general = cx.settings.appearance.palette;
     setting(
@@ -839,19 +554,19 @@ mod tests {
                     let ring = signal.ring(Default::default(), mel).lock().unwrap();
                     let size = [width, 200.0];
                     let picture = projection.picture(&view, size, ring.bins(), 48_000);
-                    let strip = projection.strip(width);
+                    let strip = projection.time.strip(width);
                     let columns = signal.timeline.columns(&strip);
                     let column = strip.column(position).unwrap();
                     let level = picture.read(&ring, &columns, [column, 100]).level;
                     assert!(level.unwrap() > -11.0, "{width} px, {seconds} s: {level:?}");
                     // The line that marks it is there as well.
-                    let x = projection.x(plot, position) - plot.left();
+                    let x = projection.time.x(plot, position) - plot.left();
                     assert!((x - column as f32 - 0.5).abs() < 0.51, "{x} {column}");
                     // And back: the pointer at this place means the same moment.
                     let back = signal.timeline.position_in(&strip, column, columns[column]);
                     let back = signal.timeline.moment(back.unwrap()).unwrap();
                     let wanted = moment.unwrap();
-                    let samples_per_px = projection.span / f64::from(width);
+                    let samples_per_px = projection.time.span / f64::from(width);
                     let error = back.frame.abs_diff(wanted.frame) as f64;
                     assert!(back.era == wanted.era && error < samples_per_px.max(2.0));
                     seen += 1;

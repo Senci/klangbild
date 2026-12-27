@@ -49,5 +49,7 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 34 | 2026-12-27 | No memory limit for channel histories | A limit of 96 MiB left room for only one channel at FFT 8192 | Five held channels at 8192 take about 350 MiB, and as much on the GPU |
 | 35 | 2026-12-27 | Rows of a mono source belong to every channel choice and share memory once the stereo history has expired | Measured audio was called "not analysed" after an undo | Only stereo parts depend on what was asked for |
 | 36 | 2026-12-27 | A channel is saved only if it is not stereo, the default | Large settings of the released version stay below the size limit, and older versions need no copy | A missing entry means stereo for good |
+| 37 | 2026-12-27 | One `Demand` tells the engine everything that open panels need | A second kind of request would allow states that contradict each other | Every new kind of data extends it |
+| 38 | 2026-12-27 | Waveform RMS is mean power in dBFS without the 3.01 dB that some meters add for sines | The design asks for it, and it matches the spectra's power | Other tools can read 3 dB higher |
 
 Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).

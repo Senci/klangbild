@@ -5,7 +5,7 @@ use std::ops::Range;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use klangbild_core::{ChannelMeter, Meters as Values, Reading};
 
-use super::{PanelCx, notice};
+use super::{PanelCx, notice, spoken::is_heard};
 use crate::{
     axis::round_values,
     cursor::{Cursor, Mark, ONLY_NEWEST, When},
@@ -30,6 +30,21 @@ pub struct Shown {
 impl Shown {
     fn is_doubtful(&self) -> bool {
         self.text.starts_with('\u{2248}') || self.text.ends_with('*')
+    }
+
+    /// In words instead of the marks, which nobody can hear.
+    pub fn spoken(&self, unit: &str) -> String {
+        let note = self.note.to_lowercase();
+        if matches!(&self.text[..], "\u{2013}" | "n/a") {
+            return note;
+        }
+        let text = self.text.trim_start_matches("\u{2248} ");
+        let text = text.trim_end_matches(" *");
+        let text = format!("{text} {unit}").trim_end().to_owned();
+        match self.is_doubtful() || (self.warn && !note.is_empty()) {
+            true => format!("{text}, {note}"),
+            false => text,
+        }
     }
 }
 
@@ -127,11 +142,7 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
         .auto_shrink(false)
         .show(&mut content, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            if values.dropped_frames > 0 {
-                let text = format!(
-                    "{} samples lost since start",
-                    grouped(values.dropped_frames)
-                );
+            if let Some(text) = losses(values) {
                 remark(ui, &text, look.tokens.warning);
             }
             worst(ui, &look, &values.channels, view.peak_limit);
@@ -165,14 +176,89 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
             }
             if view.items.is_empty() {
                 let color = look.tokens.text_faint;
-                ui.label(egui::RichText::new("All readings are hidden.").color(color));
+                ui.label(egui::RichText::new(HIDDEN).color(color));
             }
         });
     // The loudness has a line for it, where it covers no reading.
     let has_line = view.items.contains(&MeterItem::Loudness);
-    if !notice(ui, rect, cx) && !has_line {
+    let said = is_heard(ui).then(|| describe(view, values));
+    if notice(ui, rect, cx) {
+        return;
+    }
+    cx.link.reading = said;
+    if !has_line {
         cx.link.caption(ui, &look, rect, Align2::RIGHT_BOTTOM);
     }
+}
+
+const HIDDEN: &str = "All readings are hidden.";
+
+fn losses(values: &Values) -> Option<String> {
+    let lost = values.dropped_frames;
+    (lost > 0).then(|| format!("{} samples lost since start", grouped(lost)))
+}
+
+/// All readings that this panel shows, in its order, for screen readers.
+fn describe(view: &Meters, meters: &Values) -> String {
+    let channels = &meters.channels;
+    let mut all: Vec<_> = losses(meters).into_iter().collect();
+    all.extend(summary(channels, view.peak_limit).map(|(text, _)| text));
+    let name = |index: usize| match (index, channels.len()) {
+        (_, 1) => "mono".to_owned(),
+        (0, 2) => "left".to_owned(),
+        (_, 2) => "right".to_owned(),
+        _ => format!("channel {}", index + 1),
+    };
+    for item in &view.items {
+        match item {
+            MeterItem::Loudness => {
+                let [main, others @ ..] = loudness_readings(meters);
+                all.push(format!("Integrated loudness: {}", main.1.spoken("LUFS")));
+                if let Some((distance, side)) = distance(meters, view.target_lufs) {
+                    all.push(format!("{} LU {side} target", number(distance.abs(), 1)));
+                }
+                let texts = others.map(|(name, it)| format!("{name}: {}", it.spoken("LUFS")));
+                all.extend(texts);
+            }
+            MeterItem::Levels => all.extend(channels.iter().enumerate().map(|(index, it)| {
+                let (level, highest) = (as_text(it.peak_dbfs), as_text(it.max_peak_dbfs));
+                let mut name = name(index);
+                name[..1].make_ascii_uppercase();
+                format!("{name}: peak {level} dBFS, highest {highest} dBFS")
+            })),
+            item if !channels.is_empty() => {
+                let cells = channels.iter().enumerate().map(|(index, channel)| {
+                    let cell = cell(*item, channel, meters.unvalidated, view.peak_limit);
+                    format!("{} {}", name(index), cell.spoken(unit(*item)))
+                });
+                let cells: Vec<_> = cells.collect();
+                all.push(format!("{}: {}", item.label(), cells.join(", ")));
+            }
+            _ => {}
+        }
+    }
+    if view.items.is_empty() {
+        all.push(HIDDEN.to_owned());
+    }
+    all.join(", ")
+}
+
+/// Integrated, momentary and short-term.
+fn loudness_readings(meters: &Values) -> [(&'static str, Shown); 3] {
+    let values = &meters.loudness;
+    [
+        ("Integrated", values.integrated),
+        ("Momentary", values.momentary),
+        ("Short-term", values.short_term),
+    ]
+    .map(|(name, reading)| (name, rated(reading, meters.unvalidated)))
+}
+
+/// How far the integrated loudness is from the target, and on which side.
+fn distance(meters: &Values, target: f32) -> Option<(f32, &'static str)> {
+    let value = value(meters.loudness.integrated).filter(|value| value.is_finite())?;
+    let distance = value - target;
+    Some((distance, if distance >= 0.0 { "above" } else { "below" }))
 }
 
 pub fn remark(ui: &mut Ui, text: &str, color: Color32) {
@@ -252,14 +338,8 @@ pub fn grouped(count: u64) -> String {
 
 /// `note` replaces the caption. Its flag says whether it is about the moment of the readings.
 fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, note: Option<(&str, bool)>) {
-    let values = &meters.loudness;
     let tokens = look.tokens;
-    let lufs = |reading| rated(reading, meters.unvalidated);
-    let others = [
-        ("Momentary", lufs(values.momentary)),
-        ("Short-term", lufs(values.short_term)),
-    ];
-    let main = lufs(values.integrated);
+    let [(_, main), others @ ..] = loudness_readings(meters);
     let painter = ui.painter().clone();
     let layout =
         |text: &str, font: FontId, color| painter.layout_no_wrap(text.to_owned(), font, color);
@@ -299,11 +379,8 @@ fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, note: Option
     let big = at;
     // Without room beside the number, the unit goes to the line below.
     let beside = big.right() + 6.0 + unit.size().x <= rect.right();
-    let distance = value(values.integrated).filter(|value| value.is_finite());
-    let below = match distance {
-        Some(value) => {
-            let distance = value - target;
-            let side = if distance >= 0.0 { "above" } else { "below" };
+    let below = match distance(meters, target) {
+        Some((distance, side)) => {
             let sign = if distance >= 0.0 { "+" } else { "" };
             let signed = format!("{sign}{}", number(distance, 1));
             let distance = number(distance.abs(), 1);

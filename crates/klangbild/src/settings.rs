@@ -96,6 +96,7 @@ impl ChannelMode {
 }
 
 choices!(Slope { Rising = "Rising", Falling = "Falling" });
+choices!(Vertical { Linear = "Linear", Decibels = "Decibels" });
 choices!(Trigger { Auto = "Auto", Normal = "Normal" });
 choices!(MeterItem {
     Loudness = "Loudness",
@@ -265,6 +266,49 @@ impl Checked for Spectrum {
             && self.max_db <= 20.0
             && self.max_db >= self.min_db + 10.0
             && SPAN_RANGE.contains(&self.seconds)
+    }
+}
+
+/// Display settings of a waveform panel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Wave {
+    #[serde(
+        default = "ChannelMode::usual",
+        skip_serializing_if = "ChannelMode::is_usual"
+    )]
+    pub channel: ChannelMode,
+    pub scale: Vertical,
+    /// Magnifies the picture, not the readings.
+    pub gain_db: f32,
+    pub seconds: f32,
+    pub rms: bool,
+    pub grid: bool,
+    pub labels: bool,
+    pub readout: bool,
+}
+
+impl Wave {
+    pub const GAIN: std::ops::RangeInclusive<f32> = -12.0..=48.0;
+}
+
+impl Default for Wave {
+    fn default() -> Self {
+        Self {
+            channel: ChannelMode::Stereo,
+            scale: Vertical::Linear,
+            gain_db: 0.0,
+            seconds: 12.0,
+            rms: true,
+            grid: false,
+            labels: true,
+            readout: true,
+        }
+    }
+}
+
+impl Checked for Wave {
+    fn check(&self) -> bool {
+        Self::GAIN.contains(&self.gain_db) && SPAN_RANGE.contains(&self.seconds)
     }
 }
 
