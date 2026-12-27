@@ -518,6 +518,23 @@ impl Destination {
         })
     }
 
+    /// Moves the file out of the way without reading it, and says where it really is then.
+    fn set_aside(&self) -> io::Result<Option<PathBuf>> {
+        let folder = self.held()?;
+        let file = folder.join(&self.name);
+        if fs::symlink_metadata(&file).is_err_and(|error| is_missing(&error)) {
+            return Ok(None);
+        }
+        // The empty file reserves the name.
+        let kept = free_backup(&file, |free| File::create_new(free).map(drop))?;
+        fs::rename(&file, &kept).inspect_err(|_| {
+            let _ = fs::remove_file(&kept);
+        })?;
+        // The way that led to the folder may say something else than where it is.
+        let real = fs::read_link(&folder).unwrap_or(folder);
+        Ok(kept.file_name().map(|name| real.join(name)))
+    }
+
     /// Replaces the file, unless `check` objects to what is there right before.
     fn replace_if(
         &self,
@@ -955,19 +972,6 @@ fn copy_of(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
     found.map(|entry| entry.path())
 }
 
-/// Moves a file out of the way without reading it, and says where to.
-fn set_aside(path: &Path) -> io::Result<Option<PathBuf>> {
-    if fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-        return Ok(None);
-    }
-    // The empty file reserves the name.
-    let kept = free_backup(path, |free| File::create_new(free).map(drop))?;
-    fs::rename(path, &kept).inspect_err(|_| {
-        let _ = fs::remove_file(&kept);
-    })?;
-    Ok(Some(kept))
-}
-
 /// Creates the folder if it is missing. An error says that the path to it leads nowhere.
 fn reach(folder: &Path) -> io::Result<()> {
     fs::create_dir_all(folder).map_err(|error| {
@@ -1021,14 +1025,8 @@ fn save(
     }
     let destination = Destination::open(&place)?;
     let _lock = destination.lock()?;
-    let known = if aside {
-        *moved = set_aside(&place)?;
-        None
-    } else {
-        known
-    };
-    destination.replace_if(text, |file| {
-        // The link or a folder on the way may lead elsewhere by now.
+    // The link or a folder on the way may lead elsewhere by now.
+    let still_leads_there = || {
         let now = if linked { follow(path)? } else { place.clone() };
         if now != place || node(folder_of(&now))? != Some(identity(&destination.folder.metadata()?))
         {
@@ -1036,6 +1034,18 @@ fn save(
                 "the way to the settings file changed while saving",
             ));
         }
+        Ok(())
+    };
+    let known = if aside {
+        // Before anything is moved.
+        still_leads_there()?;
+        *moved = destination.set_aside()?;
+        None
+    } else {
+        known
+    };
+    destination.replace_if(text, |file| {
+        still_leads_there()?;
         match fs::symlink_metadata(file) {
             Err(error) if is_missing(&error) && !is_lost(file) => return Ok(()),
             Err(error) => return Err(error),
@@ -1538,6 +1548,64 @@ mod tests {
         let kept = fs::read_to_string(folder.0.join("workspace.backup-1.json"));
         assert_eq!(kept.unwrap(), "unread");
         assert_eq!(load(&folder.file()).document, document);
+    }
+
+    #[test]
+    fn nothing_is_set_aside_where_the_path_no_longer_leads() {
+        use std::os::unix::fs::symlink;
+        // A folder on the way changes its target, or the file does.
+        for name in ["workspace.json", "link.json"] {
+            let folder = Folder::new(&format!("retargeted-{name}"));
+            let [old, new, current] = ["old", "new", "current"].map(|it| folder.0.join(it));
+            fs::create_dir(&old).unwrap();
+            fs::create_dir(&new).unwrap();
+            symlink("old", &current).unwrap();
+            fs::write(old.join("workspace.json"), "theirs").unwrap();
+            fs::write(new.join("workspace.json"), "unrelated").unwrap();
+            let (config, link, target) = if name == "workspace.json" {
+                (current.join(name), current.clone(), "new")
+            } else {
+                let link = folder.0.join(name);
+                symlink("old/workspace.json", &link).unwrap();
+                (link.clone(), link, "new/workspace.json")
+            };
+            let mut saver = Saver::new(config, &Document::default(), true, || {});
+            let lock = File::create(old.join(LOCK_FILE)).unwrap();
+            lock.lock().unwrap();
+            saver.set_aside();
+            // Time to get as far as waiting for the lock.
+            std::thread::sleep(Duration::from_millis(300));
+            fs::remove_file(&link).unwrap();
+            symlink(target, &link).unwrap();
+            drop(lock);
+
+            assert!(!saver.finish(), "{name}");
+            assert_eq!(saver.take_moved(), None, "{name}");
+            let held = |folder: &Path| fs::read_to_string(folder.join("workspace.json")).ok();
+            assert_eq!(held(&old).as_deref(), Some("theirs"), "{name}");
+            assert_eq!(held(&new).as_deref(), Some("unrelated"), "{name}");
+            let files = |folder| fs::read_dir(folder).unwrap().count();
+            assert_eq!((files(&old), files(&new)), (1, 1), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_was_set_aside_is_named_where_it_really_is() {
+        let folder = Folder::new("really");
+        let real = folder.0.join("real");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink("real", folder.0.join("alias")).unwrap();
+        fs::write(real.join("workspace.json"), "theirs").unwrap();
+        let config = folder.0.join("alias/workspace.json");
+        let mut saver = Saver::new(config, &Document::default(), true, || {});
+        saver.set_aside();
+        assert!(saver.finish());
+        // The link may lead elsewhere later, and the name would not find the file then.
+        let kept = fs::canonicalize(&real)
+            .unwrap()
+            .join("workspace.backup-1.json");
+        assert_eq!(saver.take_moved(), Some(kept.clone()));
+        assert_eq!(fs::read_to_string(kept).unwrap(), "theirs");
     }
 
     #[test]
