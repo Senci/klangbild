@@ -3,7 +3,7 @@
 use std::{
     ffi::{OsStr, OsString},
     fmt,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, Read as _, Write as _},
     os::{
         fd::AsRawFd as _,
@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -473,7 +473,24 @@ impl Destination {
         })
     }
 
+    /// The system leads this path to the open folder itself.
+    fn held(&self) -> io::Result<PathBuf> {
+        let folder = PathBuf::from(format!("/proc/self/fd/{}", self.folder.as_raw_fd()));
+        if node(&folder)? != Some(identity(&self.folder.metadata()?)) {
+            return Err(io::Error::other("the folder could not be identified"));
+        }
+        Ok(folder)
+    }
+
+    /// Keeps Klangbild's other writers out of the folder until the lock is dropped. It is not the
+    /// file that is locked, because a new one takes its place.
+    fn lock(&self) -> io::Result<Lock> {
+        Lock::take(self.held()?.join(LOCK_FILE))
+    }
+
     fn replace(&self, text: &str, settings: &Path) -> io::Result<()> {
+        // What is there is read and replaced without anyone in between.
+        let _lock = self.lock()?;
         self.replace_if(text, |path| match is_same_file(path, settings) {
             Ok(false) => may_take_an_export(path),
             Ok(true) => Err(io::Error::other(
@@ -491,13 +508,74 @@ impl Destination {
         text: &str,
         check: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        // The system leads this path to the open folder itself.
-        let folder = PathBuf::from(format!("/proc/self/fd/{}", self.folder.as_raw_fd()));
-        if node(&folder)? != Some(identity(&self.folder.metadata()?)) {
-            return Err(io::Error::other("the folder could not be identified"));
-        }
-        let path = folder.join(&self.name);
+        let path = self.held()?.join(&self.name);
         replace(&path, text, || check(&path))
+    }
+}
+
+/// Is in a folder only while somebody writes there.
+const LOCK_FILE: &str = ".klangbild.lock";
+/// Writing takes milliseconds, so this is long for another writer and short for a waiting user.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// An exclusive hold of a lock file, which goes away with it.
+struct Lock {
+    file: File,
+    path: PathBuf,
+}
+
+impl Lock {
+    fn take(path: PathBuf) -> io::Result<Self> {
+        let failed = |error: io::Error| {
+            let reason = format!("its folder cannot be locked: {error}");
+            io::Error::new(error.kind(), reason)
+        };
+        let until = Instant::now() + LOCK_WAIT;
+        loop {
+            let file = File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+                .map_err(failed)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    let lock = Self {
+                        file,
+                        path: path.clone(),
+                    };
+                    // The writer before may have removed the file that was just opened.
+                    if lock.is_in_place() {
+                        return Ok(lock);
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(failed(error)),
+            }
+            if Instant::now() >= until {
+                return Err(io::Error::other(format!(
+                    "another program keeps {LOCK_FILE} in its folder locked"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn is_in_place(&self) -> bool {
+        let there = fs::symlink_metadata(&self.path).map(|data| identity(&data));
+        let held = self.file.metadata().map(|data| identity(&data));
+        matches!((there, held), (Ok(there), Ok(held)) if there == held)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Only what is certainly the lock file and holds nothing. Removed while still locked.
+        let empty = self.file.metadata().is_ok_and(|data| data.len() == 0);
+        if empty && self.is_in_place() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -811,25 +889,48 @@ fn free_backup(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> io::Res
     unreachable!("numbers do not run out")
 }
 
+/// Keeps a copy of what is in the file, unless one is there from an earlier start.
 fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    if let Some(kept) = copy_of(path, bytes) {
+        return Ok(kept);
+    }
     free_backup(path, |free| {
         let mut file = File::create_new(free)?;
         file.write_all(bytes)
     })
 }
 
-/// Moves a file out of the way without reading it.
-fn set_aside(path: &Path) -> io::Result<()> {
-    // As when loading: only then does the path lead to what saving would replace.
-    reach(folder_of(path))?;
+/// A backup of this file that holds exactly this.
+fn copy_of(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let prefix = path.with_extension("backup-");
+    let prefix = prefix.file_name()?.as_bytes();
+    let own = node(path).ok()?;
+    let mut entries = fs::read_dir(folder_of(path)).ok()?.filter_map(Result::ok);
+    let found = entries.find(|entry| {
+        let name = entry.file_name();
+        let number = name.as_bytes().strip_prefix(prefix);
+        let number = number.and_then(|rest| rest.strip_suffix(b".json"));
+        number.is_some_and(|number| number.iter().all(u8::is_ascii_digit))
+            // A link or another name of the file itself would be replaced along with it.
+            && entry.metadata().is_ok_and(|data| {
+                data.is_file() && data.len() == bytes.len() as u64 && Some(identity(&data)) != own
+            })
+            && read(&entry.path()).is_ok_and(|kept| kept == bytes)
+    });
+    found.map(|entry| entry.path())
+}
+
+/// Moves a file out of the way without reading it, and says where to.
+fn set_aside(path: &Path) -> io::Result<Option<PathBuf>> {
     if fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-        return Ok(());
+        return Ok(None);
     }
     // The empty file reserves the name.
     let kept = free_backup(path, |free| File::create_new(free).map(drop))?;
     fs::rename(path, &kept).inspect_err(|_| {
         let _ = fs::remove_file(&kept);
-    })
+    })?;
+    Ok(Some(kept))
 }
 
 /// Creates the folder if it is missing. An error says that the path to it leads nowhere.
@@ -852,13 +953,56 @@ const UNREAD: &str = "the settings file could not be read";
 const UNSEEN: &str = "the settings file holds something that Klangbild has not read. \
                       It stays as it is until you set it aside";
 
+const NOWHERE: &str = "the settings file is a link that leads nowhere. \
+                       It stays until you set it aside";
+
 /// Writes the settings, but only where there is nothing, or in place of `known`, which is what was
-/// read or written there. Anything else stays and sets `unseen`.
-fn save(path: &Path, text: &str, known: Option<&[u8]>, unseen: &mut bool) -> io::Result<()> {
+/// read or written there. A link stays one: the same holds for the file that it leads to. Anything
+/// else stays, and `unseen` says why the file is protected. With `aside` the user has asked for
+/// that to be moved away first; `moved` says where to.
+fn save(
+    path: &Path,
+    text: &str,
+    known: Option<&[u8]>,
+    aside: bool,
+    moved: &mut Option<PathBuf>,
+    unseen: &mut Option<&'static str>,
+) -> io::Result<()> {
     reach(folder_of(path))?;
-    Destination::open(path)?.replace_if(text, |file| {
+    let mut place = follow(path);
+    // Where nothing can be written behind a link, setting aside takes the link away instead.
+    if aside && !place.as_deref().is_ok_and(can_hold_a_file) {
+        place = Ok(path.to_owned());
+    }
+    let place = place?;
+    let linked = place != path;
+    // Only the answer of the user creates what a link leads to.
+    let is_lost = |file: &Path| {
+        linked && !aside && matches!(fs::metadata(file), Err(error) if is_missing(&error))
+    };
+    if is_lost(&place) {
+        *unseen = Some(NOWHERE);
+        return Err(io::Error::other(NOWHERE));
+    }
+    let destination = Destination::open(&place)?;
+    let _lock = destination.lock()?;
+    let known = if aside {
+        *moved = set_aside(&place)?;
+        None
+    } else {
+        known
+    };
+    destination.replace_if(text, |file| {
+        // The link or a folder on the way may lead elsewhere by now.
+        let now = if linked { follow(path)? } else { place.clone() };
+        if now != place || node(folder_of(&now))? != Some(identity(&destination.folder.metadata()?))
+        {
+            return Err(io::Error::other(
+                "the way to the settings file changed while saving",
+            ));
+        }
         match fs::symlink_metadata(file) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if is_missing(&error) && !is_lost(file) => return Ok(()),
             Err(error) => return Err(error),
             // The rename fails and says why.
             Ok(data) if data.is_dir() => return Ok(()),
@@ -867,10 +1011,40 @@ fn save(path: &Path, text: &str, known: Option<&[u8]>, unseen: &mut bool) -> io:
         if read(file).is_ok_and(|bytes| Some(&bytes[..]) == known) {
             Ok(())
         } else {
-            *unseen = true;
+            *unseen = Some(UNSEEN);
             Err(io::Error::other(UNSEEN))
         }
     })
+}
+
+/// The path that the links at the end of this one lead to, whether there is something or not.
+/// Links to folders on the way are left to the system.
+fn follow(path: &Path) -> io::Result<PathBuf> {
+    let mut place = path.to_owned();
+    // As many as the system follows.
+    for _ in 0..40 {
+        match fs::read_link(&place) {
+            Ok(target) => place = folder_of(&place).join(target),
+            // Not a link, or nothing at all.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput || is_missing(&error) => {
+                return Ok(place);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
+}
+
+/// Whether there is a regular file, or room for one.
+fn can_hold_a_file(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(data) => data.is_file(),
+        Err(error) => is_missing(&error) && folder_of(path).is_dir(),
+    }
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
 }
 
 /// Writes a sibling file and renames it, so that a crash never leaves half a file. Nothing is
@@ -924,16 +1098,39 @@ struct Queue {
     stuck: bool,
     /// Why the file must not be replaced until the user says so.
     protected: Option<&'static str>,
+    /// Where a file was set aside, not told yet.
+    moved: Option<PathBuf>,
     hurry: bool,
     closing: bool,
+    /// Number of the newest state that the user asked to have written or compared with the file,
+    /// and of the newest one that was tried.
+    asked: u64,
+    tried: u64,
+    /// The user's answer to move the file away first, for one attempt.
+    aside: bool,
 }
 
 impl Queue {
     /// Every change that is not saved says so, or the warning would be forgotten.
     fn refuse(&mut self) {
-        if let Some(reason) = self.protected {
+        // While a request is open, only its outcome is worth telling.
+        if let Some(reason) = self.protected.filter(|_| !self.is_asked()) {
             self.error = Some(reason.to_owned());
         }
+    }
+
+    fn is_asked(&self) -> bool {
+        self.asked > self.tried
+    }
+
+    /// Takes on a request of the user. `current` is written even if nothing has changed.
+    fn ask(&mut self, current: &Document) {
+        self.pending.get_or_insert_with(|| current.to_json());
+        self.newest += 1;
+        self.asked = self.newest;
+        self.error = None;
+        self.stuck = false;
+        self.hurry = true;
     }
 }
 
@@ -951,10 +1148,11 @@ impl Saver {
             ..Queue::default()
         };
         let shared = Arc::new((Mutex::new(queue), Condvar::new()));
-        let known = document.source.0.clone();
+        // A protected file is nothing that may be replaced, even if it was read.
+        let known = document.source.0.clone().filter(|_| !protected);
         let worker = std::thread::spawn({
             let shared = Arc::clone(&shared);
-            move || save_all(&path, &shared, known, protected, wake)
+            move || save_all(&path, &shared, known, wake)
         });
         Self {
             shared,
@@ -997,16 +1195,24 @@ impl Saver {
         queue.written == queue.newest
     }
 
-    /// Lets a protected file be moved aside, and saves.
-    pub fn replace(&self) {
+    /// Looks at the file and writes it, even without a change. It is never moved for this.
+    pub fn save_now(&self) {
+        self.update(|queue| queue.ask(&self.last));
+    }
+
+    /// Lets a protected file be moved aside, and saves. Only the user's own answer asks for this.
+    pub fn set_aside(&self) {
         self.update(|queue| {
-            if queue.pending.is_none() && queue.protected.is_some() {
-                queue.pending = Some(self.last.to_json());
-                queue.newest += 1;
+            if queue.protected.is_some() {
+                queue.aside = true;
+                queue.ask(&self.last);
             }
-            queue.protected = None;
-            queue.hurry = true;
         });
+    }
+
+    /// Takes the name under which a file was set aside.
+    pub fn take_moved(&self) -> Option<PathBuf> {
+        self.queue().moved.take()
     }
 
     /// Whether a file that nobody has read is in the way.
@@ -1064,16 +1270,14 @@ fn save_all(
     shared: &(Mutex<Queue>, Condvar),
     // What the file held when it was last read or written.
     mut known: Option<Arc<[u8]>>,
-    // Whether the file has not been read. It is moved before anything takes its place.
-    mut unread: bool,
     wake: impl Fn(),
 ) {
     let (queue, changed) = shared;
     let mut failing = false;
     loop {
         let waiting = |queue: &mut Queue| {
-            let ready = queue.pending.is_some() && (!queue.stuck || queue.hurry);
-            !queue.closing && (queue.protected.is_some() || !ready)
+            let due = queue.protected.is_none() && (!queue.stuck || queue.hurry);
+            !queue.closing && !(queue.pending.is_some() && (queue.is_asked() || due))
         };
         let guard = queue.lock().expect("never poisoned");
         let guard = changed.wait_while(guard, waiting).expect("never poisoned");
@@ -1090,24 +1294,29 @@ fn save_all(
             }
             continue;
         };
-        if guard.protected.is_some() {
+        if guard.protected.is_some() && !guard.is_asked() {
             eprintln!("klangbild: {} was not replaced", path.display());
             return;
         }
+        let aside = std::mem::take(&mut guard.aside);
         drop(guard);
 
         // Slow writing does not hold up anyone who has something new.
-        let result = if unread { set_aside(path) } else { Ok(()) };
-        if unread && result.is_ok() {
-            (unread, known) = (false, None);
-        }
-        let mut unseen = false;
-        let result = result.and_then(|()| save(path, &text, known.as_deref(), &mut unseen));
+        let (mut moved, mut unseen) = (None, None);
+        let known_now = known.as_deref();
+        let result = save(path, &text, known_now, aside, &mut moved, &mut unseen);
 
         failing = result.is_err();
         let mut guard = queue.lock().expect("never poisoned");
         // Somebody may have started to wait in the meantime.
         news |= failing || guard.hurry;
+        guard.tried = number;
+        // Nothing is in the way any longer.
+        if result.is_ok() || moved.is_some() {
+            guard.protected = None;
+        }
+        guard.protected = unseen.or(guard.protected);
+        guard.moved = moved.or(guard.moved.take());
         match result {
             Ok(()) => {
                 guard.written = number;
@@ -1115,11 +1324,9 @@ fn save_all(
             }
             Err(error) => {
                 eprintln!("klangbild: cannot save {}: {error}", path.display());
-                guard.error = Some(error.to_string());
-                // The answer to set aside was about what was there then, so it is asked again.
-                unread |= unseen;
-                if unread {
-                    guard.protected = Some(if unseen { UNSEEN } else { UNREAD });
+                // A newer request tells its own outcome.
+                if !guard.is_asked() {
+                    guard.error = Some(error.to_string());
                 }
                 // Unless something newer waits already.
                 guard.pending.get_or_insert(text);
@@ -1298,7 +1505,7 @@ mod tests {
         fs::write(folder.file(), "unread").unwrap();
         fs::remove_dir(folder.0.join("new")).unwrap();
         let mut saver = Saver::new(path, &document, true, || {});
-        saver.replace();
+        saver.set_aside();
         assert!(saver.finish());
         let kept = fs::read_to_string(folder.0.join("workspace.backup-1.json"));
         assert_eq!(kept.unwrap(), "unread");
@@ -1461,6 +1668,38 @@ mod tests {
         let mut saver = folder.saver(&Document::default(), false);
         saver.record(&mut history, &document);
         assert!(!saver.finish(), "the last attempt tells that it failed");
+    }
+
+    #[test]
+    fn writers_at_the_same_moment_do_not_lose_a_state_unnoticed() {
+        let folder = Folder::new("together");
+        let path = folder.file();
+        let start = Document::default().to_json();
+        for trial in 0..100 {
+            fs::write(&path, &start).unwrap();
+            // Two instances that loaded the same file and changed it in different ways.
+            let writer = |name: &str| {
+                let mut document = load(&path).document;
+                let mut history = History::new(document.clone());
+                let mut saver = folder.saver(&document, false);
+                document.add(name, edited());
+                saver.record(&mut history, &document);
+                saver
+            };
+            let (mut a, mut b) = (writer("Personal"), writer("Studio"));
+            a.flush();
+            b.flush();
+            let (saved_a, saved_b) = (a.finish(), b.finish());
+            assert!(saved_a != saved_b, "{trial}: {saved_a} {saved_b}");
+            let (winner, loser) = if saved_a {
+                ("Personal", &b)
+            } else {
+                ("Studio", &a)
+            };
+            assert_eq!(load(&path).document.current().name, winner, "{trial}");
+            assert!(loser.is_protected(), "{trial}");
+            assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1, "{trial}");
+        }
     }
 
     #[test]
@@ -1634,7 +1873,7 @@ mod tests {
         // Only an explicit answer moves it, and even then nothing is lost.
         let mut saver = folder.saver(&Document::default(), true);
         saver.record(&mut history, &document);
-        saver.replace();
+        saver.set_aside();
         saver.finish();
         assert_eq!(load(&folder.file()).document, document);
         let kept = folder.0.join("workspace.backup-1.json");

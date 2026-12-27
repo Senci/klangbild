@@ -626,6 +626,7 @@ impl App {
             }
             Action::ReturnWindow => (number != MAIN, "Only in a detached window"),
             Action::ReopenPanel => (!self.workspace.closed.is_empty(), "No closed panel"),
+            Action::SetAside => (self.saver.is_protected(), "Nothing is in the way of saving"),
             Action::Layout(index) => (index < self.document.layouts.len(), "No such layout"),
             _ => (true, ""),
         };

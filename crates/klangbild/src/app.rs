@@ -58,7 +58,7 @@ pub enum Overlay {
 pub struct App {
     pub document: Document,
     pub history: History,
-    saver: Saver,
+    pub saver: Saver,
     /// The settings file, which nothing else may replace.
     settings_file: PathBuf,
     /// Whether the last attempt to save failed.
@@ -383,7 +383,7 @@ impl App {
                 About::Start
             },
             text,
-            action: protected.then_some(("Set aside", Action::SaveSettings)),
+            action: protected.then_some(("Set aside", Action::SetAside)),
         });
         let problems = Vec::from_iter(problem);
         let notice = first_run.then(|| Notice::welcome(welcome));
@@ -798,13 +798,12 @@ impl App {
             self.announce = None;
             self.unsaved = true;
             let text = format!("Not saved: {error}");
-            let label = if self.saver.is_protected() {
-                "Set aside"
+            let action = if self.saver.is_protected() {
+                ("Set aside", Action::SetAside)
             } else {
-                "Try again"
+                ("Try again", Action::SaveSettings)
             };
-            let action = Some((label, Action::SaveSettings));
-            self.report(About::Changes, text, action);
+            self.report(About::Changes, text, Some(action));
         } else if self.saver.is_clean() {
             let unsaved = std::mem::take(&mut self.unsaved);
             let open = |problem: &Problem| problem.about != About::Changes;
@@ -822,6 +821,10 @@ impl App {
             } else if unsaved {
                 self.notice = Some(Notice::brief("Everything is saved"));
             }
+        }
+        if let Some(kept) = self.saver.take_moved() {
+            let text = format!("Set aside: the old file is kept as {}", kept.display());
+            self.notice = Some(Notice::brief(text));
         }
     }
 
@@ -1664,7 +1667,12 @@ impl App {
                 self.offer_undo("All settings reset");
             }
             Action::SaveSettings => {
-                self.saver.replace();
+                self.record();
+                self.saver.save_now();
+                self.announce("Settings saved".to_owned(), false);
+            }
+            Action::SetAside => {
+                self.saver.set_aside();
                 self.announce("Settings saved".to_owned(), false);
             }
             Action::Quit => ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close),
@@ -2490,7 +2498,7 @@ pub mod tests {
 
             let set_aside = |bench: &mut Bench| {
                 bench.app.question = None;
-                bench.act(Action::SaveSettings);
+                bench.act(Action::SetAside);
                 bench.quits()
             };
             if early {
@@ -2543,13 +2551,13 @@ pub mod tests {
             assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
             assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
 
-            // Only the answer moves the link, and what it leads to stays.
+            // Only the answer replaces it. The link stays, and so does a copy beside the target.
             bench.app.question = None;
-            bench.act(Action::SaveSettings);
+            bench.act(Action::SetAside);
             assert!(bench.quits(), "{}", bench.notice());
-            let backup = folder.join("workspace.backup-1.json");
-            assert!(std::fs::symlink_metadata(backup).unwrap().is_symlink());
-            assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+            assert!(is_link(&file));
+            let backup = theirs.with_file_name("settings.backup-1.json");
+            assert_eq!(std::fs::read_to_string(backup).unwrap(), "theirs");
             assert_eq!(document::load(&file).document, bench.app.document);
         }
     }
@@ -2572,7 +2580,7 @@ pub mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
 
             bench.app.question = None;
-            bench.act(Action::SaveSettings);
+            bench.act(Action::SetAside);
             assert!(bench.quits(), "{}", bench.notice());
             let backup = folder.join(format!("workspace.backup-{}.json", round + 1));
             assert_eq!(std::fs::read_to_string(backup).unwrap(), theirs);
@@ -2629,6 +2637,336 @@ pub mod tests {
         }
         restart(&mut bench, file);
         assert_eq!(bench.app.document.current().name, "Four 2");
+    }
+
+    #[test]
+    fn a_save_never_moves_a_file() {
+        let mut bench = Bench::new("kept-by-save");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        assert!(change_and_quit(&mut bench, "Mine"));
+        std::fs::write(&file, "theirs").unwrap();
+        assert!(!change_and_quit(&mut bench, "More"));
+
+        // What "Save settings now" and "Try again" run, again and again.
+        for _ in 0..2 {
+            bench.app.question = None;
+            bench.act(Action::SaveSettings);
+            assert!(!bench.quits(), "{}", bench.notice());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+            assert!(!folder.join("workspace.backup-1.json").exists());
+        }
+
+        // Its own command does, and says where the file is now.
+        let action = bench.app.problems.iter().find_map(|problem| problem.action);
+        assert_eq!(action, Some(("Set aside", Action::SetAside)));
+        bench.app.question = None;
+        bench.act(Action::SetAside);
+        assert!(bench.quits(), "{}", bench.notice());
+        let backup = folder.join("workspace.backup-1.json");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "theirs");
+        bench.frame();
+        assert!(
+            bench.notice().contains("workspace.backup-1.json"),
+            "{}",
+            bench.notice()
+        );
+
+        // With nothing in the way it does nothing, also from a key or the palette.
+        let saved = std::fs::read(&file).unwrap();
+        bench.act(Action::SetAside);
+        assert!(bench.quits());
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        assert!(!folder.join("workspace.backup-2.json").exists());
+    }
+
+    /// Runs "Save settings now" and returns what the app says once it knows the outcome.
+    fn save_now(bench: &mut Bench) -> String {
+        // What was said before would be taken for the answer.
+        bench.app.problems.clear();
+        bench.app.notice = None;
+        bench.app.question = None;
+        bench.act(Action::SaveSettings);
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            let said = bench.notice();
+            said.contains("Settings saved") || said.contains("Not saved")
+        }));
+        bench.notice()
+    }
+
+    #[test]
+    fn save_now_looks_at_the_file_and_tells_what_this_request_did() {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut bench = Bench::new("save-now");
+        let file = bench.file();
+        let node = |path: &std::path::Path| std::fs::metadata(path).unwrap().ino();
+
+        // A first start that is left without a change writes nothing.
+        assert!(bench.quits());
+        restart(&mut bench, file.clone());
+        assert!(!file.exists());
+        // Unless the user asks for it.
+        let said = save_now(&mut bench);
+        assert!(said.contains("Settings saved"), "{said}");
+        assert_eq!(document::load(&file).document, bench.app.document);
+
+        // Also a file that somebody removed is there again afterwards.
+        std::fs::remove_file(&file).unwrap();
+        assert!(save_now(&mut bench).contains("Settings saved"));
+        assert_eq!(document::load(&file).document, bench.app.document);
+
+        // Leaving without a change writes nothing either.
+        let written = node(&file);
+        restart(&mut bench, file.clone());
+        assert!(bench.quits());
+        bench.app.shut_down();
+        assert_eq!(node(&file), written);
+    }
+
+    #[test]
+    fn save_now_does_not_call_a_file_saved_that_holds_something_else() {
+        let mut bench = Bench::new("save-now-outside");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        assert!(change_and_quit(&mut bench, "Mine"));
+
+        // Changed from outside, and nothing changed here.
+        let ours = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "theirs").unwrap();
+        for _ in 0..2 {
+            let said = save_now(&mut bench);
+            assert!(said.contains("has not read"), "{said}");
+            assert!(!said.contains("Settings saved"), "{said}");
+            assert!(offers_to_set_aside(&bench), "{said}");
+            assert!(!bench.quits());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+        }
+        // Once the file is as it was, asking again finds that out.
+        std::fs::write(&file, &ours).unwrap();
+        let said = save_now(&mut bench);
+        assert!(said.contains("Settings saved"), "{said}");
+        assert!(!offers_to_set_aside(&bench), "{said}");
+        assert!(bench.quits(), "{}", bench.notice());
+
+        // A request that fails says why it did, not why an earlier one did.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let said = save_now(&mut bench);
+        assert!(said.contains("Not saved: "), "{said}");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "other").unwrap();
+        let said = save_now(&mut bench);
+        assert!(said.contains("has not read"), "{said}");
+        assert!(!folder.join("workspace.backup-1.json").exists());
+    }
+
+    #[test]
+    fn save_now_reads_again_what_could_not_be_read_at_the_start() {
+        let mut bench = Bench::new("save-now-protected");
+        let file = bench.file();
+        std::fs::create_dir(&file).unwrap();
+        restart(&mut bench, file.clone());
+        let said = save_now(&mut bench);
+        assert!(said.contains("Not saved"), "{said}");
+        assert!(offers_to_set_aside(&bench), "{said}");
+
+        // Nothing is in the way any longer, so there is nothing to set aside.
+        std::fs::remove_dir(&file).unwrap();
+        let said = save_now(&mut bench);
+        assert!(said.contains("Settings saved"), "{said}");
+        assert_eq!(document::load(&file).document, bench.app.document);
+    }
+
+    #[test]
+    fn a_folder_that_another_writer_holds_is_waited_for_briefly() {
+        let mut bench = Bench::new("locked");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        assert!(change_and_quit(&mut bench, "Mine"));
+        let mine = folder.join("mine.json");
+        assert!(export_to(&mut bench, &mine).contains("Exported to"));
+        let exported = std::fs::read(&mine).unwrap();
+        let names = || std::fs::read_dir(&folder).unwrap().count();
+        assert_eq!(names(), 2, "nothing is left behind");
+
+        // As another instance does while it writes, only for much longer.
+        let hold = || {
+            let lock = std::fs::File::create(folder.join(".klangbild.lock")).unwrap();
+            lock.lock().unwrap();
+            lock
+        };
+        let lock = hold();
+        let saved = std::fs::read(&file).unwrap();
+        let began = Instant::now();
+        bench.act(Action::CycleTheme);
+        let said = save_now(&mut bench);
+        assert!(said.contains("Not saved"), "{said}");
+        assert!(said.contains(".klangbild.lock"), "{said}");
+        let said = export_to(&mut bench, &mine);
+        assert!(said.contains("was not exported"), "{said}");
+        assert!(said.contains(".klangbild.lock"), "{said}");
+        assert!(!bench.quits());
+        assert!(began.elapsed() < Duration::from_secs(8));
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        assert_eq!(std::fs::read(&mine).unwrap(), exported);
+
+        // Setting aside waits for it too.
+        std::fs::write(&file, "theirs").unwrap();
+        drop(lock);
+        assert!(save_now(&mut bench).contains("has not read"));
+        let lock = hold();
+        bench.app.problems.clear();
+        bench.app.question = None;
+        bench.act(Action::SetAside);
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.notice().contains(".klangbild.lock")
+        }));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+        assert!(offers_to_set_aside(&bench));
+        assert!(!folder.join("workspace.backup-1.json").exists());
+
+        drop(lock);
+        bench.app.question = None;
+        bench.act(Action::SetAside);
+        assert!(bench.quits(), "{}", bench.notice());
+        assert_eq!(document::load(&file).document, bench.app.document);
+        assert!(!folder.join(".klangbild.lock").exists());
+    }
+
+    fn is_link(path: &std::path::Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|data| data.is_symlink())
+    }
+
+    /// Settings in a folder of dotfiles, reached through two links.
+    fn linked_settings(name: &str) -> (Bench, PathBuf, PathBuf) {
+        use std::os::unix::fs::symlink;
+        let mut bench = Bench::new(name);
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        assert!(change_and_quit(&mut bench, "Mine"));
+        let dots = folder.join("dots");
+        std::fs::create_dir(&dots).unwrap();
+        let target = dots.join("settings.json");
+        std::fs::rename(&file, &target).unwrap();
+        symlink("dots/settings.json", folder.join("current.json")).unwrap();
+        symlink("current.json", &file).unwrap();
+        restart(&mut bench, file.clone());
+        (bench, file, target)
+    }
+
+    #[test]
+    fn a_settings_link_stays_a_link_and_what_it_leads_to_is_written() {
+        let (mut bench, file, target) = linked_settings("through-link");
+        let folder = bench.folder.clone();
+        for name in ["Two", "Three"] {
+            assert!(change_and_quit(&mut bench, name), "{}", bench.notice());
+            assert!(is_link(&file) && is_link(&folder.join("current.json")));
+            assert_eq!(document::load(&target).document, bench.app.document);
+        }
+        bench.act(Action::CycleTheme);
+        assert!(save_now(&mut bench).contains("Settings saved"));
+        assert!(is_link(&file));
+        assert_eq!(document::load(&target).document, bench.app.document);
+        restart(&mut bench, file);
+        assert_eq!(bench.app.document.current().name, "Three");
+        let names = |folder: &std::path::Path| std::fs::read_dir(folder).unwrap().count();
+        assert_eq!((names(&folder), names(&folder.join("dots"))), (3, 1));
+    }
+
+    #[test]
+    fn what_a_settings_link_leads_to_is_kept_like_a_file() {
+        use std::os::unix::fs::symlink;
+        let (mut bench, file, target) = linked_settings("link-rules");
+        let folder = bench.folder.clone();
+        let dots = folder.join("dots");
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap();
+        let set_aside = |bench: &mut Bench| {
+            bench.app.question = None;
+            bench.act(Action::SetAside);
+            assert!(bench.quits(), "{}", bench.notice());
+        };
+
+        // Changed from outside.
+        std::fs::write(&target, "theirs").unwrap();
+        assert!(!change_and_quit(&mut bench, "Two"));
+        assert!(save_now(&mut bench).contains("has not read"));
+        assert_eq!(read(&target), "theirs");
+        set_aside(&mut bench);
+        assert!(is_link(&file));
+        assert_eq!(read(&dots.join("settings.backup-1.json")), "theirs");
+        assert_eq!(document::load(&target).document, bench.app.document);
+
+        // Led elsewhere, to a file that nobody has read.
+        let other = dots.join("other.json");
+        std::fs::write(&other, "other").unwrap();
+        let ours = read(&target);
+        std::fs::remove_file(folder.join("current.json")).unwrap();
+        symlink("dots/other.json", folder.join("current.json")).unwrap();
+        assert!(!change_and_quit(&mut bench, "Three"));
+        assert_eq!((read(&other), read(&target)), ("other".to_owned(), ours));
+        std::fs::remove_file(folder.join("current.json")).unwrap();
+        symlink("dots/settings.json", folder.join("current.json")).unwrap();
+        assert!(
+            save_now(&mut bench).contains("Settings saved"),
+            "{}",
+            bench.notice()
+        );
+
+        // Led to a file that is gone: only the answer creates it, and the link stays.
+        std::fs::remove_file(&target).unwrap();
+        assert!(!change_and_quit(&mut bench, "Four"));
+        let said = save_now(&mut bench);
+        assert!(said.contains("leads nowhere"), "{said}");
+        assert!(!target.exists());
+        set_aside(&mut bench);
+        assert!(is_link(&file));
+        assert_eq!(document::load(&target).document, bench.app.document);
+
+        // With its folder gone there is nowhere to write to, so the link makes way.
+        std::fs::remove_dir_all(&dots).unwrap();
+        assert!(!change_and_quit(&mut bench, "Five"));
+        assert!(save_now(&mut bench).contains("leads nowhere"));
+        assert!(!dots.exists());
+        set_aside(&mut bench);
+        assert!(!is_link(&file));
+        assert!(is_link(&folder.join("workspace.backup-1.json")));
+        assert_eq!(document::load(&file).document, bench.app.document);
+    }
+
+    #[test]
+    fn an_unusable_file_is_copied_once_however_often_it_is_started_with() {
+        use std::os::unix::fs::symlink;
+        let mut bench = Bench::new("copies");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        let copies = || {
+            let names = std::fs::read_dir(&folder).unwrap();
+            let mut names: Vec<_> = names
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.contains("backup"))
+                .collect();
+            names.sort();
+            names
+        };
+        // Neither is a copy, although both read the same as the file.
+        symlink("workspace.json", folder.join("workspace.backup-1.json")).unwrap();
+        std::fs::write(&file, "{ broken").unwrap();
+        std::fs::hard_link(&file, folder.join("workspace.backup-2.json")).unwrap();
+        for _ in 0..3 {
+            restart(&mut bench, file.clone());
+            let said = bench.notice();
+            assert!(said.contains("workspace.backup-3.json"), "{said}");
+            assert!(bench.quits());
+        }
+        assert_eq!(copies().len(), 3, "{:?}", copies());
+
+        // Another content is another copy, and an earlier one is found behind a gap.
+        std::fs::write(&file, "{ broken again").unwrap();
+        restart(&mut bench, file.clone());
+        assert!(bench.notice().contains("workspace.backup-4.json"));
+        std::fs::remove_file(folder.join("workspace.backup-1.json")).unwrap();
+        for _ in 0..2 {
+            restart(&mut bench, file.clone());
+            assert!(bench.notice().contains("workspace.backup-4.json"));
+        }
+        assert_eq!(copies().len(), 3, "{:?}", copies());
     }
 
     #[test]
