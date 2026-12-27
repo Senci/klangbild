@@ -19,6 +19,7 @@ Implemented in `crates/klangbild`. Open points are in [status](status.md).
 - **Channel histories:** one time axis, and one ring of rows for each channel that an open panel uses. Rings consist of blocks that a held picture shares until they change, and its texture is copied on the card, so freezing copies nothing in the app.
 - **Edges:** the side margins of a plot depend only on its width.
 - **Waveform:** the engine sends extremes and RMS in blocks of up to 32 samples, only while a waveform panel is open. A column shows the extremes of all blocks that touch it, so no peak is lost, but a peak can also show in the next column, and in up to four at one second across a very wide panel. 40 s take 5 MiB. While running, the linked cursor line can be about 2 px off; frozen it is exact.
+- **Spectrum graph:** worked out from the stored rows of the spectrogram, so both agree at every moment and channel. Each pixel shows its strongest bin, for every curve. One panel takes about 0.6 ms per frame on the builder's machine, four at FFT 8192 about 1.5 ms.
 - **Card out of memory:** the panel says so and tries again; the app goes on. This is noted per panel, because panels that share a history have textures of their own.
 - **Late pictures:** a pass names the rows it needs. Rows overwritten before the upload are drawn as expired, never as other data.
 - **Wheel:** `wheel.rs` smooths each window by itself, because egui's smoothing cannot be cancelled.

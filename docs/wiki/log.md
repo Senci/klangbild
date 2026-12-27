@@ -203,3 +203,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Astra 6.3 passed the released fixes for the kept copy of settings and the toolbar, and found four blockers in the waveform: edges that depended on the height, clipping words on mid and side, wrong times for screen readers, and arrow keys that got stuck.
 - Opus 5.6 fixed them and the small points. The lead ran Astra's 11 cases on the result, with a check added for the columns: all give the right result, and the stacked case was repeated in the real app.
 - The last fixes have not been read by a second model.
+
+## 2026-12-27 | build | Spectrum graph
+
+- Opus 5.6 built it without a contract change and checked its tests with 18 deliberate faults. 324 app and 104 engine tests pass.
+- The lead played two known tones through the real engine in a private PipeWire graph: stereo, left and side read the expected levels.
+- Not verified: real audio devices, a real Hyprland desktop, a real screen reader.

@@ -51,5 +51,6 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 36 | 2026-12-27 | A channel is saved only if it is not stereo, the default | Large settings of the released version stay below the size limit, and older versions need no copy | A missing entry means stereo for good |
 | 37 | 2026-12-27 | One `Demand` tells the engine everything that open panels need | A second kind of request would allow states that contradict each other | Every new kind of data extends it |
 | 38 | 2026-12-27 | Waveform RMS is mean power in dBFS without the 3.01 dB that some meters add for sines | The design asks for it, and it matches the spectra's power | Other tools can read 3 dB higher |
+| 39 | 2026-12-27 | The spectrum graph has no data of its own; it reads the stored rows | A second source could disagree with the spectrogram, and looking back works for free | Levels under -110 dBFS count as -110 in the mean |
 
 Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).
