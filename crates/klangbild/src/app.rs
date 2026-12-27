@@ -2551,13 +2551,13 @@ pub mod tests {
             assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
             assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
 
-            // Only the answer moves the link, and what it leads to stays.
+            // Only the answer replaces it. The link stays, and so does a copy beside the target.
             bench.app.question = None;
             bench.act(Action::SetAside);
             assert!(bench.quits(), "{}", bench.notice());
-            let backup = folder.join("workspace.backup-1.json");
-            assert!(std::fs::symlink_metadata(backup).unwrap().is_symlink());
-            assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+            assert!(is_link(&file));
+            let backup = theirs.with_file_name("settings.backup-1.json");
+            assert_eq!(std::fs::read_to_string(backup).unwrap(), "theirs");
             assert_eq!(document::load(&file).document, bench.app.document);
         }
     }
@@ -2830,6 +2830,105 @@ pub mod tests {
         assert!(bench.quits(), "{}", bench.notice());
         assert_eq!(document::load(&file).document, bench.app.document);
         assert!(!folder.join(".klangbild.lock").exists());
+    }
+
+    fn is_link(path: &std::path::Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|data| data.is_symlink())
+    }
+
+    /// Settings in a folder of dotfiles, reached through two links.
+    fn linked_settings(name: &str) -> (Bench, PathBuf, PathBuf) {
+        use std::os::unix::fs::symlink;
+        let mut bench = Bench::new(name);
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        assert!(change_and_quit(&mut bench, "Mine"));
+        let dots = folder.join("dots");
+        std::fs::create_dir(&dots).unwrap();
+        let target = dots.join("settings.json");
+        std::fs::rename(&file, &target).unwrap();
+        symlink("dots/settings.json", folder.join("current.json")).unwrap();
+        symlink("current.json", &file).unwrap();
+        restart(&mut bench, file.clone());
+        (bench, file, target)
+    }
+
+    #[test]
+    fn a_settings_link_stays_a_link_and_what_it_leads_to_is_written() {
+        let (mut bench, file, target) = linked_settings("through-link");
+        let folder = bench.folder.clone();
+        for name in ["Two", "Three"] {
+            assert!(change_and_quit(&mut bench, name), "{}", bench.notice());
+            assert!(is_link(&file) && is_link(&folder.join("current.json")));
+            assert_eq!(document::load(&target).document, bench.app.document);
+        }
+        bench.act(Action::CycleTheme);
+        assert!(save_now(&mut bench).contains("Settings saved"));
+        assert!(is_link(&file));
+        assert_eq!(document::load(&target).document, bench.app.document);
+        restart(&mut bench, file);
+        assert_eq!(bench.app.document.current().name, "Three");
+        let names = |folder: &std::path::Path| std::fs::read_dir(folder).unwrap().count();
+        assert_eq!((names(&folder), names(&folder.join("dots"))), (3, 1));
+    }
+
+    #[test]
+    fn what_a_settings_link_leads_to_is_kept_like_a_file() {
+        use std::os::unix::fs::symlink;
+        let (mut bench, file, target) = linked_settings("link-rules");
+        let folder = bench.folder.clone();
+        let dots = folder.join("dots");
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap();
+        let set_aside = |bench: &mut Bench| {
+            bench.app.question = None;
+            bench.act(Action::SetAside);
+            assert!(bench.quits(), "{}", bench.notice());
+        };
+
+        // Changed from outside.
+        std::fs::write(&target, "theirs").unwrap();
+        assert!(!change_and_quit(&mut bench, "Two"));
+        assert!(save_now(&mut bench).contains("has not read"));
+        assert_eq!(read(&target), "theirs");
+        set_aside(&mut bench);
+        assert!(is_link(&file));
+        assert_eq!(read(&dots.join("settings.backup-1.json")), "theirs");
+        assert_eq!(document::load(&target).document, bench.app.document);
+
+        // Led elsewhere, to a file that nobody has read.
+        let other = dots.join("other.json");
+        std::fs::write(&other, "other").unwrap();
+        let ours = read(&target);
+        std::fs::remove_file(folder.join("current.json")).unwrap();
+        symlink("dots/other.json", folder.join("current.json")).unwrap();
+        assert!(!change_and_quit(&mut bench, "Three"));
+        assert_eq!((read(&other), read(&target)), ("other".to_owned(), ours));
+        std::fs::remove_file(folder.join("current.json")).unwrap();
+        symlink("dots/settings.json", folder.join("current.json")).unwrap();
+        assert!(
+            save_now(&mut bench).contains("Settings saved"),
+            "{}",
+            bench.notice()
+        );
+
+        // Led to a file that is gone: only the answer creates it, and the link stays.
+        std::fs::remove_file(&target).unwrap();
+        assert!(!change_and_quit(&mut bench, "Four"));
+        let said = save_now(&mut bench);
+        assert!(said.contains("leads nowhere"), "{said}");
+        assert!(!target.exists());
+        set_aside(&mut bench);
+        assert!(is_link(&file));
+        assert_eq!(document::load(&target).document, bench.app.document);
+
+        // With its folder gone there is nowhere to write to, so the link makes way.
+        std::fs::remove_dir_all(&dots).unwrap();
+        assert!(!change_and_quit(&mut bench, "Five"));
+        assert!(save_now(&mut bench).contains("leads nowhere"));
+        assert!(!dots.exists());
+        set_aside(&mut bench);
+        assert!(!is_link(&file));
+        assert!(is_link(&folder.join("workspace.backup-1.json")));
+        assert_eq!(document::load(&file).document, bench.app.document);
     }
 
     #[test]

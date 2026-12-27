@@ -929,29 +929,56 @@ const UNREAD: &str = "the settings file could not be read";
 const UNSEEN: &str = "the settings file holds something that Klangbild has not read. \
                       It stays as it is until you set it aside";
 
+const NOWHERE: &str = "the settings file is a link that leads nowhere. \
+                       It stays until you set it aside";
+
 /// Writes the settings, but only where there is nothing, or in place of `known`, which is what was
-/// read or written there. Anything else stays and sets `unseen`. With `aside` the user has asked
-/// for that to be moved away first; `moved` says where to.
+/// read or written there. A link stays one: the same holds for the file that it leads to. Anything
+/// else stays, and `unseen` says why the file is protected. With `aside` the user has asked for
+/// that to be moved away first; `moved` says where to.
 fn save(
     path: &Path,
     text: &str,
     known: Option<&[u8]>,
     aside: bool,
     moved: &mut Option<PathBuf>,
-    unseen: &mut bool,
+    unseen: &mut Option<&'static str>,
 ) -> io::Result<()> {
     reach(folder_of(path))?;
-    let destination = Destination::open(path)?;
+    let mut place = follow(path);
+    // Where nothing can be written behind a link, setting aside takes the link away instead.
+    if aside && !place.as_deref().is_ok_and(can_hold_a_file) {
+        place = Ok(path.to_owned());
+    }
+    let place = place?;
+    let linked = place != path;
+    // Only the answer of the user creates what a link leads to.
+    let is_lost = |file: &Path| {
+        linked && !aside && matches!(fs::metadata(file), Err(error) if is_missing(&error))
+    };
+    if is_lost(&place) {
+        *unseen = Some(NOWHERE);
+        return Err(io::Error::other(NOWHERE));
+    }
+    let destination = Destination::open(&place)?;
     let _lock = destination.lock()?;
     let known = if aside {
-        *moved = set_aside(path)?;
+        *moved = set_aside(&place)?;
         None
     } else {
         known
     };
     destination.replace_if(text, |file| {
+        // The link or a folder on the way may lead elsewhere by now.
+        let now = if linked { follow(path)? } else { place.clone() };
+        if now != place || node(folder_of(&now))? != Some(identity(&destination.folder.metadata()?))
+        {
+            return Err(io::Error::other(
+                "the way to the settings file changed while saving",
+            ));
+        }
         match fs::symlink_metadata(file) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if is_missing(&error) && !is_lost(file) => return Ok(()),
             Err(error) => return Err(error),
             // The rename fails and says why.
             Ok(data) if data.is_dir() => return Ok(()),
@@ -960,10 +987,40 @@ fn save(
         if read(file).is_ok_and(|bytes| Some(&bytes[..]) == known) {
             Ok(())
         } else {
-            *unseen = true;
+            *unseen = Some(UNSEEN);
             Err(io::Error::other(UNSEEN))
         }
     })
+}
+
+/// The path that the links at the end of this one lead to, whether there is something or not.
+/// Links to folders on the way are left to the system.
+fn follow(path: &Path) -> io::Result<PathBuf> {
+    let mut place = path.to_owned();
+    // As many as the system follows.
+    for _ in 0..40 {
+        match fs::read_link(&place) {
+            Ok(target) => place = folder_of(&place).join(target),
+            // Not a link, or nothing at all.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput || is_missing(&error) => {
+                return Ok(place);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
+}
+
+/// Whether there is a regular file, or room for one.
+fn can_hold_a_file(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(data) => data.is_file(),
+        Err(error) => is_missing(&error) && folder_of(path).is_dir(),
+    }
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
 }
 
 /// Writes a sibling file and renames it, so that a crash never leaves half a file. Nothing is
@@ -1221,7 +1278,7 @@ fn save_all(
         drop(guard);
 
         // Slow writing does not hold up anyone who has something new.
-        let (mut moved, mut unseen) = (None, false);
+        let (mut moved, mut unseen) = (None, None);
         let known_now = known.as_deref();
         let result = save(path, &text, known_now, aside, &mut moved, &mut unseen);
 
@@ -1234,9 +1291,7 @@ fn save_all(
         if result.is_ok() || moved.is_some() {
             guard.protected = None;
         }
-        if unseen {
-            guard.protected = Some(UNSEEN);
-        }
+        guard.protected = unseen.or(guard.protected);
         guard.moved = moved.or(guard.moved.take());
         match result {
             Ok(()) => {
