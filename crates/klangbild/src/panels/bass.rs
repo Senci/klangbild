@@ -533,6 +533,12 @@ fn a_long_run_keeps_the_same_time_as_the_others_in_bounded_memory() {
         let (columns, _) = signal.columns(Projection::Side, Layer::Bass, &strip);
         for (x, column) in columns.iter().enumerate() {
             let samples = strip.samples(x);
+            // A row that is only partly kept is still there.
+            let is_kept = timeline.forgotten().is_some() && samples.end as f64 > oldest;
+            assert!(
+                !is_kept || !column.has(Gap::Unanalysed),
+                "{part} {x} {column:?}"
+            );
             let inside = samples.start as f64 > oldest && (samples.end as f64) < end - 9300.0;
             // It is there from the same place on, without a gap where the oldest ones went.
             if inside && samples.start as u64 > HALF {
@@ -840,6 +846,9 @@ fn a_hidden_panel_keeps_its_history_and_causes_no_drawing() {
     bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
     bench.rest();
     bench.feed(bass(1, 0..100, &[(Projection::Stereo, -20.0)]));
+    // One that is on screen is drawn again for its own rows, and not for the others.
+    let own = crate::panels::parts(&View::new(Kind::Bass), crate::settings::Trigger::Auto);
+    assert_eq!(own, crate::live::Parts::BASS);
     let hidden = panel(&bench, 2, 1);
     bench.app.workspace.focus(2, hidden);
     let (shapes, _) = bench.pass(2, Vec::new());
