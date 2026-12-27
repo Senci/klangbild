@@ -15,14 +15,15 @@ use std::{
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
-    AnalysisConfig, AuditId, AuditReport, ChannelMeter, Channels, Command, Engine, Event, Format,
-    MEL_BANDS, Meters, Projection, ScopeFrame, SourceId, SourceInfo, Spectrum, SpectrumRow, Stamp,
-    Status, StereoFrame, Waker,
+    AnalysisConfig, AuditId, AuditReport, ChannelMeter, Channels, Command, Demand, Engine, Event,
+    Format, MEL_BANDS, Meters, Projection, ScopeFrame, SourceId, SourceInfo, Spectrum, SpectrumRow,
+    Stamp, Status, StereoFrame, Waker, WaveBlock,
 };
 
 use crate::{
     layout::PanelId,
     time::{Column, Era, Gap, Moment, Strip, Timeline},
+    wave::Waveform,
     widgets::number,
 };
 
@@ -330,6 +331,8 @@ pub struct Signal {
     /// Numbers of the analysed rows of mono sources, in order. They belong to no choice of a
     /// channel, so they are in all histories.
     mono: VecDeque<Range<u64>>,
+    /// On the same axis as the rows. Empty where no panel needed it.
+    pub wave: Waveform,
     /// Where the rows of all rings lie in time, and what the input was. It also knows a source of
     /// which nothing has arrived yet, unlike the rows.
     pub timeline: Timeline,
@@ -357,6 +360,7 @@ impl Signal {
             wanted: vec![Projection::Stereo],
             histories: vec![History::new(Projection::Stereo, 1025, 0)],
             mono: VecDeque::new(),
+            wave: Waveform::default(),
             timeline: Timeline::new(512, 2048, 48_000),
             engine: 0,
             edge: 0.0,
@@ -378,6 +382,7 @@ impl Signal {
             wanted: self.wanted.clone(),
             histories: self.histories.iter().map(History::snapshot).collect(),
             mono: self.mono.clone(),
+            wave: self.wave.clone(),
             timeline: self.timeline.clone(),
             scope: self.scope.clone(),
             stereo: self.stereo.clone(),
@@ -515,6 +520,8 @@ impl Signal {
         let first = self.wanted.first().copied().unwrap_or_default();
         self.histories = vec![History::new(first, bins, 0)];
         self.mono.clear();
+        // It lies on the axis that ends here.
+        self.wave = Waveform::default();
         self.timeline = Timeline::new(hop, 2 * bins.saturating_sub(1), sample_rate);
         self.edge = 0.0;
     }
@@ -595,6 +602,7 @@ impl Signal {
         if !self.timeline.push(self.moment(row.centre), row.gap_before) {
             return false;
         }
+        self.wave.forget(self.timeline.oldest());
         self.admit(row);
         let is_mono = self.is_mono();
         let mut histories = std::mem::take(&mut self.histories);
@@ -614,6 +622,26 @@ impl Signal {
             histories.remove(at);
         }
         self.histories = histories;
+        true
+    }
+
+    /// Adds blocks of the waveform. Returns whether they belong to the current source.
+    fn push_wave(&mut self, sample_rate: u32, blocks: Arc<[WaveBlock]>) -> bool {
+        let Some(last) = blocks.last().copied() else {
+            return false;
+        };
+        if !self.belongs(last.start) || sample_rate != self.sample_rate() {
+            return false;
+        }
+        self.hear(Stamp {
+            frame: last.start.frame + u64::from(last.frames),
+            ..last.start
+        });
+        let era = self.moment(last.start).era;
+        if let Some(offset) = self.timeline.offset(era) {
+            self.wave.push(offset, blocks);
+        }
+        self.wave.forget(self.timeline.oldest());
         true
     }
 
@@ -931,6 +959,15 @@ impl Live {
             // Only the file engine is asked for audits.
             Event::Audit(_) => return Parts::NONE,
             Event::Spectrum(row) if signal.push_row(&row) => Parts::SPECTRA,
+            Event::Wave {
+                sample_rate,
+                blocks,
+            } => {
+                if !signal.push_wave(sample_rate, blocks) {
+                    return Parts::NONE;
+                }
+                Parts::WAVE
+            }
             Event::Scope(frame) if signal.belongs(frame.start) => {
                 signal.set_scope(frame);
                 Parts::SCOPE
@@ -966,8 +1003,9 @@ impl Parts {
     pub const AUDIT: Self = Self(16);
     /// The source, its state and the list of sources. Every window reacts to these.
     pub const STATUS: Self = Self(32);
+    pub const WAVE: Self = Self(64);
     /// For a window that was not drawn yet.
-    pub const ALL: Self = Self(63);
+    pub const ALL: Self = Self(127);
 
     fn overlaps(self, other: Self) -> bool {
         self.0 & other.0 != 0
@@ -1013,7 +1051,7 @@ pub struct Feed {
     /// Open windows and what each of them shows.
     windows: Vec<(ViewportId, Shown)>,
     /// What the engine was asked for last.
-    observed: Option<Vec<Projection>>,
+    observed: Option<Demand>,
 }
 
 impl Feed {
@@ -1061,16 +1099,16 @@ impl Feed {
 
     /// What the engine was asked for last.
     #[cfg(test)]
-    pub fn observed(&self) -> &[Projection] {
-        self.observed.as_deref().unwrap_or_default()
+    pub fn observed(&self) -> Option<&Demand> {
+        self.observed.as_ref()
     }
 
     /// Asks the engine for what the open panels need, if that is something else than before.
-    pub fn observe(&mut self, needed: &[Projection]) {
-        if self.observed.as_deref() != Some(needed) {
-            self.live.want(needed);
-            self.observed = Some(needed.to_vec());
-            self.send(Command::Observe(needed.to_vec()));
+    pub fn observe(&mut self, needed: Demand) {
+        if self.observed.as_ref() != Some(&needed) {
+            self.live.want(&needed.spectra);
+            self.observed = Some(needed.clone());
+            self.send(Command::Observe(needed));
         }
     }
 
@@ -1194,10 +1232,11 @@ pub fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 pub mod tests {
     use std::collections::HashMap;
 
-    use klangbild_core::{Reading, SourceKind};
+    use klangbild_core::{Reading, SourceKind, WaveLevel};
 
     use super::*;
     use crate::time::{KEPT, Place, Strip};
+    use crate::wave::WaveColumn;
 
     pub fn spectrum(projection: Projection, level: f32) -> Spectrum {
         Spectrum {
@@ -2014,6 +2053,67 @@ pub mod tests {
     }
 
     #[test]
+    fn a_waveform_goes_on_when_the_axis_starts_over() {
+        let wave = |epoch: u64, sample_rate: u32, batches: std::ops::Range<u64>, peak: f32| {
+            let level = WaveLevel {
+                max: peak,
+                ..WaveLevel::default()
+            };
+            batches.map(move |batch| {
+                let block = |index: u64| WaveBlock {
+                    start: Stamp {
+                        epoch,
+                        frame: batch * 512 + index * 32,
+                    },
+                    frames: 32,
+                    gap_before: false,
+                    levels: [level; 4],
+                };
+                Event::Wave {
+                    sample_rate,
+                    blocks: (0..16).map(block).collect(),
+                }
+            })
+        };
+        // How many of the last 100 columns, of one batch each, have a trace of that height.
+        let known = |live: &Live, peak: f32| {
+            let signal = live.now();
+            let strip = Strip::new(signal.timeline.end(), 51_200.0, 100);
+            let columns = signal.wave.columns(&signal.timeline, &strip);
+            let shows = |it: &&WaveColumn| it.levels.is_some_and(|it| it[0].max == peak);
+            columns.iter().filter(shows).count()
+        };
+        let mut live = Live::new();
+        let feed = |live: &mut Live, events: &mut dyn Iterator<Item = Event>| {
+            for event in events {
+                live.apply(event);
+            }
+        };
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        feed(&mut live, &mut wave(1, 48_000, 0..2000, 0.1));
+        assert_eq!(known(&live, 0.1), 100);
+
+        // Samples of another length.
+        let mut other = running("output:2.5", 2, Channels::Stereo);
+        if let Event::Status(Status::Running { format, .. }) = &mut other {
+            format.sample_rate = 44_100;
+        }
+        live.apply(other);
+        feed(&mut live, &mut wave(2, 44_100, 0..60, 0.2));
+        assert_eq!(known(&live, 0.2), 60);
+        feed(&mut live, &mut wave(2, 44_100, 60..200, 0.2));
+        assert_eq!(known(&live, 0.2), 100);
+
+        // Another size of the FFT in the middle of a source.
+        let mut row = row(2, 200 * 512, -20.0);
+        row.sample_rate = 44_100;
+        row.spectra[0].stft_db = vec![-20.0; 2049].into();
+        live.apply(Event::Spectrum(row));
+        feed(&mut live, &mut wave(2, 44_100, 200..400, 0.3));
+        assert_eq!(known(&live, 0.3), 100);
+    }
+
+    #[test]
     fn a_mono_source_takes_the_memory_of_one_channel() {
         let one = (1025 + MEL_BANDS) * HISTORY * size_of::<u16>();
         let mut live = Live::new();
@@ -2144,24 +2244,33 @@ pub mod tests {
         use Projection::{Left, Side, Stereo};
         let source = Fake::default();
         let mut feed = Feed::new(Box::new(source.clone()));
-        let asked = |feed: &mut Feed, needed: &[Projection]| {
-            feed.observe(needed);
+        let demand = |needed: &[Projection], wave| Demand {
+            spectra: needed.to_vec(),
+            wave,
+        };
+        let asked = |feed: &mut Feed, needed: &[Projection], wave| {
+            feed.observe(demand(needed, wave));
             let sent = source.sent.lock().unwrap().drain(..).collect::<Vec<_>>();
             let observed = sent.into_iter().map(|command| match command {
-                Command::Observe(projections) => projections,
+                Command::Observe(demand) => demand,
                 other => panic!("{other:?}"),
             });
             observed.collect::<Vec<_>>()
         };
-        assert_eq!(asked(&mut feed, &[Stereo]), [[Stereo]]);
-        assert!(asked(&mut feed, &[Stereo]).is_empty());
-        assert_eq!(asked(&mut feed, &[Left, Side]), [[Left, Side]]);
-        assert_eq!(asked(&mut feed, &[]), [[]; 1]);
+        let once = |needed: &[Projection], wave| [demand(needed, wave)];
+        assert_eq!(asked(&mut feed, &[Stereo], false), once(&[Stereo], false));
+        assert!(asked(&mut feed, &[Stereo], false).is_empty());
+        assert_eq!(asked(&mut feed, &[Stereo], true), once(&[Stereo], true));
+        assert!(asked(&mut feed, &[Stereo], true).is_empty());
+        let two = [Left, Side];
+        assert_eq!(asked(&mut feed, &two, false), once(&two, false));
+        assert_eq!(asked(&mut feed, &[], false), once(&[], false));
         // Another engine knows nothing of that.
         let demo = Fake::default();
         feed.replace(Box::new(demo.clone()));
-        feed.observe(&[]);
-        assert!(matches!(&demo.sent.lock().unwrap()[..], [Command::Observe(it)] if it.is_empty()));
+        feed.observe(demand(&[], false));
+        let sent = demo.sent.lock().unwrap();
+        assert!(matches!(&sent[..], [Command::Observe(it)] if *it == demand(&[], false)));
     }
 
     #[test]

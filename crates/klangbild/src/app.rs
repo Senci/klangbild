@@ -20,9 +20,7 @@ use eframe::{
     egui_wgpu::RenderState,
 };
 use egui_dock::DockArea;
-use klangbild_core::{
-    AnalysisConfig, Command as EngineCommand, Engine, Projection, SourceId, Waker,
-};
+use klangbild_core::{AnalysisConfig, Command as EngineCommand, Engine, SourceId, Waker};
 
 use crate::{
     action::{Action, Chord, Keymap},
@@ -1791,13 +1789,9 @@ impl App {
             self.send(EngineCommand::Configure(config));
         }
         // Also for panels that something else hides: they must have no hole when they come back.
-        let panels = self.workspace.panels();
-        let needed = panels.filter_map(|panel| panels::projection(&panel.view));
-        let needed: HashSet<_> = needed.collect();
-        let mut all = Projection::ALL.to_vec();
-        all.retain(|projection| needed.contains(projection));
+        let needed = panels::demand(self.workspace.panels());
         let mut feed = self.feed.lock().expect("never poisoned");
-        feed.observe(&all);
+        feed.observe(needed);
         drop(feed);
         let input = ctx.input(|input| {
             let moved = |event: &Event| matches!(event, Event::PointerMoved(_));
@@ -2126,6 +2120,12 @@ pub mod tests {
                 }
             }
             false
+        }
+
+        /// Notices that a setting was changed, as after input.
+        pub fn record(&mut self) {
+            self.app.changed();
+            self.settle();
         }
 
         /// Draws until all changes are recorded.

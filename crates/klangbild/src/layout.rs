@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     lenient,
-    settings::{ChannelMode, Choice as _, Meters, Scale, Scope, Spectrum, Stereo, choices},
+    settings::{ChannelMode, Choice as _, Meters, Scale, Scope, Spectrum, Stereo, Wave, choices},
 };
 
 // These limits hold for every layout, loaded or edited, so that what is saved can be read again.
@@ -39,6 +39,7 @@ choices!(
     Kind {
         Spectrogram = "Spectrogram",
         Mel = "Mel",
+        Waveform = "Waveform",
         Scope = "Oscilloscope",
         Stereo = "Stereo field",
         Meters = "Meters",
@@ -79,6 +80,7 @@ impl Side {
 pub enum View {
     Spectrogram(Spectrum),
     Mel(Spectrum),
+    Waveform(Wave),
     Scope(Scope),
     Stereo(Stereo),
     Meters(Meters),
@@ -90,6 +92,7 @@ impl View {
         match kind {
             Kind::Spectrogram => Self::Spectrogram(Spectrum::default()),
             Kind::Mel => Self::Mel(Spectrum::default()),
+            Kind::Waveform => Self::Waveform(Wave::default()),
             Kind::Scope => Self::Scope(Scope::default()),
             Kind::Stereo => Self::Stereo(Stereo::default()),
             Kind::Meters => Self::Meters(Meters::default()),
@@ -101,6 +104,7 @@ impl View {
     pub fn span(&self) -> Option<f32> {
         match self {
             Self::Spectrogram(view) | Self::Mel(view) => Some(view.seconds),
+            Self::Waveform(view) => Some(view.seconds),
             _ => None,
         }
     }
@@ -108,6 +112,7 @@ impl View {
     pub fn span_mut(&mut self) -> Option<&mut f32> {
         match self {
             Self::Spectrogram(view) | Self::Mel(view) => Some(&mut view.seconds),
+            Self::Waveform(view) => Some(&mut view.seconds),
             _ => None,
         }
     }
@@ -116,6 +121,7 @@ impl View {
     pub fn channel(&self) -> Option<ChannelMode> {
         match self {
             Self::Spectrogram(view) | Self::Mel(view) => Some(view.channel),
+            Self::Waveform(view) => Some(view.channel),
             Self::Scope(view) => Some(view.channel),
             _ => None,
         }
@@ -124,6 +130,7 @@ impl View {
     pub fn channel_mut(&mut self) -> Option<&mut ChannelMode> {
         match self {
             Self::Spectrogram(view) | Self::Mel(view) => Some(&mut view.channel),
+            Self::Waveform(view) => Some(&mut view.channel),
             Self::Scope(view) => Some(&mut view.channel),
             _ => None,
         }
@@ -133,6 +140,7 @@ impl View {
         match self {
             Self::Spectrogram(_) => Kind::Spectrogram,
             Self::Mel(_) => Kind::Mel,
+            Self::Waveform(_) => Kind::Waveform,
             Self::Scope(_) => Kind::Scope,
             Self::Stereo(_) => Kind::Stereo,
             Self::Meters(_) => Kind::Meters,
@@ -150,6 +158,7 @@ impl View {
         Some(match kind {
             Kind::Spectrogram => Self::Spectrogram(lenient::read(settings, issues)),
             Kind::Mel => Self::Mel(lenient::read(settings, issues)),
+            Kind::Waveform => Self::Waveform(lenient::read(settings, issues)),
             Kind::Scope => Self::Scope(lenient::read(settings, issues)),
             Kind::Stereo => Self::Stereo(lenient::read(settings, issues)),
             Kind::Meters => Self::Meters(lenient::read(settings, issues)),
@@ -1374,7 +1383,7 @@ mod tests {
         let (odd, issues) = parse(odd);
         assert_eq!((odd.channel(), issues), (Some(ChannelMode::Stereo), 1));
         assert_eq!((seconds(&old), seconds(&odd)), (5.0, 5.0));
-        for kind in [Kind::Spectrogram, Kind::Mel, Kind::Scope] {
+        for kind in [Kind::Spectrogram, Kind::Mel, Kind::Waveform, Kind::Scope] {
             for channel in ChannelMode::ALL {
                 let mut view = View::new(kind);
                 *view.channel_mut().unwrap() = *channel;
@@ -1386,7 +1395,7 @@ mod tests {
 
     #[test]
     fn the_usual_channel_is_not_written() {
-        for kind in [Kind::Spectrogram, Kind::Mel, Kind::Scope] {
+        for kind in [Kind::Spectrogram, Kind::Mel, Kind::Waveform, Kind::Scope] {
             for channel in ChannelMode::ALL {
                 let mut view = View::new(kind);
                 *view.channel_mut().unwrap() = *channel;
@@ -1402,5 +1411,18 @@ mod tests {
             assert_eq!(View::parse(&saved, &mut issues), Some(View::new(kind)));
             assert!(issues.is_empty());
         }
+    }
+
+    #[test]
+    fn a_waveform_takes_only_settings_that_make_sense() {
+        let settings = serde_json::json!({ "gain_db": 900.0, "seconds": 3.0 });
+        let saved = serde_json::json!({ "kind": "waveform", "settings": settings });
+        let mut issues = Vec::new();
+        let view = View::parse(&saved, &mut issues);
+        let expected = Wave {
+            seconds: 3.0,
+            ..Wave::default()
+        };
+        assert_eq!((view, issues.len()), (Some(View::Waveform(expected)), 1));
     }
 }

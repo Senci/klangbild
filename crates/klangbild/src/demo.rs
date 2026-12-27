@@ -4,7 +4,7 @@
 //! the reference implementation.
 
 use std::{
-    f32::consts::{SQRT_2, TAU},
+    f32::consts::{FRAC_1_SQRT_2, SQRT_2, TAU},
     sync::{
         Arc,
         mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel},
@@ -15,9 +15,10 @@ use std::{
 
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{
-    AnalysisConfig, ChannelMeter, Channels, Command, Edge, Engine, Event, FLOOR_DB, Format,
+    AnalysisConfig, ChannelMeter, Channels, Command, Demand, Edge, Engine, Event, FLOOR_DB, Format,
     Loudness, MEL_BANDS, Meters, Projection, Reading, ScopeFrame, SourceId, SourceInfo, SourceKind,
-    Spectrum, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WIDTH_BAND_EDGES, Waker,
+    Spectrum, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WAVE_BLOCK, WIDTH_BAND_EDGES,
+    Waker, WaveBlock, WaveLevel,
 };
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
@@ -129,7 +130,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
     send(Event::Sources(sources.to_vec()));
 
     let mut config = AnalysisConfig::default();
-    let mut wanted = vec![Projection::Stereo];
+    let mut wanted = Demand::default();
     let mut epoch = 0;
     let connect = |source: usize| {
         let delay = if source == 3 {
@@ -143,7 +144,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
             until: Instant::now() + delay,
         }
     };
-    let mut play = |source: usize, config: AnalysisConfig, wanted: &[Projection]| {
+    let mut play = |source: usize, config: AnalysisConfig, wanted: &Demand| {
         epoch += 1;
         let channels = if source == 1 {
             Channels::Mono
@@ -418,6 +419,11 @@ struct Analyzer {
     epoch: u64,
     config: AnalysisConfig,
     wanted: Vec<Projection>,
+    wants_wave: bool,
+    /// Sums of squares behind the running RMS.
+    powers: [i64; 4],
+    /// Samples are missing before the next wave block.
+    lost: bool,
     mono: bool,
     frame: u64,
     /// Most recent samples; long enough for every window.
@@ -443,6 +449,9 @@ impl Analyzer {
             epoch,
             config,
             wanted: vec![Projection::Stereo],
+            wants_wave: false,
+            powers: [0; 4],
+            lost: false,
             mono,
             frame: 0,
             recent: Vec::new(),
@@ -495,7 +504,9 @@ impl Analyzer {
     }
 
     /// The same rules as in the engine.
-    fn observe(&mut self, spectra: &[Projection]) {
+    fn observe(&mut self, demand: &Demand) {
+        let spectra = &demand.spectra;
+        self.wants_wave = demand.wave;
         let has = |projection: &Projection| match self.mono {
             true => *projection == Projection::Stereo && !spectra.is_empty(),
             false => spectra.contains(projection),
@@ -513,6 +524,7 @@ impl Analyzer {
         self.frame += frames as u64;
         self.recent.clear();
         self.gap_before = true;
+        (self.powers, self.lost) = ([0; 4], true);
         self.since_hop = 0;
     }
 
@@ -531,6 +543,8 @@ impl Analyzer {
     fn process(&mut self, samples: &[[f32; 2]], skipped: u64) -> Vec<Event> {
         self.measure(samples);
         let mut events = Vec::new();
+        let wave = self.wave(samples.len());
+        events.extend(self.wants_wave.then_some(wave));
         self.since_hop += samples.len();
         if self.since_hop >= self.config.hop && self.recent.len() >= self.config.fft_size {
             self.since_hop = 0;
@@ -544,6 +558,56 @@ impl Analyzer {
             events.push(Event::Meters(self.meters(skipped)));
         }
         events
+    }
+
+    /// Blocks of the newest samples, by the same rules as in the engine. The power of the last
+    /// 300 ms is kept as whole numbers, so that nothing is left of it in silence.
+    fn wave(&mut self, count: usize) -> Event {
+        const ONE: f64 = (1u64 << 45) as f64;
+        const WINDOW: usize = RATE * 3 / 10;
+        let mono = self.mono;
+        let lanes = |[left, right]: [f32; 2]| match mono {
+            true => [left; 4],
+            false => {
+                let [mid, side] = [left + right, left - right];
+                [left, right, mid * FRAC_1_SQRT_2, side * FRAC_1_SQRT_2]
+            }
+        };
+        let square = |value: f32| (f64::from(value).powi(2) * ONE).round() as i64;
+        let first = self.recent.len() - count;
+        let mut blocks = Vec::new();
+        for from in (first..self.recent.len()).step_by(WAVE_BLOCK) {
+            let to = (from + WAVE_BLOCK).min(self.recent.len());
+            let mut levels = lanes(self.recent[from]).map(|value| WaveLevel {
+                min: value,
+                max: value,
+                rms_dbfs: Reading::Pending,
+            });
+            for at in from..to {
+                let old = at.checked_sub(WINDOW).map(|at| lanes(self.recent[at]));
+                for (lane, value) in lanes(self.recent[at]).into_iter().enumerate() {
+                    levels[lane].min = levels[lane].min.min(value);
+                    levels[lane].max = levels[lane].max.max(value);
+                    self.powers[lane] += square(value) - old.map_or(0, |old| square(old[lane]));
+                }
+            }
+            if to >= WINDOW {
+                for (level, power) in levels.iter_mut().zip(self.powers) {
+                    let mean = power as f64 / ONE / WINDOW as f64;
+                    level.rms_dbfs = Reading::Valid((10.0 * mean.log10()) as f32);
+                }
+            }
+            blocks.push(WaveBlock {
+                start: self.stamp(self.recent.len() - from),
+                frames: (to - from) as u32,
+                gap_before: std::mem::take(&mut self.lost),
+                levels,
+            });
+        }
+        Event::Wave {
+            sample_rate: RATE as u32,
+            blocks: blocks.into(),
+        }
     }
 
     /// Feeds the running measurements.
@@ -872,7 +936,10 @@ mod tests {
             (true, vec![Side, Mid], vec![(Stereo, -9.03)]),
         ] {
             analyzer.mono = mono;
-            analyzer.observe(&asked);
+            analyzer.observe(&Demand {
+                spectra: asked,
+                wave: false,
+            });
             let row = analyzer.spectrum();
             assert_eq!(row.spectra.len(), expected.len());
             for (spectrum, (projection, level)) in row.spectra.iter().zip(expected) {
@@ -882,6 +949,92 @@ mod tests {
                     "{projection:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_demo_has_a_waveform_like_the_engine() {
+        let tone = |frame: usize| 0.5 * (TAU * 1500.0 * frame as f32 / RATE as f32).sin();
+        for mono in [false, true] {
+            let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), mono);
+            let mut play = |from: usize, to: usize, wave: bool| {
+                analyzer.observe(&Demand {
+                    spectra: Vec::new(),
+                    wave,
+                });
+                let mut blocks = Vec::new();
+                for start in (from..to).step_by(BLOCK) {
+                    let samples: Vec<_> = (start..start + BLOCK)
+                        .map(|frame| {
+                            let left = if frame < 2 * RATE { tone(frame) } else { 0.0 };
+                            [left, if mono { left } else { -left }]
+                        })
+                        .collect();
+                    for event in analyzer.process(&samples, 0) {
+                        if let Event::Wave { blocks: new, .. } = event {
+                            blocks.extend_from_slice(&new);
+                        }
+                    }
+                }
+                blocks
+            };
+            assert!(play(0, 2 * BLOCK, false).is_empty());
+            let end = 3 * RATE / BLOCK * BLOCK;
+            let blocks = play(2 * BLOCK, end, true);
+            assert_eq!(blocks.len(), (end - 2 * BLOCK) / WAVE_BLOCK);
+            assert!(blocks.iter().all(|block| !block.gap_before));
+            for (index, block) in blocks.iter().enumerate() {
+                let start = 2 * BLOCK + index * WAVE_BLOCK;
+                assert_eq!(block.start.frame, start as u64);
+                let to = start + WAVE_BLOCK;
+                let rms = block.levels.map(|level| level.rms_dbfs);
+                if to < RATE * 3 / 10 {
+                    assert_eq!(rms, [Reading::Pending; 4]);
+                } else if to <= 2 * RATE || to >= 2 * RATE + RATE * 3 / 10 {
+                    let tone = if to <= 2 * RATE {
+                        -9.0309
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    let levels = match mono {
+                        true => [tone; 4],
+                        false => [tone, tone, f32::NEG_INFINITY, tone + 3.0103],
+                    };
+                    for (rms, level) in rms.into_iter().zip(levels) {
+                        let Reading::Valid(rms) = rms else {
+                            panic!("{rms:?}");
+                        };
+                        assert!(rms == level || (rms - level).abs() < 0.01, "{rms} {level}");
+                    }
+                }
+            }
+            // Something loud right before the gap.
+            analyzer.process(&[[0.9; 2]; BLOCK], 0);
+            analyzer.gap(BLOCK);
+            let Event::Wave { blocks, .. } = &analyzer.process(&[[0.1; 2]; BLOCK], 0)[0] else {
+                panic!("it is asked for");
+            };
+            assert_eq!(blocks[0].start.frame, (end + 2 * BLOCK) as u64);
+            assert_eq!(blocks[0].levels[0].rms_dbfs, Reading::Pending);
+            let marks: Vec<_> = blocks.iter().map(|block| block.gap_before).collect();
+            assert_eq!(marks.iter().position(|mark| *mark), Some(0));
+            assert_eq!(marks.iter().filter(|mark| **mark).count(), 1);
+            // Nothing from before the gap is in the first complete one after it.
+            let mut newest = Reading::Pending;
+            for _ in 1..RATE * 3 / 10 / BLOCK {
+                assert_eq!(newest, Reading::Pending);
+                let events = analyzer.process(&[[0.1; 2]; BLOCK], 0);
+                if let Some(Event::Wave { blocks, .. }) = events.first() {
+                    newest = blocks[blocks.len() - 1].levels[0].rms_dbfs;
+                }
+            }
+            let Event::Wave { blocks, .. } = &analyzer.process(&[[0.1; 2]; BLOCK], 0)[0] else {
+                panic!("it is asked for");
+            };
+            let Reading::Valid(rms) = blocks[blocks.len() - 1].levels[0].rms_dbfs else {
+                panic!("300 ms are over");
+            };
+            assert!((rms + 20.0).abs() < 0.01, "{rms}");
         }
     }
 

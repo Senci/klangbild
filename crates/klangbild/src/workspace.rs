@@ -603,7 +603,10 @@ mod tests {
             // Focus stays on the newest panel, which nests as deeply as possible.
             let number = workspace.windows[step / 7 % workspace.windows.len()].number;
             let id = workspace.window(number).unwrap().focused().unwrap();
-            let _ = workspace.add(number, Panel::new(View::new(Kind::ALL[step % 6])));
+            let _ = workspace.add(
+                number,
+                Panel::new(View::new(Kind::ALL[step % Kind::ALL.len()])),
+            );
             let newest = workspace.window(number).unwrap().focused().unwrap();
             let side = sides[step / (1 + step % 3) % 4];
             let before = workspace.capture();

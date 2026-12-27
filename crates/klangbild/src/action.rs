@@ -135,6 +135,7 @@ pub const ACTIONS: &[Entry] = &[
 
     entry(Action::Add(Kind::Spectrogram), "add-spectrogram", "Add spectrogram", "Panels", None),
     entry(Action::Add(Kind::Mel), "add-mel", "Add Mel spectrogram", "Panels", None),
+    entry(Action::Add(Kind::Waveform), "add-waveform", "Add waveform", "Panels", None),
     entry(Action::Add(Kind::Scope), "add-scope", "Add oscilloscope", "Panels", None),
     entry(Action::Add(Kind::Stereo), "add-stereo", "Add stereo field", "Panels", None),
     entry(Action::Add(Kind::Meters), "add-meters", "Add meters", "Panels", None),
@@ -232,6 +233,7 @@ impl Action {
             Self::Channel(ChannelMode::Mid) => "m sum centre center",
             Self::Channel(ChannelMode::Side) => "s difference width",
             Self::OpenFile => "analyse analyze measure check",
+            Self::Add(Kind::Waveform) => "wave form peaks rms amplitude history clipping",
             Self::FollowDefault => "system live real listen",
             Self::PlayDemo => "example test",
             Self::StopSource => "disconnect off",

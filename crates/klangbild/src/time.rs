@@ -72,7 +72,16 @@ struct Run {
     lost: bool,
 }
 
-/// Why there is no row for a part of the axis.
+/// A part of the axis that there is data for without a hole.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Covered {
+    pub from: i64,
+    pub to: i64,
+    /// Whether samples were lost right before it.
+    pub lost: bool,
+}
+
+/// Why there is no data for a part of the axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gap {
     /// Somewhere in here samples were lost. Which ones is not known: the analysis had to start
@@ -141,6 +150,11 @@ impl Column {
         Gap::ALL.into_iter().find(|gap| self.gaps & gap.bit() != 0)
     }
 
+    /// Whether a gap of this kind is inside.
+    pub fn has(self, gap: Gap) -> bool {
+        self.gaps & gap.bit() != 0
+    }
+
     /// Whether it touches the border between two sources. It then has neither a level nor a moment,
     /// because they could be of either.
     pub fn is_border(self) -> bool {
@@ -173,7 +187,7 @@ impl Strip {
 
     /// The samples in a column: those whose distance from the start, times the width, is at least
     /// `x` spans and less than `x + 1`. There may be none if it is magnified that much.
-    fn samples(&self, x: usize) -> Range<i64> {
+    pub fn samples(&self, x: usize) -> Range<i64> {
         let first = |x: i64| self.start + (x * self.span + self.width - 1) / self.width;
         first(x as i64)..first(x as i64 + 1)
     }
@@ -383,6 +397,12 @@ impl Timeline {
         piece.offset.map(|_| piece.era)
     }
 
+    /// Position of sample 0 of a source, if that is the newest one and anything of it has arrived.
+    pub fn offset(&self, era: Era) -> Option<i64> {
+        let newest = self.pieces.back().filter(|piece| piece.era == era);
+        newest?.offset
+    }
+
     /// Seconds of history that are kept if nothing is missing.
     pub fn horizon(&self) -> f64 {
         KEPT as f64 * self.hop() / f64::from(self.sample_rate)
@@ -518,14 +538,15 @@ impl Timeline {
         run.start + (run.rows as i64 - 1) * self.hop
     }
 
-    /// Every stretch without rows, in order. A loss that is too short to leave one is still listed.
-    fn gaps(&self) -> Vec<(i64, i64, Gap)> {
+    /// Every stretch without data, in order. A loss that is too short to leave one is still listed.
+    /// `tail` says what is missing at the end of the newest source.
+    fn gaps(&self, covered: impl Iterator<Item = Covered>, tail: Gap) -> Vec<(i64, i64, Gap)> {
         let mut gaps = Vec::new();
         let oldest = self.oldest();
         if self.kept_from.is_some() {
             gaps.push((i64::MIN, oldest, Gap::Forgotten));
         }
-        let mut runs = self.runs.iter().peekable();
+        let mut covered = covered.peekable();
         let mut before: Option<&Piece> = None;
         for piece in &self.pieces {
             if let Some(before) = before {
@@ -533,34 +554,38 @@ impl Timeline {
             }
             before = Some(piece);
             let mut at = piece.from.max(oldest);
-            while let Some(run) = runs.next_if(|run| run.start <= piece.to) {
-                let from = (run.start - self.hop / 2).max(at);
-                if from > at || run.lost {
-                    let kind = if run.lost { Gap::Lost } else { Gap::Unanalysed };
+            while let Some(part) = covered.next_if(|part| part.from <= piece.to) {
+                let from = part.from.max(at);
+                if from > at || part.lost {
+                    let kind = if part.lost {
+                        Gap::Lost
+                    } else {
+                        Gap::Unanalysed
+                    };
                     gaps.push((at, from, kind));
                 }
-                at = self.last_centre(run) + self.hop - self.hop / 2;
+                at = part.to;
             }
             if at < piece.to {
                 let newest = self.pieces.back() == Some(piece);
-                let kind = if newest {
-                    Gap::Pending
-                } else {
-                    Gap::Unanalysed
-                };
+                let kind = if newest { tail } else { Gap::Unanalysed };
                 gaps.push((at, piece.to, kind));
             }
         }
         gaps
     }
 
-    /// What the columns show. Every row is in the one that its centre is in, whatever else is in
-    /// there, except where another source begins.
-    pub fn columns(&self, strip: &Strip) -> Vec<Column> {
-        let gaps = self.gaps();
+    /// The gaps that each column of a picture touches, for data that covers these parts of the
+    /// axis. They are in order. Nothing but a border counts in a column that has one.
+    pub fn gaps_in(
+        &self,
+        strip: &Strip,
+        covered: impl Iterator<Item = Covered>,
+        tail: Gap,
+    ) -> Vec<Column> {
+        let gaps = self.gaps(covered, tail);
         let mut open = 0;
-        let mut columns = Vec::with_capacity(strip.width as usize);
-        for x in 0..strip.width as usize {
+        let columns = (0..strip.width as usize).map(|x| {
             let samples = strip.samples(x);
             let mut column = Column::default();
             while gaps.get(open).is_some_and(|gap| gap.1 < samples.start) {
@@ -577,13 +602,33 @@ impl Timeline {
             }
             if column.is_border() {
                 column.gaps = Gap::Border.bit();
-            } else {
-                self.gather(&mut column, samples);
+            }
+            column
+        });
+        columns.collect()
+    }
+
+    /// The parts of the axis that rows stand for.
+    fn rows(&self) -> impl Iterator<Item = Covered> {
+        self.runs.iter().map(|run| Covered {
+            from: run.start - self.hop / 2,
+            to: self.last_centre(run) + self.hop - self.hop / 2,
+            lost: run.lost,
+        })
+    }
+
+    /// What the columns show. Every row is in the one that its centre is in, whatever else is in
+    /// there, except where another source begins.
+    pub fn columns(&self, strip: &Strip) -> Vec<Column> {
+        // The analysis needs samples around a row, so there is always something to come.
+        let mut columns = self.gaps_in(strip, self.rows(), Gap::Pending);
+        for (x, column) in columns.iter_mut().enumerate() {
+            if !column.is_border() {
+                self.gather(column, strip.samples(x));
                 if column.count == 0 {
-                    self.magnify(&mut column, strip.centre(x));
+                    self.magnify(column, strip.centre(x));
                 }
             }
-            columns.push(column);
         }
         columns
     }
@@ -1093,7 +1138,7 @@ pub mod tests {
             timeline.heard(at(epoch, 100));
         }
         assert!(timeline.pieces.len() <= MAX_PIECES);
-        assert!(!timeline.gaps().is_empty());
+        assert!(!timeline.gaps(timeline.rows(), Gap::Pending).is_empty());
     }
 
     #[test]
