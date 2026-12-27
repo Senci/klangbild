@@ -89,10 +89,10 @@ Every plot has a text for screen readers: what is shown, from when, and the read
 
 ## Spectrum graph
 
-- Level over frequency for one moment: a fine line for the moment, a heavy one for the mean power of the 500 ms before it, a dashed one for the maximum of the second before it. A click in the legend switches each, with undo. Mean and maximum never reach across a gap or another source, and say "not ready" until they are full.
-- Pointing at a time elsewhere shows the spectrum of that moment; the legend then says "Moment" and the age is shown. Pointing in the graph marks the frequency elsewhere. Left and right move in time, up and down in frequency.
-- The reading names the bin, or says "nearest bin" where a pixel has none. 24, 48 or 96 columns show the peak in each.
-- In very small tiles, readings drop RMS first, then notes; level and time stay.
+- Level over frequency for one moment: a fine line for the moment, a heavy one for the mean power of the 500 ms before it, a dashed one for the maximum of the second before it. A click in the legend below the axis switches each, with undo. A header that appears on hover never covers a control or a note. Mean and maximum never reach across a gap or another source, and say "not ready" until they are full.
+- Pointing at a time elsewhere shows the spectrum of that moment; the legend then says "Moment" and the age is shown. Title and channel are those of the spectrum on screen. A chosen moment that is no longer kept says so, without values, until Escape or a new choice; it never turns into live values. Pointing in the graph marks the frequency elsewhere. Left and right move in time, up and down in frequency.
+- The reading names the bin, or says "nearest bin" where a pixel has none. 24, 48 or 96 columns show the peak in each; the chosen one is shaded, with a dot at its peak bin. Different bins never print as the same frequency.
+- In very small tiles, readings drop RMS first, then notes; level, time and the whole name of the source stay.
 
 ## Windows on Hyprland
 

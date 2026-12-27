@@ -12,11 +12,12 @@ sources:
 
 ## Now
 
-- [ ] Independent review of the spectrum graph and of the last waveform fixes
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
+- [ ] Second reading of the last spectrum graph fixes, together with the bass view
+- [ ] Oscilloscope: its note moves away from the pointer, so the help on it cannot be reached
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 

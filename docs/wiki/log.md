@@ -209,3 +209,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 built it without a contract change and checked its tests with 18 deliberate faults. 324 app and 104 engine tests pass.
 - The lead played two known tones through the real engine in a private PipeWire graph: stereo, left and side read the expected levels.
 - Not verified: real audio devices, a real Hyprland desktop, a real screen reader.
+
+## 2026-12-27 | release | Spectrum graph
+
+- Astra 6.3 confirmed the levels in 31,000 comparisons with its own calculation (worst error 0.001 dB) and passed the last waveform fixes. It found six blockers in how the graph chose column, moment and channel, and in the legend under a hover header.
+- Opus 5.6 fixed them with one decision per frame, and the small points. The lead ran 12 of Astra's cases on the result: all give the right result. In one, the check of the printed frequency was replaced by the position of the dot, because names have more digits now.
+- The last fixes have not been read by a second model.
