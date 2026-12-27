@@ -328,11 +328,12 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let tokens = cx.look.tokens;
     let (mut plot, labels, _) = layout(ui, rect, view.labels);
     let scale = ui.ctx().pixels_per_point();
-    // The legend has a line of its own, so it never covers a curve.
+    // The legend has a line of its own, so it never covers a curve. It is below, because a header
+    // that appears near the pointer covers what is at the top.
     let legend = (labels && rect.height() > 150.0).then(|| {
-        let line = Rect::from_min_max(plot.min, pos2(plot.right(), plot.top() + 16.0));
-        plot.min.y = ((plot.top() + 20.0) * scale).round() / scale;
-        line
+        plot.max.y = ((plot.bottom() - 18.0) * scale).round() / scale;
+        let top = plot.bottom() + 21.0;
+        Rect::from_x_y_ranges(plot.x_range(), top..=top + 16.0)
     });
 
     let signal = cx.live.seen(linked);
@@ -2268,5 +2269,91 @@ mod tests {
                 before = shown(&mut bench);
             }
         }
+    }
+
+    #[test]
+    fn the_legend_can_be_clicked_with_every_kind_of_header() {
+        for headers in [Headers::Shown, Headers::Hover, Headers::Hidden] {
+            for scale in [1.0, 1.25] {
+                for (window, size) in [(MAIN, vec2(840.0, 574.0)), (2, vec2(420.0, 300.0))] {
+                    let mut bench = Bench::new("graph-reachable");
+                    bench.app.document.settings.appearance.headers = headers;
+                    bench.scale = scale;
+                    bench.arrange(json!({ "windows": [
+                        { "number": 1, "root": graph(json!({})) },
+                        { "number": 2, "root": graph(json!({})) },
+                    ] }));
+                    bench.size = Some(size);
+                    bench.feed(vec![named("Deck", 1, Channels::Stereo), audible()]);
+                    bench.feed(rows(1, 0..200, &[(Projection::Stereo, -30.0)]));
+                    bench.act(Action::Freeze);
+                    bench.rest();
+                    let drawn = |bench: &mut Bench| {
+                        let (shapes, _) = bench.pass(window, Vec::new());
+                        corners(&shapes, Curve::Mean).len() > 2
+                    };
+                    let (shapes, _) = bench.pass(window, Vec::new());
+                    let case = format!("{headers:?} {scale} {window}");
+                    let name = place(&shapes, "Mean 500 ms").expect(&case).center();
+                    let middle = area(&shapes).center();
+                    for (from, on) in [(middle, false), (pos2(name.x, 1.0), true)] {
+                        // It takes a while to get there, and to click.
+                        for step in 0..=12 {
+                            let to = from + (name - from) * (step as f32 / 12.0);
+                            bench.pass(window, vec![Event::PointerMoved(to)]);
+                        }
+                        for _ in 0..30 {
+                            bench.pass(window, Vec::new());
+                        }
+                        let [_, down, up] = <[Event; 3]>::try_from(click(name)).unwrap();
+                        bench.pass(window, vec![down]);
+                        bench.pass(window, Vec::new());
+                        bench.pass(window, vec![up]);
+                        for step in 0..=12 {
+                            let to = name + (middle - name) * (step as f32 / 12.0);
+                            bench.pass(window, vec![Event::PointerMoved(to)]);
+                        }
+                        assert_eq!(drawn(&mut bench), on, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_to_click_or_to_point_at_is_below_a_header_on_hover() {
+        let mut bench = Bench::new("hover-controls");
+        bench.app.document.settings.appearance.headers = Headers::Hover;
+        let root = split("column", tabs("meters"), tabs("spectrogram"));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": root },
+            { "number": 2, "root": tabs("stereo") },
+            { "number": 3, "root": tabs("audit") },
+            { "number": 4, "root": graph(json!({})) },
+        ] }));
+        bench.feed(crate::cursor::tests::signal());
+        bench.act(Action::Freeze);
+        let picture = panel(&bench, MAIN, 1);
+        let moment = at(&bench, 1, 1024 + 300 * 512);
+        put(&mut bench, picture, moment, None);
+        let header = look().metrics.header;
+        for window in [2, 4] {
+            let (shapes, _) = bench.pass(window, Vec::new());
+            let note = texts(&shapes).into_iter().find(|text| {
+                text.starts_with('\u{2212}') && text.ends_with(" s")
+                    || *text == "at end"
+                    || text.starts_with("held at")
+            });
+            let note = note.unwrap_or_else(|| panic!("{:?}", texts(&shapes)));
+            assert!(
+                place(&shapes, note).unwrap().top() > header,
+                "{window} {note}"
+            );
+        }
+        // Forms begin below it as well, also if they are scrolled.
+        bench.size = Some(vec2(320.0, 90.0));
+        let (shapes, _) = bench.pass(3, Vec::new());
+        let title = place(&shapes, "Audit an audio file").unwrap();
+        assert!(title.top() > header, "{title:?}");
     }
 }

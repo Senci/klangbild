@@ -258,6 +258,7 @@ impl Viewer<'_> {
         let scene = self.scene(panel);
         let link = &mut self.cx.link;
         link.linked = panel.linked;
+        link.clear = body.top();
         link.mark = scene.mark;
         link.note = panels::note(panel, self.cx.live, &scene, told);
         link.scene = scene;

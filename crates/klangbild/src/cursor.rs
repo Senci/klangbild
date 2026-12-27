@@ -72,6 +72,8 @@ pub struct Link {
     pub mark: Mark,
     /// What that panel says about the moment, if it does not show it.
     pub note: Option<String>,
+    /// Where a header ends that can come up over that panel. What can be pointed at is below it.
+    pub clear: f32,
     /// Whether that panel shares its time with others.
     pub linked: bool,
     /// What can be read in that panel, for screen readers. It is set where that is drawn.
@@ -113,6 +115,7 @@ impl Link {
         let Some(text) = &self.note else {
             return;
         };
+        let area = area.with_min_y(area.top().max(self.clear).min(area.bottom()));
         let tokens = look.tokens;
         let mut job = eframe::egui::text::LayoutJob::simple_singleline(
             text.clone(),

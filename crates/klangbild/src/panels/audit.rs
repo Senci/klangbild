@@ -19,7 +19,8 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
-    let area = rect.shrink2(vec2(14.0, 8.0));
+    let area = rect.with_min_y(rect.top().max(cx.link.clear));
+    let area = area.shrink2(vec2(14.0, 8.0));
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
     if let Some((path, progress)) = cx.live.audit.running.clone() {
         progress_view(&mut content, area, &path, progress, cx);
