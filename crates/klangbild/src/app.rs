@@ -1666,7 +1666,11 @@ impl App {
                 self.document.settings = Default::default();
                 self.offer_undo("All settings reset");
             }
-            Action::SaveSettings => self.announce("Settings saved".to_owned(), false),
+            Action::SaveSettings => {
+                self.record();
+                self.saver.save_now();
+                self.announce("Settings saved".to_owned(), false);
+            }
             Action::SetAside => {
                 self.saver.set_aside();
                 self.announce("Settings saved".to_owned(), false);
@@ -2673,6 +2677,103 @@ pub mod tests {
         assert!(bench.quits());
         assert_eq!(std::fs::read(&file).unwrap(), saved);
         assert!(!folder.join("workspace.backup-2.json").exists());
+    }
+
+    /// Runs "Save settings now" and returns what the app says once it knows the outcome.
+    fn save_now(bench: &mut Bench) -> String {
+        // What was said before would be taken for the answer.
+        bench.app.problems.clear();
+        bench.app.notice = None;
+        bench.app.question = None;
+        bench.act(Action::SaveSettings);
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            let said = bench.notice();
+            said.contains("Settings saved") || said.contains("Not saved")
+        }));
+        bench.notice()
+    }
+
+    #[test]
+    fn save_now_looks_at_the_file_and_tells_what_this_request_did() {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut bench = Bench::new("save-now");
+        let file = bench.file();
+        let node = |path: &std::path::Path| std::fs::metadata(path).unwrap().ino();
+
+        // A first start that is left without a change writes nothing.
+        assert!(bench.quits());
+        restart(&mut bench, file.clone());
+        assert!(!file.exists());
+        // Unless the user asks for it.
+        let said = save_now(&mut bench);
+        assert!(said.contains("Settings saved"), "{said}");
+        assert_eq!(document::load(&file).document, bench.app.document);
+
+        // Also a file that somebody removed is there again afterwards.
+        std::fs::remove_file(&file).unwrap();
+        assert!(save_now(&mut bench).contains("Settings saved"));
+        assert_eq!(document::load(&file).document, bench.app.document);
+
+        // Leaving without a change writes nothing either.
+        let written = node(&file);
+        restart(&mut bench, file.clone());
+        assert!(bench.quits());
+        bench.app.shut_down();
+        assert_eq!(node(&file), written);
+    }
+
+    #[test]
+    fn save_now_does_not_call_a_file_saved_that_holds_something_else() {
+        let mut bench = Bench::new("save-now-outside");
+        let (folder, file) = (bench.folder.clone(), bench.file());
+        assert!(change_and_quit(&mut bench, "Mine"));
+
+        // Changed from outside, and nothing changed here.
+        let ours = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "theirs").unwrap();
+        for _ in 0..2 {
+            let said = save_now(&mut bench);
+            assert!(said.contains("has not read"), "{said}");
+            assert!(!said.contains("Settings saved"), "{said}");
+            assert!(offers_to_set_aside(&bench), "{said}");
+            assert!(!bench.quits());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+        }
+        // Once the file is as it was, asking again finds that out.
+        std::fs::write(&file, &ours).unwrap();
+        let said = save_now(&mut bench);
+        assert!(said.contains("Settings saved"), "{said}");
+        assert!(!offers_to_set_aside(&bench), "{said}");
+        assert!(bench.quits(), "{}", bench.notice());
+
+        // A request that fails says why it did, not why an earlier one did.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let said = save_now(&mut bench);
+        assert!(said.contains("Not saved: "), "{said}");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "other").unwrap();
+        let said = save_now(&mut bench);
+        assert!(said.contains("has not read"), "{said}");
+        assert!(!folder.join("workspace.backup-1.json").exists());
+    }
+
+    #[test]
+    fn save_now_reads_again_what_could_not_be_read_at_the_start() {
+        let mut bench = Bench::new("save-now-protected");
+        let file = bench.file();
+        std::fs::create_dir(&file).unwrap();
+        restart(&mut bench, file.clone());
+        let said = save_now(&mut bench);
+        assert!(said.contains("Not saved"), "{said}");
+        assert!(offers_to_set_aside(&bench), "{said}");
+
+        // Nothing is in the way any longer, so there is nothing to set aside.
+        std::fs::remove_dir(&file).unwrap();
+        let said = save_now(&mut bench);
+        assert!(said.contains("Settings saved"), "{said}");
+        assert_eq!(document::load(&file).document, bench.app.document);
     }
 
     #[test]

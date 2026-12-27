@@ -929,14 +929,35 @@ struct Queue {
     moved: Option<PathBuf>,
     hurry: bool,
     closing: bool,
+    /// Number of the newest state that the user asked to have written or compared with the file,
+    /// and of the newest one that was tried.
+    asked: u64,
+    tried: u64,
+    /// The user's answer to move the file away first, for one attempt.
+    aside: bool,
 }
 
 impl Queue {
     /// Every change that is not saved says so, or the warning would be forgotten.
     fn refuse(&mut self) {
-        if let Some(reason) = self.protected {
+        // While a request is open, only its outcome is worth telling.
+        if let Some(reason) = self.protected.filter(|_| !self.is_asked()) {
             self.error = Some(reason.to_owned());
         }
+    }
+
+    fn is_asked(&self) -> bool {
+        self.asked > self.tried
+    }
+
+    /// Takes on a request of the user. `current` is written even if nothing has changed.
+    fn ask(&mut self, current: &Document) {
+        self.pending.get_or_insert_with(|| current.to_json());
+        self.newest += 1;
+        self.asked = self.newest;
+        self.error = None;
+        self.stuck = false;
+        self.hurry = true;
     }
 }
 
@@ -954,10 +975,11 @@ impl Saver {
             ..Queue::default()
         };
         let shared = Arc::new((Mutex::new(queue), Condvar::new()));
-        let known = document.source.0.clone();
+        // A protected file is nothing that may be replaced, even if it was read.
+        let known = document.source.0.clone().filter(|_| !protected);
         let worker = std::thread::spawn({
             let shared = Arc::clone(&shared);
-            move || save_all(&path, &shared, known, protected, wake)
+            move || save_all(&path, &shared, known, wake)
         });
         Self {
             shared,
@@ -1000,18 +1022,18 @@ impl Saver {
         queue.written == queue.newest
     }
 
+    /// Looks at the file and writes it, even without a change. It is never moved for this.
+    pub fn save_now(&self) {
+        self.update(|queue| queue.ask(&self.last));
+    }
+
     /// Lets a protected file be moved aside, and saves. Only the user's own answer asks for this.
     pub fn set_aside(&self) {
         self.update(|queue| {
-            if queue.protected.is_none() {
-                return;
+            if queue.protected.is_some() {
+                queue.aside = true;
+                queue.ask(&self.last);
             }
-            if queue.pending.is_none() {
-                queue.pending = Some(self.last.to_json());
-                queue.newest += 1;
-            }
-            queue.protected = None;
-            queue.hurry = true;
         });
     }
 
@@ -1075,16 +1097,14 @@ fn save_all(
     shared: &(Mutex<Queue>, Condvar),
     // What the file held when it was last read or written.
     mut known: Option<Arc<[u8]>>,
-    // Whether the file has not been read. It is moved before anything takes its place.
-    mut unread: bool,
     wake: impl Fn(),
 ) {
     let (queue, changed) = shared;
     let mut failing = false;
     loop {
         let waiting = |queue: &mut Queue| {
-            let ready = queue.pending.is_some() && (!queue.stuck || queue.hurry);
-            !queue.closing && (queue.protected.is_some() || !ready)
+            let due = queue.protected.is_none() && (!queue.stuck || queue.hurry);
+            !queue.closing && !(queue.pending.is_some() && (queue.is_asked() || due))
         };
         let guard = queue.lock().expect("never poisoned");
         let guard = changed.wait_while(guard, waiting).expect("never poisoned");
@@ -1101,20 +1121,21 @@ fn save_all(
             }
             continue;
         };
-        if guard.protected.is_some() {
+        if guard.protected.is_some() && !guard.is_asked() {
             eprintln!("klangbild: {} was not replaced", path.display());
             return;
         }
+        let aside = std::mem::take(&mut guard.aside);
         drop(guard);
 
         // Slow writing does not hold up anyone who has something new.
-        let moved = if unread { set_aside(path) } else { Ok(None) };
+        let moved = if aside { set_aside(path) } else { Ok(None) };
         let (moved, result) = match moved {
             Ok(moved) => (moved, Ok(())),
             Err(error) => (None, Err(error)),
         };
-        if unread && result.is_ok() {
-            (unread, known) = (false, None);
+        if aside && result.is_ok() {
+            known = None;
         }
         let mut unseen = false;
         let result = result.and_then(|()| save(path, &text, known.as_deref(), &mut unseen));
@@ -1123,6 +1144,14 @@ fn save_all(
         let mut guard = queue.lock().expect("never poisoned");
         // Somebody may have started to wait in the meantime.
         news |= failing || guard.hurry;
+        guard.tried = number;
+        // Nothing is in the way any longer.
+        if result.is_ok() || moved.is_some() {
+            guard.protected = None;
+        }
+        if unseen {
+            guard.protected = Some(UNSEEN);
+        }
         guard.moved = moved.or(guard.moved.take());
         match result {
             Ok(()) => {
@@ -1131,11 +1160,9 @@ fn save_all(
             }
             Err(error) => {
                 eprintln!("klangbild: cannot save {}: {error}", path.display());
-                guard.error = Some(error.to_string());
-                // The answer to set aside was about what was there then, so it is asked again.
-                unread |= unseen;
-                if unread {
-                    guard.protected = Some(if unseen { UNSEEN } else { UNREAD });
+                // A newer request tells its own outcome.
+                if !guard.is_asked() {
+                    guard.error = Some(error.to_string());
                 }
                 // Unless something newer waits already.
                 guard.pending.get_or_insert(text);
