@@ -593,7 +593,8 @@ mod tests {
     fn a_key_the_user_chose_is_never_taken_by_a_default() {
         let used = |id: &str, keys: &str| {
             let text = format!(
-                r#"{{ "version": 2, "settings": {{ "shortcuts": {{ "{id}": "{keys}" }} }} }}"#
+                r#"{{ "version": 2, "settings": {{ "shortcuts": {{ "{id}": "{keys}" }} }},
+                      "current": "Overview", "layouts": [] }}"#
             );
             let mut issues = Vec::new();
             let document = crate::document::Document::parse(&text, &mut issues).unwrap();

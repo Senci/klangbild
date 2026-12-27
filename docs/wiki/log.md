@@ -164,8 +164,19 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - The lead ran Astra's probes: links stay links, and 50 simultaneous saves lost no layout. The probe for "Save settings now" was rewritten, because it demanded the old behaviour. 227 app and 86 engine tests pass.
 - Not verified: network drives. No second model has read this change yet.
 
+## 2026-12-27 | verify | Files of other programs are no longer taken for settings
+
+- Astra 6.3 confirmed the four earlier saving fixes and found that a file with a key such as `settings` was replaced without a copy. Sonnet 5.6 fixed this and two rare cases around "Set aside" and the lock file.
+- The lead ran Astra's three probes unchanged: every original survives. A copy of the owner's settings loads and saves without a notice or an extra file. 232 app and 86 engine tests pass.
+- No second model has read this change yet.
+
 ## 2026-12-27 | build | Channel choice per panel
 
 - Opus 5.6 built it and fixed touch and touchpad zoom. The lead reran Astra's touch and wheel probes unchanged: all pass.
 - The lead's brief had left gaps in hidden panels and a tight memory limit; both were corrected before the review. 252 app and 91 engine tests pass.
 - Not verified: a full graphics card, touch devices, a real Hyprland desktop and real audio.
+
+## 2026-12-27 | verify | Channel choice reviewed: mono history corrected
+
+- Astra 6.3 confirmed the levels, held pictures, hidden panels and touch input, and found two wrong statements about mono audio in the history. Opus 5.6 fixed both, a wrong warning about graphics memory, and the same kind of fault in toolbar, meters and oscilloscope.
+- Merged with the file protection: 266 app and 91 engine tests pass.

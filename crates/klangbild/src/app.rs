@@ -2397,7 +2397,15 @@ pub mod tests {
         let newer = ours.replace("\"klangbild_layout\": 2", "\"klangbild_layout\": 3");
         assert_ne!(newer, ours);
 
+        // Exports with something that another export would not bring back.
+        let extra = ours.replacen('{', r#"{ "notes": "mine","#, 1);
+        let inside = ours.replacen(r#""locked""#, r#""title": "mine", "locked""#, 1);
+        let twice = ours.replacen('{', r#"{ "name": "first","#, 1);
+
         let others = [
+            ("extra.json", extra.as_str()),
+            ("inside.json", &inside),
+            ("twice.json", &twice),
             ("notes", "private notes"),
             ("data.json", r#"{ "name": "x", "layout": {} }"#),
             ("copy.json", std::str::from_utf8(&settings).unwrap()),
@@ -2989,6 +2997,235 @@ pub mod tests {
         assert_eq!(document::load(&file).document, bench.app.document);
     }
 
+    /// Puts this where the settings are expected, or where a link there leads to.
+    fn place(bench: &Bench, link: bool, content: &[u8]) -> PathBuf {
+        let mut theirs = bench.file();
+        if link {
+            std::fs::create_dir(bench.folder.join("dots")).unwrap();
+            theirs = bench.folder.join("dots/theirs.json");
+            std::os::unix::fs::symlink("dots/theirs.json", bench.file()).unwrap();
+        }
+        std::fs::write(&theirs, content).unwrap();
+        theirs
+    }
+
+    /// Every name in the folder of a test and in the one that a link there leads into.
+    fn names(folder: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> = [folder.to_owned(), folder.join("dots")]
+            .iter()
+            .filter_map(|folder| std::fs::read_dir(folder).ok())
+            .flatten()
+            .map(|entry| entry.unwrap().path().display().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_that_klangbild_did_not_write_stays_whatever_is_done() {
+        let export = document::export("Mine", &crate::layout::builtin("Stereo").unwrap());
+        let cases: [(&str, &[u8], &str); 11] = [
+            (
+                "workspace",
+                br#"{"folders":[{"path":"mix"}],"settings":{"editor.tabSize":3}}"#,
+                r#""version": 2, "current", "layouts""#,
+            ),
+            (
+                "partial",
+                br#"{ "settings": { "appearance": { "theme": "dark" } } }"#,
+                r#""version": 2, "current", "layouts""#,
+            ),
+            (
+                "no-current",
+                br#"{ "version": 2, "settings": {}, "layouts": [] }"#,
+                r#"lacks "current"."#,
+            ),
+            (
+                "draft-format",
+                br#"{ "version": 1, "settings": {}, "layout": {} }"#,
+                r#""version": 2, "current", "layouts""#,
+            ),
+            (
+                "newer",
+                br#"{ "version": 3, "settings": {}, "current": "Overview", "layouts": [] }"#,
+                "format 3",
+            ),
+            ("object", b"{}", r#""settings""#),
+            ("empty", b"", "not JSON"),
+            ("broken", b"{ broken", "not JSON"),
+            ("list", b"[]", r#""settings""#),
+            ("bytes", &[0xff, 0xfe, 0x00, 0x80], "not a text file"),
+            ("export", export.as_bytes(), "exported layout"),
+        ];
+        let mut wrong = Vec::new();
+        for ((name, content, reason), link) in cases
+            .into_iter()
+            .flat_map(|case| [false, true].map(|link| (case, link)))
+        {
+            let mut bench = Bench::new(&format!("foreign-{name}-{link}"));
+            let file = bench.file();
+            let theirs = place(&bench, link, content);
+            let before = names(&bench.folder);
+            let mut check = |when: &str, right: bool, said: String| {
+                if !right {
+                    wrong.push(format!("{name}, link {link}, {when}: {said}"));
+                }
+            };
+            for start in ["first start", "second start"] {
+                restart(&mut bench, file.clone());
+                let said = bench.notice();
+                let told = said.contains(reason) && offers_to_set_aside(&bench);
+                check(start, told, said);
+                let said = save_now(&mut bench);
+                check(start, said.contains("Not saved"), said);
+                let quits = change_and_quit(&mut bench, "Mine");
+                check(start, !quits, bench.notice());
+                // What is pending is written now, if it may be.
+                bench.app.shut_down();
+                let kept = std::fs::read(&theirs).unwrap() == content;
+                check(start, kept, "the file was replaced".to_owned());
+            }
+            let same = names(&bench.folder) == before && is_link(&file) == link;
+            check("afterwards", same, format!("{:?}", names(&bench.folder)));
+
+            // Only the user's answer moves it, and the bytes are in what it leaves.
+            restart(&mut bench, file.clone());
+            bench.app.question = None;
+            bench.act(Action::SetAside);
+            let quits = bench.quits();
+            let kept = std::fs::read(theirs.with_extension("backup-1.json"));
+            let kept = kept.is_ok_and(|kept| kept == content);
+            check("set aside", quits && kept, bench.notice());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The settings file that the app writes for one saved layout.
+    fn own_settings(name: &str) -> String {
+        let mut bench = Bench::new(name);
+        assert!(change_and_quit(&mut bench, "Mine"));
+        std::fs::read_to_string(bench.file()).unwrap()
+    }
+
+    #[test]
+    fn what_saving_would_drop_is_copied_before_anything_is_replaced() {
+        use serde_json::{Value, json};
+        let own = own_settings("own-before-edits");
+        let edited = |edit: &dyn Fn(&mut Value)| {
+            let mut value: Value = serde_json::from_str(&own).unwrap();
+            edit(&mut value);
+            serde_json::to_string_pretty(&value).unwrap()
+        };
+        // The saved layout follows the five built-in ones.
+        let panel = "/layouts/5/saved/windows/0/root/first/first/tabs/0/settings";
+        let add = |at: &str, key: &str| {
+            edited(&|value| value.pointer_mut(at).unwrap()[key] = json!("mine"))
+        };
+        let cases = [
+            ("top", add("", "notes")),
+            ("settings", add("/settings", "editor.tabSize")),
+            ("appearance", add("/settings/appearance", "font")),
+            ("layout", add("/layouts/0", "note")),
+            ("window", add("/layouts/5/saved/windows/0", "title")),
+            ("panel", add(panel, "hop")),
+            ("value", add("/settings/appearance", "accent")),
+            (
+                "nameless",
+                edited(&|value| {
+                    let layouts = value["layouts"].as_array_mut().unwrap();
+                    layouts.push(json!({ "name": "Half" }));
+                }),
+            ),
+            (
+                "builtin",
+                edited(&|value| {
+                    value["layouts"][0]["saved"] = value["layouts"][5]["saved"].clone()
+                }),
+            ),
+            ("twice", own.replacen('{', r#"{ "current": "Stereo","#, 1)),
+            (
+                "lookalike",
+                r#"{ "version": 2, "settings": { "editor.tabSize": 3 },
+                     "current": "Stereo", "layouts": [ { "path": "mix" } ] }"#
+                    .to_owned(),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for ((name, content), link) in cases
+            .iter()
+            .flat_map(|case| [false, true].map(|link| (case, link)))
+        {
+            let mut bench = Bench::new(&format!("lossy-{name}-{link}"));
+            let file = bench.file();
+            let copy = bench.folder.join("workspace.backup-1.json");
+            let theirs = place(&bench, link, content.as_bytes());
+            let held = |path: &std::path::Path| {
+                std::fs::read(path).is_ok_and(|bytes| bytes == content.as_bytes())
+            };
+            let mut check = |when: &str, right: bool, said: String| {
+                if !right {
+                    wrong.push(format!("{name}, link {link}, {when}: {said}"));
+                }
+            };
+            restart(&mut bench, file.clone());
+            let said = bench.notice();
+            let told = said.contains(&copy.display().to_string()) && !offers_to_set_aside(&bench);
+            check("start", told, said);
+            check("copy", held(&copy), "no copy of the bytes".to_owned());
+            check("start", held(&theirs), "replaced at the start".to_owned());
+            let quits = change_and_quit(&mut bench, "More");
+            check("change and quit", quits && !held(&theirs), bench.notice());
+            let said = save_now(&mut bench);
+            check("save", said.contains("Settings saved"), said);
+            restart(&mut bench, file.clone());
+            let said = bench.notice();
+            check("second start", !said.contains("backup"), said);
+            let same = held(&copy) && is_link(&file) == link;
+            check("second start", same, format!("{:?}", names(&bench.folder)));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn what_the_app_wrote_itself_needs_no_copy() {
+        let mut bench = Bench::new("own-windows");
+        let numbers = |bench: &Bench| {
+            let windows = bench.app.workspace.capture().windows;
+            windows
+                .iter()
+                .map(|window| window.number)
+                .collect::<Vec<_>>()
+        };
+        // A closed window's number is taken again, so the windows are not in the order of theirs.
+        bench.act(Action::DetachPanel);
+        bench.act(Action::DetachPanel);
+        bench
+            .app
+            .workspace
+            .close_window(2, crate::settings::OnClose::ReturnPanels);
+        bench.app.changed();
+        bench.act(Action::DetachPanel);
+        assert_eq!(numbers(&bench), [1, 3, 2]);
+        // A name that is cut off right before a space.
+        let long = format!("{} {}", "x".repeat(39), "y".repeat(9));
+        assert!(change_and_quit(&mut bench, &long), "{}", bench.notice());
+        let name = bench.app.document.current().name.clone();
+        let file = bench.file();
+        let mine = bench.folder.join("mine.json");
+        for _ in 0..2 {
+            restart(&mut bench, file.clone());
+            assert!(!bench.notice().contains("backup"), "{}", bench.notice());
+            assert_eq!(bench.app.document.current().name, name);
+            assert_eq!(numbers(&bench), [1, 3, 2]);
+            for _ in 0..2 {
+                let said = export_to(&mut bench, &mine);
+                assert!(said.contains("Exported to"), "{said}");
+            }
+            assert!(change_and_quit(&mut bench, "More"), "{}", bench.notice());
+            bench.act(Action::Undo);
+        }
+    }
+
     #[test]
     fn an_unusable_file_is_copied_once_however_often_it_is_started_with() {
         use std::os::unix::fs::symlink;
@@ -3005,7 +3242,12 @@ pub mod tests {
         };
         // Neither is a copy, although both read the same as the file.
         symlink("workspace.json", folder.join("workspace.backup-1.json")).unwrap();
-        std::fs::write(&file, "{ broken").unwrap();
+        // Ours, with an entry that saving drops.
+        let lossy = |note: &str| {
+            let text = document::Document::default().to_json();
+            text.replacen('{', &format!("{{ \"note\": \"{note}\","), 1)
+        };
+        std::fs::write(&file, lossy("mine")).unwrap();
         std::fs::hard_link(&file, folder.join("workspace.backup-2.json")).unwrap();
         for _ in 0..3 {
             restart(&mut bench, file.clone());
@@ -3016,7 +3258,7 @@ pub mod tests {
         assert_eq!(copies().len(), 3, "{:?}", copies());
 
         // Another content is another copy, and an earlier one is found behind a gap.
-        std::fs::write(&file, "{ broken again").unwrap();
+        std::fs::write(&file, lossy("mine again")).unwrap();
         restart(&mut bench, file.clone());
         assert!(bench.notice().contains("workspace.backup-4.json"));
         std::fs::remove_file(folder.join("workspace.backup-1.json")).unwrap();
@@ -3275,7 +3517,9 @@ pub mod tests {
         let folder =
             std::env::temp_dir().join(format!("klangbild-app-start-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("workspace.json"), "{ broken").unwrap();
+        let text = document::Document::default().to_json();
+        let lossy = text.replacen('{', r#"{ "note": "mine","#, 1);
+        std::fs::write(folder.join("workspace.json"), lossy).unwrap();
         let mut bench = Bench::new("start");
         assert!(
             bench.notice().contains("backup-1.json"),

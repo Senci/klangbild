@@ -969,7 +969,8 @@ impl Layout {
         if windows.is_empty() {
             return None;
         }
-        windows.sort_by_key(|window| window.number);
+        // The main window leads. The others stay as they were, or saving would reorder the file.
+        windows.sort_by_key(|window| window.number != MAIN);
         if windows[0].number != MAIN {
             // Never start with an empty main window while other windows hold the panels.
             windows[0].number = MAIN;
