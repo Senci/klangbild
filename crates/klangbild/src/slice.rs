@@ -108,6 +108,33 @@ pub struct Partition {
     sample_rate: u32,
 }
 
+/// Where the columns of a picture begin and end, in whole pixels from its left edge. What is painted
+/// and what the pointer reads both come from this.
+pub struct Edges(Vec<usize>);
+
+impl Edges {
+    /// There are never more columns than pixels, so every one of them has at least one.
+    pub fn new(columns: Option<usize>, width: usize) -> Self {
+        let columns = columns.unwrap_or(width).clamp(1, width);
+        let edge = |column: usize| (2 * column * width + columns) / (2 * columns);
+        Self((0..=columns).map(edge).collect())
+    }
+
+    pub fn columns(&self) -> usize {
+        self.0.len() - 1
+    }
+
+    pub fn pixels(&self, column: usize) -> Range<usize> {
+        self.0[column]..self.0[column + 1]
+    }
+
+    /// The column that a pixel belongs to.
+    pub fn column(&self, pixel: usize) -> usize {
+        let after = self.0.partition_point(|edge| *edge <= pixel);
+        (after - 1).min(self.columns() - 1)
+    }
+}
+
 /// A bin and its level.
 pub type Strongest = (usize, f32);
 
@@ -148,6 +175,17 @@ impl Partition {
         let start = self.first[0].saturating_sub(1).max(lowest);
         let end = (self.first[self.columns()] + 1).min(self.bins);
         start.min(end)..end
+    }
+
+    /// The column that has the bin next to a frequency, and that bin. `None` if no bin is in the
+    /// picture.
+    pub fn find(&self, hz: f32) -> Option<(usize, usize)> {
+        let (first, end) = (self.first[0], self.first[self.columns()]);
+        let bin = stft_bin(hz, self.bins, self.sample_rate).round() as usize;
+        let bin = bin.max(first).min(end.checked_sub(1)?);
+        // The last column that begins there or before. Those without any bin begin there as well.
+        let column = self.first.partition_point(|it| *it <= bin).checked_sub(1)?;
+        Some((column, bin))
     }
 
     pub fn inside(&self, column: usize) -> Range<usize> {
@@ -425,6 +463,29 @@ mod tests {
                         assert!(next == bins || unit(next) > 1.0 - 1e-5, "{case}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn every_pixel_belongs_to_the_column_that_is_painted_there() {
+        for width in 1..2200 {
+            for wanted in [None, Some(24), Some(48), Some(96)] {
+                let edges = Edges::new(wanted, width);
+                let columns = wanted.unwrap_or(width).min(width);
+                assert_eq!(edges.columns(), columns);
+                let mut next = 0;
+                for column in 0..columns {
+                    let pixels = edges.pixels(column);
+                    assert!(pixels.start == next && pixels.end > next);
+                    let exact = (column * width) as f64 / columns as f64;
+                    assert!((next as f64 - exact).abs() <= 0.5);
+                    for pixel in [pixels.start, pixels.end - 1] {
+                        assert_eq!(edges.column(pixel), column, "{wanted:?} {width} {pixel}");
+                    }
+                    next = pixels.end;
+                }
+                assert_eq!(next, width);
             }
         }
     }

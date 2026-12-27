@@ -18,7 +18,7 @@ use crate::{
     layout::{Panel, PanelId, Side},
     live::{Live, Missing, Peak, Signal},
     settings::{ChannelMode, Choice as _, Graph},
-    slice::{Partition, Strongest},
+    slice::{Edges, Partition, Strongest},
     theme::font,
     time::{Gap, Moment, Part, Place, Strip},
     widgets::{Look, hertz, hertz_short, number, section, segmented, setting, toggle},
@@ -27,6 +27,8 @@ use crate::{
 /// Seconds of the mean and of the maximum.
 const MEAN: f64 = 0.5;
 const HIGHEST: f64 = 1.0;
+/// How strong the area of the chosen column is.
+const CHOSEN: f32 = 0.09;
 
 /// One of the three curves. They differ in weight and pattern, not only in colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -337,7 +339,8 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let axis = axis(view, signal);
     let width = pixels(ui, plot)[0] as usize;
     let bins = signal.bins();
-    let columns = view.columns.unwrap_or(width);
+    let edges = Edges::new(view.columns, width);
+    let columns = edges.columns();
     let partition = Partition::new(axis, columns, bins, signal.sample_rate());
     let needed = partition.needed();
     let traces = shown.at.map(|at| {
@@ -380,6 +383,10 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     };
     let painter = ui.painter().with_clip_rect(plot.intersect(ui.clip_rect()));
     let bars = view.columns.is_some();
+    let ends = |column: usize| {
+        let pixels = edges.pixels(column);
+        [pixels.start, pixels.end].map(|x| plot.left() + x as f32 / scale)
+    };
     // The heavy line first, so that the fine ones stay visible on it.
     let mut order: Vec<_> = traces.iter().collect();
     order.sort_by_key(|trace| trace.curve != Curve::Mean);
@@ -392,11 +399,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
                 let Some((_, level)) = partition.strongest(levels, column) else {
                     continue;
                 };
-                let edge = |column: usize| {
-                    let at = x(column as f32 / columns as f32);
-                    (at * scale).round() / scale
-                };
-                let (left, right) = (edge(column), edge(column + 1));
+                let [left, right] = ends(column);
                 let gap = if right - left > 4.0 { 1.0 } else { 0.0 };
                 let top = y(level);
                 if trace.curve == Curve::Live {
@@ -450,7 +453,15 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
             pixel.clamp(0.0, width as f32 - 1.0) as usize
         })
     });
-    let steered = marked.filter(|_| cx.link.is_steered(id)).map(|[x, _]| x);
+    // The keyboard goes from bin to bin, so the line stays in the column that has the bin.
+    let steered = marked.zip(mark.hz).filter(|_| cx.link.is_steered(id));
+    let steered = steered.map(|([x, _], [hz, _])| {
+        let Some((column, _)) = partition.find(hz) else {
+            return x;
+        };
+        let pixels = edges.pixels(column);
+        x.clamp(pixels.start, pixels.end - 1)
+    });
     let read = pointer.map(|(_, x)| x).or(steered);
     if read.is_none() {
         if let Some([low, high]) = marked {
@@ -471,7 +482,13 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_TOP);
         return;
     }
-    let column = pixel * columns / width;
+    let column = edges.column(pixel);
+    if bars {
+        // Which of them it is about. The dot is at the bin inside that is its peak.
+        let [left, right] = ends(column);
+        let area = Rect::from_x_y_ranges(left..=right, plot.y_range());
+        painter.rect_filled(area, 0.0, tokens.text.gamma_multiply(CHOSEN));
+    }
     let found = reading(&partition, &traces, column);
     if let Some((bin, level)) = found.at {
         let at = pos2(x(partition.position(bin)), y(level));
@@ -2025,6 +2042,165 @@ mod tests {
             let (_, label, _, shown) = names(&mut bench);
             assert_eq!(label, "Spectrum: now");
             assert!(shown.contains(&"Live".to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_column_reads_what_is_painted_at_both_sides_of_every_edge() {
+        let mut checked = 0;
+        for (scale, min, max) in [
+            ("log", 30.0, 20_000.0),
+            ("linear", 30.0, 20_000.0),
+            ("log", 300.0, 9_000.0),
+            ("linear", 5_000.0, 21_000.0),
+        ] {
+            for columns in Graph::COLUMNS {
+                // Every column has a level of its own.
+                let level = |bin: usize| {
+                    let hz = bin as f64 * 48_000.0 / 8192.0;
+                    let unit = match scale {
+                        "log" => (hz.max(1.0) / min).ln() / (max / min).ln(),
+                        _ => (hz - min) / (max - min),
+                    };
+                    let column = (unit.clamp(0.0, 0.9999) * columns as f64) as usize;
+                    -8.0 - (column * 37 % columns) as f32 * 0.8
+                };
+                let mut bench = Bench::new("graph-edges");
+                let settings = json!({
+                    "columns": columns, "scale": scale, "min_hz": min, "max_hz": max,
+                    "mean": false, "max": false,
+                });
+                bench.arrange(alone(graph(settings)));
+                bench.feed(vec![named("Deck", 1, Channels::Stereo), audible()]);
+                let row = row_with(1, 4096, 4097, &[Projection::Stereo], level);
+                bench.feed(vec![EngineEvent::Spectrum(row)]);
+                bench.act(Action::Freeze);
+                for (width, pixel) in [
+                    (184.0, 1.0),
+                    (333.0, 1.25),
+                    (526.0, 1.25),
+                    (840.0, 1.25),
+                    (701.0, 1.5),
+                    (930.0, 1.75),
+                    (1280.0, 1.0),
+                    (611.0, 2.0),
+                ] {
+                    bench.scale = pixel;
+                    bench.size = Some(vec2(width, 440.0));
+                    bench.pass(MAIN, vec![Event::PointerGone]);
+                    let (shapes, _) = bench.pass(MAIN, Vec::new());
+                    let area = area(&shapes);
+                    let color = look().tokens.text_muted.gamma_multiply(0.45);
+                    let bars = shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Rect(bar) if bar.fill == color => {
+                            let db = (area.bottom() - bar.rect.top()) / area.height() * 96.0 - 90.0;
+                            Some(((bar.rect.left() * pixel).round() as i32, db))
+                        }
+                        _ => None,
+                    });
+                    let bars: Vec<_> = bars.collect();
+                    assert!(bars.len() > 10);
+                    let every = bars.len() / 24 + 1;
+                    for (index, (left, db)) in bars.iter().enumerate().step_by(every) {
+                        let before = index.checked_sub(1).map(|index| bars[index]);
+                        // A column can have no bin and no bar, and then the nearest bin is read.
+                        let sides = [Some((*left, *db)), before.map(|(_, db)| (left - 1, db))];
+                        for (x, painted) in sides.into_iter().flatten() {
+                            let to = pos2((x as f32 + 0.5) / pixel, area.center().y);
+                            bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+                            let (shapes, _) = bench.pass(MAIN, Vec::new());
+                            let text = said(&shapes);
+                            let case = format!(
+                                "{scale} {min} {columns} in {width} * {pixel}, pixel {x}: {text}"
+                            );
+                            if text.starts_with("nearest") {
+                                assert_ne!(x, *left, "{case}");
+                                continue;
+                            }
+                            let shown = level_in(text.split(" | ").nth(1).unwrap());
+                            assert!((shown - painted).abs() < 0.07, "{painted} {case}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 2500, "{checked}");
+    }
+
+    #[test]
+    fn the_keyboard_reads_the_column_that_has_its_bin() {
+        let level = |bin: usize| -10.0 - (bin % 71) as f32;
+        for columns in Graph::COLUMNS {
+            let mut bench = Bench::new("graph-steered");
+            bench.scale = 1.25;
+            let settings = json!({
+                "columns": columns, "scale": "linear", "min_hz": 1000.0, "max_hz": 9000.0,
+            });
+            bench.arrange(alone(graph(settings)));
+            let id = panel(&bench, MAIN, 0);
+            bench.app.workspace.focus(MAIN, id);
+            bench.feed(vec![named("Deck", 1, Channels::Stereo), audible()]);
+            let row = row_with(1, 1024, 1025, &[Projection::Stereo], level);
+            bench.feed(vec![EngineEvent::Spectrum(row)]);
+            for bin in 43..384 {
+                put(&mut bench, id, None, Some(bin as f32 * 23.4375));
+                bench.pass(MAIN, Vec::new());
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                let column = |bin: usize| {
+                    let unit = (bin as f64 * 23.4375 - 1000.0) / 8000.0;
+                    (unit * columns as f64) as usize
+                };
+                let inside = (43..384).filter(|it| column(*it) == column(bin));
+                let peak = inside.map(level).fold(f32::NEG_INFINITY, f32::max);
+                let text = said(&shapes);
+                let shown = level_in(text.split(" | ").nth(1).unwrap());
+                assert!(
+                    (shown - peak).abs() < 0.06,
+                    "{columns} {bin}: {text} {peak}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_chosen_column_is_marked_and_the_dot_is_at_its_peak() {
+        let mut bench = Bench::new("graph-chosen");
+        bench.scale = 1.25;
+        let settings = json!({ "columns": 24, "scale": "linear", "mean": false, "max": false });
+        bench.arrange(alone(graph(settings)));
+        bench.feed(vec![named("Deck", 1, Channels::Stereo), audible()]);
+        let level = |bin: usize| if bin % 35 == 11 { -20.0 } else { -70.0 };
+        let row = row_with(1, 1024, 1025, &[Projection::Stereo], level);
+        bench.feed(vec![EngineEvent::Spectrum(row)]);
+        let marks = |shapes: &[ClippedShape]| {
+            let color = look().tokens.text.gamma_multiply(CHOSEN);
+            let areas = shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Rect(it) if it.fill == color => Some(it.rect),
+                _ => None,
+            });
+            let dots = shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Circle(it) if it.radius == 3.0 => Some(it.center),
+                _ => None,
+            });
+            (areas.collect::<Vec<_>>(), dots.collect::<Vec<_>>())
+        };
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert_eq!(marks(&shapes), (vec![], vec![]));
+        let area = area(&shapes);
+        for x in [0.03, 0.31, 0.62, 0.97] {
+            let to = pos2(area.left() + x * area.width(), area.center().y);
+            bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let (areas, dots) = marks(&shapes);
+            let ([chosen], [dot]) = (&areas[..], &dots[..]) else {
+                panic!("{areas:?} {dots:?}");
+            };
+            assert!(chosen.x_range().contains(to.x) && chosen.x_range().contains(dot.x));
+            assert!((chosen.width() - area.width() / 24.0).abs() < 1.0);
+            assert_eq!(chosen.y_range(), area.y_range());
+            let y = area.bottom() - 70.0 / 96.0 * area.height();
+            assert!((dot.y - y).abs() < 0.1);
         }
     }
 }
