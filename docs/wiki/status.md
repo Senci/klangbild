@@ -12,17 +12,11 @@ sources:
 
 ## Now
 
-- [ ] Saving, found by the last review
-    - [ ] "Save settings now" can say "Settings saved" without writing anything
-    - [ ] Two instances that save at the same moment can lose one layout without a word
-    - [ ] "Save settings now" also sets a protected file aside; that needs its own command
-    - [ ] The first save replaces a linked settings file with a regular one
 - [ ] Pinch on a touchscreen does not zoom; a touchpad may change direction at the end of a gesture
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
-- [ ] An unusable settings file is copied again at every start until something is saved; keep one copy
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 
@@ -48,6 +42,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] "Save settings now" reports only what it did, "Set aside" is its own command, Klangbild's own writers take turns, and a linked settings file stays a link
 - [x] Linked cursor, freeze and time zoom across panels and windows
 - [x] Exports replace only exported layouts or empty files; settings that nobody has read are never replaced; quitting drops only what it names; failures stay visible
 - [x] All findings of the final review and of the second look at the fixes
