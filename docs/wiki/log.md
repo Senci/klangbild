@@ -133,3 +133,8 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 rebuilt the history on audio time stamps. Astra 6.3 confirmed 11 of the 15 earlier findings as fixed and 4 as partly fixed, and found 13 new points, one of them on `main`.
 - On `main`, the protection of the settings file compared paths before the export created missing folders. Compare the destination after creating its folder, and treat an unknown destination as unsafe.
 - In linked time, the drift is gone. What is left is mostly about pixels that cover a border, a loss or a single loud row.
+
+## 2026-12-27 | verify | Settings protected against exports through missing folders
+
+- Opus 5.6 fixed the gap and saw the test fail first for 6 of 8 paths. The same order of steps was wrong when loading settings and when setting them aside; both are fixed.
+- The lead ran Astra's unchanged overwrite test: the settings stay as they are and the export is refused. 144 app and 85 engine tests pass.
