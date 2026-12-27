@@ -107,6 +107,18 @@ impl Window {
         Some(leaf.tabs.get(leaf.active.0)?.id)
     }
 
+    /// The panels on screen: the maximized one, or the one in front in every group.
+    pub fn drawn(&self) -> Vec<&Panel> {
+        if let Some(id) = self.maximized {
+            let mut panels = self.dock.iter_all_tabs().map(|(_, panel)| panel);
+            return panels.find(|panel| panel.id == id).into_iter().collect();
+        }
+        let leaves = self.dock.iter_leaves().map(|(_, leaf)| leaf);
+        leaves
+            .filter_map(|leaf| leaf.tabs.get(leaf.active.0))
+            .collect()
+    }
+
     /// Checks the arrangement after the dock let the user drag tabs, and undoes a drop that goes
     /// beyond the limits.
     pub fn check(&mut self, before: &Space) -> Result<(), Refused> {

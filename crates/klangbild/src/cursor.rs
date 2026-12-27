@@ -1555,7 +1555,7 @@ mod tests {
         assert!(!has(&newest, "at end") && !has(&newest, "held at end"));
         // Only the earlier source. What runs now has another format.
         let earlier = look(&mut bench, 170_000.0);
-        assert!(has(&earlier, "Frozen: Old mic"), "{earlier:?}");
+        assert!(has(&earlier, "Frozen: Old mic, end: Player"), "{earlier:?}");
         assert!(!has(&earlier, "48 kHz stereo"), "{earlier:?}");
         let told = has(&earlier, "at end") || has(&earlier, "held at end");
         assert!(told, "the meters are not about the picture: {earlier:?}");
@@ -1565,6 +1565,139 @@ mod tests {
             has(&both, "Frozen") && has(&both, "48 kHz stereo"),
             "{both:?}"
         );
+    }
+
+    #[test]
+    fn the_toolbar_is_about_the_panels_on_screen() {
+        use Projection::Stereo;
+        let mut bench = Bench::new("toolbar-shown");
+        let mut both = tabs("meters");
+        let hidden = tabs("mel")["tabs"][0].clone();
+        both["tabs"].as_array_mut().unwrap().push(hidden);
+        let right = split("column", both, tabs("scope"));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": split("row", tabs("spectrogram"), right) },
+            { "number": 2, "root": tabs("mel") },
+        ] }));
+        for (epoch, name) in [(1, "Player"), (2, "Mic"), (3, "DAW")] {
+            bench.feed(vec![named(name, epoch, Channels::Stereo)]);
+            bench.feed(rows(epoch, 0..300, &[(Stereo, -17.0)]));
+        }
+        let end = Stamp {
+            epoch: 3,
+            frame: 1024 + 299 * 512,
+        };
+        bench.feed(vec![
+            EngineEvent::Meters(Meters {
+                end,
+                ..Meters::default()
+            }),
+            EngineEvent::Scope(ScopeFrame {
+                start: Stamp {
+                    frame: end.frame - 960,
+                    ..end
+                },
+                sample_rate: 48_000,
+                trigger: None,
+                samples: vec![[0.5, -0.5]; 960].into(),
+            }),
+        ]);
+        bench.act(Action::Freeze);
+        // Every window has a pass, as after any change in the app.
+        let told = |bench: &mut Bench| {
+            bench.pass(2, Vec::new());
+            bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes);
+            let is_state = |text: &&&str| text.starts_with("Frozen") || text.starts_with("Linked");
+            let state = texts.iter().find(is_state);
+            let format = texts.contains(&"48 kHz stereo");
+            (state.map(|text| (*text).to_owned()), format)
+        };
+        let is = |text: &str, format| (Some(text.to_owned()), format);
+        let maximized = |bench: &mut Bench, index| {
+            let id = panel(bench, MAIN, index);
+            bench.app.workspace.focus(MAIN, id);
+            bench.act(Action::Maximize);
+            let shown = told(bench);
+            bench.act(Action::Maximize);
+            shown
+        };
+        let look = |bench: &mut Bench, back: f64, seconds: f32| {
+            let panels = bench.app.workspace.panels().map(|panel| panel.id);
+            for id in panels.collect::<Vec<_>>() {
+                let panel = bench.app.workspace.panel_mut(id).unwrap();
+                if let Some(span) = panel.view.span_mut() {
+                    *span = seconds;
+                }
+            }
+            let mut feed = bench.feed_lock();
+            let edge = feed.live.view().timeline.end() - back;
+            feed.live.look_at(edge, f64::from(seconds) * 48_000.0);
+        };
+        let [spectrogram, meters, mel, scope] = [0, 1, 2, 3];
+        // All of what follows is about the first source, the second and the last one.
+        for changed in [false, true] {
+            if changed {
+                // Behind the hold.
+                bench.feed(vec![named("Headset", 4, Channels::Stereo)]);
+                bench.feed(rows(4, 0..100, &[(Stereo, -30.0)]));
+            }
+            // At the end and with a part of each.
+            look(&mut bench, 0.0, 12.0);
+            let last = if changed {
+                is("Frozen: DAW", false)
+            } else {
+                is("Frozen", true)
+            };
+            let mixed = if changed {
+                is("Frozen, end: DAW", false)
+            } else {
+                is("Frozen", true)
+            };
+            assert_eq!(told(&mut bench), mixed);
+            assert_eq!(maximized(&mut bench, spectrogram), mixed);
+            assert_eq!(maximized(&mut bench, meters), last);
+
+            // Only the one in the middle, in all pictures.
+            look(&mut bench, 200_000.0, 1.0);
+            let apart = is("Frozen: Mic, end: DAW", false);
+            assert_eq!(told(&mut bench), apart);
+            for index in [meters, scope] {
+                assert_eq!(maximized(&mut bench, index), last, "{index}, {changed}");
+                assert_eq!(told(&mut bench), apart, "restored");
+            }
+            assert_eq!(maximized(&mut bench, spectrogram), is("Frozen: Mic", false));
+
+            // The parts of two earlier ones are named in the picture.
+            look(&mut bench, 260_000.0, 2.0);
+            assert_eq!(told(&mut bench), is("Frozen, end: DAW", false));
+            assert_eq!(maximized(&mut bench, spectrogram), is("Frozen", false));
+        }
+
+        // A tab in front of a picture, which another window shows as well.
+        look(&mut bench, 200_000.0, 1.0);
+        let picture = panel(&bench, MAIN, spectrogram);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.act(Action::ClosePanel);
+        assert_eq!(told(&mut bench), is("Frozen: DAW", false));
+        let mel = panel(&bench, MAIN, mel - 1);
+        bench.app.workspace.focus(MAIN, mel);
+        assert_eq!(told(&mut bench), is("Frozen: Mic, end: DAW", false));
+        // One that goes on is no part of what is held.
+        bench.act(Action::LinkPanel);
+        let unlinked = told(&mut bench).0.unwrap();
+        assert_eq!(unlinked, "Linked frozen: DAW");
+        bench.act(Action::LinkPanel);
+
+        // With little room it says less, but nothing else.
+        let mut said = Vec::new();
+        for width in (300..1200).step_by(20) {
+            bench.size = Some(vec2(width as f32, 700.0));
+            said.extend(told(&mut bench).0);
+        }
+        said.dedup();
+        assert_eq!(said, ["Frozen", "Frozen: Mic, end: DAW"]);
     }
 
     #[test]

@@ -302,10 +302,9 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     Popup::menu(&source).show(|ui| source_menu(app, ui, look, live));
 
     let mut facts = Vec::new();
-    // Whether what runs now is what the pictures are about.
+    // Whether the panels are about what runs now.
     let mut current = true;
     if frozen {
-        // The held picture may show another source than the one that is running now.
         let mut panels = app.workspace.panels();
         let some_go_on = panels.any(|panel| !panel.linked && panel.view != View::Audit);
         let frozen = if some_go_on {
@@ -313,14 +312,20 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
         } else {
             "Frozen"
         };
-        let mut panels = app.workspace.panels();
-        let earlier = panels.find_map(|panel| panels::earlier_source(panel, live));
-        let changed = live.view().stream != signal.stream;
-        let held = earlier.or(live.view().label().filter(|_| changed));
-        current = held.is_none();
-        let text = held.filter(|name| !name.is_empty());
-        let text = text.map_or(frozen.to_owned(), |name| format!("{frozen}: {name}"));
-        facts.push((text, tokens.accent));
+        // They may show another source than the one that is running now. Other windows have no
+        // toolbar, and what is hidden is nothing to talk about.
+        let drawn = app.workspace.window(MAIN).map(Window::drawn);
+        let (sources, is_current) = panels::held_sources(&drawn.unwrap_or_default(), live);
+        current = is_current;
+        let mut text = format!("{frozen}{sources}");
+        let color = tokens.accent;
+        let full = left
+            .painter()
+            .layout_no_wrap(text.clone(), font::label(), color);
+        if left.available_width() < full.size().x + 10.0 {
+            frozen.clone_into(&mut text);
+        }
+        facts.push((text, color));
     } else if silent {
         facts.push(("Silent".to_owned(), tokens.text_muted));
     }

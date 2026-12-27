@@ -470,6 +470,11 @@ impl Timeline {
         Some(samples.max(0) as f64 / f64::from(self.sample_rate))
     }
 
+    /// The name of the newest source.
+    pub fn newest_source(&self) -> &str {
+        self.pieces.back().map_or("", |piece| &piece.name)
+    }
+
     /// The name of the source at a position, unless it is the newest one.
     pub fn earlier_source(&self, position: f64) -> Option<&str> {
         let piece = self.piece_at(position)?;

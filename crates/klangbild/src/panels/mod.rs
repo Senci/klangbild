@@ -90,18 +90,23 @@ fn end_of_trace(frame: &ScopeFrame) -> Stamp {
     }
 }
 
+/// Where the reading of a view without a history ends. It is always of the newest source.
+fn end_of_reading(view: &View, signal: &Signal) -> Option<Stamp> {
+    match view {
+        View::Scope(_) => signal.scope.as_ref().map(end_of_trace),
+        View::Stereo(_) => signal.stereo_reading().map(|frame| frame.end),
+        View::Meters(_) => signal.meters.as_ref().map(|meters| meters.end),
+        _ => None,
+    }
+}
+
 /// What a panel says about its reading, or about the moment of the cursor if it does not show that.
 /// A view without a history tells which moment its reading is from. `told` says that the header
 /// calls it held already.
 pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String> {
     let signal = live.seen(panel.linked);
     let held = live.holds(panel.linked);
-    let end = match &panel.view {
-        View::Scope(_) => signal.scope.as_ref().map(end_of_trace),
-        View::Stereo(_) => signal.stereo_reading().map(|frame| frame.end),
-        View::Meters(_) => signal.meters.as_ref().map(|meters| meters.end),
-        _ => None,
-    };
+    let end = end_of_reading(&panel.view, signal);
     let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
     // An old trace looks like the present, so it says what it is without being asked.
     let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
@@ -310,12 +315,34 @@ pub fn channel_name(panel: &Panel, live: &Live) -> Option<String> {
     kinds.name(panel.view.channel()?)
 }
 
-/// The name of an earlier source, if a held picture shows nothing else.
-pub fn earlier_source<'a>(panel: &Panel, live: &'a Live) -> Option<&'a str> {
-    match sources(&panel.view, live.view())[..] {
-        [only] if panel.linked && live.is_frozen() && !only.is_newest => Some(only.name),
-        _ => None,
+/// What to add about the sources of the held panels on screen, and whether the format of the one that
+/// plays now is worth telling beside it. A name alone holds for all of these panels. Several earlier
+/// sources are named in the pictures.
+pub fn held_sources(drawn: &[&Panel], live: &Live) -> (String, bool) {
+    let signal = live.view();
+    let goes_on = signal.stream == live.now().stream;
+    let (mut earlier, mut in_picture, mut at_end) = (Vec::new(), false, false);
+    for panel in drawn.iter().filter(|panel| panel.linked) {
+        for part in sources(&panel.view, signal) {
+            in_picture |= part.is_newest;
+            if !part.is_newest && !earlier.contains(&part.name) {
+                earlier.push(part.name);
+            }
+        }
+        at_end |= end_of_reading(&panel.view, signal).is_some();
     }
+    let newest = (in_picture || at_end).then(|| signal.timeline.newest_source());
+    let (only, end) = match (&earlier[..], newest) {
+        ([], newest) => (newest.filter(|_| !goes_on), None),
+        ([only], newest) if !in_picture => (Some(*only), newest.filter(|name| name != only)),
+        (_, newest) => (None, newest.filter(|_| !goes_on || !in_picture)),
+    };
+    let known = |name: &&str| !name.is_empty();
+    let only = only.filter(known).map(|name| format!(": {name}"));
+    let end = end.filter(known).map(|name| format!(", end: {name}"));
+    let current = goes_on && (in_picture || earlier.is_empty());
+    let text = only.unwrap_or_default() + &end.unwrap_or_default();
+    (text, current)
 }
 
 /// Whether choosing a channel would change nothing, neither in the picture nor in what comes next.
