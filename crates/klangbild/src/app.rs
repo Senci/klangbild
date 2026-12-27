@@ -32,7 +32,7 @@ use crate::{
     launcher::{Launcher, Prompt, Then},
     layout::{Axis, Layout, MAIN, Panel, PanelId, Side, View},
     live::{Feed, Live, Parts, Pump, Retired, Shown, wait_until},
-    panels::{self, PanelCx},
+    panels::{self, PanelCx, Scene},
     preferences::Preferences,
     render::Gpu,
     settings::{Choice as _, Headers, SCALE_RANGE, ThemeChoice},
@@ -41,7 +41,7 @@ use crate::{
     wheel::Wheel,
     widgets::Look,
     window::Viewer,
-    workspace::{Refused, Workspace},
+    workspace::{Refused, Window, Workspace},
 };
 
 pub type Shared = Arc<Mutex<App>>;
@@ -494,7 +494,8 @@ impl App {
         feed.live.advance(ctx.input(|input| input.time));
         self.frozen = feed.live.is_frozen();
         let panels = self.workspace.panels();
-        let mono = panels.filter(|panel| panels::has_one_channel(panel, &feed.live));
+        let mono = panels
+            .filter(|panel| Scene::new(panel, &feed.live, self.cursor.as_ref()).has_one_channel);
         self.mono = mono.map(|panel| panel.id).collect();
 
         let bare = self
@@ -627,6 +628,7 @@ impl App {
             animated: false,
             shown: Shown::default(),
             marks: Vec::new(),
+            scenes: Vec::new(),
             titles: Vec::new(),
         };
 
@@ -697,7 +699,18 @@ impl App {
     fn move_cursor(&mut self, ctx: &Context, hovered: Option<Cursor>, drawn: Drawn, live: &Live) {
         // The pointer has left the view if this window set the cursor and no longer does.
         let stays = |cursor: &Cursor| cursor.by_key || cursor.window != drawn.window;
+        let before = self.cursor;
         self.cursor = hovered.or(self.cursor.filter(stays));
+        // The toolbar was drawn before the panels, and names what they show.
+        if drawn.window == MAIN && live.is_frozen() && before != self.cursor {
+            let window = self.workspace.window(MAIN);
+            let panels = window.map(Window::drawn).unwrap_or_default();
+            let told =
+                |cursor: &Option<Cursor>| panels::held_sources(&panels, live, cursor.as_ref());
+            if told(&before) != told(&self.cursor) {
+                ctx.request_repaint();
+            }
+        }
         self.cursor_hidden &= hovered.is_none();
         self.drawn
             .retain(|other| other.window != drawn.window && self.shown.contains(&other.window));

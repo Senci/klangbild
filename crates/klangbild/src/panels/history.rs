@@ -353,21 +353,47 @@ pub fn name_parts(
 
 /// The end of a reading: how long ago a position was, or which source it is from.
 pub fn age_text(cx: &PanelCx<'_>, position: Option<f64>) -> String {
-    let age = position.and_then(|position| age_of(cx.live, cx.link.linked, position));
-    age.map(|age| format!("   {age}")).unwrap_or_default()
+    let age = position.and_then(|position| Age::new(cx.live, cx.link.linked, position));
+    age.map(|age| format!("   {}", age.text()))
+        .unwrap_or_default()
 }
 
-/// How long ago a position was, or which source it is from if nobody knows that.
-pub fn age_of(live: &Live, linked: bool, position: f64) -> Option<String> {
-    let timeline = &live.seen(linked).timeline;
-    if let Some(age) = timeline.age(position, live.newest_edge(linked)) {
-        // The edge of a running picture is a little behind the newest row.
-        return Some(format!("{} s", number(-age.max(0.0) as f32, 2)));
+/// How long ago something was, or which source it is from if nobody knows that.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Age {
+    Seconds(f64),
+    /// Its name can be unknown, and is empty then.
+    Source(String),
+}
+
+impl Age {
+    pub fn new(live: &Live, linked: bool, position: f64) -> Option<Self> {
+        let timeline = &live.seen(linked).timeline;
+        if let Some(age) = timeline.age(position, live.newest_edge(linked)) {
+            // The edge of a running picture is a little behind the newest row.
+            return Some(Self::Seconds(age.max(0.0)));
+        }
+        let source = timeline.earlier_source(position)?;
+        Some(Self::Source(source.to_owned()))
     }
-    Some(match timeline.earlier_source(position)? {
-        "" => "earlier source".to_owned(),
-        name => format!("from {name}"),
-    })
+
+    /// Short, for a picture.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Seconds(age) => format!("{} s", number(-*age as f32, 2)),
+            Self::Source(name) if name.is_empty() => "earlier source".to_owned(),
+            Self::Source(name) => format!("from {name}"),
+        }
+    }
+
+    /// In words, for screen readers.
+    pub fn spoken(&self) -> String {
+        match self {
+            Self::Seconds(age) => before_the_end(*age as f32),
+            Self::Source(name) if name.is_empty() => "from an earlier source".to_owned(),
+            Self::Source(name) => format!("from {name}"),
+        }
+    }
 }
 
 /// Where the longest stretch of columns begins and ends.

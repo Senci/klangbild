@@ -1,13 +1,15 @@
 //! Spectrum: the levels of one moment over frequency, with what was right before it.
 
+use std::rc::Rc;
+
 use eframe::egui::{
     Align2, Color32, CursorIcon, Rect, RichText, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2,
     vec2,
 };
 
 use super::{
-    OLD, PanelCx, channel_name, hint,
-    history::{age_of, before_the_end, layout},
+    OLD, PanelCx, hint,
+    history::{Age, layout},
     name_channel, notice, pixel_at, pixels, spectrum, tag,
 };
 use crate::{
@@ -131,19 +133,102 @@ fn axis(view: &Graph, signal: &Signal) -> FrequencyAxis {
     spectrum::frequency_axis(view.scale, view.min_hz, view.max_hz, signal.sample_rate())
 }
 
-/// Position of the moment that is shown: that of the cursor, or else the newest one.
-fn position(signal: &Signal, mark: Mark) -> Option<f64> {
-    match mark.time {
-        When::At(position) => Some(position),
-        _ => signal.row_now(),
-    }
+/// Which moment a graph shows, and why.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum State {
+    /// Nothing has arrived yet.
+    Waiting,
+    /// The newest one of a running source.
+    Live,
+    /// Also the newest one, but the signal has gone on without a spectrum.
+    Late,
+    /// The end of a held picture. It can look back to an earlier part.
+    Held { back: bool },
+    /// The one of the cursor.
+    Chosen,
+    /// The one of the cursor is not here, and no other one stands in for it.
+    Gone(&'static str),
 }
 
-/// The source of what is shown if there is no cursor.
-pub fn parts(signal: &Signal) -> Vec<Part<'_>> {
-    let row = signal.row_now();
-    let parts = row.map(|row| signal.timeline.parts(&Strip::new(row + 1.0, 1.0, 1)));
-    parts.unwrap_or_default()
+/// The moment that a graph shows. It is worked out once for each frame, as a part of the [`Scene`],
+/// and nothing else decides about it.
+///
+/// [`Scene`]: super::Scene
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    state: State,
+    /// Where it is on the axis of the timeline.
+    at: Option<f64>,
+    /// Whether the source there has only one channel.
+    mono: Option<bool>,
+    age: Option<Age>,
+    frozen: bool,
+}
+
+impl Shown {
+    pub fn new(linked: bool, live: &Live, mark: Mark) -> Self {
+        let signal = live.seen(linked);
+        let frozen = live.holds(linked);
+        let (state, at) = match (mark.time, signal.row_now()) {
+            (When::At(position), _) => (State::Chosen, Some(position)),
+            (When::Absent(why), _) => (State::Gone(why), None),
+            (_, None) => (State::Waiting, None),
+            (_, row) if frozen => {
+                let back = signal.edge < signal.timeline.end();
+                (State::Held { back }, row)
+            }
+            (_, Some(row)) if is_old(signal, row) => (State::Late, Some(row)),
+            (_, row) => (State::Live, row),
+        };
+        Self {
+            state,
+            at,
+            mono: at.and_then(|at| signal.timeline.is_mono_at(at)),
+            age: at.and_then(|at| Age::new(live, linked, at)),
+            frozen,
+        }
+    }
+
+    /// Its source.
+    pub fn parts<'a>(&self, signal: &'a Signal) -> Vec<Part<'a>> {
+        let row = self.at.map(|at| Strip::new(at.floor() + 1.0, 1.0, 1));
+        row.map(|row| signal.timeline.parts(&row))
+            .unwrap_or_default()
+    }
+
+    /// Whether it is of now, which needs no words.
+    fn is_now(&self) -> bool {
+        matches!(self.state, State::Waiting | State::Live)
+    }
+
+    /// Says from when it is, if that is not now and nothing in the graph itself does. `told` says
+    /// that the header calls it held already.
+    pub fn note(&self, told: bool) -> Option<String> {
+        let age = self.age.as_ref()?;
+        match (self.state, age) {
+            (State::Held { back: true }, Age::Seconds(_)) if !told => {
+                Some(format!("held at {}", age.text()))
+            }
+            (State::Held { back: true } | State::Late | State::Chosen, _) => Some(age.text()),
+            _ => None,
+        }
+    }
+
+    /// From when it is, for screen readers.
+    pub fn describe(&self) -> String {
+        let time = match (self.state, &self.age) {
+            (State::Gone(_), _) => "chosen moment not available".to_owned(),
+            (State::Live, _) => "now".to_owned(),
+            (_, Some(age)) => age.spoken(),
+            (_, None) if self.at.is_some() => "between two sources".to_owned(),
+            (_, None) => "no signal yet".to_owned(),
+        };
+        if self.frozen {
+            format!("{time}, frozen")
+        } else {
+            time
+        }
+    }
 }
 
 pub fn mark(view: &Graph, signal: &Signal, cursor: &Cursor) -> Mark {
@@ -151,8 +236,8 @@ pub fn mark(view: &Graph, signal: &Signal, cursor: &Cursor) -> Mark {
         .moment
         .map(|moment| match signal.timeline.find(moment) {
             Place::At(position) => When::At(position),
-            Place::Later => When::Absent("Cursor is later"),
-            Place::Earlier => When::Absent("Cursor is earlier"),
+            Place::Later => When::Absent("The chosen moment has no spectrum yet"),
+            Place::Earlier => When::Absent("The chosen moment is no longer kept"),
         });
     Mark {
         time: time.unwrap_or_default(),
@@ -161,11 +246,13 @@ pub fn mark(view: &Graph, signal: &Signal, cursor: &Cursor) -> Mark {
 }
 
 /// One row in time, or one hundredth of the picture in frequency but never less than one bin. A
-/// step in frequency leaves the time alone, so that a running graph goes on.
+/// step in frequency leaves the time alone, so that a running graph goes on. `chosen` is the moment
+/// that was set before, also if it is not here.
 pub fn step(
     view: &Graph,
     signal: &Signal,
     from: Mark,
+    chosen: Option<Moment>,
     side: Side,
 ) -> (Option<Moment>, Option<[f32; 2]>) {
     let timeline = &signal.timeline;
@@ -181,11 +268,12 @@ pub fn step(
         }
         None => signal.row_now(),
     };
-    let (position, up) = match side {
-        Side::Left => (row(-1.0), 0.0),
-        Side::Right => (row(1.0), 0.0),
-        Side::Above => (set, 1.0),
-        Side::Below => (set, -1.0),
+    let at_row = |towards| row(towards).and_then(|position| timeline.moment(position));
+    let (moment, up) = match side {
+        Side::Left => (at_row(-1.0), 0.0),
+        Side::Right => (at_row(1.0), 0.0),
+        Side::Above => (chosen, 1.0),
+        Side::Below => (chosen, -1.0),
     };
     let axis = axis(view, signal);
     let bins = signal.bins();
@@ -209,7 +297,6 @@ pub fn step(
         None => bin(axis.hz(0.5)).round(),
     };
     let to = hz(to.min(highest).max(lowest));
-    let moment = position.and_then(|position| timeline.moment(position));
     (moment, Some([to, to]))
 }
 
@@ -218,58 +305,6 @@ fn is_old(signal: &Signal, position: f64) -> bool {
     // The newest row is always as old as half of the samples behind it.
     let age = signal.timeline.age(position, signal.timeline.end());
     age.is_none_or(|age| age > OLD + signal.timeline.support())
-}
-
-/// Says from when the spectrum is if it is not of now, and that it is of a mono source if the title
-/// does not. `told` says that the header calls it held already.
-pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String> {
-    let signal = live.seen(panel.linked);
-    let held = live.holds(panel.linked);
-    if let When::Absent(text) = mark.time {
-        return Some(text.to_owned());
-    }
-    let at = position(signal, mark)?;
-    let asked = matches!(mark.time, When::At(_));
-    let looks_back = held && signal.edge < signal.timeline.end();
-    if !asked && !looks_back && (held || !signal.is_running() || !is_old(signal, at)) {
-        return None;
-    }
-    let age = age_of(live, panel.linked, at);
-    let only = signal.timeline.is_mono_at(at) == Some(true);
-    let titled = parts(signal).iter().all(|part| part.is_mono);
-    let mono = (only && !titled).then(|| "Mono".to_owned());
-    let texts: Vec<_> = mono.into_iter().chain(age).collect();
-    let text = texts.join(", ");
-    // The name of a source says enough.
-    let is_time = signal.timeline.earlier_source(at).is_none();
-    (!text.is_empty()).then(|| match held && !told && !asked && is_time {
-        true => format!("held at {text}"),
-        false => text,
-    })
-}
-
-/// From when the spectrum is, for screen readers.
-pub fn describe(panel: &Panel, live: &Live, mark: Mark) -> String {
-    let signal = live.seen(panel.linked);
-    let held = live.holds(panel.linked);
-    let Some(at) = position(signal, mark) else {
-        return "no signal yet".to_owned();
-    };
-    let asked = matches!(mark.time, When::At(_));
-    let age = signal.timeline.age(at, live.newest_edge(panel.linked));
-    let time = match age {
-        Some(_) if !asked && !held && !is_old(signal, at) => "now".to_owned(),
-        Some(age) => before_the_end(age as f32),
-        None => match signal.timeline.earlier_source(at) {
-            Some("") | None => "from an earlier source".to_owned(),
-            Some(name) => format!("from {name}"),
-        },
-    };
-    if held {
-        format!("{time}, frozen")
-    } else {
-        time
-    }
 }
 
 /// What there is to draw of one curve.
@@ -281,7 +316,10 @@ struct Trace {
 
 pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let (id, linked) = (panel.id, panel.linked);
-    let name = channel_name(panel, cx.live);
+    let scene = Rc::clone(&cx.link.scene);
+    let Some(shown) = &scene.spectrum else {
+        return;
+    };
     let crate::layout::View::Spectrum(view) = &mut panel.view else {
         return;
     };
@@ -301,13 +339,11 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let bins = signal.bins();
     let columns = view.columns.unwrap_or(width);
     let partition = Partition::new(axis, columns, bins, signal.sample_rate());
-    let position = position(signal, cx.link.mark);
-    let mono = position.and_then(|at| signal.timeline.is_mono_at(at));
     let needed = partition.needed();
-    let traces = position.map(|at| {
+    let traces = shown.at.map(|at| {
         let slice = signal.slice(view.channel.projection(), at)?;
-        let shown = Curve::ALL.into_iter().filter(|curve| curve.is_on(view));
-        let traces = shown.map(|curve| Trace {
+        let curves = Curve::ALL.into_iter().filter(|curve| curve.is_on(view));
+        let traces = curves.map(|curve| Trace {
             curve,
             levels: match curve {
                 Curve::Live => Some(slice.levels(&needed)),
@@ -330,11 +366,17 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
 
     let (traces, why) = match traces {
         Some(Ok(traces)) => (traces, None),
-        Some(Err(missing)) => (Vec::new(), Some(explain(missing, view.channel, mono))),
-        None if cx.live.seen(linked).is_running() => {
-            (Vec::new(), Some("No spectrum yet".to_owned()))
+        Some(Err(missing)) => {
+            let why = explain(missing, view.channel, shown.mono);
+            (Vec::new(), Some(why))
         }
-        None => (Vec::new(), None),
+        None => match shown.state {
+            State::Gone(why) => (Vec::new(), Some(why.to_owned())),
+            _ if cx.live.seen(linked).is_running() => {
+                (Vec::new(), Some("No spectrum yet".to_owned()))
+            }
+            _ => (Vec::new(), None),
+        },
     };
     let painter = ui.painter().with_clip_rect(plot.intersect(ui.clip_rect()));
     let bars = view.columns.is_some();
@@ -376,14 +418,13 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     }
 
     if let Some(line) = legend {
-        let is_now = !cx.live.holds(linked) && cx.link.note.is_none();
-        show_legend(ui, line, view, &traces, is_now, cx);
+        show_legend(ui, line, view, &traces, shown.is_now(), cx);
     }
     if let Some(text) = &why {
         hint(ui, &cx.look, plot, text);
         cx.link.reading = Some(text.clone());
     }
-    name_channel(ui, plot, name.as_deref(), cx);
+    name_channel(ui, plot, scene.channel.as_deref(), cx);
 
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
@@ -394,8 +435,9 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let pointer = pointer.map(|at| (at, pixel_at(ui, plot, at)[0]));
     let centre = |x: usize| plot.left() + (x as f32 + 0.5) / scale;
     if let Some((_, pixel)) = pointer {
-        // There is no time under the pointer. A moment that the keyboard has set stays.
-        let keeps = |it: &Cursor| it.by_key || it.panel == id;
+        // There is no time under the pointer. A moment that the keyboard has set stays, but only
+        // where it belongs.
+        let keeps = |it: &Cursor| it.panel == id || (it.by_key && it.reaches(id, linked));
         let moment = cx.link.cursor.filter(keeps).and_then(|it| it.moment);
         let hz = axis.hz((pixel as f32 + 0.5) / width as f32);
         cx.link.point(id, moment, Some([hz, hz]));
@@ -437,13 +479,10 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
             painter.circle_filled(at, 3.0, tokens.text);
         }
     }
-    let channel = mono.and_then(|mono| view.channel.name(mono));
+    let channel = shown.mono.and_then(|mono| view.channel.name(mono));
     let channel = channel.map(|name| format!("{name}   "));
-    // A running graph is of now, which needs no words.
-    let asked = matches!(mark.time, When::At(_)) || cx.link.note.is_some();
-    let age = position.filter(|_| asked || cx.live.holds(linked));
-    let age = age.and_then(|at| age_of(cx.live, linked, at));
-    let age = age.map(|age| format!("   {age}"));
+    let age = shown.age.as_ref().filter(|_| !shown.is_now());
+    let age = age.map(|age| format!("   {}", age.text()));
     let text = channel.unwrap_or_default() + &found.text + &age.unwrap_or_default();
     cx.link.reading = Some(text.clone());
     let left = centre(pixel) > plot.center().x;
@@ -1444,7 +1483,7 @@ mod tests {
         let moment = at(&bench, 1, 1024 + 150 * 512);
         put(&mut bench, id, moment, Some(1500.0));
         let ((label, value), shown, text) = show(&mut bench);
-        assert_eq!(label, "Side \u{b7} Spectrum: from Mic, frozen");
+        assert_eq!(label, "Mono \u{b7} Spectrum: from Mic, frozen");
         assert_eq!(value, text.replace(" | ", ", "));
         assert!(
             text.starts_with("Mono | 1.5 kHz | \u{2212}20.0 dBFS"),
@@ -1733,6 +1772,259 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Title, spoken name and spoken value of the graph, and everything on screen.
+    fn names(bench: &mut Bench) -> (String, String, String, Vec<String>) {
+        bench.pass(MAIN, Vec::new());
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let shown: Vec<_> = texts(&shapes).into_iter().map(str::to_owned).collect();
+        let is_title = |text: &&String| text.ends_with("Spectrum");
+        let title = shown.iter().find(is_title).cloned().unwrap_or_default();
+        let mut spoken = bench.spoken.iter();
+        let (label, value) = spoken.find(|it| it.0.contains("Spectrum: ")).unwrap();
+        (title, label.clone(), value.clone(), shown)
+    }
+
+    #[test]
+    fn title_and_spoken_name_are_about_the_spectrum_on_screen() {
+        for mono_first in [false, true] {
+            for headers in [Headers::Shown, Headers::Hidden] {
+                let mut bench = Bench::new("graph-names");
+                bench.ctx.enable_accesskit();
+                bench.app.document.settings.appearance.headers = headers;
+                let own = graph(json!({ "channel": "side" }));
+                bench.arrange(alone(split("column", own, tabs("spectrogram"))));
+                let ids = [0, 1].map(|index| panel(&bench, MAIN, index));
+                bench.app.workspace.focus(MAIN, ids[0]);
+                for epoch in 1..=2 {
+                    let mono = (epoch == 1) == mono_first;
+                    let (name, channels) = if mono {
+                        ("Mic", Channels::Mono)
+                    } else {
+                        ("Deck", Channels::Stereo)
+                    };
+                    bench.feed(vec![named(name, epoch, channels)]);
+                    let levels = [(Projection::Stereo, -12.0), (Projection::Side, -51.0)];
+                    bench.feed(rows(epoch, 0..260, &levels));
+                }
+                bench.act(Action::Freeze);
+                let [old, new] = if mono_first {
+                    [("Mono", "Mic"), ("Side", "Deck")]
+                } else {
+                    [("Side", "Deck"), ("Mono", "Mic")]
+                };
+                let check = |bench: &mut Bench, (channel, source): (&str, &str), is_old: bool| {
+                    let (title, label, _, shown) = names(bench);
+                    let case = format!("{headers:?} {channel} {source}: {label} {shown:?}");
+                    let name = format!("{channel} \u{b7} Spectrum");
+                    if headers == Headers::Shown {
+                        assert_eq!(title, name, "{case}");
+                    } else {
+                        assert!(shown.contains(&channel.to_owned()), "{case}");
+                    }
+                    assert!(label.starts_with(&format!("{name}: ")), "{case}");
+                    let from = format!("from {source}");
+                    assert_eq!(label.contains(&from), is_old, "{case}");
+                    let told = shown.iter().any(|text| text.contains(&from));
+                    assert_eq!(told, is_old, "{case}");
+                    // Whether there is a choice is about the same spectrum. Side can come back in
+                    // a picture that ends with it.
+                    let choice = !bench.app.is_mono(ids[0]);
+                    assert_eq!(choice, channel == "Side" || new.0 == "Side", "{case}");
+                };
+                check(&mut bench, new, false);
+                // The cursor can be of the graph or of another panel.
+                for id in ids {
+                    let moment = at(&bench, 1, 1024 + 151 * 512);
+                    put(&mut bench, id, moment, Some(1500.0));
+                    check(&mut bench, old, true);
+                }
+                bench.app.cursor = None;
+                check(&mut bench, new, false);
+                bench.feed_lock().live.look_at(96_000.0, 48_000.0);
+                check(&mut bench, old, true);
+                // Back on the newer one while the picture ends with the older one.
+                let moment = at(&bench, 2, 1024 + 100 * 512);
+                put(&mut bench, ids[1], moment, Some(1500.0));
+                check(&mut bench, new, false);
+            }
+        }
+    }
+
+    #[test]
+    fn the_toolbar_names_the_source_of_the_moment_that_is_shown() {
+        let mut bench = Bench::new("graph-toolbar");
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": graph(json!({})) },
+            { "number": 2, "root": tabs("spectrogram") },
+        ] }));
+        for (epoch, name) in [(1, "Mic"), (2, "Deck")] {
+            bench.feed(vec![named(name, epoch, Channels::Stereo)]);
+            bench.feed(rows(epoch, 0..260, &[(Projection::Stereo, -12.0)]));
+        }
+        bench.act(Action::Freeze);
+        let told = |bench: &mut Bench| {
+            let shown = names(bench).3;
+            shown.into_iter().find(|text| text.starts_with("Frozen"))
+        };
+        bench.ctx.enable_accesskit();
+        assert_eq!(told(&mut bench).unwrap(), "Frozen");
+        let moment = at(&bench, 1, 1024 + 151 * 512);
+        let history = panel(&bench, 2, 0);
+        put(&mut bench, history, moment, None);
+        assert_eq!(told(&mut bench).unwrap(), "Frozen: Mic");
+    }
+
+    #[test]
+    fn a_moment_never_gets_into_a_panel_that_it_does_not_reach() {
+        for (linked, reaches) in [
+            ([true, true], true),
+            ([false, true], false),
+            ([true, false], false),
+            ([false, false], false),
+        ] {
+            let mut bench = Bench::new("graph-reach");
+            bench.ctx.enable_accesskit();
+            let mut own = graph(json!({}));
+            let mut picture = tabs("spectrogram");
+            own["tabs"][0]["linked"] = json!(linked[0]);
+            picture["tabs"][0]["linked"] = json!(linked[1]);
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": picture },
+                { "number": 2, "root": own },
+            ] }));
+            let [picture, own] = [(MAIN, 0), (2, 0)].map(|(window, at)| panel(&bench, window, at));
+            bench.feed(vec![named("Deck", 1, Channels::Stereo), audible()]);
+            bench.feed(rows(1, 0..940, &[(Projection::Stereo, -20.0)]));
+            let set = at(&bench, 1, 1024 + 700 * 512);
+            put(&mut bench, picture, set, Some(1000.0));
+            bench.app.cursor.as_mut().unwrap().linked = linked[1];
+            bench.rest();
+            bench.pass(2, vec![Event::PointerMoved(pos2(170.0, 350.0))]);
+            // Into it, further in it, and a while later.
+            for x in [180.0, 200.0, 220.0, 221.0] {
+                bench.pass(2, vec![Event::PointerMoved(pos2(x, 350.0))]);
+                let (shapes, _) = bench.pass(2, Vec::new());
+                let cursor = bench.app.cursor.unwrap();
+                assert_eq!(cursor.panel, own);
+                assert_eq!(cursor.moment, set.filter(|_| reaches), "{linked:?}");
+                let shown = texts(&shapes);
+                assert_eq!(shown.contains(&"Moment"), reaches, "{linked:?} {shown:?}");
+                assert_eq!(shown.contains(&"Live"), !reaches, "{linked:?} {shown:?}");
+                let label = &bench
+                    .spoken
+                    .iter()
+                    .find(|it| it.0.starts_with("Spectrum: "));
+                let is_now = label.unwrap().0 == "Spectrum: now";
+                assert_eq!(is_now, !reaches, "{linked:?} {label:?}");
+            }
+            // A moment of its own stays under its pointer.
+            bench.app.workspace.focus(2, own);
+            let set = at(&bench, 1, 1024 + 800 * 512);
+            put(&mut bench, own, set, Some(1000.0));
+            bench.app.cursor.as_mut().unwrap().window = 2;
+            bench.rest();
+            bench.pass(2, vec![Event::PointerMoved(pos2(240.0, 350.0))]);
+            bench.pass(2, vec![Event::PointerMoved(pos2(260.0, 350.0))]);
+            assert_eq!(bench.app.cursor.unwrap().moment, set, "{linked:?}");
+        }
+    }
+
+    #[test]
+    fn no_view_takes_over_a_moment_from_outside_when_it_is_unlinked() {
+        for kind in [
+            "spectrogram",
+            "mel",
+            "spectrum",
+            "waveform",
+            "scope",
+            "stereo",
+            "meters",
+        ] {
+            let mut bench = Bench::new("reach-kinds");
+            let mut own = tabs(kind);
+            own["tabs"][0]["linked"] = json!(false);
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("spectrogram") },
+                { "number": 2, "root": own },
+            ] }));
+            bench.feed(crate::cursor::tests::signal());
+            let picture = panel(&bench, MAIN, 0);
+            let set = at(&bench, 1, 1024 + 333 * 512);
+            put(&mut bench, picture, set, Some(1000.0));
+            bench.rest();
+            for x in 0..40 {
+                let to = pos2(20.0 + x as f32 * 10.0, 100.0 + x as f32 * 14.0);
+                bench.pass(2, vec![Event::PointerMoved(to)]);
+                let cursor = bench.app.cursor.unwrap();
+                let own = cursor.panel != picture;
+                assert!(!own || cursor.moment != set, "{kind} {to:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_chosen_moment_that_is_no_longer_kept_never_turns_into_another_one() {
+        let expired = "The chosen moment is no longer kept";
+        for steered in [true, false] {
+            let mut bench = Bench::new("graph-expired");
+            bench.ctx.enable_accesskit();
+            bench.arrange(alone(split(
+                "column",
+                graph(json!({})),
+                tabs("spectrogram"),
+            )));
+            let [own, picture] = [0, 1].map(|index| panel(&bench, MAIN, index));
+            bench.app.workspace.focus(MAIN, own);
+            bench.feed(vec![named("Deck", 1, Channels::Stereo), audible()]);
+            bench.feed(rows(1, 0..140, &[(Projection::Stereo, -43.0)]));
+            let set = at(&bench, 1, 1024 + 100 * 512);
+            put(
+                &mut bench,
+                if steered { own } else { picture },
+                set,
+                Some(1500.0),
+            );
+            assert!(names(&mut bench).1.ends_with(" s before the end"));
+            for part in 1..=45 {
+                let from = 40 + part * 100;
+                bench.feed(rows(1, from..from + 100, &[(Projection::Stereo, -7.0)]));
+                let (_, label, value, shown) = names(&mut bench);
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                let kept = part * 100 + 40 < 3840 + 40;
+                if kept {
+                    assert!(shown.contains(&"Moment".to_owned()));
+                    continue;
+                }
+                assert_eq!(label, "Spectrum: chosen moment not available");
+                assert_eq!(value, expired);
+                assert!(shown.contains(&expired.to_owned()), "{shown:?}");
+                assert!(!shown.contains(&"Live".to_owned()), "{shown:?}");
+                assert!(!shown.iter().any(|text| text.contains("dBFS")), "{shown:?}");
+                for curve in [Curve::Live, Curve::Mean] {
+                    assert!(corners(&shapes, curve).is_empty());
+                }
+                assert!(dashes(&shapes).len() < 20);
+            }
+            assert_eq!(bench.app.cursor.unwrap().moment, set);
+            // Neither the pointer nor a step in frequency makes it a live one.
+            let inside = pos2(640.0, 260.0);
+            bench.pass(MAIN, vec![Event::PointerMoved(inside)]);
+            bench.pass(MAIN, vec![Event::PointerMoved(inside + vec2(9.0, 0.0))]);
+            assert_eq!(bench.app.cursor.unwrap().panel, own);
+            assert_eq!(names(&mut bench).2, expired);
+            for key in [Key::ArrowUp, Key::ArrowDown] {
+                bench.pass(MAIN, press(key));
+                assert_eq!(bench.app.cursor.unwrap().moment, set);
+                assert_eq!(names(&mut bench).2, expired);
+            }
+            // Only somebody who asks for it gets another one.
+            bench.act(Action::HideCursor);
+            let (_, label, _, shown) = names(&mut bench);
+            assert_eq!(label, "Spectrum: now");
+            assert!(shown.contains(&"Live".to_owned()));
         }
     }
 }

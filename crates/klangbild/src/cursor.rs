@@ -3,14 +3,12 @@
 //! It is a moment and a range of frequencies, never a place on screen. Every view works out for
 //! itself what that means for it, and says so if it cannot show the moment.
 
+use std::rc::Rc;
+
 use eframe::egui::{Align2, Rect, Response, Sense, Ui, Vec2, vec2};
 
 use crate::{
-    layout::{Panel, PanelId},
-    theme::font,
-    time::Moment,
-    wheel::Wheel,
-    widgets::Look,
+    layout::PanelId, panels::Scene, theme::font, time::Moment, wheel::Wheel, widgets::Look,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,8 +27,8 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    pub fn reaches(&self, panel: &Panel) -> bool {
-        self.panel == panel.id || (self.linked && panel.linked)
+    pub fn reaches(&self, panel: PanelId, linked: bool) -> bool {
+        self.panel == panel || (self.linked && linked)
     }
 }
 
@@ -70,6 +68,7 @@ pub struct Link {
     /// The movement of the wheel in this window.
     pub wheel: Wheel,
     /// For the panel being drawn.
+    pub scene: Rc<Scene>,
     pub mark: Mark,
     /// What that panel says about the moment, if it does not show it.
     pub note: Option<String>,
