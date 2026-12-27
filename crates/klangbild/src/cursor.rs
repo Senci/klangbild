@@ -1383,6 +1383,27 @@ mod tests {
     }
 
     #[test]
+    fn a_view_without_a_reading_is_not_called_live() {
+        let mut bench = Bench::new("cursor-no-trace");
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("spectrogram") },
+            { "number": 2, "root": tabs("scope") },
+        ] }));
+        bench.app.document.settings.analysis.trigger = crate::settings::Trigger::Normal;
+        let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
+        let rows = (0..200).map(|index| row(1, 1024 + index * 512, -30.0));
+        events.extend(rows.map(EngineEvent::Spectrum));
+        bench.feed(events);
+        let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.95, 0.5))]);
+        assert!(bench.app.cursor.unwrap().moment.is_some());
+        let (second, _) = bench.pass(2, Vec::new());
+        let texts = texts(&second);
+        assert!(texts.contains(&"Waiting for the trigger"), "{texts:?}");
+        assert!(!texts.iter().any(|text| is_note(text)), "{texts:?}");
+    }
+
+    #[test]
     fn escape_hides_the_cursor_until_the_pointer_moves() {
         let mut bench = bench("cursor-hide");
         bench.app.workspace.focus(MAIN, panel(&bench, MAIN, 0));

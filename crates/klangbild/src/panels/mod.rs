@@ -123,7 +123,8 @@ pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String
             "waiting for trigger, {} s",
             number(-age? as f32, 1)
         )),
-        _ => Some("live".to_owned()),
+        // Without a reading there is nothing that could be of any moment.
+        _ => end.map(|_| "live".to_owned()),
     }
 }
 
