@@ -19,7 +19,9 @@ use eframe::{
     egui_wgpu::RenderState,
 };
 use egui_dock::DockArea;
-use klangbild_core::{AnalysisConfig, Command as EngineCommand, Engine, SourceId, Waker};
+use klangbild_core::{
+    AnalysisConfig, Command as EngineCommand, Engine, Projection, SourceId, Waker,
+};
 
 use crate::{
     action::{Action, Chord, Keymap},
@@ -498,7 +500,6 @@ impl App {
         }
         let (animated, shown) = self.panels(ui, area, number, &look, theme, &mut feed.live);
         feed.set_shown(viewport_id(number), shown);
-        feed.observe(self.document.settings.analysis.fft_size);
         // A source that sends nothing causes no redraws, so its silence needs one.
         if (!self.frozen || shown.own != Parts::NONE)
             && let Some(wait) = feed.live.now().silent_in(Instant::now())
@@ -1770,6 +1771,15 @@ impl App {
             self.configured = Some(config);
             self.send(EngineCommand::Configure(config));
         }
+        // Also for panels that something else hides: they must have no hole when they come back.
+        let panels = self.workspace.panels();
+        let needed = panels.filter_map(|panel| panels::projection(&panel.view));
+        let needed: HashSet<_> = needed.collect();
+        let mut all = Projection::ALL.to_vec();
+        all.retain(|projection| needed.contains(projection));
+        let mut feed = self.feed.lock().expect("never poisoned");
+        feed.observe(&all, config.fft_size);
+        drop(feed);
         let input = ctx.input(|input| {
             let moved = |event: &Event| matches!(event, Event::PointerMoved(_));
             input.raw.events.iter().any(|event| !moved(event))

@@ -158,7 +158,7 @@ mod tests {
         layout::{MAIN, Side},
         live::tests::{row, row_of, running, stereo},
         settings::{ChannelMode, Headers},
-        time::Era,
+        time::{Era, Strip},
     };
 
     /// End of the signal in samples: the last row is centred at 599 * 512.
@@ -1381,7 +1381,85 @@ mod tests {
     }
 
     #[test]
-    fn only_what_is_on_screen_is_computed_and_the_limit_is_shown() {
+    fn panels_behind_others_keep_their_history() {
+        use Projection::{Left, Mid, Right, Stereo};
+        let behind = |front: serde_json::Value, back: serde_json::Value| json!({ "tabs": [front["tabs"][0], back["tabs"][0]], "active": 0 });
+        let mut bench = Bench::new("channel-hidden");
+        let first = behind(tabs("meters"), channel("spectrogram", "right"));
+        let second = behind(tabs("scope"), channel("mel", "stereo"));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": split("column", channel("spectrogram", "left"), first) },
+            { "number": 2, "root": second },
+        ] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        let [left, meters, hidden] = [0, 1, 2].map(|index| panel(&bench, MAIN, index));
+        let mut at = 0;
+        // The engine computes what it was asked for, whatever is on screen at the time.
+        let mut play = |bench: &mut Bench| {
+            for _ in 0..3 {
+                bench.pass(MAIN, Vec::new());
+                bench.pass(2, Vec::new());
+            }
+            let levels: Vec<_> = observed(bench).into_iter().map(|it| (it, -20.0)).collect();
+            bench.feed(rows(1, at..at + 100, &levels));
+            at += 100;
+        };
+        play(&mut bench);
+        for id in [left, meters] {
+            bench.app.workspace.focus(MAIN, id);
+            bench.act(Action::Maximize);
+            play(&mut bench);
+            bench.act(Action::Maximize);
+            play(&mut bench);
+        }
+        bench.app.workspace.focus(MAIN, hidden);
+        play(&mut bench);
+        bench.app.workspace.focus(MAIN, meters);
+        play(&mut bench);
+        assert_eq!(observed(&bench), [Stereo, Left, Right]);
+        let feed = bench.feed_lock();
+        let signal = feed.live.now();
+        for projection in [Stereo, Left, Right] {
+            let strip = Strip::new(signal.timeline.end() - 768.0, 690.0 * 512.0, 690);
+            let (columns, missing) = signal.columns(projection, &strip);
+            let gaps = columns.iter().filter(|column| column.gap().is_some());
+            assert_eq!(gaps.count(), 0, "{projection:?}");
+            assert!(!missing.contains(&true), "{projection:?}");
+        }
+        drop(feed);
+
+        // What no open panel shows is not computed: a closed one, and those of another layout.
+        bench.app.workspace.focus(MAIN, hidden);
+        bench.act(Action::ClosePanel);
+        assert_eq!(observed(&bench), [Stereo, Left]);
+        bench.act(Action::ReopenPanel);
+        assert_eq!(observed(&bench), [Stereo, Left, Right]);
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": behind(
+            channel("scope", "side"), channel("mel", "mid")) }] }));
+        assert_eq!(observed(&bench), [Mid], "a scope needs no spectrum");
+    }
+
+    #[test]
+    fn a_hidden_picture_is_not_drawn() {
+        let mut bench = Bench::new("channel-still");
+        let mut both = tabs("meters");
+        let hidden = channel("spectrogram", "side")["tabs"][0].clone();
+        both["tabs"].as_array_mut().unwrap().push(hidden);
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": both }] }));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        assert_eq!(observed(&bench), [Projection::Side]);
+        for block in 0..5 {
+            let at = block * 100;
+            bench.feed(rows(1, at..at + 100, &[(Projection::Side, -20.0)]));
+            assert!(bench.rest(), "its rows ask for no redraw");
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let callback = |shape: &ClippedShape| matches!(shape.shape, Shape::Callback(_));
+            assert!(!shapes.iter().any(callback), "and nothing goes to the GPU");
+        }
+    }
+
+    #[test]
+    fn a_channel_without_memory_says_so() {
         use Projection::{Left, Mid, Right, Stereo};
         let mut bench = Bench::new("channel-limit");
         let mut hidden = channel("spectrogram", "right");
@@ -1401,20 +1479,8 @@ mod tests {
         };
         bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
         passes(&mut bench);
-        // Not the one behind another tab, and the one shown twice only once.
-        assert_eq!(observed(&bench), [Left, Mid]);
-        let maximized = panel(&bench, MAIN, 0);
-        let tab = |bench: &mut Bench, index| {
-            let meters = panel(bench, MAIN, index);
-            bench.app.workspace.focus(MAIN, meters);
-            passes(bench);
-        };
-        tab(&mut bench, 2);
+        // The one shown twice only once.
         assert_eq!(observed(&bench), [Left, Right, Mid]);
-        bench.app.workspace.focus(MAIN, maximized);
-        bench.act(Action::Maximize);
-        assert_eq!(observed(&bench), [Left, Mid]);
-        bench.act(Action::Maximize);
 
         // With a larger FFT there is no memory for all of them, and that is said.
         bench.app.document.settings.analysis.fft_size = 8192;

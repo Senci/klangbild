@@ -213,9 +213,6 @@ impl Viewer<'_> {
         let trigger = self.cx.settings.analysis.trigger;
         self.shown
             .add(panels::parts(&panel.view, trigger), panel.linked);
-        if let Some(projection) = panels::projection(&panel.view) {
-            self.shown.ask(projection);
-        }
         self.cx.clock = self.cx.live.clock(panel.linked);
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let on_top = |at: egui::Pos2| ui.ctx().layer_id_at(at) == Some(ui.layer_id());

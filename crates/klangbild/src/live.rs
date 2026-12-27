@@ -950,15 +950,12 @@ pub struct Shown {
     pub linked: Parts,
     /// Behind panels with a time of their own, which go on while the others are frozen.
     pub own: Parts,
-    /// One bit for each projection that has to be computed for them.
-    projections: u8,
 }
 
 impl Shown {
     pub const ALL: Self = Self {
         linked: Parts::ALL,
         own: Parts::ALL,
-        projections: 0,
     };
 
     pub fn add(&mut self, parts: Parts, linked: bool) {
@@ -967,10 +964,6 @@ impl Shown {
         } else {
             self.own |= parts;
         }
-    }
-
-    pub fn ask(&mut self, projection: Projection) {
-        self.projections |= 1 << projection as u8;
     }
 }
 
@@ -1036,13 +1029,9 @@ impl Feed {
         self.observed.as_deref().unwrap_or_default()
     }
 
-    /// Asks the engine for what all windows show together, if that is something else than before.
-    pub fn observe(&mut self, fft_size: usize) {
-        let shown = self.windows.iter().map(|(_, shown)| shown.projections);
-        let shown = shown.fold(0, |all, own| all | own);
-        let on_screen = |it: &Projection| shown & (1 << *it as u8) != 0;
-        let shown: Vec<_> = Projection::ALL.into_iter().filter(on_screen).collect();
-        let wanted = self.live.want(&shown, fft_size);
+    /// Asks the engine for what the open panels need, if that is something else than before.
+    pub fn observe(&mut self, needed: &[Projection], fft_size: usize) {
+        let wanted = self.live.want(needed, fft_size);
         if self.observed.as_deref() != Some(wanted) {
             let wanted = wanted.to_vec();
             self.observed = Some(wanted.clone());
@@ -1972,19 +1961,12 @@ pub mod tests {
     }
 
     #[test]
-    fn the_engine_is_asked_for_what_all_windows_show_together() {
+    fn the_engine_is_asked_only_for_something_else() {
         use Projection::{Left, Side, Stereo};
         let source = Fake::default();
         let mut feed = Feed::new(Box::new(source.clone()));
-        let [main, other] = [0, 1].map(|n: u32| ViewportId::from_hash_of(n));
-        feed.set_windows([main, other].into_iter());
-        let asked = |feed: &mut Feed, windows: [&[Projection]; 2], fft_size| {
-            for (window, projections) in [main, other].into_iter().zip(windows) {
-                let mut shown = Shown::default();
-                projections.iter().for_each(|it| shown.ask(*it));
-                feed.set_shown(window, shown);
-            }
-            feed.observe(fft_size);
+        let asked = |feed: &mut Feed, needed: &[Projection], fft_size| {
+            feed.observe(needed, fft_size);
             let sent = source.sent.lock().unwrap().drain(..).collect::<Vec<_>>();
             let observed = sent.into_iter().map(|command| match command {
                 Command::Observe(projections) => projections,
@@ -1992,16 +1974,15 @@ pub mod tests {
             });
             observed.collect::<Vec<_>>()
         };
-        assert_eq!(asked(&mut feed, [&[Stereo, Stereo], &[]], 2048), [[Stereo]]);
-        assert!(asked(&mut feed, [&[], &[Stereo]], 2048).is_empty());
-        let both = asked(&mut feed, [&[Side, Left], &[Left]], 2048);
-        assert_eq!(both, [[Left, Side]]);
-        assert_eq!(asked(&mut feed, [&[Side, Left], &[Left]], 8192), [[Left]]);
-        assert_eq!(asked(&mut feed, [&[], &[]], 8192), [[]; 1]);
+        assert_eq!(asked(&mut feed, &[Stereo], 2048), [[Stereo]]);
+        assert!(asked(&mut feed, &[Stereo], 2048).is_empty());
+        assert_eq!(asked(&mut feed, &[Left, Side], 2048), [[Left, Side]]);
+        assert_eq!(asked(&mut feed, &[Left, Side], 8192), [[Left]]);
+        assert_eq!(asked(&mut feed, &[], 8192), [[]; 1]);
         // Another engine knows nothing of that.
         let demo = Fake::default();
         feed.replace(Box::new(demo.clone()));
-        feed.observe(8192);
+        feed.observe(&[], 8192);
         assert!(matches!(&demo.sent.lock().unwrap()[..], [Command::Observe(it)] if it.is_empty()));
     }
 
