@@ -557,7 +557,7 @@ impl Timeline {
 
     /// Leaves only the rows whose numbers are in one of these ranges, which are in order. For the
     /// others there was no analysis of what the picture is about.
-    pub fn restrict(&self, columns: &mut [Column], known: &VecDeque<Range<u64>>) {
+    pub fn restrict(&self, columns: &mut [Column], known: &[Range<u64>]) {
         let slots = HISTORY as u64;
         let last = self.total.saturating_sub(1);
         for column in columns.iter_mut().filter(|column| column.count > 0) {
@@ -565,7 +565,7 @@ impl Timeline {
             let first = last.saturating_sub(back);
             let end = first + u64::from(column.count);
             let from = known.partition_point(|range| range.end <= first);
-            let parts = known.range(from..).take_while(|range| range.start < end);
+            let parts = known[from..].iter().take_while(|range| range.start < end);
             let parts = parts.map(|range| range.start.max(first)..range.end.min(end));
             let (mut whole, mut rows) = (None::<Range<u64>>, 0);
             for part in parts {

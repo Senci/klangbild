@@ -1334,18 +1334,29 @@ mod tests {
             (seed >> 16) % below
         };
         let mut shown = [Projection::Stereo; 3];
-        for step in 0..120 {
-            match random(6) {
+        let (mut epoch, mut channels) = (1, Channels::Stereo);
+        for step in 0..160 {
+            match random(7) {
                 0 => size = [1024, 2048, 4096, 8192][random(4) as usize],
                 1 if live.is_frozen() => live.resume(),
                 // Refused before the first row.
                 1 => drop(live.freeze()),
+                2 => {
+                    epoch += 1;
+                    channels = [Channels::Mono, Channels::Stereo][random(2) as usize];
+                    live.drain(&mut Script([running("output:1.5", epoch, channels)].into()));
+                }
                 _ => shown[random(3) as usize] = Projection::ALL[random(5) as usize],
             }
             live.want(&shown);
             for _ in 0..random(60) + 1 {
-                let levels = shown.map(|it| (it, -80.0 + 15.0 * it as u8 as f32));
-                let mut row = row_of(1, frame, &levels);
+                let mut levels = shown
+                    .map(|it| (it, -80.0 + 15.0 * it as u8 as f32))
+                    .to_vec();
+                if channels == Channels::Mono {
+                    levels = vec![(Projection::Stereo, -12.0)];
+                }
+                let mut row = row_of(epoch, frame, &levels);
                 for spectrum in &mut row.spectra {
                     let level = spectrum.stft_db[0];
                     spectrum.stft_db = vec![level; size / 2 + 1].into();

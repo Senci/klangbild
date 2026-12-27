@@ -1364,6 +1364,66 @@ mod tests {
         assert!(texts(&bench.pass(MAIN, Vec::new()).0).contains(&"Side \u{b7} Spectrogram"));
     }
 
+    /// The reading at a place in a picture, without moving the pointer there for good.
+    fn reading(bench: &mut Bench, window: u32, index: usize, [x, y]: [f32; 2]) -> String {
+        let area = plot(&bench.pass(window, Vec::new()).0, index);
+        bench.pass(window, vec![Event::PointerMoved(at(area, x, y))]);
+        let (shapes, _) = bench.pass(window, Vec::new());
+        let mut texts = texts(&shapes).into_iter();
+        let text = texts.find(|text| text.contains("Hz   ") || text.contains("Hz\n"));
+        let text = text.unwrap_or_default().replace('\n', "   ");
+        bench.pass(window, vec![Event::PointerGone]);
+        text
+    }
+
+    #[test]
+    fn mono_rows_stay_after_undo_and_a_change_of_layout() {
+        use Projection::{Mid, Side, Stereo};
+        let both = |name: &str| {
+            let root = split("column", channel("spectrogram", name), channel("mel", name));
+            json!({ "windows": [{ "number": 1, "root": root }] })
+        };
+        let mut bench = Bench::new("channel-mono-kept");
+        bench.arrange(both("side"));
+        bench.feed(vec![running("output:1.5", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..300, &[(Side, -30.0)]));
+        let first = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, first);
+        bench.act(Action::Channel(ChannelMode::Mid));
+        bench.feed(rows(1, 300..500, &[(Side, -30.0), (Mid, -40.0)]));
+        bench.feed(vec![running("input:1.5", 2, Channels::Mono)]);
+        bench.feed(rows(2, 0..500, &[(Stereo, -17.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        // The mono part is about the right half. Before it only what was asked for is known.
+        let check = |bench: &mut Bench, names: [&str; 2], known: [bool; 2]| {
+            for (index, (name, known)) in names.into_iter().zip(known).enumerate() {
+                let mono = reading(bench, MAIN, index, [0.8, 0.5]);
+                assert!(mono.starts_with("Mono   "), "{mono}");
+                assert!(mono.contains("\u{2212}17.0 dB"), "{mono}");
+                let before = reading(bench, MAIN, index, [0.2, 0.5]);
+                assert!(before.starts_with(name), "{before}");
+                assert_eq!(before.contains(" dB"), known, "{before}");
+                assert_eq!(before.contains("not analysed"), !known, "{before}");
+            }
+        };
+        for held in [false, true] {
+            if held {
+                bench.act(Action::Freeze);
+            }
+            check(&mut bench, ["Mid", "Side"], [false, true]);
+            bench.act(Action::Undo);
+            check(&mut bench, ["Side", "Side"], [true, true]);
+            bench.act(Action::Redo);
+            check(&mut bench, ["Mid", "Side"], [false, true]);
+        }
+        for (name, title, known) in [("right", "Right", false), ("side", "Side", true)] {
+            bench.arrange(both(name));
+            check(&mut bench, [title; 2], [known; 2]);
+        }
+    }
+
     #[test]
     fn panels_behind_others_keep_their_history() {
         use Projection::{Left, Mid, Right, Stereo};

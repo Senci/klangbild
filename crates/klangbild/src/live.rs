@@ -110,6 +110,28 @@ impl Ring {
         self.total += 1;
     }
 
+    /// A copy that has nothing but these rows, which are in order. It shares whole blocks of them.
+    fn only(&self, rows: &VecDeque<Range<u64>>) -> Self {
+        let mut copy = Self::new(self.bins, self.total);
+        let oldest = self.total.saturating_sub(HISTORY as u64);
+        let mut slots = vec![Vec::new(); self.blocks.len()];
+        for row in rows.iter().cloned().flatten().filter(|row| *row >= oldest) {
+            slots[slot(row) / BLOCK].push(slot(row));
+        }
+        for (index, slots) in slots.into_iter().enumerate() {
+            let block = &self.blocks[index];
+            if slots.len() == BLOCK {
+                copy.blocks[index] = Arc::clone(block);
+                continue;
+            }
+            for slot in slots {
+                let from = &block[slot % BLOCK * self.bins..][..self.bins];
+                copy.row_mut(slot).copy_from_slice(from);
+            }
+        }
+        copy
+    }
+
     /// Adds a row that holds nothing.
     fn skip(&mut self) {
         self.row_mut(slot(self.total)).fill(0);
@@ -153,13 +175,25 @@ impl Ring {
 }
 
 /// The levels of one projection. Its rings have a row for each one of the timeline, also where there
-/// was no analysis of this projection.
+/// was no analysis of this projection. Rows of mono sources are in the rings of all of them.
 struct History {
     projection: Projection,
     stft: Arc<Mutex<Ring>>,
     mel: Arc<Mutex<Ring>>,
-    /// Numbers of the rows that were analysed, in order.
+    /// Numbers of the stereo rows that were analysed for this projection, in order.
     known: VecDeque<Range<u64>>,
+}
+
+/// Adds the number of the newest row to some that are in order, and forgets those that the rings no
+/// longer have.
+fn note_row(rows: &mut VecDeque<Range<u64>>, row: Option<u64>, total: u64) {
+    match (row, rows.back_mut()) {
+        (Some(row), Some(range)) if range.end == row => range.end += 1,
+        (Some(row), _) => rows.push_back(row..row + 1),
+        (None, _) => {}
+    }
+    let oldest = total.saturating_sub(HISTORY as u64);
+    while rows.pop_front_if(|range| range.end <= oldest).is_some() {}
 }
 
 impl History {
@@ -172,27 +206,33 @@ impl History {
         }
     }
 
-    fn push(&mut self, spectrum: Option<&Spectrum>, supported: &[bool]) {
+    /// One that has the rows of mono sources from another one.
+    fn beside(&self, projection: Projection, mono: &VecDeque<Range<u64>>) -> Self {
+        let copy = |ring: &Mutex<Ring>| {
+            let ring = ring.lock().expect("never poisoned");
+            Arc::new(Mutex::new(ring.only(mono)))
+        };
+        Self {
+            projection,
+            stft: copy(&self.stft),
+            mel: copy(&self.mel),
+            known: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, spectrum: Option<&Spectrum>, supported: &[bool], mono: bool) {
         let mut stft = self.stft.lock().expect("never poisoned");
         let mut mel = self.mel.lock().expect("never poisoned");
         let row = stft.total;
         if let Some(spectrum) = spectrum {
             stft.push(&spectrum.stft_db);
             mel.push_supported(&spectrum.mel_db, supported);
-            match self.known.back_mut() {
-                Some(range) if range.end == row => range.end += 1,
-                _ => self.known.push_back(row..row + 1),
-            }
         } else {
             stft.skip();
             mel.skip();
         }
-        let oldest = (row + 1).saturating_sub(HISTORY as u64);
-        while self
-            .known
-            .pop_front_if(|range| range.end <= oldest)
-            .is_some()
-        {}
+        let own = spectrum.filter(|_| !mono).map(|_| row);
+        note_row(&mut self.known, own, row + 1);
     }
 
     /// A copy that later rows cannot change.
@@ -282,6 +322,9 @@ pub struct Signal {
     /// At least one, and besides those above others that were shown before, until nothing is left
     /// of them.
     histories: Vec<History>,
+    /// Numbers of the analysed rows of mono sources, in order. They belong to no choice of a
+    /// channel, so they are in all histories.
+    mono: VecDeque<Range<u64>>,
     /// Where the rows of all rings lie in time, and what the input was. It also knows a source of
     /// which nothing has arrived yet, unlike the rows.
     pub timeline: Timeline,
@@ -308,6 +351,7 @@ impl Signal {
             stream: None,
             wanted: vec![Projection::Stereo],
             histories: vec![History::new(Projection::Stereo, 1025, 0)],
+            mono: VecDeque::new(),
             timeline: Timeline::new(512, 2048, 48_000),
             engine: 0,
             edge: 0.0,
@@ -328,6 +372,7 @@ impl Signal {
             stream: self.stream.clone(),
             wanted: self.wanted.clone(),
             histories: self.histories.iter().map(History::snapshot).collect(),
+            mono: self.mono.clone(),
             timeline: self.timeline.clone(),
             scope: self.scope.clone(),
             stereo: self.stereo.clone(),
@@ -464,6 +509,7 @@ impl Signal {
     fn restart(&mut self, bins: usize, hop: usize, sample_rate: u32) {
         let first = self.wanted.first().copied().unwrap_or_default();
         self.histories = vec![History::new(first, bins, 0)];
+        self.mono.clear();
         self.timeline = Timeline::new(hop, 2 * bins.saturating_sub(1), sample_rate);
         self.edge = 0.0;
     }
@@ -478,8 +524,8 @@ impl Signal {
         histories.find(|history| history.projection == projection)
     }
 
-    /// The rows of a projection. If there are none it is the ring of another one, of which
-    /// [`Self::columns`] then shows nothing.
+    /// The rows of a projection. One without a history has only those of mono sources, which every
+    /// other one has as well. [`Self::columns`] shows nothing else of it.
     pub fn ring(&self, projection: Projection, mel: bool) -> &Arc<Mutex<Ring>> {
         let history = self.history(projection).unwrap_or(&self.histories[0]);
         if mel { &history.mel } else { &history.stft }
@@ -490,32 +536,36 @@ impl Signal {
     pub fn columns(&self, projection: Projection, strip: &Strip) -> (Vec<Column>, Vec<bool>) {
         let all = self.timeline.columns(strip);
         let mut columns = all.clone();
-        let none = VecDeque::new();
-        let known = self.history(projection).map_or(&none, |it| &it.known);
-        self.timeline.restrict(&mut columns, known);
+        let own = self.history(projection).map(|it| &it.known);
+        let known = own.into_iter().flatten().chain(&self.mono);
+        let mut known: Vec<_> = known.cloned().collect();
+        known.sort_unstable_by_key(|range| range.start);
+        self.timeline.restrict(&mut columns, &known);
         let pairs = all.iter().zip(&columns);
         let missing = pairs.map(|(all, own)| all.count > 0 && own.count == 0);
         let missing = missing.collect();
         (columns, missing)
     }
 
-    /// The part of a row that belongs into the history of a projection. All of them show the only
-    /// channel of a mono source.
+    /// The part of a row that belongs into the history of a projection. The only channel of a mono
+    /// source belongs into all of them.
     fn part<'a>(&self, row: &'a SpectrumRow, projection: Projection) -> Option<&'a Spectrum> {
         if self.is_mono() {
-            let asked = self.wanted.contains(&projection);
-            return row.spectra.first().filter(|_| asked);
+            return row.spectra.first();
         }
         let mut spectra = row.spectra.iter();
         spectra.find(|spectrum| spectrum.projection == projection)
     }
 
-    /// Makes histories for what is asked for and has arrived.
-    fn admit(&mut self, row: &SpectrumRow, total: u64) {
-        let bins = self.bins();
+    /// Makes histories for what is asked for and has arrived. Mono sources need none of their own.
+    fn admit(&mut self, row: &SpectrumRow) {
+        if self.is_mono() {
+            return;
+        }
         for projection in self.wanted.clone() {
             if self.history(projection).is_none() && self.part(row, projection).is_some() {
-                self.histories.push(History::new(projection, bins, total));
+                let new = self.histories[0].beside(projection, &self.mono);
+                self.histories.push(new);
             }
         }
     }
@@ -540,13 +590,18 @@ impl Signal {
         if !self.timeline.push(self.moment(row.centre), row.gap_before) {
             return false;
         }
-        self.admit(row, total);
+        self.admit(row);
+        let is_mono = self.is_mono();
         let mut histories = std::mem::take(&mut self.histories);
         for history in &mut histories {
-            history.push(self.part(row, history.projection), &row.mel_supported);
+            let part = self.part(row, history.projection);
+            history.push(part, &row.mel_supported, is_mono);
         }
-        let wanted = &self.wanted;
-        let is_empty = |it: &History| it.known.is_empty() && !wanted.contains(&it.projection);
+        let measured = is_mono && !row.spectra.is_empty();
+        note_row(&mut self.mono, measured.then_some(total), total + 1);
+        // During a mono source, those that are asked for have nothing of their own either.
+        let needed = |it: &History| !is_mono && self.wanted.contains(&it.projection);
+        let is_empty = |it: &History| it.known.is_empty() && !needed(it);
         if let Some(at) = histories.iter().position(is_empty)
             && histories.len() > 1
         {
@@ -1845,6 +1900,102 @@ pub mod tests {
         assert_eq!(ring.level(1, 0).map(f32::round), Some(-20.0));
         let mono = |epoch| now.timeline.is_mono_at(place(now, epoch, 1024));
         assert_eq!([mono(1), mono(2)], [false, true]);
+    }
+
+    #[test]
+    fn every_channel_finds_the_rows_of_mono_sources() {
+        use Projection::{Left, Mid, Side, Stereo};
+        let play = |live: &mut Live, epoch, from: u64, count, levels: &[_]| {
+            for index in from..from + count {
+                let row = row_of(epoch, 1024 + index * 512, levels);
+                live.apply(Event::Spectrum(row));
+            }
+        };
+        // What both rings show at a row of a source.
+        let level = |signal: &Signal, projection, epoch, index: u64| {
+            let centre = place(signal, epoch, 1024 + index * 512);
+            let strip = Strip::new(centre + 256.0, 512.0, 1);
+            let (columns, missing) = signal.columns(projection, &strip);
+            assert_eq!(columns[0].count == 0, missing[0]);
+            let read = |mel| {
+                let ring = signal.ring(projection, mel).lock().unwrap();
+                let stored = (columns[0].count > 0).then(|| ring.stored(columns[0].first, 0));
+                stored.map(|stored| dequantize(f32::from(stored)).round())
+            };
+            assert_eq!(read(false), read(true));
+            read(false)
+        };
+        let mut live = Live::new();
+        live.want(&[Side]);
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        play(&mut live, 1, 0, 3, &[(Side, -10.0)]);
+        live.apply(running("input:1.5", 2, Channels::Mono));
+        play(&mut live, 2, 0, 3, &[(Stereo, -20.0)]);
+        // Nobody asked for anything, so this is a real gap.
+        live.want(&[]);
+        play(&mut live, 2, 3, 2, &[]);
+        live.want(&[Mid]);
+        play(&mut live, 2, 5, 2, &[(Stereo, -25.0)]);
+        live.apply(running("output:1.5", 3, Channels::Stereo));
+        play(&mut live, 3, 0, 3, &[(Mid, -30.0)]);
+        live.apply(running("input:1.5", 4, Channels::Mono));
+        play(&mut live, 4, 0, 3, &[(Stereo, -40.0)]);
+        assert!(live.freeze());
+        // A channel that is asked for only now has them as well.
+        live.apply(running("output:1.5", 5, Channels::Stereo));
+        live.want(&[Left]);
+        play(&mut live, 5, 0, 3, &[(Left, -50.0)]);
+
+        for signal in [live.now(), live.view()] {
+            for it in Projection::ALL {
+                let only = |own, level| (it == own).then_some(level);
+                assert_eq!(level(signal, it, 1, 1), only(Side, -10.0), "{it:?}");
+                assert_eq!(level(signal, it, 2, 1), Some(-20.0), "{it:?}");
+                assert_eq!(level(signal, it, 2, 3), None, "{it:?}");
+                assert_eq!(level(signal, it, 2, 6), Some(-25.0), "{it:?}");
+                assert_eq!(level(signal, it, 3, 1), only(Mid, -30.0), "{it:?}");
+                assert_eq!(level(signal, it, 4, 1), Some(-40.0), "{it:?}");
+            }
+        }
+        let now = live.now();
+        assert_eq!(level(now, Left, 5, 1), Some(-50.0));
+        assert_eq!(level(now, Side, 5, 1), None);
+    }
+
+    #[test]
+    fn a_mono_source_takes_the_memory_of_one_channel() {
+        let one = (1025 + MEL_BANDS) * HISTORY * size_of::<u16>();
+        let mut live = Live::new();
+        live.want(&Projection::ALL);
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        let levels = Projection::ALL.map(|it| (it, -20.0));
+        for index in 0..100 {
+            live.apply(Event::Spectrum(row_of(1, 1024 + index * 512, &levels)));
+        }
+        live.apply(running("input:1.5", 2, Channels::Mono));
+        let play = |live: &mut Live, from: u64| {
+            for index in from..from + HISTORY as u64 + 10 {
+                live.apply(Event::Spectrum(row(2, 1024 + index * 512, -30.0)));
+            }
+        };
+        play(&mut live, 0);
+        assert_eq!(memory(&live), one, "all channels are the same one");
+        assert!(live.freeze());
+        play(&mut live, 5000);
+        assert_eq!(memory(&live), 2 * one);
+        // Channels that come next share these rows, except in blocks that get others.
+        live.resume();
+        live.apply(running("output:1.5", 3, Channels::Stereo));
+        live.apply(Event::Spectrum(row_of(3, 1024, &levels)));
+        let blocks = 5 * one / (HISTORY / BLOCK);
+        assert!(memory(&live) <= one + 2 * blocks, "{}", memory(&live));
+        for it in Projection::ALL {
+            let ring = live.now().ring(it, false).lock().unwrap();
+            let newest = ring.total() - 1;
+            assert_eq!(ring.level(newest, 0).map(f32::round), Some(-20.0));
+            let mut rows = newest + 1 - HISTORY as u64..newest;
+            assert!(rows.all(|row| ring.level(row, 0).map(f32::round) == Some(-30.0)));
+        }
     }
 
     #[test]
