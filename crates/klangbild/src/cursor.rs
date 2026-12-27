@@ -65,6 +65,8 @@ pub struct Link {
     pub hovered: Option<Cursor>,
     /// Whether it was hidden, and the pointer has not moved since.
     pub hidden: bool,
+    /// Whether what is left of the last movement of the wheel means nothing any longer.
+    pub wheel_done: bool,
     /// For the panel being drawn.
     pub mark: Mark,
     /// What that panel says about the moment, if it does not show it.
@@ -919,6 +921,53 @@ mod tests {
         assert_eq!(spans(&bench), first);
         bench.act(Action::Undo);
         assert_eq!(spans(&bench), [12.0, 5.0]);
+    }
+
+    #[test]
+    fn undo_ends_a_wheel_that_is_still_gliding() {
+        let undo = || {
+            let mut events = press(Key::Z);
+            for event in &mut events {
+                if let Event::Key { modifiers, .. } = event {
+                    *modifiers = Modifiers::CTRL;
+                }
+            }
+            events
+        };
+        for delay in [0, 1, 5, 10, 50] {
+            let mut bench = bench(&format!("link-glide-{delay}"));
+            let picture = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.7, 0.3))]);
+            let edge = |bench: &Bench| bench.feed_lock().live.view().edge;
+            let before = edge(&bench);
+            // It zooms and pans at once.
+            bench.pass(MAIN, vec![wheel(vec2(80.0, 120.0))]);
+            assert_ne!(spans(&bench), [12.0, 5.0]);
+            for _ in 0..delay {
+                bench.pass(MAIN, Vec::new());
+            }
+            bench.pass(MAIN, undo());
+            let lifted = Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: Vec2::ZERO,
+                phase: eframe::egui::TouchPhase::End,
+                source: eframe::egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            };
+            bench.pass(MAIN, vec![lifted]);
+            bench.settle();
+            assert!(bench.rest());
+            assert_eq!(spans(&bench), [12.0, 5.0], "after {delay} passes");
+            assert_eq!(edge(&bench), before, "after {delay} passes");
+            assert!(bench.app.history.can_redo(), "after {delay} passes");
+            // The next movement counts again, and is a step of its own.
+            bench.pass(MAIN, vec![wheel(vec2(0.0, 60.0))]);
+            bench.settle();
+            assert!(spans(&bench)[0] < 12.0);
+            bench.act(Action::Undo);
+            assert!(bench.rest());
+            assert_eq!((spans(&bench), edge(&bench)), (vec![12.0, 5.0], before));
+        }
     }
 
     #[test]

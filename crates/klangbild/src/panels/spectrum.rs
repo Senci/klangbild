@@ -408,7 +408,7 @@ fn navigate(
     response: &Response,
     cx: &mut PanelCx<'_>,
 ) {
-    let Some(at) = response.hover_pos() else {
+    let Some(at) = response.hover_pos().filter(|_| !cx.link.wheel_done) else {
         return;
     };
     let (scroll, pinch) = ui.input(|input| (input.smooth_scroll_delta(), input.zoom_delta()));
