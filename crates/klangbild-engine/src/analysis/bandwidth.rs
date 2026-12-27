@@ -1,7 +1,7 @@
 //! Effective bandwidth and a possible low-pass edge. A heuristic about the
 //! signal; it says nothing about codecs or provenance.
 
-use klangbild_core::{Bandwidth, Reading};
+use klangbild_core::{Bandwidth, Projection, Reading};
 
 use super::spectrum::Stft;
 
@@ -69,6 +69,7 @@ impl BandwidthMeter {
                 self.frame[0] = x - mean;
                 self.stft.push(&self.frame);
             }
+            self.stft.project(Projection::Stereo);
             for (sum, p) in self.current.iter_mut().zip(&self.stft.power) {
                 *sum += p / self.channels as f64;
             }

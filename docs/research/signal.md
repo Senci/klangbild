@@ -44,6 +44,20 @@ Defaults/test fixtures below use 48 kHz unless specified; `F` is actual sample r
 - Default display `10 log10(mean_c A_c²)` in −110…0 dBFS (colour limits only), never `(L+R)/2` before FFT. Linear Hz is calibrated; log-Hz axis may remap display only. Cost `O(C N log N)`/hop; ~94 stereo row pairs/s and 42.7 ms support at 48 kHz, 23.4375 Hz/bin. Cache FFT across panels.
 - Acceptance: 1500 Hz at amplitude 0.5 ⇒ bin 64, −6.0206 dBFS ±0.02 and `ΣP=0.125±1e−5`. Identical antiphase channels keep that level; DC 0.25 ⇒ bin 0, −12.041±0.02 dBFS, not doubled. A 1500→6000 Hz linear sweep over 1 s has ridge within one bin of centre-time frequency, outside end windows.
 
+### Projections
+
+- What a spectrum is taken from, applied to the complex bins, which equals transforming the projected samples. With `|X|²` replaced in the formulas above: stereo `(|L|²+|R|²)/2`, left `|L|²`, right `|R|²`, mid `|L+R|²/2`, side `|L−R|²/2`. So `M=(L+R)/√2`, `S=(L−R)/√2`, and mid and side together hold the power of left and right; stereo holds half of it.
+- Mid can exceed 0 dBFS without any clipped sample: equal full-scale tones give +3.01 dBFS. A mono source has one channel and no projections.
+- Cost `O(N)` per projection and hop. The transforms are shared, one per channel, however many are asked for.
+- Acceptance: 1500 Hz at amplitude 0.5, ±0.02 dB, `−` for the display floor:
+
+| Signal | Stereo | Left | Right | Mid | Side |
+|---|---:|---:|---:|---:|---:|
+| only left | −9.0309 | −6.0206 | − | −9.0309 | −9.0309 |
+| equal | −6.0206 | −6.0206 | −6.0206 | −3.0103 | − |
+| opposite | −6.0206 | −6.0206 | −6.0206 | − | −3.0103 |
+| right at half | −8.0618 | −6.0206 | −12.0412 | −5.5091 | −15.0515 |
+
 ### Pseudo-spectrogram = log-Mel band power
 
 - “Pseudo” means transformed/reduced time–frequency data with a different measurement scale, not a second FFT or a file-forensics view. Use Mel for an inexpensive overview that gives lower frequencies more display rows without improving FFT resolution. [Reassignment/synchrosqueezing](https://ieeexplore.ieee.org/document/6853609/) sharpens ridges rather than summarizing bands; skip extra transforms/unstable weak-coefficient estimates. [Constant-Q](https://proceedings.scipy.org/articles/Majora-7b98e3ed-003.pdf) is better for musical intervals but uses frequency-dependent support; not our overview. [Chroma](https://librosa.org/doc/main/_modules/librosa/filters.html) folds octaves into pitch classes and discards absolute frequency; not suitable for auditing.

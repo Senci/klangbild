@@ -11,7 +11,8 @@ use std::{
 };
 
 use klangbild_core::{
-    Channels, Command, Engine, Event, Meters, SourceId, SourceInfo, SourceKind, SpectrumRow, Status,
+    Channels, Command, Engine, Event, Meters, Projection, SourceId, SourceInfo, SourceKind,
+    SpectrumRow, Status,
 };
 
 use crate::{
@@ -326,7 +327,7 @@ fn a_pinned_device_returns_only_as_itself() {
 /// Level of a bin in the last row.
 fn level(rows: &[SpectrumRow], hz: f64) -> f32 {
     let bin = (hz * 2048.0 / 48_000.0).round() as usize;
-    rows.last().unwrap().stft_db[bin]
+    rows.last().unwrap().spectra[0].stft_db[bin]
 }
 
 fn expect_level(rows: &[SpectrumRow], hz: f64, amplitude: f32) {
@@ -451,6 +452,18 @@ fn live_capture_in_an_isolated_graph() {
         "our own stream is hidden: {:?}",
         ui.sources
     );
+
+    println!("single channels, also of the next source");
+    let asked = vec![Projection::Side, Projection::Mid];
+    ui.engine.send(Command::Observe(asked));
+    let (_, rows) = ui.capture(Command::FollowDefaultOutput, "kb_a");
+    let last = rows.last().unwrap();
+    let found: Vec<_> = last.spectra.iter().map(|s| s.projection).collect();
+    assert_eq!(found, [Projection::Mid, Projection::Side]);
+    // The same tone in both channels.
+    expect_level(&rows, 1500.0, 0.2 * std::f32::consts::SQRT_2);
+    assert!(last.spectra[1].stft_db.iter().all(|&db| db < -100.0));
+    ui.engine.send(Command::Observe(vec![Projection::Stereo]));
 
     println!("the default changes");
     ui.statuses.clear();

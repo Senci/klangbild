@@ -92,6 +92,7 @@ impl Inbox {
     pub fn send(&self, command: Command) {
         self.post(|pending| match command {
             Command::Configure(config) => pending.configure = Some(config),
+            Command::Observe(spectra) => pending.observe = Some(spectra),
             Command::ResetMeters => pending.reset_meters = true,
             source => pending.source = Some(source),
         });
@@ -694,6 +695,9 @@ impl Control {
         if let Some(config) = pending.configure {
             self.command(Command::Configure(config), connection);
         }
+        if let Some(spectra) = pending.observe {
+            self.command(Command::Observe(spectra), connection);
+        }
         if let Some(command) = pending.source {
             self.command(command, connection);
         }
@@ -720,6 +724,9 @@ impl Control {
             Command::ResetMeters => self.jobs.post(|pending| pending.reset_meters = true),
             Command::Configure(config) => {
                 self.jobs.post(|pending| pending.configure = Some(config));
+            }
+            Command::Observe(spectra) => {
+                self.jobs.post(|pending| pending.observe = Some(spectra));
             }
         }
     }

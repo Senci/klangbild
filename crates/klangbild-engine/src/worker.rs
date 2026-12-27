@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use klangbild_core::{AnalysisConfig, AuditId};
+use klangbild_core::{AnalysisConfig, AuditId, Projection};
 
 use crate::{
     analysis::Analyzer,
@@ -31,6 +31,21 @@ pub(crate) enum Job {
         id: AuditId,
         path: PathBuf,
     },
+}
+
+/// What streams are analysed for, now and later.
+pub(crate) struct Wishes {
+    config: AnalysisConfig,
+    spectra: Vec<Projection>,
+}
+
+impl Default for Wishes {
+    fn default() -> Self {
+        Self {
+            config: AnalysisConfig::default(),
+            spectra: vec![Projection::Stereo],
+        }
+    }
 }
 
 /// Turns ring blocks into analyzer input, keeping track of what is missing.
@@ -68,11 +83,13 @@ impl Live {
 
     /// The analyzer, created for the format published before the first block or
     /// loss, with the loss count brought up to date.
-    fn analyzer(&mut self, config: AnalysisConfig) -> &mut Analyzer {
+    fn analyzer(&mut self, wishes: &Wishes) -> &mut Analyzer {
         let analyzer = self.analyzer.get_or_insert_with(|| {
             let rate = self.shared.rate.load(Ordering::Acquire);
             let channels = self.shared.channels.load(Ordering::Acquire) as usize;
-            Analyzer::new(rate, channels, self.epoch, config)
+            let mut analyzer = Analyzer::new(rate, channels, self.epoch, wishes.config);
+            analyzer.observe(&wishes.spectra);
+            analyzer
         });
         analyzer.dropped_frames = self
             .shared
@@ -83,7 +100,7 @@ impl Live {
     }
 
     /// Analyses what is in the ring now; false if it was empty.
-    pub fn drain(&mut self, config: AnalysisConfig, events: &Events) -> bool {
+    pub fn drain(&mut self, wishes: &Wishes, events: &Events) -> bool {
         let epoch = self.epoch;
         let mut publish = |event| events.push_current(epoch, event);
         let available = self.blocks.slots();
@@ -95,7 +112,7 @@ impl Live {
             for frame in &block.pcm[..block.frames as usize] {
                 pcm.extend_from_slice(&frame[..channels]);
             }
-            let analyzer = self.analyzer(config);
+            let analyzer = self.analyzer(wishes);
             if block.frame != analyzer.frame() || block.gap_before {
                 analyzer.gap(block.frame.saturating_sub(analyzer.frame()));
             }
@@ -107,14 +124,14 @@ impl Live {
         let losses = self.shared.losses.load(Ordering::Acquire);
         if losses != self.losses {
             self.losses = losses;
-            self.analyzer(config).lost(&mut publish);
+            self.analyzer(wishes).lost(&mut publish);
         }
         available > 0
     }
 }
 
 pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
-    let mut config = AnalysisConfig::default();
+    let mut wishes = Wishes::default();
     let mut live: Option<Live> = None;
     let mut busy = false;
     loop {
@@ -128,10 +145,16 @@ pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
             return;
         }
         if let Some(new) = pending.configure {
-            config = new;
+            wishes.config = new;
             if let Some(analyzer) = live.as_mut().and_then(|l| l.analyzer.as_mut()) {
-                analyzer.configure(config);
+                analyzer.configure(new);
             }
+        }
+        if let Some(new) = pending.observe {
+            if let Some(analyzer) = live.as_mut().and_then(|l| l.analyzer.as_mut()) {
+                analyzer.observe(&new);
+            }
+            wishes.spectra = new;
         }
         match pending.source {
             Some(Job::Stream {
@@ -153,7 +176,7 @@ pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
         }
         busy = live
             .as_mut()
-            .is_some_and(|live| live.drain(config, &events));
+            .is_some_and(|live| live.drain(&wishes, &events));
     }
 }
 
@@ -183,7 +206,7 @@ mod tests {
     }
 
     fn drain(live: &mut Live, events: &Events) -> Vec<Event> {
-        live.drain(AnalysisConfig::default(), events);
+        live.drain(&Wishes::default(), events);
         std::iter::from_fn(|| events.pop()).collect()
     }
 
@@ -254,7 +277,7 @@ mod tests {
         let (mut writer, mut live, events) = setup();
         for _ in 0..300 {
             feed(&mut writer, 0.5, BLOCK);
-            live.drain(AnalysisConfig::default(), &events);
+            live.drain(&Wishes::default(), &events);
         }
         let before = drain(&mut live, &events);
         assert!(matches!(
@@ -301,7 +324,7 @@ mod tests {
 
         for _ in 0..8 {
             feed(&mut writer, 0.5, BLOCK);
-            live.drain(AnalysisConfig::default(), &events);
+            live.drain(&Wishes::default(), &events);
         }
         live.reset_meters();
         drain(&mut live, &events);
@@ -341,5 +364,45 @@ mod tests {
         }
         events.next_epoch();
         assert!(drain(&mut live, &events).is_empty());
+    }
+
+    #[test]
+    fn a_request_for_spectra_holds_for_later_streams() {
+        let wishes = Wishes {
+            spectra: vec![Projection::Side, Projection::Left],
+            ..Wishes::default()
+        };
+        // Also one that has begun before anything was known about its format.
+        for channels in [2, 1, 2] {
+            let (mut writer, mut live, events) = setup();
+            live.shared.channels.store(channels, Ordering::Relaxed);
+            for _ in 0..16 {
+                let data = [0.5f32.to_le_bytes(); BLOCK * 2].concat();
+                let size = BLOCK * channels as usize * 4;
+                writer.chunk(
+                    &data[..size],
+                    0,
+                    size as u32,
+                    4 * channels as i32,
+                    Broken::default(),
+                );
+            }
+            live.drain(&wishes, &events);
+            let rows = std::iter::from_fn(|| events.pop()).filter_map(|event| match event {
+                Event::Spectrum(row) => Some(row),
+                _ => None,
+            });
+            let expected = match channels {
+                1 => vec![Projection::Stereo],
+                _ => vec![Projection::Left, Projection::Side],
+            };
+            let mut count = 0;
+            for row in rows {
+                let found: Vec<_> = row.spectra.iter().map(|s| s.projection).collect();
+                assert_eq!(found, expected);
+                count += 1;
+            }
+            assert!(count > 0);
+        }
     }
 }
