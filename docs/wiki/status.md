@@ -42,6 +42,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Only files that Klangbild wrote are read and replaced as settings; a copy is kept if saving would drop anything
 - [x] "Save settings now" reports only what it did, "Set aside" is its own command, Klangbild's own writers take turns, and a linked settings file stays a link
 - [x] Linked cursor, freeze and time zoom across panels and windows
 - [x] Exports replace only exported layouts or empty files; settings that nobody has read are never replaced; quitting drops only what it names; failures stay visible
