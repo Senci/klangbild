@@ -148,16 +148,28 @@ pub fn step(
     let first = (projection.edge - projection.span).max(timeline.oldest() as f64);
     let start = known.unwrap_or((first + projection.edge) / 2.0);
     let far = (projection.span / 100.0).max(timeline.hop());
+    let shown = |row: &f64| *row >= first && projection.holds(*row);
     let row = |forward| {
         let row = timeline.row_from(start + towards * far, forward);
-        row.filter(|row| *row >= first && projection.holds(*row))
+        row.filter(shown)
+    };
+    // The last row on screen in a direction, for a step that is too long for what is left.
+    let last = |forward: bool| {
+        let (edge, back) = if forward {
+            (projection.edge - 1.0, -timeline.hop())
+        } else {
+            (first, timeline.hop())
+        };
+        let nearest = timeline.row_from(edge, !forward)?;
+        // The nearest one can be just outside.
+        let row = Some(nearest).filter(shown);
+        let row = row.or_else(|| timeline.row_from(nearest + back, !forward));
+        row.filter(|row| shown(row) && (*row > start) == forward)
     };
     let found = if known.is_some() && towards == 0.0 {
         None
-    } else if towards > 0.0 {
-        row(true)
-    } else if towards < 0.0 {
-        row(false)
+    } else if towards != 0.0 {
+        row(towards > 0.0).or_else(|| last(towards > 0.0))
     } else {
         row(false).or_else(|| row(true))
     };

@@ -593,6 +593,30 @@ mod tests {
     }
 
     #[test]
+    fn the_keyboard_reaches_both_ends_of_a_picture() {
+        let mut bench = bench("cursor-ends");
+        let own = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, own);
+        for seconds in [2.0, 3.3, 5.0] {
+            bench.app.workspace.set_span(own, seconds);
+            // The end of the picture is between two rows, closer to the one after it.
+            let newest = bench.feed_lock().live.view().timeline.end();
+            let now = bench.feed_lock().live.view().edge;
+            bench.run(Command::Pan(newest - 9856.0 - now));
+            let edge = bench.feed_lock().live.view().edge as u64;
+            let start = edge - (f64::from(seconds) * 48_000.0).round() as u64;
+            // Rows are 512 samples apart.
+            let last = edge / 512 * 512;
+            let first = start.next_multiple_of(512);
+            for (key, end) in [(Key::ArrowRight, last), (Key::ArrowLeft, first)] {
+                (0..120).for_each(|_| drop(bench.pass(MAIN, press(key))));
+                let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
+                assert_eq!(frame, end, "{seconds} s, {key:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_moment_right_after_a_picture_is_not_in_it() {
         let mut bench = bench("cursor-edge");
         let own = panel(&bench, MAIN, 0);
