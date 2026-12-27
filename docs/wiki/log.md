@@ -157,3 +157,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - The last review advised against a release because of touch pinch. The lead released it as a known gap; see decision 30.
 - The same review confirmed that the two known ways to lose a file are closed, and found four more points about saving, listed in [status](status.md).
 - 218 app and 86 engine tests pass. Not verified: a real Hyprland desktop, real audio devices, touch devices.
+
+## 2026-12-27 | verify | Four saving points fixed
+
+- Sonnet 5.6 fixed them and saw every new test fail on the old code first.
+- The lead ran Astra's probes: links stay links, and 50 simultaneous saves lost no layout. The probe for "Save settings now" was rewritten, because it demanded the old behaviour. 227 app and 86 engine tests pass.
+- Not verified: network drives. No second model has read this change yet.

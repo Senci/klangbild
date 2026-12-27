@@ -66,6 +66,7 @@ pub enum Action {
     ZoomReset,
     ResetSettings,
     SaveSettings,
+    SetAside,
     Quit,
 }
 
@@ -129,6 +130,7 @@ pub const ACTIONS: &[Entry] = &[
     entry(Action::ZoomReset, "zoom-reset", "Default interface size", "General", Some("Ctrl+0")),
     entry(Action::ResetSettings, "reset-settings", "Reset all settings", "General", None),
     entry(Action::SaveSettings, "save-settings", "Save settings now", "General", None),
+    entry(Action::SetAside, "set-aside", "Set aside the settings file", "General", None),
     entry(Action::Quit, "quit", "Quit", "General", Some("Ctrl+Q")),
 
     entry(Action::Add(Kind::Spectrogram), "add-spectrogram", "Add spectrogram", "Panels", None),
@@ -238,6 +240,7 @@ impl Action {
             Self::CycleTheme => "dark light colours colors appearance",
             Self::ZoomIn | Self::ZoomOut | Self::ZoomReset => "scale font text",
             Self::SaveSettings => "write configuration",
+            Self::SetAside => "move away backup configuration",
             Self::PanelOptions => "settings range palette grid",
             Self::Maximize => "fullscreen zoom",
             Self::DuplicatePanel => "copy clone split",
