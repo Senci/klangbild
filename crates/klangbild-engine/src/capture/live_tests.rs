@@ -11,8 +11,8 @@ use std::{
 };
 
 use klangbild_core::{
-    Channels, Command, Engine, Event, Meters, Projection, SourceId, SourceInfo, SourceKind,
-    SpectrumRow, Status,
+    Channels, Command, Demand, Engine, Event, Meters, Projection, SourceId, SourceInfo, SourceKind,
+    SpectrumRow, Status, WaveBlock,
 };
 
 use crate::{
@@ -116,6 +116,7 @@ struct Ui<E> {
     sources: Vec<SourceInfo>,
     statuses: Vec<Status>,
     rows: Vec<SpectrumRow>,
+    waves: Vec<WaveBlock>,
     meters: Option<Meters>,
     stereo_frames: usize,
 }
@@ -127,6 +128,7 @@ impl<E: Engine> Ui<E> {
             sources: Vec::new(),
             statuses: Vec::new(),
             rows: Vec::new(),
+            waves: Vec::new(),
             meters: None,
             stereo_frames: 0,
         }
@@ -141,6 +143,7 @@ impl<E: Engine> Ui<E> {
                     self.statuses.push(s);
                 }
                 Event::Spectrum(row) => self.rows.push(row),
+                Event::Wave { blocks, .. } => self.waves.extend_from_slice(&blocks),
                 Event::Meters(m) => self.meters = Some(m),
                 Event::Stereo(_) => self.stereo_frames += 1,
                 _ => {}
@@ -455,15 +458,29 @@ fn live_capture_in_an_isolated_graph() {
 
     println!("single channels, also of the next source");
     let asked = vec![Projection::Side, Projection::Mid];
-    ui.engine.send(Command::Observe(asked));
+    ui.engine.send(Command::Observe(Demand {
+        spectra: asked,
+        wave: true,
+    }));
     let (_, rows) = ui.capture(Command::FollowDefaultOutput, "kb_a");
     let last = rows.last().unwrap();
+    let blocks = ui.waves.iter();
+    let blocks: Vec<_> = blocks
+        .filter(|it| it.start.epoch == last.centre.epoch)
+        .collect();
+    assert!(blocks.len() > 100, "{}", blocks.len());
+    for pair in blocks.windows(2) {
+        let end = pair[0].start.frame + u64::from(pair[0].frames);
+        assert!(pair[1].gap_before || pair[1].start.frame == end);
+    }
+    let peak = blocks.iter().map(|it| it.levels[0].max).fold(0.0, f32::max);
+    assert!((0.19..0.7).contains(&peak), "{peak}");
     let found: Vec<_> = last.spectra.iter().map(|s| s.projection).collect();
     assert_eq!(found, [Projection::Mid, Projection::Side]);
     // The same tone in both channels.
     expect_level(&rows, 1500.0, 0.2 * std::f32::consts::SQRT_2);
     assert!(last.spectra[1].stft_db.iter().all(|&db| db < -100.0));
-    ui.engine.send(Command::Observe(vec![Projection::Stereo]));
+    ui.engine.send(Command::Observe(Demand::default()));
 
     println!("the default changes");
     ui.statuses.clear();

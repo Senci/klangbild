@@ -6,8 +6,8 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
 
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{
-    AnalysisConfig, Edge, Event, FLOOR_DB, Loudness, Meters, Projection, Reading, ScopeFrame,
-    SpectrumRow, StereoFrame, TriggerMode,
+    AnalysisConfig, Demand, Edge, Event, FLOOR_DB, Loudness, Meters, Projection, Reading,
+    ScopeFrame, SpectrumRow, StereoFrame, TriggerMode,
 };
 
 use super::{
@@ -43,10 +43,18 @@ fn sine(f: f64, a: f64, n: usize) -> Vec<f32> {
 /// What the spectra of every projection say about one stereo signal.
 fn project(samples: &[f32]) -> Out {
     let mut analyzer = Analyzer::new(F, 2, 1, AnalysisConfig::default());
-    analyzer.observe(&Projection::ALL);
+    analyzer.observe(&spectra(&Projection::ALL));
     let mut out = Out::default();
     feed(&mut analyzer, &mut out, samples);
     out
+}
+
+/// Demand for these spectra and nothing else.
+fn spectra(projections: &[Projection]) -> Demand {
+    Demand {
+        spectra: projections.to_vec(),
+        wave: false,
+    }
 }
 
 fn projections(row: &SpectrumRow) -> Vec<Projection> {
@@ -181,7 +189,7 @@ fn rows_have_the_spectra_that_were_asked_for_last() {
         (Some(vec![Mid]), vec![Mid]),
     ] {
         if let Some(asked) = asked {
-            analyzer.observe(&asked);
+            analyzer.observe(&spectra(&asked));
         }
         let mut out = Out::default();
         feed(&mut analyzer, &mut out, &samples);
@@ -216,7 +224,7 @@ fn a_mono_source_answers_with_its_only_channel() {
     let tone = sine(1500.0, 0.5, 4096);
     for (asked, expected) in [(vec![Side, Left], vec![Stereo]), (vec![], vec![])] {
         let mut analyzer = Analyzer::new(F, 1, 1, AnalysisConfig::default());
-        analyzer.observe(&asked);
+        analyzer.observe(&spectra(&asked));
         let mut out = Out::default();
         feed(&mut analyzer, &mut out, &tone);
         assert_eq!(projections(&out.rows[0]), expected);
@@ -235,7 +243,7 @@ fn load_of_one_two_and_five_projections() {
     let samples = stereo(&noise(1, 0.1, frames), &noise(2, 0.1, frames));
     for count in [0, 1, 2, 5] {
         let mut analyzer = Analyzer::new(F, 2, 1, AnalysisConfig::default());
-        analyzer.observe(&Projection::ALL[..count]);
+        analyzer.observe(&spectra(&Projection::ALL[..count]));
         let mut hops: Vec<f64> = Vec::new();
         // One hop at a time, as the worker does it at most.
         for hop in samples.chunks(1024) {

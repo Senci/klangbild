@@ -4,7 +4,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -12,6 +12,8 @@ use std::{
 use klangbild_core::{Event, Status, Waker};
 
 pub(crate) const MAX_ROWS: usize = 256;
+/// Batches of wave blocks. They last at least as long as the rows.
+const MAX_WAVES: usize = 256;
 const MAX_STATUSES: usize = 64;
 
 #[derive(Default)]
@@ -88,6 +90,24 @@ impl Events {
                     next.gap_before |= next.centre.epoch == old.centre.epoch;
                 }
             }
+            Event::Wave { blocks, .. } => {
+                let is_wave = |e: &Event| matches!(e, Event::Wave { .. });
+                if queue.iter().filter(|e| is_wave(e)).count() == MAX_WAVES
+                    && let Some(at) = queue.iter().position(is_wave)
+                    && let Some(Event::Wave { blocks: old, .. }) = queue.remove(at)
+                    && let Some(lost) = old.iter().rfind(|block| block.gap_before)
+                {
+                    // As for the rows.
+                    let next = queue.iter_mut().find_map(|e| match e {
+                        Event::Wave { blocks, .. } => Some(blocks),
+                        _ => None,
+                    });
+                    let next = Arc::make_mut(next.unwrap_or(blocks));
+                    if let Some(next) = next.first_mut() {
+                        next.gap_before |= next.start.epoch == lost.start.epoch;
+                    }
+                }
+            }
             // Only the newest of these matters.
             Event::Scope(_)
             | Event::Stereo(_)
@@ -135,9 +155,11 @@ impl Events {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, atomic::AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
 
-    use klangbild_core::{AuditReport, Channels, Format, Meters, Reading, SpectrumRow, Stamp};
+    use klangbild_core::{
+        AuditReport, Channels, Format, Meters, Reading, SpectrumRow, Stamp, WaveBlock,
+    };
 
     use super::*;
 
@@ -236,6 +258,39 @@ mod tests {
         let marked = std::iter::from_fn(|| events.pop())
             .filter(|event| matches!(event, Event::Spectrum(row) if row.gap_before));
         assert_eq!(marked.count(), 0, "nothing was lost in the second session");
+    }
+
+    #[test]
+    fn a_slow_ui_loses_only_old_blocks_and_no_mark_of_a_loss() {
+        let block = |epoch, frame, gap_before| WaveBlock {
+            start: Stamp { epoch, frame },
+            frames: 32,
+            gap_before,
+            levels: Default::default(),
+        };
+        let batch = |blocks: &[WaveBlock]| Event::Wave {
+            sample_rate: 48_000,
+            blocks: blocks.into(),
+        };
+        // The mark says nothing about another session.
+        for (epoch, moves_on) in [(1, true), (2, false)] {
+            let events = Events::new(Arc::new(|| {}));
+            // The loss is inside the batch that has to go.
+            events.push(batch(&[block(1, 0, false), block(1, 100, true)]));
+            for index in 1..=MAX_WAVES as u64 {
+                events.push(batch(&[block(epoch, index * 512, false)]));
+            }
+            let left: Vec<_> = std::iter::from_fn(|| events.pop())
+                .filter_map(|event| match event {
+                    Event::Wave { blocks, .. } => Some(blocks[0]),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(left.len(), MAX_WAVES);
+            assert_eq!(left[0].start.frame, 512);
+            assert_eq!(left[0].gap_before, moves_on);
+            assert!(left[1..].iter().all(|block| !block.gap_before));
+        }
     }
 
     #[test]
