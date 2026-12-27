@@ -45,7 +45,8 @@ pub fn mark(view: &Wave, signal: &Signal, cursor: &Cursor) -> Mark {
     }
 }
 
-/// By the same steps as in a spectrogram. There is no frequency to change.
+/// By the same steps as in a spectrogram, but over the samples that the waveform holds. It begins
+/// before the first row of a spectrum and ends after the last one. There is no frequency to change.
 pub fn step(view: &Wave, signal: &Signal, from: Mark, side: Side) -> Option<Moment> {
     let known = match from.time {
         When::At(position) => Some(position),
@@ -56,7 +57,8 @@ pub fn step(view: &Wave, signal: &Signal, from: Mark, side: Side) -> Option<Mome
         Side::Right if known.is_some() => 1.0,
         _ => 0.0,
     };
-    TimeAxis::new(view.seconds, signal).step(&signal.timeline, known, towards)
+    let held = |position, forward| signal.wave.held_from(position, forward);
+    TimeAxis::new(view.seconds, signal).step(&signal.timeline, held, known, towards)
 }
 
 /// One trace with a place of its own.

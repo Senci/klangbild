@@ -60,36 +60,42 @@ impl TimeAxis {
         }
     }
 
-    /// One hundredth of the picture before or after `known`, but never less than one row. Time
-    /// without rows is stepped over. Without a place to start from it is the middle.
-    pub fn step(&self, timeline: &Timeline, known: Option<f64>, towards: f64) -> Option<Moment> {
+    /// One hundredth of the picture before or after `known`, but never less than one row. Without a
+    /// place to start from it is the middle.
+    ///
+    /// `held` returns a position if the view has something there, or else the next one in a
+    /// direction (forward if that is set). What it does not have is stepped over.
+    pub fn step(
+        &self,
+        timeline: &Timeline,
+        held: impl Fn(f64, bool) -> Option<f64>,
+        known: Option<f64>,
+        towards: f64,
+    ) -> Option<Moment> {
         let first = (self.edge - self.span).max(timeline.oldest() as f64);
         let start = known.unwrap_or((first + self.edge) / 2.0);
         let far = (self.span / 100.0).max(timeline.hop());
-        let shown = |row: &f64| *row >= first && self.holds(*row);
-        let row = |forward| {
-            let row = timeline.row_from(start + towards * far, forward);
-            row.filter(shown)
-        };
-        // The last row on screen in a direction, for a step that is too long for what is left.
+        let shown = |place: &f64| *place >= first && self.holds(*place);
+        let next = |forward| held(start + towards * far, forward).filter(shown);
+        // The last place on screen in a direction, for a step that is too long for what is left.
         let last = |forward: bool| {
             let (edge, back) = if forward {
                 (self.edge - 1.0, -timeline.hop())
             } else {
                 (first, timeline.hop())
             };
-            let nearest = timeline.row_from(edge, !forward)?;
+            let nearest = held(edge, !forward)?;
             // The nearest one can be just outside.
-            let row = Some(nearest).filter(shown);
-            let row = row.or_else(|| timeline.row_from(nearest + back, !forward));
-            row.filter(|row| shown(row) && (*row > start) == forward)
+            let place = Some(nearest).filter(shown);
+            let place = place.or_else(|| held(nearest + back, !forward));
+            place.filter(|place| shown(place) && (*place > start) == forward)
         };
         let found = if known.is_some() && towards == 0.0 {
             None
         } else if towards != 0.0 {
-            row(towards > 0.0).or_else(|| last(towards > 0.0))
+            next(towards > 0.0).or_else(|| last(towards > 0.0))
         } else {
-            row(false).or_else(|| row(true))
+            next(false).or_else(|| next(true))
         };
         timeline.moment(found.unwrap_or(start))
     }

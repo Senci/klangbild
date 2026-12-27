@@ -128,7 +128,8 @@ pub fn step(
     // The first step only brings the cursor to the middle.
     let (towards, up) = if is_set { (towards, up) } else { (0.0, 0.0) };
 
-    let moment = projection.time.step(timeline, known, towards);
+    let rows = |position, forward| timeline.row_from(position, forward);
+    let moment = projection.time.step(timeline, rows, known, towards);
 
     let unit = from.hz.map_or(0.5, |[low, high]| {
         let axis = projection.axis;

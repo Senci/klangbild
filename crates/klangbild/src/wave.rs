@@ -113,6 +113,18 @@ impl Waveform {
         }
     }
 
+    /// The sample at a position if it is in a block, or else the next one in a direction that is.
+    pub fn held_from(&self, position: f64, forward: bool) -> Option<f64> {
+        let at = position.round() as i64;
+        let next = self.covered.partition_point(|it| it.to <= at);
+        let sample = match self.covered.get(next) {
+            Some(it) if it.from <= at => at,
+            it if forward => it?.from,
+            _ => self.covered[next.checked_sub(1)?].to - 1,
+        };
+        Some(sample as f64)
+    }
+
     /// What the columns of a picture show.
     pub fn columns(&self, timeline: &Timeline, strip: &Strip) -> Vec<WaveColumn> {
         // What is missing at the end is on its way, or was never asked for.

@@ -2924,6 +2924,103 @@ mod tests {
         }
     }
 
+    /// Presses an arrow until the cursor stays where it is, and returns where it was.
+    fn walk(bench: &mut Bench, key: Key) -> Vec<Moment> {
+        let mut moments = Vec::new();
+        for _ in 0..400 {
+            bench.pass(MAIN, press(key));
+            let moment = bench.app.cursor.and_then(|cursor| cursor.moment);
+            let moment = moment.expect("the cursor has a moment");
+            if moments.last() == Some(&moment) {
+                return moments;
+            }
+            moments.push(moment);
+        }
+        panic!("it never ends: {moments:?}");
+    }
+
+    #[test]
+    fn arrows_reach_both_ends_of_a_waveform_without_any_spectrum() {
+        // The first row needs 8192 samples.
+        for end in [512, 7168, 49_152] {
+            let mut bench = Bench::new("wave-keys-short");
+            let mut root = tabs("waveform");
+            root["tabs"][0]["settings"] = json!({ "seconds": 1.0 });
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            let id = panel(&bench, MAIN, 0);
+            bench.app.workspace.focus(MAIN, id);
+            bench.app.document.settings.analysis.fft_size = 8192;
+            bench.rest();
+            bench.feed(vec![named("Synth", 1, Channels::Stereo)]);
+            for start in (0..end).step_by(512) {
+                if start + 512 >= 8192 {
+                    let mut row = row(1, start + 512 - 4096, -25.0);
+                    row.spectra.clear();
+                    bench.feed(vec![EngineEvent::Spectrum(row)]);
+                }
+                bench.feed(steady(1, start..start + 512, levels([0.4; 4], -20.0)));
+            }
+            bench.act(Action::Freeze);
+            bench.rest();
+            let right = walk(&mut bench, Key::ArrowRight);
+            let left = walk(&mut bench, Key::ArrowLeft);
+            let first = end.saturating_sub(48_000);
+            assert_eq!(right.last().unwrap().frame, end - 1);
+            assert_eq!(left.last().unwrap().frame, first);
+            // By the same coarse steps as in a spectrogram, and never on the spot.
+            let frames: Vec<_> = left.iter().rev().map(|moment| moment.frame).collect();
+            let steps: Vec<_> = frames.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert!(steps.iter().skip(1).all(|step| *step == 512), "{steps:?}");
+            let texts = texts(&bench.pass(MAIN, Vec::new()).0).join(" ");
+            assert!(texts.contains("Left peak \u{2212}8.0 dBFS"), "{texts}");
+        }
+    }
+
+    #[test]
+    fn arrows_in_a_waveform_skip_what_it_does_not_hold() {
+        let scene = crate::wave::tests::Scene::new();
+        let mut bench = Bench::new("wave-keys-gaps");
+        let root = split("column", tabs("waveform"), tabs("spectrogram"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        let panels = [0, 1].map(|index| panel(&bench, MAIN, index));
+        bench.feed(waves(&scene, Reading::Pending));
+        bench.act(Action::Freeze);
+        for id in panels {
+            bench.app.workspace.set_span(id, 3.5);
+        }
+        bench.app.workspace.focus(MAIN, panels[0]);
+        bench.rest();
+        walk(&mut bench, Key::ArrowLeft);
+        let right = walk(&mut bench, Key::ArrowRight);
+        let mut left = walk(&mut bench, Key::ArrowLeft);
+        left.reverse();
+        let mut ends = Vec::new();
+        for moments in [right, left] {
+            let mut visited = std::collections::HashSet::new();
+            let places = moments.iter().map(|moment| {
+                let holds = |part: &(u64, std::ops::Range<u64>, bool)| {
+                    part.0 == moment.era.epoch && part.1.contains(&moment.frame)
+                };
+                visited.insert(scene.parts.iter().position(holds).expect("a gap"));
+                scene.at(moment.era.epoch, moment.frame)
+            });
+            let places: Vec<_> = places.collect();
+            assert!(places.is_sorted_by(|a, b| a < b), "{places:?}");
+            assert_eq!(visited.len(), scene.parts.len(), "{visited:?}");
+            ends.push([places[0], places[places.len() - 1]]);
+        }
+        // The first press of each walk is one step away from where the other one ended.
+        let last = scene.end - 1;
+        assert_eq!(ends, [[1680, last], [0, last - 1680]]);
+        // Both pictures show the moment, also if only one has anything there.
+        bench.pass(MAIN, Vec::new());
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let whole = Rect::EVERYTHING;
+        let lines = lines(&shapes, whole).0;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], lines[1]);
+    }
+
     #[test]
     fn a_reading_says_which_input_reached_full_scale() {
         let read = |name: &str, channels: Channels, peaks: [f32; 4]| {
