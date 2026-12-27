@@ -27,7 +27,7 @@ use crate::{
 /// Where time and frequency lie in a picture.
 struct Projection {
     axis: FrequencyAxis,
-    /// Right edge and width in samples, on the axis of the timeline.
+    /// Right edge and width in whole samples, on the axis of the timeline.
     edge: f64,
     span: f64,
 }
@@ -51,7 +51,7 @@ impl Projection {
                 FrequencyAxis::new(view.scale, min, max)
             },
             edge: signal.edge,
-            span: f64::from(view.seconds) * f64::from(rate),
+            span: (f64::from(view.seconds) * f64::from(rate)).round(),
         }
     }
 
@@ -244,8 +244,8 @@ pub fn show(
         let rate = f64::from(rate);
         let newest = cx.live.newest_edge(linked);
         let times = Times {
-            back: ((newest - signal.edge) / rate) as f32,
-            seconds: view.seconds,
+            back: ((newest - projection.edge) / rate) as f32,
+            seconds: (projection.span / rate) as f32,
             known: ((newest - signal.timeline.era_start()) / rate) as f32,
             newest: if cx.live.holds(linked) {
                 "frozen"

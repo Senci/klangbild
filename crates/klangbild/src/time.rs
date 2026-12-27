@@ -7,7 +7,7 @@
 //! Views exchange moments, never positions. Between two sources there is a border instead of time,
 //! because nobody knows how long that took.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, ops::Range};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -136,45 +136,43 @@ impl Column {
 
 /// A part of the axis, divided into columns of pixels. Whatever is about a column asks this, so
 /// that the picture, the pointer and the stamps agree on where it begins and ends.
+///
+/// It counts whole samples. A width in samples that is not whole would have to be rounded, and then
+/// a picture could begin a little before the sample it was asked to begin with.
 #[derive(Clone, Copy, Debug)]
 pub struct Strip {
-    edge: f64,
-    step: f64,
-    width: usize,
+    start: i64,
+    span: i64,
+    width: i64,
 }
 
 impl Strip {
-    /// `span` samples up to `edge`.
+    /// `span` samples up to `edge`, which is not part of it.
     pub fn new(edge: f64, span: f64, width: usize) -> Self {
-        let width = width.max(1);
+        let span = (span.round() as i64).max(1);
         Self {
-            edge,
-            step: span / width as f64,
-            width,
+            start: edge.round() as i64 - span,
+            span,
+            width: width.max(1) as i64,
         }
     }
 
-    /// Where a column begins. The one before it ends there.
-    fn left(&self, x: usize) -> f64 {
-        self.edge - (self.width as f64 - x as f64) * self.step
+    /// The samples in a column: those whose distance from the start, times the width, is at least
+    /// `x` spans and less than `x + 1`. There may be none if it is magnified that much.
+    fn samples(&self, x: usize) -> Range<i64> {
+        let first = |x: i64| self.start + (x * self.span + self.width - 1) / self.width;
+        first(x as i64)..first(x as i64 + 1)
     }
 
+    /// The middle of a column, which can lie between two samples.
     pub fn centre(&self, x: usize) -> f64 {
-        (self.left(x) + self.left(x + 1)) / 2.0
+        self.start as f64 + (x as f64 + 0.5) * self.span as f64 / self.width as f64
     }
 
     /// The column that a position is in, or else the nearest one.
     pub fn column(&self, position: f64) -> usize {
-        let guess = ((position - self.left(0)) / self.step).floor();
-        let mut x = guess.clamp(0.0, self.width as f64 - 1.0) as usize;
-        // Dividing can end up on the wrong side of an edge.
-        while x > 0 && position < self.left(x) {
-            x -= 1;
-        }
-        while x + 1 < self.width && position >= self.left(x + 1) {
-            x += 1;
-        }
-        x
+        let sample = (position.floor() as i64 - self.start).clamp(0, self.span - 1);
+        (sample * self.width / self.span) as usize
     }
 }
 
@@ -507,27 +505,26 @@ impl Timeline {
     pub fn columns(&self, strip: &Strip) -> Vec<Column> {
         let gaps = self.gaps();
         let mut open = 0;
-        let mut columns = Vec::with_capacity(strip.width);
-        for x in 0..strip.width {
-            let (from, to) = (strip.left(x), strip.left(x + 1));
+        let mut columns = Vec::with_capacity(strip.width as usize);
+        for x in 0..strip.width as usize {
+            let samples = strip.samples(x);
             let mut column = Column::default();
-            while gaps.get(open).is_some_and(|gap| (gap.1 as f64) < from) {
+            while gaps.get(open).is_some_and(|gap| gap.1 < samples.start) {
                 open += 1;
             }
             for (start, end, kind) in &gaps[open..] {
-                let (start, end) = (*start as f64, *end as f64);
-                if start >= to {
+                if *start >= samples.end {
                     break;
                 }
                 // One without a length belongs to the column it lies in.
-                if end > from || (start == end && start >= from) {
+                if *end > samples.start || (start == end && samples.contains(start)) {
                     column.gaps |= kind.bit();
                 }
             }
             if column.is_border() {
                 column.gaps = Gap::Border.bit();
             } else {
-                self.gather(&mut column, from, to);
+                self.gather(&mut column, samples);
                 if column.count == 0 {
                     self.magnify(&mut column, strip.centre(x));
                 }
@@ -537,25 +534,27 @@ impl Timeline {
         columns
     }
 
-    /// The position that a column stands for, or `None` if there is no time in it.
+    /// The sample that a column stands for, or `None` if there is no time in it.
     pub fn position_in(&self, strip: &Strip, x: usize, column: Column) -> Option<f64> {
+        let samples = strip.samples(x);
+        let middle = samples.start + (samples.end - samples.start) / 2;
         // The first and the last column can begin before the history, or end after it.
-        let at = strip.centre(x).max(self.oldest() as f64).min(self.end());
-        let inside = (strip.left(x)..strip.left(x + 1)).contains(&at);
-        (inside && !column.is_border()).then_some(at)
+        let at = middle.max(self.oldest()).min(self.end() as i64);
+        (samples.contains(&at) && !column.is_border()).then_some(at as f64)
     }
 
     /// All rows whose centre is in a column.
-    fn gather(&self, column: &mut Column, from: f64, to: f64) {
-        let gone = |run: &Run| (self.last_centre(run) as f64) < from;
+    fn gather(&self, column: &mut Column, samples: Range<i64>) {
+        let gone = |run: &Run| self.last_centre(run) < samples.start;
         for run in self.runs.range(self.runs.partition_point(gone)..) {
-            let row = |at: f64| ((at - run.start as f64) / self.hop()).ceil().max(0.0) as u64;
-            let (begin, end) = (row(from), row(to).min(run.rows));
+            // The first row at or after a sample.
+            let row = |at: i64| ((at - run.start).max(0) + self.hop - 1) / self.hop;
+            let (begin, end) = (row(samples.start), row(samples.end).min(run.rows as i64));
             if begin >= end {
                 break;
             }
             if column.count == 0 {
-                column.first = slot(run.row + begin);
+                column.first = slot(run.row + begin as u64);
             }
             column.count += (end - begin) as u32;
         }
@@ -650,9 +649,11 @@ pub mod tests {
             Self { rows, border, end }
         }
 
-        /// The edges of a column in a picture of the end.
+        /// The first sample of a column in a picture of the end, and the first one after it. Worked
+        /// out in whole samples and from the right, unlike in [`Strip`].
         pub fn column(&self, span: f64, width: usize, x: usize) -> [f64; 2] {
-            [x, x + 1].map(|x| self.end - (width as f64 - x as f64) * (span / width as f64))
+            let (span, width) = (span.round() as i64, width as i64);
+            [x, x + 1].map(|x| self.end - ((width - x as i64) * span / width) as f64)
         }
 
         pub fn seen(&self, [from, to]: [f64; 2]) -> Seen {
@@ -730,6 +731,61 @@ pub mod tests {
                     let era = moment.map(|moment| moment.era.epoch);
                     let expected = (!column.is_border()).then_some(row.epoch);
                     assert_eq!(era, expected, "{width} px, {span}: {column:?}");
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{faults:?}");
+    }
+
+    #[test]
+    fn a_picture_has_exactly_the_edges_it_was_asked_for() {
+        let mut faults = std::collections::BTreeMap::new();
+        for span in [384_000, 91_200, 99_991] {
+            // A source of exactly this length, with another one before and after it.
+            let mut timeline = timeline(&[(1, 1024), (1, 1536)]);
+            let rows = (span - WINDOW) / HOP + 1;
+            for row in 0..rows {
+                timeline.push(at(2, 1024 + row * HOP), false);
+            }
+            timeline.heard(at(2, span));
+            timeline.push(at(3, 1024), false);
+            let start = place(&timeline, at(2, 0));
+            let end = place(&timeline, at(2, span));
+            assert_eq!(end - start, span as f64);
+            let before = timeline.borders().map(|(from, to, _)| (from, to));
+            let before: Vec<_> = before.collect();
+            assert_eq!(
+                (before[0].0, before[1].1),
+                (end, start),
+                "right at both edges"
+            );
+            for width in 1..=4000 {
+                let columns = timeline.columns(&Strip::new(end, span as f64, width));
+                let mut fault = |what| *faults.entry((what, span)).or_insert(0) += 1;
+                if columns[0].is_border() {
+                    fault("a border at the left edge");
+                }
+                if columns[width - 1].is_border() {
+                    fault("a border at the right edge");
+                }
+                // Both ends of the source are there, where whole samples say.
+                for row in [0, rows - 1] {
+                    let sample = 1024 + row * HOP;
+                    let column = columns[(sample * width as u64 / span) as usize];
+                    let slots = column.first..column.first + column.count;
+                    if column.toward != 0.0 || !slots.contains(&(2 + row as u32)) {
+                        fault("a row that is missing");
+                    }
+                }
+                // One sample more at each side does touch the borders, but in one column only.
+                if width % 97 == 2 {
+                    let strip = Strip::new(end + 1.0, span as f64 + 2.0, width);
+                    let columns = timeline.columns(&strip);
+                    let borders = columns.iter().filter(|column| column.is_border());
+                    let ends = [columns[0], columns[width - 1]];
+                    if borders.count() != 2 || !ends.iter().all(|column| column.is_border()) {
+                        fault("a border that is missing");
+                    }
                 }
             }
         }

@@ -1381,6 +1381,8 @@ impl App {
                 let span = self.workspace.span().unwrap_or_default();
                 let feed = self.feed.lock().expect("never poisoned");
                 let samples = f64::from(span) * f64::from(feed.live.view().sample_rate()) / 10.0;
+                // The same way back.
+                let samples = samples.round();
                 let towards = if side == Side::Left { -1.0 } else { 1.0 };
                 self.commands.push(Command::Pan(towards * samples));
             }

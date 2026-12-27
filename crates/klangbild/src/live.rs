@@ -630,7 +630,7 @@ impl Live {
         if let Some(held) = &mut self.held {
             let newest = held.signal.timeline.end();
             let oldest = held.signal.timeline.oldest() as f64 + span / 2.0;
-            let edge = edge.max(oldest.min(newest)).min(newest);
+            let edge = edge.max(oldest.min(newest)).min(newest).round();
             held.signal.edge = edge;
         }
     }
@@ -678,7 +678,7 @@ impl Live {
         let target = newest - LAG * hop;
         signal.edge += elapsed * f64::from(signal.sample_rate());
         signal.edge += (target - signal.edge) * (elapsed * 4.0).min(1.0);
-        signal.edge = signal.edge.clamp(newest - 12.0 * hop, newest);
+        signal.edge = signal.edge.clamp(newest - 12.0 * hop, newest).round();
     }
 
     /// Whether spectrograms still have to scroll. A source that sends nothing stands still.
