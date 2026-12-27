@@ -573,6 +573,11 @@ impl Signal {
         (columns, missing)
     }
 
+    /// Whether a held picture ends before the newest input that it knows.
+    pub fn looks_back(&self) -> bool {
+        self.is_held && self.edge < self.timeline.end()
+    }
+
     /// Centre of the row that a view shows if nobody asks for another moment: the newest one, or in
     /// a held picture the last one up to its right edge. An earlier source never stands in for one
     /// that has none yet.

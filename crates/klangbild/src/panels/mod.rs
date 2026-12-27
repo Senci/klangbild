@@ -180,7 +180,7 @@ pub fn note(panel: &Panel, live: &Live, scene: &Scene, told: bool) -> Option<Str
     let held = live.holds(panel.linked);
     let (age, waits) = age_of_reading(panel, live);
     // Any reading beside pictures that look back has to say it as well.
-    let looks_back = held && signal.edge < signal.timeline.end();
+    let looks_back = signal.looks_back();
     match scene.mark.time {
         When::Absent(text) => Some(text.to_owned()),
         // Pointing at an old trace does not make it any younger.
@@ -335,6 +335,16 @@ pub fn is_animated(panel: &Panel, live: &Live) -> bool {
         // The light also has to fade.
         View::Stereo(_) => scrolling && live.seen(panel.linked).stereo_reading().is_some(),
         _ => false,
+    }
+}
+
+/// Whether a panel looks different if the right edge of the held picture moves. `turned` says that
+/// it begins or ends to look back, which even a view without a history tells.
+pub fn follows_edge(view: &View, turned: bool) -> bool {
+    match view {
+        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) | View::Waveform(_) => true,
+        View::Scope(_) | View::Stereo(_) | View::Meters(_) => turned,
+        View::Audit => false,
     }
 }
 

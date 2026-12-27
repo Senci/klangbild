@@ -176,7 +176,7 @@ impl Shown {
             (When::Absent(why), _) => (State::Gone(why), None),
             (_, None) => (State::Waiting, None),
             (_, row) if frozen => {
-                let back = signal.edge < signal.timeline.end();
+                let back = signal.looks_back();
                 (State::Held { back }, row)
             }
             (_, Some(row)) if is_old(signal, row) => (State::Late, Some(row)),
@@ -2201,6 +2201,72 @@ mod tests {
             assert_eq!(chosen.y_range(), area.y_range());
             let y = area.bottom() - 70.0 / 96.0 * area.height();
             assert!((dot.y - y).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn whatever_moves_a_held_picture_redraws_all_that_depends_on_it() {
+        use crate::command::Command;
+        // The last one is behind another tab, which has nothing to do with time.
+        for (kind, hidden) in [
+            ("spectrum", false),
+            ("spectrogram", false),
+            ("waveform", false),
+            ("scope", false),
+            ("stereo", false),
+            ("meters", false),
+            ("spectrum", true),
+        ] {
+            let mut bench = Bench::new("graph-pan");
+            bench.ctx.enable_accesskit();
+            let mut other = tabs(kind);
+            if hidden {
+                let front = tabs("audit")["tabs"][0].clone();
+                other["tabs"].as_array_mut().unwrap().insert(0, front);
+            }
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("spectrogram") },
+                { "number": 2, "root": other },
+            ] }));
+            bench.feed(crate::cursor::tests::signal());
+            bench.feed(rows(1, 602..1100, &[(Projection::Stereo, -51.0)]));
+            let id = panel(&bench, MAIN, 0);
+            bench.app.workspace.focus(MAIN, id);
+            bench.act(Action::Freeze);
+            assert!(bench.rest());
+            let shown = |bench: &mut Bench| {
+                let (shapes, _) = bench.pass(2, Vec::new());
+                format!("{shapes:?} {:?}", bench.spoken)
+            };
+            let end = bench.feed_lock().live.view().edge;
+            let mut before = shown(&mut bench);
+            let steps: [(&str, Command); 6] = [
+                ("pan", Command::Action(Action::Pan(Side::Left))),
+                ("zoom", Command::Span(id, 5.0, Some(end - 200_000.0))),
+                ("undo", Command::Action(Action::Undo)),
+                ("redo", Command::Action(Action::Redo)),
+                ("back", Command::Pan(9e9)),
+                (
+                    "resume",
+                    Command::Source(klangbild_core::SourceId("output:1.5".to_owned())),
+                ),
+            ];
+            for (name, command) in steps {
+                assert!(!bench.is_asked(2));
+                let edge = bench.feed_lock().live.view().edge;
+                bench.run(command);
+                let moved = bench.feed_lock().live.view().edge != edge;
+                assert!(moved || name == "resume", "{kind} {name}");
+                let asked = bench.is_asked(2);
+                let now = shown(&mut bench);
+                assert!(asked || now == before, "{kind} {name} is not redrawn");
+                assert!(
+                    !hidden || !asked || name == "resume",
+                    "{kind} {name} hidden"
+                );
+                bench.rest();
+                before = shown(&mut bench);
+            }
         }
     }
 }
