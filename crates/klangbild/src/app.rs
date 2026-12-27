@@ -1776,6 +1776,72 @@ pub mod tests {
     }
 
     #[test]
+    fn an_export_through_missing_folders_never_replaces_the_settings_file() {
+        use std::os::unix::fs::symlink;
+        let mut bench = Bench::new("export-missing");
+        bench.run(Command::SaveAs("Private draft".to_owned()));
+        assert!(bench.quits());
+        let (file, folder) = (bench.file(), bench.folder.clone());
+        symlink(&folder, folder.join("alias")).unwrap();
+        symlink("gone", folder.join("dangling")).unwrap();
+        std::fs::hard_link(&file, folder.join("hard.json")).unwrap();
+        let state = || {
+            let entries = std::fs::read_dir(&folder).unwrap();
+            let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            let hard = std::fs::read(folder.join("hard.json")).unwrap();
+            (std::fs::read(&file).unwrap(), hard, names)
+        };
+        let before = state();
+        // The same folder as seen from the current one.
+        let depth = std::env::current_dir().unwrap().components().count() - 1;
+        let relative = PathBuf::from("../".repeat(depth)).join(folder.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.join("workspace.json").exists());
+
+        let mut wrong = Vec::new();
+        for path in [
+            folder.join("new/../workspace.json"),
+            folder.join("a/b/c/../../../workspace.json"),
+            folder.join("a/../b/../workspace.json"),
+            folder.join("alias/new/../workspace.json"),
+            relative.join("new/../workspace.json"),
+            folder.join("new/../hard.json"),
+            folder.join("dangling/../workspace.json"),
+            folder.join("dangling/workspace.json"),
+        ] {
+            bench.app.problems.clear();
+            bench.app.question = None;
+            bench.run(Command::Export(path.clone()));
+            let told = !bench.quits() && bench.notice().contains("was not exported");
+            if !told || state() != before {
+                wrong.push(path);
+            }
+            // The next one starts from the same state.
+            for name in ["workspace.json", "hard.json"] {
+                std::fs::remove_file(folder.join(name)).unwrap();
+            }
+            std::fs::write(&file, &before.0).unwrap();
+            std::fs::hard_link(&file, folder.join("hard.json")).unwrap();
+            for name in ["new", "a/b/c", "a/b", "a", "b"] {
+                let _ = std::fs::remove_dir(folder.join(name));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // Folders for a file of its own are still created, also from a relative path.
+        for path in [
+            folder.join("new/deep/mine.json"),
+            relative.join("other/../new/mine.json"),
+        ] {
+            bench.app.problems.clear();
+            bench.run(Command::Export(path.clone()));
+            assert!(bench.quits(), "{}", bench.notice());
+            assert!(document::import_file(&path).is_ok());
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before.0);
+    }
+
+    #[test]
     fn quitting_waits_for_the_last_change_and_for_exports() {
         let mut bench = Bench::new("quit");
         let export = bench.folder.join("export.json");
