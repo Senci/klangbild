@@ -767,7 +767,13 @@ impl CallbackTrait for HistoryPaint {
             // Otherwise it would go on showing what it did before.
             gpu.panels.remove(&self.panel);
         }
-        self.ring.lock().expect("never poisoned").refused = !ready;
+        let mut ring = self.ring.lock().expect("never poisoned");
+        if ready {
+            ring.refused.remove(&self.panel);
+        } else {
+            ring.refused.insert(self.panel);
+        }
+        drop(ring);
         if ready == self.refused {
             let (ctx, window) = &self.window;
             ctx.request_repaint_of(*window);
@@ -1294,7 +1300,7 @@ mod tests {
             return;
         };
         let history = history(WIDTH, 3, Some(9));
-        let refused = |history: &History| history.ring.lock().unwrap().refused;
+        let refused = |history: &History| !history.ring.lock().unwrap().refused.is_empty();
         for _ in 0..3 {
             let pixels = small.draw(&history.picture(1.0, 0.0, view()));
             assert!(pixels.iter().all(|pixel| *pixel == 0), "nothing is drawn");
@@ -1305,6 +1311,64 @@ mod tests {
         let pixels = large.draw(&history.picture(1.0, 0.0, view()));
         assert!(pixels.iter().any(|pixel| *pixel != pixels[0]));
         assert!(!refused(&history));
+    }
+
+    #[test]
+    fn a_refused_panel_says_nothing_about_another_one_with_the_same_history() {
+        use std::sync::atomic::AtomicUsize;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let ctx = Context::default();
+        let count = Arc::clone(&requests);
+        ctx.set_request_repaint_callback(move |_| {
+            count.fetch_add(1, Relaxed);
+        });
+        // The histories fit, but not the columns of a picture that is wider than this.
+        let limit = |limits: &mut wgpu::Limits| limits.max_texture_dimension_2d = HISTORY as u32;
+        for order in [[1, 2], [2, 1]] {
+            let Some(mut screen) = Screen::with(limit) else {
+                eprintln!("skipped: no Vulkan device");
+                return;
+            };
+            let history = history(WIDTH, 3, Some(9));
+            let refused = |panel: PanelId| {
+                let ring = history.ring.lock().unwrap();
+                ring.refused.contains(&panel)
+            };
+            // The second panel gets too wide, and narrow again.
+            for (pass, wide) in [true, true, true, false, false, true, true]
+                .iter()
+                .enumerate()
+            {
+                // As in the app: all panels are laid out before the first one is drawn.
+                let told = order.map(refused);
+                // Until egui itself needs no more frames.
+                for _ in 0..4 {
+                    ctx.run_ui(Default::default(), |_| {})
+                        .drop_without_applying_deltas();
+                }
+                requests.store(0, Relaxed);
+                for (panel, told) in order.into_iter().zip(told) {
+                    let mut paint = history.picture(1.0, 0.0, view());
+                    (paint.panel, paint.refused) = (panel, told);
+                    paint.window.0 = ctx.clone();
+                    if panel == 2 && *wide {
+                        paint.columns.resize(HISTORY + 1, Column::default());
+                    }
+                    let shown = screen.draw(&paint).iter().any(|pixel| *pixel != 0);
+                    let what = format!("{order:?}, pass {pass}, panel {panel}");
+                    assert_eq!(shown, panel == 1 || !wide, "{what}");
+                }
+                assert_eq!(order.map(refused), order.map(|it| it == 2 && *wide));
+                // Another frame is needed only if what was said is no longer right.
+                let changed = [0, 3, 5].contains(&pass);
+                assert_eq!(
+                    requests.load(Relaxed) > 0,
+                    changed,
+                    "{order:?}, pass {pass}"
+                );
+            }
+        }
     }
 
     #[test]

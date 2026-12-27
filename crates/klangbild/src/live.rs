@@ -1,7 +1,7 @@
 //! Latest data from the engine, ready to draw.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     ops::Range,
     path::PathBuf,
     sync::{
@@ -21,6 +21,7 @@ use klangbild_core::{
 };
 
 use crate::{
+    layout::PanelId,
     time::{Column, Era, Gap, Moment, Strip, Timeline},
     widgets::number,
 };
@@ -51,8 +52,9 @@ pub struct Ring {
     total: u64,
     /// The ring that this is a copy of, if any.
     origin: Weak<Mutex<Ring>>,
-    /// Whether the graphics card had no memory for it.
-    pub refused: bool,
+    /// Panels whose picture of it did not fit on the graphics card. Others can still show it,
+    /// because every picture also needs something of its own there.
+    pub refused: HashSet<PanelId>,
 }
 
 impl Ring {
@@ -64,7 +66,7 @@ impl Ring {
             blocks: vec![empty; HISTORY / BLOCK],
             total,
             origin: Weak::new(),
-            refused: false,
+            refused: HashSet::new(),
         }
     }
 
@@ -72,7 +74,7 @@ impl Ring {
     pub fn hold(ring: &Arc<Mutex<Self>>) -> Arc<Mutex<Self>> {
         let mut copy = ring.lock().expect("never poisoned").clone();
         copy.origin = Arc::downgrade(ring);
-        copy.refused = false;
+        copy.refused.clear();
         Arc::new(Mutex::new(copy))
     }
 

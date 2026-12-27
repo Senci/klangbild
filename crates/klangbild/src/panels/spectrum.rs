@@ -218,7 +218,7 @@ pub fn show(
     let ring = cx.live.seen(cx.link.linked).ring(shown, mel);
     let (bins, total, refused) = {
         let ring = ring.lock().expect("never poisoned");
-        (ring.bins(), ring.total(), ring.refused)
+        (ring.bins(), ring.total(), ring.refused.contains(&panel))
     };
     let size = pixels(ui, plot);
     let range = view.max_db - view.min_db;
