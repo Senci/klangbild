@@ -1,5 +1,7 @@
 //! Panels inside one window: headers, tools, menus, and dragging them around.
 
+use std::rc::Rc;
+
 use eframe::egui::{
     self, Align, CornerRadius, Id, Layout as UiLayout, Popup, PopupCloseBehavior, Rect, Response,
     RichText, Sense, Stroke, Ui, UiBuilder, WidgetText, pos2, vec2,
@@ -11,8 +13,8 @@ use crate::{
     command::Command,
     cursor::Mark,
     layout::{Axis, MAIN, Panel, PanelId, View},
-    live::{Live, Shown},
-    panels::{self, PanelCx},
+    live::Shown,
+    panels::{self, PanelCx, Scene},
     settings::Headers,
     theme::font,
     widgets::{
@@ -46,6 +48,8 @@ pub struct Viewer<'a> {
     pub shown: Shown,
     /// What the panels on screen show of the cursor.
     pub marks: Vec<(PanelId, Mark)>,
+    /// What the panels show in this frame, as far as anything has asked.
+    pub scenes: Vec<(PanelId, Rc<Scene>)>,
     /// Where the titles in the tab bars begin.
     pub titles: Vec<(PanelId, f32)>,
 }
@@ -66,7 +70,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn title(&mut self, panel: &mut Panel) -> WidgetText {
-        let title = panels::title(panel, self.cx.live);
+        let title = panels::title(panel, &self.scene(panel));
         RichText::new(title).font(font::strong()).into()
     }
 
@@ -80,7 +84,7 @@ impl TabViewer for Viewer<'_> {
         let whole = body.with_min_y(body.top() - header);
         let left = self.titles.iter().find(|(id, _)| *id == panel.id);
         let left = left.map_or(whole.left() + 8.0, |(_, left)| *left);
-        let end = left + title_width(ui, panel, self.cx.live) + 4.0;
+        let end = left + title_width(ui, panel, &self.scene(panel)) + 4.0;
         let room = self.room(ui, panel, whole.right() - 4.0 - end).0;
         let told = self.headers == Headers::Shown && room == Room::Word;
         self.cx.titled = self.headers == Headers::Shown;
@@ -141,8 +145,8 @@ impl TabViewer for Viewer<'_> {
     }
 }
 
-fn title_width(ui: &Ui, panel: &Panel, live: &Live) -> f32 {
-    text_width(ui, panels::title(panel, live), font::strong())
+fn title_width(ui: &Ui, panel: &Panel, scene: &Scene) -> f32 {
+    text_width(ui, panels::title(panel, scene), font::strong())
 }
 
 fn text_width(ui: &Ui, text: String, font: egui::FontId) -> f32 {
@@ -160,6 +164,17 @@ fn header_revealed(response: &Response, header: Rect) -> bool {
 }
 
 impl Viewer<'_> {
+    /// What a panel shows. The title asks first, and everything after it gets the same answer.
+    fn scene(&mut self, panel: &Panel) -> Rc<Scene> {
+        if let Some((_, scene)) = self.scenes.iter().find(|(id, _)| *id == panel.id) {
+            return Rc::clone(scene);
+        }
+        let cursor = self.cx.link.cursor.as_ref();
+        let scene = Rc::new(Scene::new(panel, self.cx.live, cursor));
+        self.scenes.push((panel.id, Rc::clone(&scene)));
+        scene
+    }
+
     fn run(&mut self, id: PanelId, action: Action) {
         self.cx.commands.push(Command::On(id, action));
     }
@@ -240,10 +255,14 @@ impl Viewer<'_> {
         };
         let background = content.interact(clip, content.scope_id().with("menu"), sense);
         self.cx.in_use = self.focused == Some(id);
+        let scene = self.scene(panel);
         let link = &mut self.cx.link;
         link.linked = panel.linked;
-        link.mark = panels::mark(panel, self.cx.live, link.cursor.as_ref());
-        link.note = panels::note(panel, self.cx.live, link.mark, told);
+        link.clear = body.top();
+        link.only_newest = panels::shows_only_newest(&panel.view);
+        link.mark = scene.mark;
+        link.note = panels::note(panel, self.cx.live, &scene, told);
+        link.scene = scene;
         panels::show(&mut content, rect, panel, &mut self.cx);
         // The panel under the pointer has just moved the cursor.
         let link = &self.cx.link;
@@ -400,8 +419,8 @@ impl Viewer<'_> {
                 let width = 372.0f32.min(available.width() - 40.0);
                 ui.set_width(width);
                 egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
-                    let heading =
-                        RichText::new(panels::title(panel, self.cx.live)).font(font::title());
+                    let heading = RichText::new(panels::title(panel, &self.cx.link.scene))
+                        .font(font::title());
                     let heading = heading.color(look.tokens.text);
                     let mut reset = |ui: &mut Ui| {
                         ui.add_enabled_ui(!panel.is_default(), |ui| {
@@ -450,7 +469,7 @@ impl Viewer<'_> {
 
     fn menu_items(&mut self, ui: &mut Ui, look: crate::widgets::Look, id: PanelId, panel: &Panel) {
         if let Some(old) = panel.view.channel() {
-            let mono = panels::has_one_channel(panel, self.cx.live);
+            let mono = self.scene(panel).has_one_channel;
             let mut channel = old;
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(9, 0))
@@ -583,7 +602,8 @@ impl Viewer<'_> {
         let (strip, body) = whole.split_top_bottom_at_y(whole.top() + header);
         // What fits next to the title, the most important first.
         let control = look.metrics.control;
-        let mut free = strip.width() - 16.0 - title_width(ui, panel, self.cx.live) - 4.0 - control;
+        let mut free =
+            strip.width() - 16.0 - title_width(ui, panel, &self.scene(panel)) - 4.0 - control;
         let has_options = panels::has_options(&panel.view) && free >= control;
         if has_options {
             free -= control;
@@ -601,7 +621,7 @@ impl Viewer<'_> {
         ui.painter()
             .rect_filled(strip, CornerRadius::ZERO, look.tokens.panel);
         let inner = strip.shrink2(vec2(8.0, 0.0));
-        let text = RichText::new(panels::title(panel, self.cx.live)).font(font::strong());
+        let text = RichText::new(panels::title(panel, &self.scene(panel))).font(font::strong());
         let text = text.color(look.tokens.text);
         // The way back always has its place, so a title that is too long ends before it.
         let place = inner.with_max_x((inner.right() - control - 4.0).max(inner.left()));

@@ -60,6 +60,17 @@ pub struct Part<'a> {
     pub is_newest: bool,
 }
 
+/// A single row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Row {
+    /// Counted from the first one ever.
+    pub number: u64,
+    pub centre: f64,
+    /// How many there are right before it, each one hop apart. Losses, time without an analysis and
+    /// other sources end that.
+    pub before: u64,
+}
+
 /// Rows that follow each other exactly one hop apart.
 #[derive(Clone, Debug, PartialEq)]
 struct Run {
@@ -391,6 +402,11 @@ impl Timeline {
         self.hop as f64
     }
 
+    /// Seconds from the centre of a row to the end of the samples behind it.
+    pub fn support(&self) -> f64 {
+        self.window as f64 / 2.0 / f64::from(self.sample_rate)
+    }
+
     /// The source that is on the axis last, if anything of it has arrived.
     pub fn era(&self) -> Option<Era> {
         let piece = self.pieces.back()?;
@@ -509,6 +525,19 @@ impl Timeline {
         pairs
             .rev()
             .map(|(old, new)| (old.to as f64, new.from as f64, &old.name[..]))
+    }
+
+    /// Centre of the last row before a position, of the source that is there. On a border that is
+    /// the one before it.
+    pub fn last_row(&self, position: f64) -> Option<f64> {
+        let row = self.row_from(position - 1.0, false)?;
+        let row = if row < position {
+            row
+        } else {
+            self.row_from(row - self.hop(), false)?
+        };
+        let from = self.piece_at(position - 1.0).map(|piece| piece.from);
+        (from.is_none_or(|from| row >= from as f64) && row >= self.oldest() as f64).then_some(row)
     }
 
     /// Centre of the row at a position, or else of the next one in a direction.
@@ -690,20 +719,39 @@ impl Timeline {
         }
     }
 
-    /// The row at a position, blended with its neighbour. Never across a gap.
-    fn magnify(&self, column: &mut Column, position: f64) {
-        let split = self.runs_before(position);
-        let Some(run) = split.checked_sub(1).map(|at| &self.runs[at]) else {
-            return;
-        };
+    /// The run and the row in it that a position belongs to, and its distance from the centre of
+    /// that in rows.
+    fn place(&self, position: f64) -> Option<(&Run, u64, f64)> {
+        let run = &self.runs[self.runs_before(position).checked_sub(1)?];
         let place = (position - run.start as f64) / self.hop();
         let row = place.round().max(0.0);
-        if row >= run.rows as f64 {
+        (row < run.rows as f64).then_some((run, row as u64, place - row))
+    }
+
+    /// The row that stands for a position, or `None` in a gap. The next one would be of another
+    /// moment.
+    pub fn row_at(&self, position: f64) -> Option<Row> {
+        let (run, row, _) = self.place(position)?;
+        Some(Row {
+            number: run.row + row,
+            centre: (run.start + row as i64 * self.hop) as f64,
+            before: row,
+        })
+    }
+
+    /// Why there is nothing at a position.
+    pub fn gap_at(&self, position: f64) -> Option<Gap> {
+        let strip = Strip::new(position.floor() + 1.0, 1.0, 1);
+        self.columns(&strip)[0].gap()
+    }
+
+    /// The row at a position, blended with its neighbour. Never across a gap.
+    fn magnify(&self, column: &mut Column, position: f64) {
+        let Some((run, row, toward)) = self.place(position) else {
             return;
-        }
-        let toward = place - row;
-        let other = row + toward.signum();
-        column.first = slot(run.row + row as u64);
+        };
+        let other = row as f64 + toward.signum();
+        column.first = slot(run.row + row);
         column.count = 1;
         if other >= 0.0 && other < run.rows as f64 {
             column.toward = toward as f32;

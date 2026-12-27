@@ -1,6 +1,7 @@
 //! What the panels show, and the options each of them has.
 
 mod audit;
+mod graph;
 mod history;
 mod meters;
 pub mod scope;
@@ -48,13 +49,45 @@ pub struct PanelCx<'a> {
     pub link: Link,
 }
 
+/// What a panel shows in one frame. It is worked out once, before anything is drawn. Title, names,
+/// controls, picture, readings and screen readers all take it from here, so they cannot disagree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene {
+    pub mark: Mark,
+    /// The moment that a spectrum is of.
+    spectrum: Option<graph::Shown>,
+    /// What to call the channel, if it is not the usual one.
+    channel: Option<String>,
+    /// Whether choosing a channel would change nothing, neither in the picture nor in what comes
+    /// next.
+    pub has_one_channel: bool,
+}
+
+impl Scene {
+    pub fn new(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Self {
+        let signal = live.seen(panel.linked);
+        let mark = mark(panel, live, cursor);
+        let spectrum = match panel.view {
+            View::Spectrum(_) => Some(graph::Shown::new(panel.linked, live, mark)),
+            _ => None,
+        };
+        let kinds = Kinds::of(&sources(&panel.view, signal, spectrum.as_ref()), signal);
+        Self {
+            mark,
+            spectrum,
+            channel: panel.view.channel().and_then(|it| kinds.name(it)),
+            has_one_channel: signal.is_mono() && !kinds.stereo,
+        }
+    }
+}
+
 /// The channel comes first, because a title without enough room loses its end.
-pub fn title(panel: &Panel, live: &Live) -> String {
+pub fn title(panel: &Panel, scene: &Scene) -> String {
     let title = match &panel.view {
         View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => "Spectrogram (linear)",
         view => view.kind().label(),
     };
-    let channel = channel_name(panel, live);
+    let channel = scene.channel.as_ref();
     channel.map_or(title.to_owned(), |name| format!("{name} \u{b7} {title}"))
 }
 
@@ -69,6 +102,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::show(ui, rect, id, view, false, cx),
         View::Mel(view) => spectrum::show(ui, rect, id, view, true, cx),
+        View::Spectrum(_) => graph::show(ui, rect, panel, cx),
         View::Waveform(view) => waveform::show(ui, rect, id, view, cx),
         View::Scope(view) => scope::show(ui, rect, id, view, cx),
         View::Stereo(view) => stereo::show(ui, rect, id, view, cx),
@@ -81,12 +115,13 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
 /// What a panel shows of the cursor.
 pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
     let signal = live.seen(panel.linked);
-    let Some(cursor) = cursor.filter(|cursor| cursor.reaches(panel)) else {
+    let Some(cursor) = cursor.filter(|it| it.reaches(panel.id, panel.linked)) else {
         return Mark::default();
     };
     match &panel.view {
         View::Spectrogram(view) => spectrum::mark(view, false, signal, cursor),
         View::Mel(view) => spectrum::mark(view, true, signal, cursor),
+        View::Spectrum(view) => graph::mark(view, signal, cursor),
         View::Waveform(view) => waveform::mark(view, signal, cursor),
         View::Scope(_) => scope::mark(live.scope_ms, signal, cursor),
         View::Stereo(_) => stereo::mark(signal, cursor),
@@ -105,6 +140,11 @@ fn end_of_trace(frame: &ScopeFrame) -> Stamp {
         frame: frame.start.frame + frame.samples.len() as u64,
         ..frame.start
     }
+}
+
+/// Whether a view has no history, so that it cannot show the moment of the cursor.
+pub fn shows_only_newest(view: &View) -> bool {
+    matches!(view, View::Scope(_) | View::Stereo(_) | View::Meters(_))
 }
 
 /// Where the reading of a view without a history ends. It is always of the newest source.
@@ -136,13 +176,17 @@ fn waiting_text(age: f64) -> String {
 /// What a panel says about its reading, or about the moment of the cursor if it does not show that.
 /// A view without a history tells which moment its reading is from. `told` says that the header
 /// calls it held already.
-pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String> {
+pub fn note(panel: &Panel, live: &Live, scene: &Scene, told: bool) -> Option<String> {
+    // It has a history, but no place on screen that would say from when it is.
+    if let Some(shown) = &scene.spectrum {
+        return shown.note(told);
+    }
     let signal = live.seen(panel.linked);
     let held = live.holds(panel.linked);
     let (age, waits) = age_of_reading(panel, live);
     // Any reading beside pictures that look back has to say it as well.
-    let looks_back = held && signal.edge < signal.timeline.end();
-    match mark.time {
+    let looks_back = signal.looks_back();
+    match scene.mark.time {
         When::Absent(text) => Some(text.to_owned()),
         // Pointing at an old trace does not make it any younger.
         When::At(_) if !waits => None,
@@ -184,12 +228,15 @@ pub fn gestures(view: &View, keymap: &Keymap) -> Vec<(String, &'static str)> {
         let pan = "Look back and forth in a frozen picture, as with a wheel to the side.";
         all.push((sides(Action::Pan), pan));
         all.push((sides(Action::Cursor), "Move the cursor in time."));
-        if matches!(view, View::Spectrogram(_) | View::Mel(_)) {
-            let frequency = [Side::Above, Side::Below].map(Action::Cursor);
-            all.push((keys(&frequency), "Move the cursor in frequency."));
-        }
     } else if has_cursor(view) {
         all.push((sides(Action::Cursor), "Move the cursor in time."));
+    }
+    if matches!(
+        view,
+        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_)
+    ) {
+        let frequency = [Side::Above, Side::Below].map(Action::Cursor);
+        all.push((keys(&frequency), "Move the cursor in frequency."));
     }
     let freeze = "Freeze or resume all linked panels. Measuring goes on.";
     all.push((keys(&[Action::Freeze]), freeze));
@@ -218,6 +265,11 @@ pub fn step(
     match &panel.view {
         View::Spectrogram(view) => Some(spectrum::step(view, false, signal, from, side)),
         View::Mel(view) => Some(spectrum::step(view, true, signal, from, side)),
+        View::Spectrum(view) => {
+            let own = cursor.filter(|it| it.reaches(panel.id, panel.linked));
+            let set = own.and_then(|it| it.moment);
+            Some(graph::step(view, signal, from, set, side))
+        }
         View::Waveform(view) => Some((waveform::step(view, signal, from, side), None)),
         View::Scope(_) => scope::step(live.scope_ms, signal, from, side),
         _ => None,
@@ -227,7 +279,11 @@ pub fn step(
 /// Whether the keyboard can move the cursor in this view.
 pub fn has_cursor(view: &View) -> bool {
     match view {
-        View::Spectrogram(_) | View::Mel(_) | View::Waveform(_) | View::Scope(_) => true,
+        View::Spectrogram(_)
+        | View::Mel(_)
+        | View::Spectrum(_)
+        | View::Waveform(_)
+        | View::Scope(_) => true,
         View::Stereo(_) | View::Meters(_) | View::Audit => false,
     }
 }
@@ -236,13 +292,14 @@ pub fn has_cursor(view: &View) -> bool {
 pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let id = panel.id;
-    let mono = has_one_channel(panel, cx.live);
+    let mono = cx.link.scene.has_one_channel;
     if let Some(channel) = panel.view.channel_mut() {
         channel_setting(ui, &look, channel, mono);
     }
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
         View::Mel(view) => spectrum::options(ui, id, view, true, cx),
+        View::Spectrum(view) => graph::options(ui, id, view, cx),
         View::Waveform(view) => waveform::options(ui, id, view, cx),
         View::Scope(view) => scope::options(ui, view, cx),
         View::Stereo(view) => stereo::options(ui, &look, view),
@@ -264,8 +321,10 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
 /// Explains the colours and marks of a view that has more than one meaning in them. The scale says
 /// it all for the others.
 pub fn legend(ui: &mut Ui, look: &Look, view: &View) {
-    if let View::Waveform(_) = view {
-        waveform::legend(ui, look);
+    match view {
+        View::Spectrum(_) => graph::legend(ui, look),
+        View::Waveform(_) => waveform::legend(ui, look),
+        _ => {}
     }
 }
 
@@ -284,10 +343,19 @@ pub fn is_animated(panel: &Panel, live: &Live) -> bool {
     }
 }
 
+/// Whether a panel looks different if the right edge of the held picture moves. `turned` says that
+/// it begins or ends to look back, which even a view without a history tells.
+pub fn follows_edge(view: &View, turned: bool) -> bool {
+    match view {
+        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) | View::Waveform(_) => true,
+        _ => turned && shows_only_newest(view),
+    }
+}
+
 /// The data that a panel draws.
 pub fn parts(view: &View, trigger: Trigger) -> Parts {
     match view {
-        View::Spectrogram(_) | View::Mel(_) => Parts::SPECTRA,
+        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) => Parts::SPECTRA,
         View::Waveform(_) => Parts::WAVE,
         // A trace that waits for its trigger gets older with everything else that arrives.
         View::Scope(_) if trigger == Trigger::Normal => {
@@ -313,6 +381,7 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
             View::Spectrogram(view) | View::Mel(view) => {
                 demand.spectra.push(view.channel.projection());
             }
+            View::Spectrum(view) => demand.spectra.push(view.channel.projection()),
             // It has all channels, so another choice shows no gap.
             View::Waveform(_) => demand.wave = true,
             // The oscilloscope gets the samples of both channels.
@@ -334,9 +403,9 @@ struct Kinds {
 }
 
 impl Kinds {
-    fn of(view: &View, signal: &Signal) -> Self {
+    fn of(parts: &[Part<'_>], signal: &Signal) -> Self {
         let mut kinds = Self::default();
-        for part in sources(view, signal) {
+        for part in parts {
             kinds.mono |= part.is_mono;
             kinds.stereo |= !part.is_mono;
         }
@@ -358,31 +427,27 @@ impl Kinds {
     }
 }
 
-/// The sources in a picture with a history, oldest first.
-fn sources<'a>(view: &View, signal: &'a Signal) -> Vec<Part<'a>> {
+/// The sources in a view with a history, oldest first.
+fn sources<'a>(view: &View, signal: &'a Signal, spectrum: Option<&graph::Shown>) -> Vec<Part<'a>> {
     match view {
         View::Spectrogram(view) => spectrum::parts(view, false, signal),
         View::Mel(view) => spectrum::parts(view, true, signal),
+        View::Spectrum(_) => spectrum.map_or_else(Vec::new, |it| it.parts(signal)),
         View::Waveform(view) => waveform::parts(view, signal),
         _ => Vec::new(),
     }
 }
 
-/// What to call the channel that a panel shows, if it is not the usual one.
-pub fn channel_name(panel: &Panel, live: &Live) -> Option<String> {
-    let kinds = Kinds::of(&panel.view, live.seen(panel.linked));
-    kinds.name(panel.view.channel()?)
-}
-
 /// What to add about the sources of the held panels on screen, and whether the format of the one that
 /// plays now is worth telling beside it. A name alone holds for all of these panels. Several earlier
 /// sources are named in the pictures.
-pub fn held_sources(drawn: &[&Panel], live: &Live) -> (String, bool) {
+pub fn held_sources(drawn: &[&Panel], live: &Live, cursor: Option<&Cursor>) -> (String, bool) {
     let signal = live.view();
     let goes_on = signal.stream == live.now().stream;
     let (mut earlier, mut in_picture, mut at_end) = (Vec::new(), false, false);
     for panel in drawn.iter().filter(|panel| panel.linked) {
-        for part in sources(&panel.view, signal) {
+        let scene = Scene::new(panel, live, cursor);
+        for part in sources(&panel.view, signal, scene.spectrum.as_ref()) {
             in_picture |= part.is_newest;
             if !part.is_newest && !earlier.contains(&part.name) {
                 earlier.push(part.name);
@@ -404,17 +469,12 @@ pub fn held_sources(drawn: &[&Panel], live: &Live) -> (String, bool) {
     (text, current)
 }
 
-/// Whether choosing a channel would change nothing, neither in the picture nor in what comes next.
-pub fn has_one_channel(panel: &Panel, live: &Live) -> bool {
-    let signal = live.seen(panel.linked);
-    signal.is_mono() && !Kinds::of(&panel.view, signal).stereo
-}
-
 /// Names the channel in a picture, if it is not the usual one and no header does it.
 fn name_channel(ui: &Ui, plot: Rect, name: Option<&str>, cx: &PanelCx<'_>) {
     if let Some(name) = name.filter(|_| !cx.titled) {
         let at = plot.min + vec2(6.0, 6.0);
-        tag(ui, &cx.look, at, Align2::LEFT_TOP, name, plot);
+        let name = Readout::new(name);
+        tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, plot);
     }
 }
 
@@ -538,35 +598,133 @@ fn link(ui: &mut Ui, look: &Look, at: Rect, text: &str) -> bool {
     response.clicked()
 }
 
-/// Label on the picture itself, readable on any colour. It takes as many lines as it needs, so that
-/// nothing of it is cut off: one for each reading, then one for each part of a reading, and in the
-/// end wherever there is a space, but never between a number and its unit.
-fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds: Rect) {
-    let color = look.tokens.text;
-    let room = (bounds.width() - 22.0).max(1.0);
-    let layout = |text: &str| {
-        let painter = ui.painter();
-        painter.layout_no_wrap(text.to_owned(), font::label(), color)
-    };
-    let mut text = text.to_owned();
-    let mut galley = layout(&text);
-    for separator in ["   ", ", "] {
-        if galley.size().x > room {
-            text = text.replace(separator, "\n");
-            galley = layout(&text);
+/// A reading in its parts. A small panel leaves out the right ones, and nobody has to find them in
+/// a text again, where the name of a source can look like anything.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Readout(Vec<Item>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct Item {
+    text: String,
+    /// What says more about it, and goes first if there is too little room.
+    details: Vec<String>,
+    /// Goes next.
+    is_note: bool,
+}
+
+impl Readout {
+    fn new(text: impl Into<String>) -> Self {
+        let mut one = Self::default();
+        one.add(text);
+        one
+    }
+
+    /// Something that always stays, such as a level, a time or a source.
+    fn add(&mut self, text: impl Into<String>) {
+        self.0.push(Item {
+            text: text.into(),
+            details: Vec::new(),
+            is_note: false,
+        });
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        self.add(text);
+        self.0.last_mut().expect("just added").is_note = true;
+    }
+
+    /// Says more about what was added last.
+    fn detail(&mut self, text: impl Into<String>) {
+        if let Some(last) = self.0.last_mut() {
+            last.details.push(text.into());
         }
     }
-    if galley.size().x > room {
-        let mut last = ' ';
-        let joined = text.chars().map(|letter| {
-            let is_unit = letter == ' ' && last.is_ascii_digit();
-            last = letter;
-            if is_unit { '\u{a0}' } else { letter }
+
+    fn channel(&mut self, name: Option<&str>) {
+        if let Some(name) = name {
+            self.note(name);
+        }
+    }
+
+    fn age(&mut self, age: Option<&history::Age>) {
+        if let Some(age) = age {
+            self.add(age.text());
+        }
+    }
+
+    fn join(&self, between: &str, within: &str) -> String {
+        let items = self.0.iter().map(|item| {
+            let details = item.details.iter().map(String::as_str);
+            let texts: Vec<_> = std::iter::once(&item.text[..]).chain(details).collect();
+            texts.join(within)
         });
-        let painter = ui.painter();
-        galley = painter.layout(joined.collect(), font::label(), color, room);
+        items.collect::<Vec<_>>().join(between)
+    }
+
+    /// For screen readers, which pause at a comma.
+    fn spoken(&self) -> String {
+        self.join(", ", ", ")
+    }
+
+    /// Leaves out what matters least. Returns `false` if everything that is left has to stay.
+    fn shorten(&mut self) -> bool {
+        if self.0.iter().any(|item| !item.details.is_empty()) {
+            self.0.iter_mut().for_each(|item| item.details.clear());
+            return true;
+        }
+        let note = self.0.iter().position(|item| item.is_note);
+        note.map(|note| self.0.remove(note)).is_some()
+    }
+}
+
+/// Label on the picture itself, readable on any colour. It takes as many lines as it needs, so that
+/// nothing of it is cut off: one for each part, then one for each detail, and in the end wherever
+/// there is a space, but never between a number and its unit.
+///
+/// If that is higher than the picture, it says less. What is still too long after that ends with an
+/// ellipsis, which can only be the name of a source.
+fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, readout: &Readout, bounds: Rect) {
+    let room = bounds.size() - vec2(22.0, 16.0);
+    let mut readout = readout.clone();
+    let mut galley = wrapped(ui, look, &readout, room.x, usize::MAX);
+    while galley.size().y > room.y && readout.shorten() {
+        galley = wrapped(ui, look, &readout, room.x, usize::MAX);
+    }
+    if galley.size().y > room.y {
+        let line = galley.rows.first().map_or(1.0, |row| row.height());
+        let lines = (room.y / line).max(1.0) as usize;
+        galley = wrapped(ui, look, &readout, room.x, lines);
     }
     boxed(ui, look, at, anchor, galley, bounds);
+}
+
+fn wrapped(
+    ui: &Ui,
+    look: &Look,
+    readout: &Readout,
+    room: f32,
+    lines: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let color = look.tokens.text;
+    let ways = [("   ", ", "), ("\n", ", "), ("\n", "\n")];
+    let texts = ways.map(|(between, within)| readout.join(between, within));
+    for text in &texts {
+        let painter = ui.painter();
+        let galley = painter.layout_no_wrap(text.clone(), font::label(), color);
+        if galley.size().x <= room && galley.rows.len() <= lines {
+            return galley;
+        }
+    }
+    let mut last = ' ';
+    let joined = texts[2].chars().map(|letter| {
+        let is_unit = letter == ' ' && last.is_ascii_digit();
+        last = letter;
+        if is_unit { '\u{a0}' } else { letter }
+    });
+    let (text, room) = (joined.collect(), room.max(1.0));
+    let mut job = egui::text::LayoutJob::simple(text, font::label(), color, room);
+    job.wrap.max_rows = lines;
+    ui.painter().layout_job(job)
 }
 
 /// Says something in the middle of an area, in several lines if it is narrow.

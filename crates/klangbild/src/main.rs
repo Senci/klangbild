@@ -17,6 +17,7 @@ mod panels;
 mod preferences;
 mod render;
 mod settings;
+mod slice;
 mod theme;
 mod time;
 mod transfer;

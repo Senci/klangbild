@@ -16,8 +16,8 @@ sources:
 
 ## Next
 
-- [ ] Second reading of the last waveform fixes, together with the spectrum graph
-- [ ] Waveform in a tile under about 145 x 200 points: the longest reading loses its last lines
+- [ ] Second reading of the last spectrum graph fixes, together with the bass view
+- [ ] Oscilloscope: its note moves away from the pointer, so the help on it cannot be reached
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 
@@ -26,7 +26,6 @@ sources:
 Order and acceptance checks: [product design](../research/product-design.md).
 
 - [ ] Contract additions: channel modes, waveform blocks, bass stream, reference profiles, RMS
-- [ ] Spectrum graph with average and peak hold
 - [ ] Bass view with higher frequency resolution
 - [ ] Reference curves captured from live audio or a file
 - [ ] Layouts by task: mix, bass, master, file audit, small tile
@@ -41,6 +40,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Spectrum graph with 500 ms mean and 1 s maximum, linked to moment and frequency
 - [x] Waveform panel with running RMS on the shared time axis; texts for screen readers on every plot
 - [x] Only files that Klangbild wrote are read and replaced as settings; a copy is kept if saving would drop anything
 - [x] Channel choice per panel: stereo, left, right, mid or side, also for hidden panels; two-finger zoom

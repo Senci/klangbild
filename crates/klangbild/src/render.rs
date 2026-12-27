@@ -1965,7 +1965,9 @@ mod tests {
                 axis: [bin, bin],
                 ..view()
             };
-            read(&history.picture(rows_per_px, 0.0, view), x, 4.5).text("dBFS")
+            let peak = read(&history.picture(rows_per_px, 0.0, view), x, 4.5);
+            let note = peak.note().map(|note| format!(", {note}"));
+            peak.text("dBFS") + &note.unwrap_or_default()
         };
         assert_eq!(read(&history, 0.0, 1.0, 15.5), "\u{2264} \u{2212}110 dBFS");
         assert_eq!(

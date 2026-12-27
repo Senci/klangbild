@@ -3,14 +3,12 @@
 //! It is a moment and a range of frequencies, never a place on screen. Every view works out for
 //! itself what that means for it, and says so if it cannot show the moment.
 
+use std::rc::Rc;
+
 use eframe::egui::{Align2, Rect, Response, Sense, Ui, Vec2, vec2};
 
 use crate::{
-    layout::{Panel, PanelId},
-    theme::font,
-    time::Moment,
-    wheel::Wheel,
-    widgets::Look,
+    layout::PanelId, panels::Scene, theme::font, time::Moment, wheel::Wheel, widgets::Look,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,8 +27,8 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    pub fn reaches(&self, panel: &Panel) -> bool {
-        self.panel == panel.id || (self.linked && panel.linked)
+    pub fn reaches(&self, panel: PanelId, linked: bool) -> bool {
+        self.panel == panel || (self.linked && linked)
     }
 }
 
@@ -70,9 +68,14 @@ pub struct Link {
     /// The movement of the wheel in this window.
     pub wheel: Wheel,
     /// For the panel being drawn.
+    pub scene: Rc<Scene>,
     pub mark: Mark,
     /// What that panel says about the moment, if it does not show it.
     pub note: Option<String>,
+    /// Whether it is a view that has only its newest reading.
+    pub only_newest: bool,
+    /// Where a header ends that can come up over that panel. What can be pointed at is below it.
+    pub clear: f32,
     /// Whether that panel shares its time with others.
     pub linked: bool,
     /// What can be read in that panel, for screen readers. It is set where that is drawn.
@@ -114,6 +117,7 @@ impl Link {
         let Some(text) = &self.note else {
             return;
         };
+        let area = area.with_min_y(area.top().max(self.clear).min(area.bottom()));
         let tokens = look.tokens;
         let mut job = eframe::egui::text::LayoutJob::simple_singleline(
             text.clone(),
@@ -132,7 +136,7 @@ impl Link {
             .rect_filled(place, 4.0, tokens.panel.gamma_multiply(0.9));
         ui.painter()
             .galley(place.min + vec2(4.0, 2.0), galley, tokens.text_muted);
-        if matches!(self.mark.time, When::Newest | When::Unmarked) {
+        if self.only_newest && matches!(self.mark.time, When::Newest | When::Unmarked) {
             ui.interact(place, ui.scope_id().with("note"), Sense::hover())
                 .on_hover_text(ONLY_NEWEST);
         }
@@ -140,7 +144,7 @@ impl Link {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{sync::Arc, time::Duration};
 
     use eframe::egui::{
@@ -169,7 +173,7 @@ mod tests {
     const END: f64 = 601.0 * 512.0;
 
     /// 600 rows, of which ten are missing, and the readings that go with the end of them.
-    fn signal() -> Vec<EngineEvent> {
+    pub fn signal() -> Vec<EngineEvent> {
         let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
         let rows = (0..600).filter(|index| !(400..410).contains(index));
         events.extend(rows.map(|index| EngineEvent::Spectrum(row(1, index * 512, -30.0))));
@@ -198,11 +202,15 @@ mod tests {
         events
     }
 
-    fn tabs(kind: &str) -> serde_json::Value {
+    pub fn tabs(kind: &str) -> serde_json::Value {
         json!({ "tabs": [{ "kind": kind }], "active": 0 })
     }
 
-    fn split(axis: &str, first: serde_json::Value, second: serde_json::Value) -> serde_json::Value {
+    pub fn split(
+        axis: &str,
+        first: serde_json::Value,
+        second: serde_json::Value,
+    ) -> serde_json::Value {
         json!({ "split": axis, "ratio": 0.5, "first": first, "second": second })
     }
 
@@ -239,7 +247,7 @@ mod tests {
     }
 
     /// Lines of the cursor inside an area: places of the vertical and of the horizontal ones.
-    fn lines(shapes: &[ClippedShape], area: Rect) -> (Vec<f32>, Vec<f32>) {
+    pub fn lines(shapes: &[ClippedShape], area: Rect) -> (Vec<f32>, Vec<f32>) {
         let color = cursor_color();
         let (mut vertical, mut horizontal) = (Vec::new(), Vec::new());
         for shape in shapes {
@@ -260,7 +268,7 @@ mod tests {
         (vertical, horizontal)
     }
 
-    fn texts(shapes: &[ClippedShape]) -> Vec<&str> {
+    pub fn texts(shapes: &[ClippedShape]) -> Vec<&str> {
         let mut texts = Vec::new();
         for shape in shapes {
             if let Shape::Text(text) = &shape.shape {
@@ -270,11 +278,11 @@ mod tests {
         texts
     }
 
-    fn at(area: Rect, x: f32, y: f32) -> Pos2 {
+    pub fn at(area: Rect, x: f32, y: f32) -> Pos2 {
         area.min + vec2(area.width() * x, area.height() * y)
     }
 
-    fn press(key: Key) -> Vec<Event> {
+    pub fn press(key: Key) -> Vec<Event> {
         [true, false]
             .map(|pressed| Event::Key {
                 key,
@@ -754,7 +762,7 @@ mod tests {
         assert!(drawn > 1500 && read > 300, "{drawn} {read}");
     }
 
-    fn cursor_color() -> Color32 {
+    pub fn cursor_color() -> Color32 {
         let look = crate::widgets::tests::look();
         look.tokens.text.gamma_multiply(0.35)
     }
@@ -1350,19 +1358,19 @@ mod tests {
     }
 
     /// A picture with that channel, one row for each hop.
-    fn channel(kind: &str, channel: &str) -> serde_json::Value {
+    pub fn channel(kind: &str, channel: &str) -> serde_json::Value {
         let settings = json!({ "channel": channel });
         json!({ "tabs": [{ "kind": kind, "settings": settings }], "active": 0 })
     }
 
     /// What the engine was asked for, in a fixed order.
-    fn observed(bench: &Bench) -> Vec<Projection> {
+    pub fn observed(bench: &Bench) -> Vec<Projection> {
         let feed = bench.feed_lock();
         let asked = feed.observed().map(|it| it.spectra.clone());
         asked.unwrap_or_default()
     }
 
-    fn rows(
+    pub fn rows(
         epoch: u64,
         rows: std::ops::Range<u64>,
         levels: &[(Projection, f32)],
@@ -1633,7 +1641,7 @@ mod tests {
         shapes.iter().filter_map(place).collect()
     }
 
-    fn named(label: &str, epoch: u64, channels: Channels) -> EngineEvent {
+    pub fn named(label: &str, epoch: u64, channels: Channels) -> EngineEvent {
         let mut event = running(&format!("output:{epoch}.5"), epoch, channels);
         if let EngineEvent::Status(klangbild_core::Status::Running { label: old, .. }) = &mut event
         {
@@ -2036,7 +2044,7 @@ mod tests {
     }
 
     /// Name and value of a plot for screen readers, and what is on screen.
-    fn heard(bench: &mut Bench, window: u32, name: &str) -> (String, String, Vec<String>) {
+    pub fn heard(bench: &mut Bench, window: u32, name: &str) -> (String, String, Vec<String>) {
         let (shapes, _) = bench.pass(window, Vec::new());
         let start = format!("{name}: ");
         let mut all = bench.spoken.iter();
@@ -2629,7 +2637,7 @@ mod tests {
     }
 
     /// Blocks of a steady signal from one sample to another, all with the same levels.
-    fn steady(
+    pub fn steady(
         epoch: u64,
         frames: std::ops::Range<u64>,
         levels: [WaveLevel; 4],
@@ -2648,7 +2656,7 @@ mod tests {
     }
 
     /// Peaks of the four levels and one RMS for all.
-    fn levels(peaks: [f32; 4], rms: f32) -> [WaveLevel; 4] {
+    pub fn levels(peaks: [f32; 4], rms: f32) -> [WaveLevel; 4] {
         peaks.map(|peak| WaveLevel {
             min: -peak,
             max: peak,
@@ -2656,7 +2664,7 @@ mod tests {
         })
     }
 
-    fn draw_until_calm(bench: &mut Bench) -> Vec<ClippedShape> {
+    pub fn draw_until_calm(bench: &mut Bench) -> Vec<ClippedShape> {
         for _ in 0..80 {
             bench.pass(MAIN, Vec::new());
         }
@@ -2973,6 +2981,7 @@ mod tests {
             ("waveform", "stereo"),
             ("waveform", "side"),
             ("spectrogram", "side"),
+            ("spectrum", "side"),
             ("mel", "stereo"),
             ("scope", "mid"),
         ] {
@@ -3007,6 +3016,7 @@ mod tests {
                                     .iter()
                                     .any(|it| text.contains(it))
                                     && (kind != "scope" || text.starts_with("Mid"))
+                                    && (kind != "spectrum" || text.contains("dBFS"))
                             };
                             let mut readings =
                                 shapes.iter().filter_map(|shape| match &shape.shape {
@@ -3023,18 +3033,18 @@ mod tests {
                             let place = text.galley.rect.translate(text.pos.to_vec2());
                             let window = Rect::from_min_size(Pos2::ZERO, bench.size.unwrap());
                             let area = clip.intersect(window);
-                            // The longest one has too many lines for the smallest windows.
-                            let fits = width >= 145 || height >= 200.0;
-                            let whole = area.x_range().contains(place.left())
-                                && area.x_range().contains(place.right())
-                                && (!fits || area.contains_rect(place));
+                            // Also in the smallest windows, which leave out what matters less.
+                            let whole = area.contains_rect(place);
+                            let has_level = plain.contains("dB") || kind == "scope";
+                            let has_time = plain.contains("\u{2212}") && plain.ends_with(" s");
+                            let has_time = has_time || kind == "scope";
                             // A unit stays with its number.
                             let torn = text.galley.rows.iter().skip(1).any(|row| {
                                 let row = row.text();
                                 ["dBFS", "dB", "ms", "Hz", "kHz", "s"]
                                     .contains(&row.split_whitespace().next().unwrap_or("s"))
                             });
-                            if !whole || torn || text.galley.elided {
+                            if !whole || torn || !has_level || !has_time {
                                 faults.push(format!("{kind} {name} {width}x{height}: {plain:?}"));
                             }
                         }
@@ -3900,7 +3910,7 @@ mod tests {
     }
 
     /// Where a text is, without the space around its letters.
-    fn place(shapes: &[ClippedShape], wanted: &str) -> Option<Rect> {
+    pub fn place(shapes: &[ClippedShape], wanted: &str) -> Option<Rect> {
         shapes.iter().find_map(|shape| match &shape.shape {
             Shape::Text(text) if text.galley.text() == wanted => {
                 let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
@@ -3920,7 +3930,7 @@ mod tests {
         is_age || text == "live" || text == "at end" || text.starts_with("held at")
     }
 
-    fn click(at: Pos2) -> Vec<Event> {
+    pub fn click(at: Pos2) -> Vec<Event> {
         let button = |pressed| Event::PointerButton {
             pos: at,
             button: eframe::egui::PointerButton::Primary,
@@ -4280,9 +4290,44 @@ mod tests {
         assert_eq!(keys(Kind::Meters), ["F"]);
     }
 
-    fn panel(bench: &Bench, window: u32, index: usize) -> PanelId {
+    pub fn panel(bench: &Bench, window: u32, index: usize) -> PanelId {
         let window = bench.app.workspace.window(window).unwrap();
         let mut panels = window.dock.iter_all_tabs().map(|(_, panel)| panel.id);
         panels.nth(index).unwrap()
+    }
+
+    #[test]
+    fn a_mono_part_names_its_input_whatever_channel_is_chosen() {
+        for name in ["stereo", "left", "right", "mid", "side"] {
+            let mut bench = Bench::new("wave-mono-input");
+            bench.ctx.enable_accesskit();
+            let root = channel("waveform", name);
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            bench.feed(vec![named("Test", 1, Channels::Mono)]);
+            bench.feed(steady(1, 0..102_400, levels([1.06; 4], -9.0)));
+            bench.feed(vec![named("Mix", 2, Channels::Stereo)]);
+            bench.feed(steady(
+                2,
+                0..102_400,
+                levels([1.06, 0.84, 1.34, 0.156], -9.0),
+            ));
+            bench.act(Action::Freeze);
+            bench.rest();
+            let mut read = |x: f32| {
+                bench.pass(MAIN, vec![Event::PointerMoved(pos2(x, 276.0))]);
+                bench.pass(MAIN, Vec::new());
+                let mut values = bench.spoken.iter().map(|(_, value)| value);
+                values
+                    .find(|value| value.contains("peak"))
+                    .cloned()
+                    .unwrap()
+            };
+            let mono = read(920.0);
+            assert!(mono.starts_with("Mono peak 0.5 dBFS"), "{name}: {mono}");
+            assert!(mono.contains(", Input over full scale, "), "{name}: {mono}");
+            let stereo = read(1190.0);
+            let left = stereo.contains("Left input over full scale");
+            assert_eq!(left, name != "right", "{name}: {stereo}");
+        }
     }
 }

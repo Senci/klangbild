@@ -32,7 +32,7 @@ use crate::{
     launcher::{Launcher, Prompt, Then},
     layout::{Axis, Layout, MAIN, Panel, PanelId, Side, View},
     live::{Feed, Live, Parts, Pump, Retired, Shown, wait_until},
-    panels::{self, PanelCx},
+    panels::{self, PanelCx, Scene},
     preferences::Preferences,
     render::Gpu,
     settings::{Choice as _, Headers, SCALE_RANGE, ThemeChoice},
@@ -494,7 +494,8 @@ impl App {
         feed.live.advance(ctx.input(|input| input.time));
         self.frozen = feed.live.is_frozen();
         let panels = self.workspace.panels();
-        let mono = panels.filter(|panel| panels::has_one_channel(panel, &feed.live));
+        let mono = panels
+            .filter(|panel| Scene::new(panel, &feed.live, self.cursor.as_ref()).has_one_channel);
         self.mono = mono.map(|panel| panel.id).collect();
 
         let bare = self
@@ -627,6 +628,7 @@ impl App {
             animated: false,
             shown: Shown::default(),
             marks: Vec::new(),
+            scenes: Vec::new(),
             titles: Vec::new(),
         };
 
@@ -1167,6 +1169,8 @@ impl App {
                 // A chosen source is what the user wants to see now.
                 feed.live.resume();
                 feed.send(EngineCommand::Select(id));
+                drop(feed);
+                self.repaint_all(ctx);
             }
             Command::Layout(name) => {
                 self.record();
@@ -1271,16 +1275,21 @@ impl App {
     fn look_at(&mut self, ctx: &Context, edge: f64) {
         let feed = Arc::clone(&self.feed);
         let live = &mut feed.lock().expect("never poisoned").live;
-        let before = live.view().edge;
+        let place = |live: &Live| (live.view().edge, live.view().looks_back());
+        let before = place(live);
         let seconds = self.workspace.span().unwrap_or_default();
         live.look_at(
             edge,
             f64::from(seconds) * f64::from(live.view().sample_rate()),
         );
-        if live.view().edge == before {
+        let now = place(live);
+        if now.0 == before.0 {
             return;
         }
-        self.redraw_panels(ctx, |panel| panel.linked && panel.view.span().is_some());
+        let turned = now.1 != before.1;
+        self.redraw_panels(ctx, |panel| {
+            panel.linked && panels::follows_edge(&panel.view, turned)
+        });
         self.redraw_marks(ctx, live);
     }
 
@@ -1316,12 +1325,14 @@ impl App {
         self.configured = None;
     }
 
-    fn follow(&mut self) {
+    fn follow(&mut self, ctx: &Context) {
         self.target = DEFAULT_OUTPUT.to_owned();
         self.requested = None;
         let mut feed = self.feed.lock().expect("never poisoned");
         feed.live.resume();
         feed.send(EngineCommand::FollowDefaultOutput);
+        drop(feed);
+        self.repaint_all(ctx);
     }
 
     fn send(&self, command: EngineCommand) {
@@ -1456,14 +1467,14 @@ impl App {
                     let text = "This version cannot listen to real audio yet";
                     self.notice = Some(Notice::brief(text));
                 }
-                self.follow();
+                self.follow(ctx);
             }
             Action::PlayDemo => {
                 self.following = false;
                 if !self.demo {
                     self.connect(true);
                 }
-                self.follow();
+                self.follow(ctx);
             }
             Action::StopSource => {
                 self.following = false;

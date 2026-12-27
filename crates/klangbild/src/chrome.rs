@@ -315,7 +315,8 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
         // They may show another source than the one that is running now. Other windows have no
         // toolbar, and what is hidden is nothing to talk about.
         let drawn = app.workspace.window(MAIN).map(Window::drawn);
-        let (sources, is_current) = panels::held_sources(&drawn.unwrap_or_default(), live);
+        let (sources, is_current) =
+            panels::held_sources(&drawn.unwrap_or_default(), live, app.cursor.as_ref());
         current = is_current;
         let mut text = format!("{frozen}{sources}");
         let color = tokens.accent;

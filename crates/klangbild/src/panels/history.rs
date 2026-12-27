@@ -5,7 +5,7 @@ use eframe::egui::{
     Align2, Color32, Pos2, Rect, Response, Ui, emath::GuiRounding as _, pos2, vec2,
 };
 
-use super::{Kinds, PanelCx, faint, label, name_channel, pixel_at, pixels, tag};
+use super::{Kinds, PanelCx, Readout, faint, label, name_channel, pixel_at, pixels, tag};
 use crate::{
     axis::round_values,
     command::Command,
@@ -329,7 +329,8 @@ pub fn name_parts(
             for (place, mono) in kinds.iter().filter(|it| fits(it)) {
                 if let Some(name) = channel.name(*mono) {
                     let at = place.min + vec2(6.0, 6.0);
-                    tag(ui, &cx.look, at, Align2::LEFT_TOP, name, *place);
+                    let name = Readout::new(name);
+                    tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, *place);
                 }
             }
         } else {
@@ -351,18 +352,41 @@ pub fn name_parts(
     }
 }
 
-/// How long ago a position was, or which source it is from if nobody knows that.
-pub fn age_text(cx: &PanelCx<'_>, position: Option<f64>) -> String {
-    let timeline = &cx.live.seen(cx.link.linked).timeline;
-    let newest = cx.live.newest_edge(cx.link.linked);
-    match position.map(|position| (timeline.age(position, newest), position)) {
-        Some((Some(age), _)) => format!("   {} s", number(-age as f32, 2)),
-        Some((None, position)) => match timeline.earlier_source(position) {
-            Some("") => "   earlier source".to_owned(),
-            Some(name) => format!("   from {name}"),
-            None => String::new(),
-        },
-        None => String::new(),
+/// How long ago something was, or which source it is from if nobody knows that.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Age {
+    Seconds(f64),
+    /// Its name can be unknown, and is empty then.
+    Source(String),
+}
+
+impl Age {
+    pub fn new(live: &Live, linked: bool, position: f64) -> Option<Self> {
+        let timeline = &live.seen(linked).timeline;
+        if let Some(age) = timeline.age(position, live.newest_edge(linked)) {
+            // The edge of a running picture is a little behind the newest row.
+            return Some(Self::Seconds(age.max(0.0)));
+        }
+        let source = timeline.earlier_source(position)?;
+        Some(Self::Source(source.to_owned()))
+    }
+
+    /// Short, for a picture.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Seconds(age) => format!("{} s", number(-*age as f32, 2)),
+            Self::Source(name) if name.is_empty() => "earlier source".to_owned(),
+            Self::Source(name) => format!("from {name}"),
+        }
+    }
+
+    /// In words, for screen readers.
+    pub fn spoken(&self) -> String {
+        match self {
+            Self::Seconds(age) => before_the_end(*age as f32),
+            Self::Source(name) if name.is_empty() => "from an earlier source".to_owned(),
+            Self::Source(name) => format!("from {name}"),
+        }
     }
 }
 

@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use klangbild_core::ScopeFrame;
 
-use super::{PanelCx, name_channel, notice, pixels, tag};
+use super::{PanelCx, Readout, name_channel, notice, pixels, tag};
 use crate::{
     axis::round_values,
     cursor::{Cursor, Mark, When},
@@ -365,8 +365,9 @@ fn cursor(
     if own {
         let after = (sample - start) / length - f64::from(TRIGGER_AT);
         let channel = channel_mode.name(signal.is_mono());
-        let channel = channel.map(|name| format!("{name}   ")).unwrap_or_default();
-        let text = format!("{channel}{} ms", number(after as f32 * milliseconds, 2));
+        let mut readout = Readout::default();
+        readout.channel(channel);
+        readout.add(format!("{} ms", number(after as f32 * milliseconds, 2)));
         cx.link.reading = frame.samples.get(sample as usize).map(|sample| {
             let level = |channel| number(value(channel, *sample), 2);
             let levels = match cx.live.seen(cx.link.linked).is_mono() {
@@ -377,7 +378,9 @@ fn cursor(
                 true => level(ChannelMode::Left),
                 false => level(channel_mode),
             };
-            format!("{text}   {levels}")
+            let mut spoken = readout.clone();
+            spoken.add(levels);
+            spoken.spoken()
         });
         let left = x > plot.center().x;
         let (anchor, offset) = if left {
@@ -386,7 +389,7 @@ fn cursor(
             (Align2::LEFT_BOTTOM, 8.0)
         };
         let at = pos2(x + offset, pointer.map_or(plot.center().y, |at| at.y) - 8.0);
-        tag(ui, &cx.look, at, anchor, &text, plot);
+        tag(ui, &cx.look, at, anchor, &readout, plot);
     }
 }
 

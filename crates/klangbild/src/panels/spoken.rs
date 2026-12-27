@@ -5,7 +5,7 @@
 
 use eframe::egui::{Role, Ui};
 
-use super::{OLD, PanelCx, age_of_reading, history, scope, title, waiting_text};
+use super::{OLD, PanelCx, age_of_reading, graph::Shown, history, scope, title, waiting_text};
 use crate::{
     layout::{Panel, View},
     widgets::number,
@@ -30,16 +30,19 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
             history::describe(seconds, cx.live, panel.linked),
             link.reading.as_ref().or(link.note.as_ref()),
         ),
-        // Its age is in the name already.
-        None => (time_of_reading(panel, cx), link.reading.as_ref()),
+        // The age is in the name already.
+        None => {
+            let shown = link.scene.spectrum.as_ref();
+            let time = shown.map_or_else(|| time_of_reading(panel, cx), Shown::describe);
+            (time, link.reading.as_ref())
+        }
     };
-    let name = format!("{}: {time}", title(panel, cx.live));
+    let name = format!("{}: {time}", title(panel, &link.scene));
     ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
         node.set_role(Role::Figure);
         node.set_label(name);
         if let Some(reading) = reading {
-            // They pause at a comma.
-            node.set_value(reading.replace("   ", ", ").replace('\n', ", "));
+            node.set_value(reading.as_str());
         }
     });
 }
