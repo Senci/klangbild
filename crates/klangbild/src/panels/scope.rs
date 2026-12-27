@@ -1,6 +1,8 @@
 //! Oscilloscope.
 
-use eframe::egui::{Align2, Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+use eframe::egui::{
+    Align2, Color32, Rect, Sense, Shape, Stroke, Ui, emath::GuiRounding as _, pos2, vec2,
+};
 use klangbild_core::ScopeFrame;
 
 use super::{PanelCx, notice, pixels, tag};
@@ -96,6 +98,8 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
     } else {
         plot = plot.shrink(2.0);
     }
+    // The GPU draws whole pixels, so ruler and cursor have to start there as well.
+    let plot = plot.round_to_pixels(ui.ctx().pixels_per_point());
     let mono = cx.live.seen(cx.link.linked).is_mono();
     let split = view.lanes == Lanes::Split && !mono && plot.height() > 60.0;
     let lanes: Vec<(Rect, Vec<usize>)> = if split {

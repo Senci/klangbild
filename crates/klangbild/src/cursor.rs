@@ -631,6 +631,35 @@ mod tests {
     }
 
     #[test]
+    fn a_trace_is_drawn_where_the_pointer_reads_it() {
+        let mut bench = bench("cursor-trace");
+        let mut faults = Vec::new();
+        for scale in [1.0, 1.1, 1.25, 1.33333, 1.5, 1.75, 2.0] {
+            bench.scale = scale;
+            for points in [413.0, 700.0, 1281.0] {
+                bench.size = Some(vec2(points, 611.0));
+                bench.rest();
+                let trace = plot(&bench.pass(MAIN, Vec::new()).0, 1);
+                // The renderer rounds the corners to whole pixels.
+                let left = (trace.left() * scale).round();
+                let width = (trace.right() * scale).round() - left;
+                for sample in [1.0, 240.0, 517.0, 958.0] {
+                    let drawn = (left + sample / 960.0 * width) / scale;
+                    let pointer = Event::PointerMoved(pos2(drawn, trace.center().y));
+                    let (main, _) = bench.pass(MAIN, vec![pointer]);
+                    let line = lines(&main, trace).0;
+                    // The line has to be there at all.
+                    let error = line.first().map_or(9.0, |line| (line - drawn) * scale);
+                    if error.abs() > 0.05 {
+                        faults.push((scale, points, sample, error));
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{} {faults:?}", faults.len());
+    }
+
+    #[test]
     fn a_scope_and_a_band_point_into_the_history() {
         let mut bench = bench("cursor-scope");
         let shapes = bench.pass(MAIN, Vec::new()).0;
