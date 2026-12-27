@@ -17,7 +17,8 @@ Implemented in `crates/klangbild`. Open points are in [status](status.md).
 - **Time axis:** `time.rs` counts samples from the stamps; rows are only storage. Sources are separated by a border without time. Losses, unanalysed and expired parts are kept apart.
 - **Pixel columns:** `Strip` divides the picture in whole samples. Picture, pointer, ruler, keys and marks all ask it. A column on a border has no level and no moment, every kept row is in the column of its centre, and a moment outside the picture has no reading.
 - **Channel histories:** one time axis, and one ring of rows for each channel that an open panel uses. Rings consist of blocks that a held picture shares until they change, and its texture is copied on the card, so freezing copies nothing in the app.
-- **Waveform:** the engine sends extremes and RMS in blocks of up to 32 samples, only while a waveform panel is open. A column shows the extremes of all blocks that touch it, so no peak is lost, but a peak can also show in the next column. 40 s take 5 MiB. While running, the linked cursor line can be about 2 px off; frozen it is exact.
+- **Edges:** the side margins of a plot depend only on its width.
+- **Waveform:** the engine sends extremes and RMS in blocks of up to 32 samples, only while a waveform panel is open. A column shows the extremes of all blocks that touch it, so no peak is lost, but a peak can also show in the next column, and in up to four at one second across a very wide panel. 40 s take 5 MiB. While running, the linked cursor line can be about 2 px off; frozen it is exact.
 - **Card out of memory:** the panel says so and tries again; the app goes on. This is noted per panel, because panels that share a history have textures of their own.
 - **Late pictures:** a pass names the rows it needs. Rows overwritten before the upload are drawn as expired, never as other data.
 - **Wheel:** `wheel.rs` smooths each window by itself, because egui's smoothing cannot be cancelled.

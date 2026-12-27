@@ -197,3 +197,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 built contract, engine and panel, and checked its tests with 33 deliberate faults. 291 app and 103 engine tests pass.
 - It also fixed a cut-off label and a misleading message about copies, and gave every plot a text for screen readers.
 - Not verified: a real screen reader, a real Hyprland desktop, real audio.
+
+## 2026-12-27 | release | Waveform
+
+- Astra 6.3 passed the released fixes for the kept copy of settings and the toolbar, and found four blockers in the waveform: edges that depended on the height, clipping words on mid and side, wrong times for screen readers, and arrow keys that got stuck.
+- Opus 5.6 fixed them and the small points. The lead ran Astra's 11 cases on the result, with a check added for the columns: all give the right result, and the stacked case was repeated in the real app.
+- The last fixes have not been read by a second model.

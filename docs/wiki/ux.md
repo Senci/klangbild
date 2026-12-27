@@ -77,11 +77,15 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 ## Waveform
 
 - Peaks with the running RMS (300 ms) inside, on the same time axis as the spectrogram, with the same cursor, freeze, zoom, link and channel choice. Stereo has two lanes.
-- Samples at full scale have a thin bar at the edge of the lane, samples above it a thick one. Mid and side have none, because they can pass 1 without clipping.
+- Samples at full scale have a thin bar at the edge of the lane, samples above it a thick one. Mid and side have none, because they can pass 1 without clipping; their reading names an input that is too high, for example "Left input over full scale".
 - Lost audio is hatched and never joined over. Scale (linear or dB) and gain are options with undo.
+- The arrow keys reach both ends of what the waveform holds and skip gaps. Narrow readings wrap between peak and RMS, never between number and unit.
+- The help and the options explain peaks, RMS and marks.
 - The panel is added from the menu or the palette; no existing layout changes.
 
-Every plot has a text for screen readers: what is shown, from when, and the reading at the cursor.
+Pictures with a time axis and the same width have the same left and right edge, whatever their height or labels, so a moment is in the same column of all of them.
+
+Every plot has a text for screen readers: what is shown, from when, and the reading at the cursor. It uses the words and times of the panel itself and leaves out what is hidden there. An old reading gives its age and is never called live; there is no duration across two sources.
 
 ## Windows on Hyprland
 

@@ -12,11 +12,12 @@ sources:
 
 ## Now
 
-- [ ] Independent review of the waveform, the screen reader texts, the kept copy of settings and the toolbar's source names
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
+- [ ] Second reading of the last waveform fixes, together with the spectrum graph
+- [ ] Waveform in a tile under about 145 x 200 points: the longest reading loses its last lines
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 
