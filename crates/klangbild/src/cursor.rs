@@ -1544,6 +1544,32 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_called_live_without_a_source() {
+        let mut bench = bench("cursor-gone");
+        let own = panel(&bench, 2, 0);
+        bench.app.workspace.panel_mut(own).unwrap().linked = false;
+        let says = |bench: &mut Bench, word: &str| {
+            let (shapes, _) = bench.pass(2, Vec::new());
+            texts(&shapes).contains(&word)
+        };
+        assert!(says(&mut bench, "live") && says(&mut bench, "now"));
+        for status in [
+            klangbild_core::Status::Lost {
+                label: "Player".to_owned(),
+            },
+            klangbild_core::Status::Connecting,
+            klangbild_core::Status::Idle,
+        ] {
+            bench.feed(vec![EngineEvent::Status(status.clone())]);
+            assert!(!says(&mut bench, "live"), "{status:?}");
+            assert!(!says(&mut bench, "now"), "{status:?}");
+            assert!(says(&mut bench, "own time"), "{status:?}");
+            // The others are still held.
+            assert!(says(&mut bench, "held"), "{status:?}");
+        }
+    }
+
+    #[test]
     fn a_view_without_a_reading_is_not_called_live() {
         let mut bench = Bench::new("cursor-no-trace");
         bench.arrange(json!({ "windows": [

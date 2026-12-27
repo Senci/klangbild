@@ -171,10 +171,17 @@ impl Viewer<'_> {
         self.cx.commands.push(Command::On(id, action));
     }
 
+    /// Whether there is a held picture that a panel is part of, or goes on in spite of. Without a
+    /// source nothing goes on.
+    fn differs(&self, panel: &Panel) -> bool {
+        let live = &self.cx.live;
+        live.is_frozen() && (panel.linked || live.now().is_running())
+    }
+
     /// What fits of the link button, and the width that it takes.
     fn room(&self, ui: &Ui, panel: &Panel, width: f32) -> (Room, f32) {
         let icon = 20.0f32.min(self.cx.look.metrics.control) + 2.0;
-        let word = link_word(panel.linked, self.cx.live.is_frozen());
+        let word = link_word(panel.linked, self.differs(panel));
         let word = text_width(ui, word.to_owned(), font::small()) + 5.0;
         // A file has a time of its own, which has nothing to do with this.
         if panel.view == View::Audit || width < icon {
@@ -287,7 +294,7 @@ impl Viewer<'_> {
             ui,
             &look,
             panel.linked,
-            self.cx.live.is_frozen(),
+            self.differs(panel),
             room == Room::Word,
             &self.keymap.text(Action::LinkPanel),
         );

@@ -254,8 +254,10 @@ pub fn show(
             known: ((newest - signal.timeline.era_start()) / rate) as f32,
             newest: if cx.live.holds(linked) {
                 "frozen"
-            } else {
+            } else if signal.is_running() {
                 "now"
+            } else {
+                "end"
             },
         };
         time_labels(ui, plot, &times, tokens.text_faint);
