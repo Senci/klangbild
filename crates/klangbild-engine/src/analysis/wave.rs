@@ -7,62 +7,61 @@ use klangbild_core::{Event, Reading, Stamp, WAVE_BLOCK, WaveBlock, WaveLevel};
 /// Samples that are published together. A multiple of [`WAVE_BLOCK`].
 const BATCH: u64 = 512;
 
-/// Rolling sums of `L²`, `R²` and `L·R` over the last `W` samples.
+/// Rolling sums of the squares of left, right, mid and side over the last `W`
+/// samples.
 ///
-/// Nothing is ever subtracted, so silence after a loud passage is exactly silent
-/// and errors do not grow with time: the sum is that of the samples since the
+/// Nothing is ever subtracted, so silence after a loud passage is exactly silent,
+/// a side far below left and right keeps its level, and errors do not grow with
+/// time: the sum is that of the samples since the
 /// last multiple of `W` plus that of the remaining ones before it.
 struct Rolling {
-    /// Before `at` the products of this round. From there on, sums of the
-    /// products of the last round from each position to the end.
-    rounds: Vec<[f64; 3]>,
+    /// Before `at` the squares of this round. From there on, sums of the squares
+    /// of the last round from each position to the end.
+    rounds: Vec<[f64; 4]>,
     at: usize,
     /// Of this round.
-    sum: [f64; 3],
+    sum: [f64; 4],
     is_full: bool,
 }
 
 impl Rolling {
     fn new(length: usize) -> Self {
         Self {
-            rounds: vec![[0.0; 3]; length],
+            rounds: vec![[0.0; 4]; length],
             at: 0,
-            sum: [0.0; 3],
+            sum: [0.0; 4],
             is_full: false,
         }
     }
 
     fn clear(&mut self) {
-        (self.at, self.sum, self.is_full) = (0, [0.0; 3], false);
+        (self.at, self.sum, self.is_full) = (0, [0.0; 4], false);
     }
 
-    fn push(&mut self, products: [f64; 3]) {
-        self.rounds[self.at] = products;
-        self.sum = add(self.sum, products);
+    fn push(&mut self, values: [f64; 4]) {
+        let squares = values.map(|value| value * value);
+        self.rounds[self.at] = squares;
+        self.sum = add(self.sum, squares);
         self.at += 1;
         if self.at == self.rounds.len() {
-            let mut sum = [0.0; 3];
+            let mut sum = [0.0; 4];
             for entry in self.rounds.iter_mut().rev() {
                 sum = add(sum, *entry);
                 *entry = sum;
             }
-            (self.at, self.sum, self.is_full) = (0, [0.0; 3], true);
+            (self.at, self.sum, self.is_full) = (0, [0.0; 4], true);
         }
     }
 
-    /// Mean powers of left, right, mid and side.
+    /// Mean powers, once there are enough samples.
     fn powers(&self) -> Option<[f64; 4]> {
         let earlier = self.is_full.then(|| self.rounds[self.at])?;
-        let [left, right, both] = add(self.sum, earlier);
-        let mean = (left + right) / 2.0;
-        // ((L ± R) / √2)² = (L² + R²) / 2 ± L·R
-        let powers = [left, right, mean + both, mean - both];
-        Some(powers.map(|sum| sum.max(0.0) / self.rounds.len() as f64))
+        Some(add(self.sum, earlier).map(|sum| sum / self.rounds.len() as f64))
     }
 }
 
-fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+fn add(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    std::array::from_fn(|lane| a[lane] + b[lane])
 }
 
 pub(crate) struct Wave {
@@ -101,15 +100,14 @@ impl Wave {
         let mut ready = is_over.then(|| self.publish());
 
         let [left, right] = samples.map(f64::from);
-        self.rolling
-            .push([left * left, right * right, left * right]);
         let values = if mono {
-            [samples[0]; 4]
+            [left; 4]
         } else {
-            let mid = ((left + right) * FRAC_1_SQRT_2) as f32;
-            let side = ((left - right) * FRAC_1_SQRT_2) as f32;
-            [samples[0], samples[1], mid, side]
+            let [mid, side] = [left + right, left - right];
+            [left, right, mid * FRAC_1_SQRT_2, side * FRAC_1_SQRT_2]
         };
+        self.rolling.push(values);
+        let values = values.map(|value| value as f32);
         let lost = std::mem::take(&mut self.lost);
         let block = self.open.get_or_insert_with(|| WaveBlock {
             start: at,
@@ -128,14 +126,6 @@ impl Wave {
         }
         let next = at.frame + 1;
         if next.is_multiple_of(WAVE_BLOCK as u64) {
-            if let Some(mut powers) = self.rolling.powers() {
-                if mono {
-                    powers = [powers[0]; 4];
-                }
-                for (level, power) in block.levels.iter_mut().zip(powers) {
-                    level.rms_dbfs = Reading::Valid((10.0 * power.log10()) as f32);
-                }
-            }
             self.close();
             if next.is_multiple_of(BATCH) && ready.is_none() {
                 ready = Some(self.publish());
@@ -144,8 +134,17 @@ impl Wave {
         ready
     }
 
+    /// The block ends with the newest sample, at its usual place or at a loss.
     fn close(&mut self) {
-        self.blocks.extend(self.open.take());
+        let Some(mut block) = self.open.take() else {
+            return;
+        };
+        if let Some(powers) = self.rolling.powers() {
+            for (level, power) in block.levels.iter_mut().zip(powers) {
+                level.rms_dbfs = Reading::Valid((10.0 * power.log10()) as f32);
+            }
+        }
+        self.blocks.push(block);
     }
 
     fn publish(&mut self) -> Event {
@@ -249,9 +248,8 @@ mod tests {
                 let level = block.levels[lane];
                 near(level.min.into(), values().fold(f64::MAX, f64::min), 1e-6);
                 near(level.max.into(), values().fold(f64::MIN, f64::max), 1e-6);
-                // A block that a loss cut off has no RMS of its own.
-                let whole = end(block).is_multiple_of(WAVE_BLOCK as u64);
-                assert_eq!(rms(block, lane).is_some(), whole && to >= WINDOW, "{to}");
+                // Also if a loss cut the block off.
+                assert_eq!(rms(block, lane).is_some(), to >= WINDOW, "{to}");
                 let Some(db) = rms(block, lane) else { continue };
                 let square = |frame: &[f32; 2]| lanes(*frame)[lane].powi(2);
                 let power = frames[to - WINDOW..to].iter().map(square).sum::<f64>() / WINDOW as f64;
@@ -356,6 +354,23 @@ mod tests {
 
         let signal = frames(&noise(1, 40_000), &noise(2, 40_000));
         expect_blocks(&wave(2, signal.as_flattened()), &signal, 0);
+    }
+
+    #[test]
+    fn hardly_different_channels_have_the_right_side() {
+        for difference in [1e-4f32, 1e-5, 1e-6, 1e-7] {
+            let [left, right] = [0.6, 0.6 - difference];
+            let exact = (f64::from(left) - f64::from(right)) * FRAC_1_SQRT_2;
+            for (signal, lane) in [([left, right], 3), ([left, -right], 2)] {
+                let blocks = wave(2, vec![signal; 40_000].as_flattened());
+                let levels = blocks.iter().filter_map(|block| rms(block, lane));
+                let levels: Vec<_> = levels.collect();
+                assert!(levels.len() > 700);
+                for db in levels {
+                    near(db, 20.0 * exact.log10(), 0.001);
+                }
+            }
+        }
     }
 
     #[test]
