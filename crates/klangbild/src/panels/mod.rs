@@ -105,10 +105,13 @@ pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String
     let age = end.and_then(|end| signal.timeline.behind(signal.moment(end)));
     // An old trace looks like the present, so it says what it is without being asked.
     let waits = matches!(panel.view, View::Scope(_)) && age.is_some_and(|age| age > WAITING);
+    // So does any reading beside pictures that look back.
+    let looks_back = held && signal.edge < signal.timeline.end();
     match mark.time {
         When::Absent(text) => Some(text.to_owned()),
         // Pointing at an old trace does not make it any younger.
-        When::At(_) | When::Unmarked if !waits => None,
+        When::At(_) if !waits => None,
+        When::Unmarked if !waits && !looks_back => None,
         _ if held => {
             let age = age?;
             let at = match number(-age as f32, 2) {
@@ -305,6 +308,14 @@ fn sources<'a>(view: &View, signal: &'a Signal) -> Vec<Part<'a>> {
 pub fn channel_name(panel: &Panel, live: &Live) -> Option<String> {
     let kinds = Kinds::of(&panel.view, live.seen(panel.linked));
     kinds.name(panel.view.channel()?)
+}
+
+/// The name of an earlier source, if a held picture shows nothing else.
+pub fn earlier_source<'a>(panel: &Panel, live: &'a Live) -> Option<&'a str> {
+    match sources(&panel.view, live.view())[..] {
+        [only] if panel.linked && live.is_frozen() && !only.is_newest => Some(only.name),
+        _ => None,
+    }
 }
 
 /// Whether choosing a channel would change nothing, neither in the picture nor in what comes next.

@@ -302,6 +302,8 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     Popup::menu(&source).show(|ui| source_menu(app, ui, look, live));
 
     let mut facts = Vec::new();
+    // Whether what runs now is what the pictures are about.
+    let mut current = true;
     if frozen {
         // The held picture may show another source than the one that is running now.
         let mut panels = app.workspace.panels();
@@ -311,10 +313,13 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
         } else {
             "Frozen"
         };
-        let text = match live.view().label() {
-            Some(held) if live.view().stream != signal.stream => format!("{frozen}: {held}"),
-            _ => frozen.to_owned(),
-        };
+        let mut panels = app.workspace.panels();
+        let earlier = panels.find_map(|panel| panels::earlier_source(panel, live));
+        let changed = live.view().stream != signal.stream;
+        let held = earlier.or(live.view().label().filter(|_| changed));
+        current = held.is_none();
+        let text = held.filter(|name| !name.is_empty());
+        let text = text.map_or(frozen.to_owned(), |name| format!("{frozen}: {name}"));
         facts.push((text, tokens.accent));
     } else if silent {
         facts.push(("Silent".to_owned(), tokens.text_muted));
@@ -323,7 +328,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui, bar: Rect, look: &Look, live: &Live) 
     if app.demo && label != "Demo signal" {
         facts.push(("Demo signal".to_owned(), tokens.text_muted));
     }
-    if let Some(format) = signal.format() {
+    if let Some(format) = signal.format().filter(|_| current) {
         let channels = match format.channels {
             Channels::Mono => "mono".to_owned(),
             Channels::Stereo => "stereo".to_owned(),

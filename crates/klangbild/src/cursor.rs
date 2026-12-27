@@ -1521,6 +1521,53 @@ mod tests {
     }
 
     #[test]
+    fn looking_back_is_told_by_the_toolbar_and_by_views_without_a_history() {
+        use Projection::Stereo;
+        let mut bench = Bench::new("look-back");
+        let root = split("column", tabs("spectrogram"), tabs("meters"));
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        let meters = |epoch, frame| {
+            EngineEvent::Meters(Meters {
+                end: Stamp { epoch, frame },
+                ..Meters::default()
+            })
+        };
+        bench.feed(vec![named("Old mic", 1, Channels::Mono)]);
+        bench.feed(rows(1, 0..1200, &[(Stereo, -17.0)]));
+        bench.feed(vec![named("Player", 2, Channels::Stereo)]);
+        bench.feed(rows(2, 0..300, &[(Stereo, -47.0)]));
+        bench.feed(vec![meters(2, 1024 + 299 * 512 + 1024)]);
+        bench.act(Action::Freeze);
+        let look = |bench: &mut Bench, back: f64| {
+            let mut feed = bench.feed_lock();
+            let edge = feed.live.view().timeline.end() - back;
+            feed.live.look_at(edge, 576_000.0);
+            drop(feed);
+            bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let texts = texts(&shapes).into_iter().map(str::to_owned);
+            texts.collect::<Vec<_>>()
+        };
+        let has = |texts: &[String], wanted: &str| texts.iter().any(|text| text == wanted);
+        // The newest part, as always.
+        let newest = look(&mut bench, 0.0);
+        assert!(has(&newest, "Frozen") && has(&newest, "48 kHz stereo"));
+        assert!(!has(&newest, "at end") && !has(&newest, "held at end"));
+        // Only the earlier source. What runs now has another format.
+        let earlier = look(&mut bench, 170_000.0);
+        assert!(has(&earlier, "Frozen: Old mic"), "{earlier:?}");
+        assert!(!has(&earlier, "48 kHz stereo"), "{earlier:?}");
+        let told = has(&earlier, "at end") || has(&earlier, "held at end");
+        assert!(told, "the meters are not about the picture: {earlier:?}");
+        // Something of both.
+        let both = look(&mut bench, 50_000.0);
+        assert!(
+            has(&both, "Frozen") && has(&both, "48 kHz stereo"),
+            "{both:?}"
+        );
+    }
+
+    #[test]
     fn a_gap_and_a_border_are_not_named_after_another_source() {
         use Projection::Side;
         let mut bench = Bench::new("channel-gap");

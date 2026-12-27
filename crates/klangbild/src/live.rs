@@ -874,6 +874,7 @@ impl Live {
         self.signal.status = Status::Connecting;
         // The next engine counts its epochs from the start again.
         self.signal.stream = None;
+        self.signal.scope = None;
         self.signal.stereo.clear();
         self.signal.engine += 1;
         self.signal.end_source();
@@ -1902,6 +1903,22 @@ pub mod tests {
         assert_eq!(ring.level(1, 0).map(f32::round), Some(-20.0));
         let mono = |epoch| now.timeline.is_mono_at(place(now, epoch, 1024));
         assert_eq!([mono(1), mono(2)], [Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn a_trace_does_not_outlast_its_engine() {
+        let mut live = Live::new();
+        live.apply(running("input:1.5", 1, Channels::Mono));
+        live.apply(Event::Scope(ScopeFrame {
+            start: Stamp { epoch: 1, frame: 0 },
+            sample_rate: 48_000,
+            trigger: None,
+            samples: vec![[0.5, 0.5]; 960].into(),
+        }));
+        assert!(live.now().scope.is_some());
+        // Its stamp would be about the next engine, and its channels about no source at all.
+        live.reconnect();
+        assert!(live.now().scope.is_none());
     }
 
     #[test]
