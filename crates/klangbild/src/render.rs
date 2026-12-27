@@ -1382,43 +1382,39 @@ mod tests {
         }
     }
 
-    /// The device that computes on the processor. It knows how much memory there is, and may use only
-    /// so many percent of it.
-    fn limited_device(percent: u8) -> Option<(wgpu::Device, wgpu::Queue)> {
+    #[test]
+    fn a_failed_attempt_leaves_the_device_working() {
+        // The one that computes on the processor, so that no card has to be full for this.
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
-                for_resource_creation: Some(percent),
+                for_resource_creation: Some(100),
                 for_device_loss: None,
             },
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapters = block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
         let is_cpu = |it: &wgpu::Adapter| it.get_info().device_type == wgpu::DeviceType::Cpu;
-        let adapter = adapters.into_iter().find(is_cpu)?;
-        let required_limits = adapter.limits();
-        let descriptor = wgpu::DeviceDescriptor {
-            required_limits,
-            ..Default::default()
-        };
-        block_on(adapter.request_device(&descriptor)).ok()
-    }
-
-    #[test]
-    fn a_failed_attempt_leaves_the_device_working() {
-        // The least that is enough to start.
-        let Some((device, queue)) = (1..100).step_by(3).find_map(limited_device) else {
+        let Some(adapter) = adapters.into_iter().find(is_cpu) else {
             eprintln!("skipped: no Vulkan on the processor");
             return;
         };
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        };
+        let (device, queue) = block_on(adapter.request_device(&descriptor)).unwrap();
         let lost = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&lost);
         device.set_device_lost_callback(move |_, _| flag.store(true, Relaxed));
-        // 4 GiB, which is refused before anything is reserved.
+        // 1 TiB, which is refused before anything is reserved.
         let side = device.limits().max_texture_dimension_2d.min(16_384);
         let large = || {
             device.create_texture(&wgpu::TextureDescriptor {
-                size: extent(side, side),
+                size: wgpu::Extent3d {
+                    depth_or_array_layers: 256,
+                    ..extent(side, side)
+                },
                 format: wgpu::TextureFormat::Rgba32Uint,
                 usage: wgpu::TextureUsages::COPY_DST,
                 ..texture_defaults()
