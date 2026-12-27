@@ -243,28 +243,18 @@ impl Document {
             .expect("numbers do not run out")
     }
 
-    /// Reads a saved document. Invalid parts fall back one by one and are named in `issues`.
+    /// Reads a saved document, and refuses what Klangbild did not write. Invalid parts fall back
+    /// one by one and are named in `issues`.
     pub fn parse(text: &str, issues: &mut Vec<String>) -> Result<Self, String> {
-        let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        let value: Value =
+            serde_json::from_str(text).map_err(|error| format!("it is not JSON ({error})"))?;
         recognise(&value)?;
-        let value = migrate(value)?;
 
-        let settings = value.get("settings").unwrap_or(&Value::Null);
-        let settings = if settings.is_null() {
-            Settings::default()
-        } else {
-            lenient::read(settings, issues)
-        };
         let mut document = Self {
-            settings,
+            settings: lenient::read(&value["settings"], issues),
             ..Self::default()
         };
-        let entries = value.get("layouts");
-        if entries.is_some_and(|entries| !entries.is_array()) {
-            issues.push("the layouts".to_owned());
-        }
-        let entries = entries.and_then(Value::as_array);
-        for entry in entries.into_iter().flatten() {
+        for entry in value["layouts"].as_array().into_iter().flatten() {
             let Some(name) = entry.get("name").and_then(Value::as_str) else {
                 issues.push("a layout without a name".to_owned());
                 continue;
@@ -282,18 +272,25 @@ impl Document {
             if is_builtin && let Some(index) = BUILTIN.iter().position(|other| *other == name) {
                 document.layouts[index].draft = draft;
             } else if let Some(saved) = saved.or_else(|| draft.clone()) {
-                document.add(name, saved);
-                document.current_mut().draft = draft;
+                // Its own name, even one that could not be typed, unless that is taken.
+                let taken = document.layouts.iter().any(|other| other.name == name);
+                let name = if taken || name.trim().is_empty() {
+                    document.free_name(name, None)
+                } else {
+                    name.to_owned()
+                };
+                document.layouts.push(NamedLayout {
+                    name,
+                    builtin: false,
+                    saved: Some(saved),
+                    draft,
+                });
             }
         }
-        // Adding layouts changed it.
-        document.current = BUILTIN[0].to_owned();
-        if let Some(current) = value.get("current") {
-            let mut layouts = document.layouts.iter();
-            match layouts.find(|layout| current.as_str() == Some(&layout.name)) {
-                Some(layout) => document.current = layout.name.clone(),
-                None => issues.push("the current layout".to_owned()),
-            }
+        let mut layouts = document.layouts.iter();
+        match layouts.find(|layout| value["current"] == layout.name.as_str()) {
+            Some(layout) => document.current = layout.name.clone(),
+            None => issues.push("the current layout".to_owned()),
         }
         Ok(document)
     }
@@ -319,48 +316,67 @@ impl Document {
     }
 }
 
-/// Refuses files that hold something else. They would look like settings without any entries, and
-/// the next change would replace them.
+/// Refuses a file that lacks any of what every version of Klangbild has written. It may belong to
+/// another program or be written by hand, and nothing tells those apart.
 fn recognise(value: &Value) -> Result<(), String> {
-    let Some(entries) = value.as_object() else {
-        return Err("it does not hold settings".to_owned());
-    };
-    if entries.contains_key(EXPORTED) {
+    if value.get(EXPORTED).is_some() {
         return Err("it holds an exported layout, which you can import".to_owned());
     }
-    let known = ["version", "settings", "current", "layouts"];
-    if !entries.is_empty() && !known.iter().any(|key| entries.contains_key(*key)) {
-        return Err("it does not hold settings".to_owned());
-    }
-    Ok(())
-}
-
-/// Upgrades older files step by step.
-fn migrate(mut value: Value) -> Result<Value, String> {
-    let Some(version) = value.get("version") else {
-        // Written by hand, so most likely for this version.
-        return Ok(value);
-    };
-    match version.as_u64() {
-        // The first draft of the format had one unnamed layout in one window.
-        Some(1) => {
-            let settings = value["settings"].take();
-            let Some(window) = value.get("layout") else {
-                return Ok(json!({ "version": VERSION, "settings": settings }));
-            };
-            Ok(json!({
-                "version": VERSION,
-                "settings": settings,
-                "current": "My layout",
-                "layouts": [{ "name": "My layout", "saved": { "windows": [window] } }],
-            }))
-        }
-        Some(VERSION) => Ok(value),
-        Some(newer) => Err(format!(
+    let parts = [
+        (r#""version": 2"#, value["version"] == VERSION),
+        (r#""settings""#, value["settings"].is_object()),
+        (r#""current""#, value["current"].is_string()),
+        (r#""layouts""#, value["layouts"].is_array()),
+    ];
+    let lacking: Vec<_> = parts.iter().filter(|part| !part.1).map(|it| it.0).collect();
+    match value["version"].as_u64() {
+        _ if lacking.is_empty() => Ok(()),
+        Some(newer) if newer > VERSION && lacking.len() == 1 => Err(format!(
             "it uses format {newer}, which this version cannot read"
         )),
-        None => Err("its format version is not a number".to_owned()),
+        _ => Err(format!(
+            "it is not a Klangbild settings file, as it lacks {}",
+            lacking.join(", ")
+        )),
     }
+}
+
+/// Whether everything that `file` holds would still be there once `text` takes its place. Entries
+/// may be added, but none may go or change.
+fn keeps(text: &str, file: &[u8]) -> bool {
+    fn holds(new: &Value, old: &Value) -> bool {
+        match (new, old) {
+            (Value::Object(new), Value::Object(old)) => old
+                .iter()
+                .all(|(key, old)| new.get(key).is_some_and(|new| holds(new, old))),
+            (Value::Array(new), Value::Array(old)) => {
+                // In the same order, with others possibly in between.
+                let mut new = new.iter();
+                old.iter().all(|old| new.any(|new| holds(new, old)))
+            }
+            // `1` and `1.0` say the same.
+            (Value::Number(new), Value::Number(old)) => new.as_f64() == old.as_f64(),
+            (new, old) => new == old,
+        }
+    }
+    let values = (serde_json::from_str(text), serde_json::from_slice(file));
+    let (Ok(new), Ok(old)) = values else {
+        return false;
+    };
+    // Reading an object keeps only the last of two entries with the same name.
+    entries(file) == entries(Value::to_string(&old).as_bytes()) && holds(&new, &old)
+}
+
+/// The number of entries in all objects of a JSON text: its colons outside of strings.
+fn entries(json: &[u8]) -> usize {
+    let (mut quoted, mut escaped) = (false, false);
+    let is_entry = |&&byte: &&u8| {
+        let entry = !quoted && byte == b':';
+        quoted ^= byte == b'"' && !escaped;
+        escaped = quoted && !escaped && byte == b'\\';
+        entry
+    };
+    json.iter().filter(is_entry).count()
 }
 
 /// Marks a file with one exported layout, and holds its version.
@@ -594,17 +610,24 @@ fn may_take_an_export(path: &Path) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(
-            "this file does not hold an exported layout, so it is kept. Choose another name",
+            "this file holds something other than an exported layout, so it is kept. \
+             Choose another name",
         ))
     }
 }
 
-/// Whether this is what [`export`] writes. The layout itself need not be one that can be imported:
-/// without any panel it cannot, and it is still ours to replace.
+/// Whether this is what [`export`] writes and nothing more. The layout itself need not be one that
+/// can be imported: without any panel it cannot, and it is still ours to replace.
 fn is_export(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
-        value[EXPORTED] == VERSION && value["name"].is_string() && value["layout"].is_object()
-    })
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let mut issues = Vec::new();
+    let layout = Layout::parse(&value["layout"], &mut issues);
+    let (Some(name), Some(layout)) = (value["name"].as_str(), layout) else {
+        return false;
+    };
+    value[EXPORTED] == VERSION && issues.is_empty() && keeps(&export(name, &layout), bytes)
 }
 
 /// Device and number, which are the same for all names of a file or folder.
@@ -834,41 +857,44 @@ pub fn load(path: &Path) -> Loaded {
         }
         Err(error) => return unread(error.to_string()),
     };
-    let keep = |reason: String| match backup(path, &bytes) {
-        Ok(kept) => {
-            eprintln!("klangbild: {reason} Original: {}", kept.display());
-            let name = kept.file_name().unwrap_or(kept.as_os_str());
-            let notice = format!("{reason} The original is kept as {}.", name.display());
-            (notice, false)
-        }
-        Err(error) => {
-            let notice = format!("{reason} A copy could not be made: {error}. {PROTECTED}");
-            (notice, true)
-        }
-    };
     let mut issues = Vec::new();
     let parsed = std::str::from_utf8(&bytes)
         .map_err(|_| "it is not a text file".to_owned())
         .and_then(|text| Document::parse(text, &mut issues));
-    let mut result = match parsed {
-        Ok(document) if issues.is_empty() => loaded(document, None, false),
-        Ok(document) => {
-            issues.dedup();
-            let shown = issues.iter().take(3).cloned().collect::<Vec<_>>();
-            let more = match issues.len() - shown.len() {
-                0 => String::new(),
-                more => format!(" and {more} more"),
-            };
-            let (notice, protected) = keep(format!(
-                "Some saved values were invalid and use defaults: {}{more}.",
-                shown.join(", ")
-            ));
-            loaded(document, Some(notice), protected)
-        }
+    let document = match parsed {
+        Ok(document) => document,
         Err(reason) => {
-            let (notice, protected) = keep(format!("Settings could not be used: {reason}."));
-            loaded(Document::default(), Some(notice), protected)
+            let notice = format!("Settings could not be used: {reason}. {PROTECTED}");
+            return loaded(Document::default(), Some(notice), true);
         }
+    };
+    let mut result = if issues.is_empty() && keeps(&document.to_json(), &bytes) {
+        loaded(document, None, false)
+    } else {
+        issues.dedup();
+        let shown = issues.iter().take(3).cloned().collect::<Vec<_>>();
+        let more = match issues.len() - shown.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let reason = if shown.is_empty() {
+            "Saving will drop or change some of what the settings file holds.".to_owned()
+        } else {
+            let shown = shown.join(", ");
+            format!("Some saved values were invalid and use defaults: {shown}{more}.")
+        };
+        let (notice, protected) = match backup(path, &bytes) {
+            Ok(kept) => {
+                let kept = kept.display();
+                eprintln!("klangbild: {reason} Original: {kept}");
+                (format!("{reason} The original is kept as {kept}."), false)
+            }
+            Err(error) => {
+                let notice = format!("{reason} A copy could not be made: {error}. {PROTECTED}");
+                (notice, true)
+            }
+        };
+        loaded(document, Some(notice), protected)
     };
     result.document.source = Source(Some(bytes.into()));
     result
@@ -896,7 +922,16 @@ fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     }
     free_backup(path, |free| {
         let mut file = File::create_new(free)?;
-        file.write_all(bytes)
+        // Only what can be read back counts as a copy.
+        let copied = file.write_all(bytes).and_then(|()| read(free));
+        match copied {
+            Ok(copy) if copy == bytes => Ok(()),
+            other => {
+                let _ = fs::remove_file(free);
+                let differs = || io::Error::other("the copy differs from the file");
+                Err(other.err().unwrap_or_else(differs))
+            }
+        }
     })
 }
 
@@ -949,7 +984,7 @@ pub fn write(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// Why the settings file is not replaced.
-const UNREAD: &str = "the settings file could not be read";
+const AT_START: &str = "the settings file is protected. It stays as it is until you set it aside";
 const UNSEEN: &str = "the settings file holds something that Klangbild has not read. \
                       It stays as it is until you set it aside";
 
@@ -1144,7 +1179,7 @@ impl Saver {
         wake: impl Fn() + Send + 'static,
     ) -> Self {
         let queue = Queue {
-            protected: protected.then_some(UNREAD),
+            protected: protected.then_some(AT_START),
             ..Queue::default()
         };
         let shared = Arc::new((Mutex::new(queue), Condvar::new()));
@@ -1372,72 +1407,65 @@ mod tests {
         assert!(issues.is_empty(), "{issues:?}");
     }
 
-    #[test]
-    fn version_1_becomes_a_named_layout() {
-        let old = r#"{
-            "version": 1,
-            "settings": { "appearance": { "theme": "dark" } },
-            "layout": { "root": { "tabs": [{ "kind": "mel" }, { "kind": "scope" }], "active": 1 } }
-        }"#;
-        let mut issues = Vec::new();
-        let document = Document::parse(old, &mut issues).unwrap();
-        assert_eq!(document.settings.appearance.theme, ThemeChoice::Dark);
-        assert_eq!(document.current().name, "My layout");
-        assert_eq!(document.current().working().panels().len(), 2);
-        assert_eq!(document.layouts.len(), BUILTIN.len() + 1);
-    }
-
-    #[test]
-    fn newer_and_broken_files_are_refused_and_kept() {
-        assert!(Document::parse(r#"{ "version": 99 }"#, &mut Vec::new()).is_err());
-        assert!(Document::parse("{ broken", &mut Vec::new()).is_err());
-
-        let directory = std::env::temp_dir().join(format!("klangbild-{}", std::process::id()));
-        let path = directory.join("workspace.json");
-        write(&path, "{ broken").unwrap();
-        let loaded = load(&path);
-        assert_eq!(loaded.document, Document::default());
-        let notice = loaded.notice.unwrap();
-        assert!(
-            notice.ends_with("kept as workspace.backup-1.json."),
-            "{notice}"
-        );
-        let kept = fs::read_to_string(directory.join("workspace.backup-1.json")).unwrap();
-        assert_eq!(kept, "{ broken");
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn a_file_with_something_else_is_kept_and_not_read_as_settings() {
-        let folder = Folder::new("envelope");
-        let exported = export("Mine", &edited());
-        let newer = exported.replace("\"klangbild_layout\": 2", "\"klangbild_layout\": 3");
-        assert_ne!(newer, exported);
-        let others = [&exported, &newer, "[]", "5", "null", r#"{ "name": "x" }"#];
-        for (index, text) in others.into_iter().enumerate() {
-            fs::write(folder.file(), text).unwrap();
-            let loaded = load(&folder.file());
-            let notice = loaded.notice.unwrap_or_default();
-            let kept = format!("workspace.backup-{}.json", index + 1);
-            assert!(notice.contains(&kept), "{text}: {notice:?}");
-            assert_eq!(notice.contains("exported layout"), index < 2, "{notice}");
-            assert_eq!(fs::read_to_string(folder.0.join(kept)).unwrap(), text);
-            assert!(!loaded.protected && !loaded.first_run);
+    /// A settings file with all that makes it one, and these entries instead of the plain ones.
+    fn settings_with(entries: &str) -> String {
+        let mut file =
+            json!({ "version": 2, "settings": {}, "current": "Overview", "layouts": [] });
+        let entries: Value = serde_json::from_str(entries).unwrap();
+        for (key, value) in entries.as_object().unwrap() {
+            file[key] = value.clone();
         }
-        // The layout can be brought back from the copy.
-        let (name, layout, issues) =
-            import_file(&folder.0.join("workspace.backup-1.json")).unwrap();
-        assert!(name == "Mine" && layout == edited() && issues.is_empty());
+        file.to_string()
+    }
 
-        // Parts of a settings file, as someone may write them by hand, are still enough.
-        for text in [
-            "{}",
-            r#"{ "version": 2 }"#,
-            r#"{ "settings": { "appearance": { "scale": 1.5 } } }"#,
-            r#"{ "layouts": [] }"#,
+    #[test]
+    fn only_a_json_text_that_keeps_every_entry_is_kept() {
+        let text = r#"{ "a": [1.0, { "b": "x:\"y:\\", "c": null }], "added": true }"#;
+        for file in [
+            r#"{"a":[1,{"b":"x:\"y:\\"}]}"#,
+            r#"{ "a": [ { "c": null } ] }"#,
         ] {
-            fs::write(folder.file(), text).unwrap();
-            assert_eq!(load(&folder.file()).notice, None, "{text}");
+            assert!(keeps(text, file.as_bytes()), "{file}");
+        }
+        for file in [
+            r#"{ "d": 1 }"#,
+            r#"{ "a": [2] }"#,
+            r#"{ "a": [{}, 1] }"#,
+            r#"{ "a": [1], "a": [1] }"#,
+            r#"{ "a": [{ "c": 0, "c": null }] }"#,
+        ] {
+            assert!(!keeps(text, file.as_bytes()), "{file}");
+        }
+    }
+
+    /// Files that the versions of these commits wrote, apart from whitespace.
+    #[test]
+    fn files_of_earlier_versions_are_ours_as_they_are() {
+        macro_rules! of {
+            ($commit:literal) => {
+                (
+                    $commit,
+                    include_str!(concat!("../fixtures/settings-", $commit, ".json")),
+                    include_str!(concat!("../fixtures/export-", $commit, ".json")),
+                )
+            };
+        }
+        for (commit, settings, exported) in [of!("6d2d20b"), of!("b0f4691"), of!("aa232f3")] {
+            let folder = Folder::new(commit);
+            fs::write(folder.file(), settings).unwrap();
+            let loaded = load(&folder.file());
+            assert_eq!(loaded.notice, None, "{commit}");
+            assert!(!loaded.protected && !loaded.first_run, "{commit}");
+            assert_eq!(loaded.document.current().name, "Mine", "{commit}");
+            let mut saver = folder.saver(&loaded.document, loaded.protected);
+            saver.save_now();
+            assert!(saver.finish(), "{commit}");
+            assert_eq!(load(&folder.file()).document, loaded.document, "{commit}");
+            assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1, "{commit}");
+
+            let mine = folder.0.join("mine.json");
+            fs::write(&mine, exported).unwrap();
+            export_file(&mine, "new", &folder.file()).expect(commit);
         }
     }
 
@@ -1842,14 +1870,6 @@ mod tests {
 
     #[test]
     fn files_that_cannot_be_read_are_never_replaced_silently() {
-        // Not text: there are bytes to keep, so saving may go on.
-        let folder = Folder::new("bytes");
-        fs::write(folder.file(), [0xff, 0xfe, 0x00, 0x80]).unwrap();
-        let loaded = load(&folder.file());
-        assert!(!loaded.protected && loaded.notice.is_some());
-        let kept = fs::read(folder.0.join("workspace.backup-1.json")).unwrap();
-        assert_eq!(kept, [0xff, 0xfe, 0x00, 0x80]);
-
         // Too large to read, so nothing could be kept.
         let folder = Folder::new("large");
         let file = File::create(folder.file()).unwrap();
@@ -1885,7 +1905,7 @@ mod tests {
         let folder = Folder::new("nobackup");
         // Too long for a file name once the backup number is added.
         let path = folder.0.join(format!("{}.json", "x".repeat(245)));
-        fs::write(&path, "{ broken").unwrap();
+        fs::write(&path, settings_with(r#"{ "notes": "mine" }"#)).unwrap();
         let loaded = load(&path);
         assert!(loaded.protected);
         assert!(loaded.notice.unwrap().ends_with(PROTECTED));
@@ -1916,31 +1936,26 @@ mod tests {
     fn missing_entries_are_not_worth_a_notice() {
         for text in [
             "{}",
-            r#"{ "version": 1 }"#,
-            r#"{ "version": 2, "settings": {}, "layouts": [] }"#,
-            r#"{ "version": 2, "settings": { "appearance": { "theme": "light" } } }"#,
-            r#"{ "version": 2, "current": "Stereo",
-                 "layouts": [{ "name": "Stereo", "builtin": true }] }"#,
-            r#"{ "version": 2, "layouts": [{ "name": "Mine", "saved": { "windows": [
+            r#"{ "settings": { "appearance": { "theme": "light" } } }"#,
+            r#"{ "current": "Stereo", "layouts": [{ "name": "Stereo", "builtin": true }] }"#,
+            r#"{ "layouts": [{ "name": "Mine", "saved": { "windows": [
                  { "root": { "split": "row", "first": { "tabs": [{ "kind": "mel" }] },
                              "second": { "tabs": [{ "kind": "scope", "settings": {} }] } },
                    "floating": [{ "root": { "tabs": [{ "kind": "meters" }] } }] },
                  { "root": { "tabs": [{ "kind": "stereo" }] } } ] } }] }"#,
         ] {
             let mut issues = Vec::new();
-            Document::parse(text, &mut issues).unwrap();
+            Document::parse(&settings_with(text), &mut issues).unwrap();
             assert!(issues.is_empty(), "{text}: {issues:?}");
         }
 
         for text in [
-            r#"{ "settings": 5 }"#,
-            r#"{ "version": 2, "layouts": { "name": "Mine" } }"#,
             r#"{ "settings": { "appearance": { "theme": null } } }"#,
             r#"{ "current": "Gone" }"#,
             r#"{ "layouts": [{ "name": "Stereo", "builtin": true, "draft": 5 }] }"#,
         ] {
             let mut issues = Vec::new();
-            Document::parse(text, &mut issues).unwrap();
+            Document::parse(&settings_with(text), &mut issues).unwrap();
             assert_eq!(issues.len(), 1, "{text}: {issues:?}");
         }
     }
