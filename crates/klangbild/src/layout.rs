@@ -1044,7 +1044,17 @@ pub fn free_number(windows: &[WindowLayout]) -> u32 {
 }
 
 /// Built-in layouts in menu order.
-pub const BUILTIN: [&str; 5] = ["Overview", "Spectrum", "Stereo", "Metering", "Two windows"];
+pub const BUILTIN: [&str; 6] = [
+    "Overview",
+    "Spectrum",
+    "Stereo",
+    "Metering",
+    "Two windows",
+    LATER,
+];
+/// The one that came later. It is listed after those of the user, so that these keep their places
+/// and shortcuts, and is left out if one of them has its name.
+pub const LATER: &str = "Bass";
 
 pub fn builtin(name: &str) -> Option<Layout> {
     let tabs = |kinds: &[Kind]| {
@@ -1094,6 +1104,11 @@ pub fn builtin(name: &str) -> Option<Layout> {
             0.55,
             tabs(&[Kind::Stereo]),
             column(0.45, tabs(&[Kind::Scope]), tabs(&[Kind::Spectrogram])),
+        )),
+        LATER => main(column(
+            0.3,
+            tabs(&[Kind::Waveform]),
+            column(0.5, tabs(&[Kind::Spectrogram]), tabs(&[Kind::Bass])),
         )),
         "Metering" => main(row(0.5, tabs(&[Kind::Meters]), tabs(&[Kind::Audit]))),
         "Two windows" => vec![

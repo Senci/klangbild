@@ -3355,9 +3355,9 @@ pub mod tests {
     fn the_waveform_is_easy_to_find_and_changes_no_layout() {
         use crate::{
             action::ACTIONS,
-            layout::{BUILTIN, builtin},
+            layout::{BUILTIN, LATER, builtin},
         };
-        for name in BUILTIN {
+        for name in BUILTIN.into_iter().filter(|name| *name != LATER) {
             let layout = serde_json::to_string(&builtin(name).unwrap()).unwrap();
             assert!(!layout.contains("waveform"), "{name}");
         }
