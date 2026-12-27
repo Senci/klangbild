@@ -163,3 +163,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Sonnet 5.6 fixed them and saw every new test fail on the old code first.
 - The lead ran Astra's probes: links stay links, and 50 simultaneous saves lost no layout. The probe for "Save settings now" was rewritten, because it demanded the old behaviour. 227 app and 86 engine tests pass.
 - Not verified: network drives. No second model has read this change yet.
+
+## 2026-12-27 | build | Channel choice per panel
+
+- Opus 5.6 built it and fixed touch and touchpad zoom. The lead reran Astra's touch and wheel probes unchanged: all pass.
+- The lead's brief had left gaps in hidden panels and a tight memory limit; both were corrected before the review. 252 app and 91 engine tests pass.
+- Not verified: a full graphics card, touch devices, a real Hyprland desktop and real audio.

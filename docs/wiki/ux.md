@@ -62,6 +62,14 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 - Undo restores the span and the place, and ends a gliding wheel.
 - A key the user chose always wins over a new default.
 
+## Channels
+
+- Spectrogram, Mel and oscilloscope each show stereo, left, right, mid or side, chosen in the options, the menu or the palette, with undo. Stereo is the default and looks as before.
+- The channel leads the title and every reading, except for stereo. Time for which a channel was not computed says so, for example "Side was not analysed"; it is never filled in.
+- A mono source has one channel, so the choice is disabled.
+- Panels behind a tab or a maximized panel keep their history.
+- Two fingers zoom the picture they were put down on, around the point between them.
+
 ## Windows on Hyprland
 
 - Detached panels are real top-level windows, so Hyprland can tile, float, group, pin and move them between workspaces and monitors.
