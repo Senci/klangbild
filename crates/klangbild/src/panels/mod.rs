@@ -89,8 +89,9 @@ fn end_of_trace(frame: &ScopeFrame) -> Stamp {
 }
 
 /// What a panel says about its reading, or about the moment of the cursor if it does not show that.
-/// A view without a history tells which moment its reading is from.
-pub fn note(panel: &Panel, live: &Live, mark: Mark) -> Option<String> {
+/// A view without a history tells which moment its reading is from. `told` says that the header
+/// calls it held already.
+pub fn note(panel: &Panel, live: &Live, mark: Mark, told: bool) -> Option<String> {
     let signal = live.seen(panel.linked);
     let held = live.holds(panel.linked);
     let end = match &panel.view {
@@ -106,7 +107,18 @@ pub fn note(panel: &Panel, live: &Live, mark: Mark) -> Option<String> {
         When::At(_) => None,
         When::Absent(text) => Some(text.to_owned()),
         When::Unmarked if !waits => None,
-        _ if held => Some(format!("held at {} s", number(-age? as f32, 2))),
+        _ if held => {
+            let age = age?;
+            let at = match number(-age as f32, 2) {
+                _ if age < 0.005 => "end".to_owned(),
+                age => format!("{age} s"),
+            };
+            Some(match told {
+                false => format!("held at {at}"),
+                true if at == "end" => "at end".to_owned(),
+                true => at,
+            })
+        }
         _ if waits => Some(format!(
             "waiting for trigger, {} s",
             number(-age? as f32, 1)

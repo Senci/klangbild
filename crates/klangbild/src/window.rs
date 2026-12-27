@@ -16,8 +16,8 @@ use crate::{
     settings::{Choice as _, Headers, Scale},
     theme::font,
     widgets::{
-        Icon, hairline, icon_button, keycap, link_button, menu_body, menu_item, number, section,
-        setting, slider,
+        Icon, hairline, icon_button, keycap, link_button, link_word, menu_body, menu_item, number,
+        section, setting, slider,
     },
 };
 
@@ -46,6 +46,16 @@ pub struct Viewer<'a> {
     pub shown: Shown,
     /// What the panels on screen show of the cursor.
     pub marks: Vec<(PanelId, Mark)>,
+    /// Where the titles in the tab bars begin.
+    pub titles: Vec<(PanelId, f32)>,
+}
+
+/// How much of the link button fits next to a title. The title comes first.
+#[derive(Clone, Copy, PartialEq)]
+enum Room {
+    None,
+    Icon,
+    Word,
 }
 
 fn title(panel: &Panel) -> String {
@@ -76,7 +86,12 @@ impl TabViewer for Viewer<'_> {
             self.cx.look.metrics.header
         };
         let whole = body.with_min_y(body.top() - header);
-        self.panel(ui, whole, body, panel);
+        let left = self.titles.iter().find(|(id, _)| *id == panel.id);
+        let left = left.map_or(whole.left() + 8.0, |(_, left)| *left);
+        let end = left + title_width(ui, panel) + 4.0;
+        let room = self.room(ui, panel, whole.right() - 4.0 - end).0;
+        let told = self.headers == Headers::Shown && room == Room::Word;
+        self.panel(ui, whole, body, panel, room, told);
     }
 
     fn on_tab_button(&mut self, panel: &mut Panel, response: &Response) {
@@ -86,6 +101,8 @@ impl TabViewer for Viewer<'_> {
             .layer_painter(response.layer_id)
             .with_clip_rect(response.interact_rect);
         let rect = response.rect;
+        // The dock leaves this much at both sides.
+        self.titles.push((panel.id, rect.left() + 8.0));
         let covered = self.headers == Headers::Hover && !header_revealed(response, rect);
         if response.hovered() && !self.locked && !covered {
             let at = Rect::from_center_size(
@@ -131,6 +148,17 @@ impl TabViewer for Viewer<'_> {
     }
 }
 
+fn title_width(ui: &Ui, panel: &Panel) -> f32 {
+    text_width(ui, title(panel), font::strong())
+}
+
+fn text_width(ui: &Ui, text: String, font: egui::FontId) -> f32 {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, font, egui::Color32::PLACEHOLDER);
+    galley.size().x
+}
+
 /// With headers on hover, whether the pointer is close enough to the header to show it.
 fn header_revealed(response: &Response, header: Rect) -> bool {
     let near = header.y_range().expand(14.0);
@@ -143,8 +171,32 @@ impl Viewer<'_> {
         self.cx.commands.push(Command::On(id, action));
     }
 
-    /// Draws a panel that fills `whole`, of which `body` is what the header leaves free.
-    pub fn panel(&mut self, ui: &mut Ui, whole: Rect, body: Rect, panel: &mut Panel) {
+    /// What fits of the link button, and the width that it takes.
+    fn room(&self, ui: &Ui, panel: &Panel, width: f32) -> (Room, f32) {
+        let icon = 20.0f32.min(self.cx.look.metrics.control) + 2.0;
+        let word = link_word(panel.linked, self.cx.live.is_frozen());
+        let word = text_width(ui, word.to_owned(), font::small()) + 5.0;
+        // A file has a time of its own, which has nothing to do with this.
+        if panel.view == View::Audit || width < icon {
+            (Room::None, 0.0)
+        } else if width < icon + word {
+            (Room::Icon, icon)
+        } else {
+            (Room::Word, icon + word)
+        }
+    }
+
+    /// Draws a panel that fills `whole`, of which `body` is what the header leaves free. `told`
+    /// says that the header always shows whether it is held.
+    fn panel(
+        &mut self,
+        ui: &mut Ui,
+        whole: Rect,
+        body: Rect,
+        panel: &mut Panel,
+        room: Room,
+        told: bool,
+    ) {
         let id = panel.id;
         self.animated |= panels::is_animated(panel, self.cx.live);
         let trigger = self.cx.settings.analysis.trigger;
@@ -184,7 +236,7 @@ impl Viewer<'_> {
         let link = &mut self.cx.link;
         link.linked = panel.linked;
         link.mark = panels::mark(panel, self.cx.live, link.cursor.as_ref());
-        link.note = panels::note(panel, self.cx.live, link.mark);
+        link.note = panels::note(panel, self.cx.live, link.mark, told);
         panels::show(&mut content, rect, panel, &mut self.cx);
         // The panel under the pointer has just moved the cursor.
         let link = &self.cx.link;
@@ -212,9 +264,9 @@ impl Viewer<'_> {
                 .id_salt("tools"),
         );
         tools.set_clip_rect(strip);
-        let left = if revealed && strip.width() > 70.0 {
+        let left = if revealed && room != Room::None {
             tools.spacing_mut().item_spacing.x = 0.0;
-            self.link(&mut tools, panel, strip)
+            self.link(&mut tools, panel, strip, room)
         } else {
             strip.right()
         };
@@ -227,20 +279,16 @@ impl Viewer<'_> {
     }
 
     /// The part of the header that always tells about time. Returns its left edge.
-    fn link(&mut self, ui: &mut Ui, panel: &Panel, strip: Rect) -> f32 {
-        // A file has a time of its own, which has nothing to do with this.
-        if panel.view == View::Audit {
-            return strip.right();
-        }
+    fn link(&mut self, ui: &mut Ui, panel: &Panel, strip: Rect, room: Room) -> f32 {
         let look = self.cx.look;
-        // Drawn over the end of a title that is too long.
+        // Drawn over the other tabs of a full tab bar.
         let back = ui.painter().add(egui::Shape::Noop);
         let button = link_button(
             ui,
             &look,
             panel.linked,
             self.cx.live.is_frozen(),
-            strip.width() > 170.0,
+            room == Room::Word,
             &self.keymap.text(Action::LinkPanel),
         );
         let covered = strip.with_min_x(button.rect.left() - 2.0);
@@ -263,6 +311,18 @@ impl Viewer<'_> {
             });
             ui.add_space(4.0);
         }
+    }
+
+    fn help(&self, ui: &mut Ui, view: &View) -> Response {
+        let help = icon_button(ui, &self.cx.look, Icon::Help, "Gestures and keys", false);
+        Popup::menu(&help).show(|ui| {
+            menu_body(ui, 300.0, |ui| {
+                egui::Frame::new()
+                    .inner_margin(8.0)
+                    .show(ui, |ui| self.gestures(ui, view));
+            });
+        });
+        help
     }
 
     fn tools(&mut self, ui: &mut Ui, panel: &mut Panel, strip: Rect, hovered: bool) {
@@ -305,15 +365,7 @@ impl Viewer<'_> {
                 self.options_menu(&options, panel);
             }
             if has_help {
-                let help = icon_button(ui, &look, Icon::Help, "Gestures and keys", false);
-                Popup::menu(&help).show(|ui| {
-                    menu_body(ui, 300.0, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(8.0)
-                            .show(ui, |ui| self.gestures(ui, &panel.view));
-                    });
-                });
-                any |= help.has_focus();
+                any |= self.help(ui, &panel.view).has_focus();
             }
         } else {
             self.options_menu(&more, panel);
@@ -505,38 +557,53 @@ impl Viewer<'_> {
             look.metrics.header
         };
         let (strip, body) = whole.split_top_bottom_at_y(whole.top() + header);
+        // What fits next to the title, the most important first.
+        let control = look.metrics.control;
+        let mut free = strip.width() - 16.0 - title_width(ui, panel) - 4.0 - control;
+        let has_options = panels::has_options(&panel.view) && free >= control;
+        if has_options {
+            free -= control;
+        }
+        let (room, used) = self.room(ui, panel, free);
+        let has_help = panels::has_cursor(&panel.view) && free - used >= control;
+        let told = header > 0.0 && room == Room::Word;
         let headers = std::mem::replace(&mut self.headers, Headers::Hidden);
-        self.panel(ui, body, body, panel);
+        self.panel(ui, body, body, panel, Room::None, told);
         self.headers = headers;
         if header == 0.0 {
             return;
         }
         ui.painter()
             .rect_filled(strip, CornerRadius::ZERO, look.tokens.panel);
-        let mut bar = ui.new_child(
+        let inner = strip.shrink2(vec2(8.0, 0.0));
+        let text = RichText::new(title(panel)).font(font::strong());
+        let text = text.color(look.tokens.text);
+        // The way back always has its place, so a title that is too long ends before it.
+        let place = inner.with_max_x((inner.right() - control - 4.0).max(inner.left()));
+        ui.new_child(
             UiBuilder::new()
-                .max_rect(strip.shrink2(vec2(8.0, 0.0)))
+                .max_rect(place)
                 .layout(UiLayout::left_to_right(Align::Center)),
-        );
-        bar.label(
-            RichText::new(title(panel))
-                .font(font::strong())
-                .color(look.tokens.text),
-        );
+        )
+        .add(egui::Label::new(text).truncate());
+        let mut bar = ui.new_child(UiBuilder::new().max_rect(inner));
         bar.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            if strip.width() > 70.0 {
-                self.link(ui, panel, strip.with_max_x(ui.max_rect().right()));
+            if room != Room::None {
+                self.link(ui, panel, strip.with_max_x(ui.max_rect().right()), room);
             }
             if icon_button(ui, &look, Icon::Restore, "Restore", true).clicked() {
                 self.run(panel.id, Action::Maximize);
             }
-            if panels::has_options(&panel.view) {
+            if has_options {
                 let open = *self.options == Some(panel.id);
                 let options = icon_button(ui, &look, Icon::Sliders, "Panel options", open);
                 if options.clicked() {
                     *self.options = if open { None } else { Some(panel.id) };
                 }
+            }
+            if has_help {
+                self.help(ui, &panel.view);
             }
         });
     }

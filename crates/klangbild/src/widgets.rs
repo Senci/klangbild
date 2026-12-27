@@ -234,6 +234,16 @@ pub fn icon_button(ui: &mut Ui, look: &Look, icon: Icon, name: &str, on: bool) -
     response.on_hover_text(name)
 }
 
+/// The state that [`link_button`] can say next to its icon. The usual one needs no word.
+pub fn link_word(linked: bool, frozen: bool) -> &'static str {
+    match (linked, frozen) {
+        (true, false) => "",
+        (true, true) => "held",
+        (false, false) => "own time",
+        (false, true) => "live",
+    }
+}
+
 /// Whether a panel shares its time and stands still, which a click on it changes. `text` leaves
 /// room for a word. Quiet unless there is something to tell.
 pub fn link_button(
@@ -245,23 +255,11 @@ pub fn link_button(
     keys: &str,
 ) -> Response {
     let tokens = &look.tokens;
-    let (icon, word, name) = match (linked, frozen) {
-        (true, false) => (
-            Icon::Link,
-            "",
-            "Linked: it shares cursor, freeze and time span",
-        ),
-        (true, true) => (
-            Icon::Link,
-            "held",
-            "Linked, and held with the other linked panels",
-        ),
-        (false, false) => (Icon::Unlink, "own time", "Own time: it is not linked"),
-        (false, true) => (
-            Icon::Unlink,
-            "live",
-            "Own time: it goes on while others are held",
-        ),
+    let (icon, name) = match (linked, frozen) {
+        (true, false) => (Icon::Link, "Linked: it shares cursor, freeze and time span"),
+        (true, true) => (Icon::Link, "Linked, and held with the other linked panels"),
+        (false, false) => (Icon::Unlink, "Own time: it is not linked"),
+        (false, true) => (Icon::Unlink, "Own time: it goes on while others are held"),
     };
     let verb = if linked {
         "Click to unlink"
@@ -273,7 +271,7 @@ pub fn link_button(
     } else {
         format!(" ({keys})")
     };
-    let word = if text { word } else { "" };
+    let word = if text { link_word(linked, frozen) } else { "" };
     let galley = ui
         .painter()
         .layout_no_wrap(word.to_owned(), font::small(), Color32::PLACEHOLDER);

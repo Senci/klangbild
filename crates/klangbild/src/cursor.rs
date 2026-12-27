@@ -54,8 +54,9 @@ pub enum When {
 }
 
 /// Explains the note of such a view.
-pub const ONLY_NEWEST: &str = "This view has no history. It shows its newest reading, and the \
-                               cursor is at another moment.";
+pub const ONLY_NEWEST: &str = "This view has no history, so it shows its newest reading and not \
+                               the moment of the cursor. An age counts back from the newest \
+                               input, or from the end of a frozen picture.";
 
 /// The cursor while one window is drawn.
 #[derive(Default)]
@@ -128,7 +129,7 @@ impl Link {
             .rect_filled(place, 4.0, tokens.panel.gamma_multiply(0.9));
         ui.painter()
             .galley(place.min + vec2(4.0, 2.0), galley, tokens.text_muted);
-        if self.mark.time == When::Newest {
+        if !matches!(self.mark.time, When::Absent(_)) {
             ui.interact(place, ui.scope_id().with("note"), Sense::hover())
                 .on_hover_text(ONLY_NEWEST);
         }
@@ -150,6 +151,7 @@ mod tests {
         command::Command,
         layout::{MAIN, Side},
         live::tests::{row, running, stereo},
+        settings::Headers,
         time::Era,
     };
 
@@ -305,7 +307,7 @@ mod tests {
         let [low, high] = cursor.hz.unwrap();
         assert_eq!((low, vertical.len(), horizontal.len()), (high, 1, 1));
         // The meters only know the end, and say so.
-        assert!(texts(&second).contains(&"held at \u{2212}0.01 s"));
+        assert!(texts(&second).contains(&"\u{2212}0.01 s"));
 
         // Afterwards everything stands still, although the pointer rests on the picture.
         assert!(bench.rest());
@@ -324,11 +326,7 @@ mod tests {
         assert!(bench.is_asked(2) && !bench.is_asked(3));
         let (second, _) = bench.pass(2, Vec::new());
         assert_eq!(lines(&second, mel), (vec![], vec![]));
-        assert!(
-            !texts(&second)
-                .iter()
-                .any(|text| text.starts_with("held at"))
-        );
+        assert!(!texts(&second).iter().any(|text| is_note(text)));
     }
 
     #[test]
@@ -382,11 +380,7 @@ mod tests {
         let (second, _) = bench.pass(2, Vec::new());
         let (vertical, horizontal) = lines(&second, mel);
         assert_eq!((vertical.len(), horizontal.len()), (0, 1));
-        assert!(
-            !texts(&second)
-                .iter()
-                .any(|text| text.starts_with("held at"))
-        );
+        assert!(!texts(&second).iter().any(|text| is_note(text)));
         // And what lies before it has the name of its source instead of an age.
         let (main, _) = bench.pass(MAIN, over(0.8));
         assert!(texts(&main).iter().any(|text| text.contains("from Review")));
@@ -609,7 +603,7 @@ mod tests {
         assert_eq!((cursor.moment, cursor.hz), (None, Some([500.0, 1000.0])));
         let (main, _) = bench.pass(MAIN, Vec::new());
         assert_eq!(lines(&main, picture).1.len(), 2, "both ends of the band");
-        assert!(!texts(&main).iter().any(|text| text.starts_with("held at")));
+        assert!(!texts(&main).iter().any(|text| is_note(text)));
     }
 
     #[test]
@@ -899,7 +893,7 @@ mod tests {
                 _ => None,
             };
             let places: Vec<_> = second.iter().filter_map(place).collect();
-            let caption = places.iter().find(|(text, _)| text.starts_with("held at"));
+            let caption = places.iter().find(|(text, _)| is_note(text));
             let caption = caption.expect("it says so").1;
             for (text, at) in places
                 .iter()
@@ -1263,6 +1257,16 @@ mod tests {
         })
     }
 
+    /// Whether a text says which moment a reading is from. No axis has such digits here.
+    fn is_note(text: &str) -> bool {
+        let age = text
+            .strip_prefix('\u{2212}')
+            .and_then(|it| it.strip_suffix(" s"));
+        let digits = age.and_then(|age| age.split_once('.'));
+        let is_age = digits.is_some_and(|(_, digits)| digits.len() == 2);
+        is_age || text == "live" || text == "at end" || text.starts_with("held at")
+    }
+
     fn click(at: Pos2) -> Vec<Event> {
         let button = |pressed| Event::PointerButton {
             pos: at,
@@ -1287,7 +1291,7 @@ mod tests {
             [2, 3, 4].map(|number| {
                 let (shapes, _) = bench.pass(number, Vec::new());
                 let mut texts = texts(&shapes).into_iter();
-                let note = texts.find(|text| *text == "live" || text.starts_with("held at"));
+                let note = texts.find(|text| is_note(text));
                 note.unwrap_or("").to_owned()
             })
         };
@@ -1300,13 +1304,37 @@ mod tests {
         // The meters end at 600 * 512, the record at 590 * 512 + 960. The input goes on until
         // 601 * 512, which is what the ages in the picture count from as well.
         let expected = ["\u{2212}0.01", "\u{2212}0.10", "\u{2212}0.01"];
-        assert_eq!(
-            notes(&mut bench),
-            expected.map(|age| format!("held at {age} s"))
-        );
+        // The header says that it is held, so the note does not.
+        assert_eq!(notes(&mut bench), expected.map(|age| format!("{age} s")));
+        for headers in [Headers::Hover, Headers::Hidden] {
+            bench.app.document.settings.appearance.headers = headers;
+            let full = expected.map(|age| format!("held at {age} s"));
+            assert_eq!(notes(&mut bench), full, "{headers:?}");
+        }
+        // Nor does it if there is only room for the title.
+        bench.app.document.settings.appearance.headers = Headers::Shown;
+        bench.size = Some(vec2(120.0, 300.0));
+        assert_eq!(notes(&mut bench)[1], "held at \u{2212}0.10 s");
+        bench.size = None;
         // Without a moment there is nothing to compare with.
         bench.pass(MAIN, vec![Event::PointerGone]);
         assert_eq!(notes(&mut bench), ["", "", ""]);
+
+        // A reading of the last input has no offset.
+        bench.act(Action::Freeze);
+        let end = Stamp {
+            epoch: 1,
+            frame: 601 * 512,
+        };
+        bench.feed(vec![EngineEvent::Meters(Meters {
+            end,
+            ..Default::default()
+        })]);
+        bench.act(Action::Freeze);
+        bench.pass(MAIN, vec![Event::PointerMoved(at(picture, 0.5, 0.5))]);
+        assert_eq!(notes(&mut bench)[0], "at end");
+        bench.app.document.settings.appearance.headers = Headers::Hidden;
+        assert_eq!(notes(&mut bench)[0], "held at end");
     }
 
     #[test]
@@ -1444,6 +1472,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nothing_covers_the_title_of_a_narrow_panel() {
+        let mut bench = bench("title-room");
+        let mut faults = Vec::new();
+        for (kind, title) in [
+            ("spectrogram", "Spectrogram"),
+            ("mel", "Mel"),
+            ("scope", "Oscilloscope"),
+            ("stereo", "Stereo field"),
+            ("meters", "Meters"),
+        ] {
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("audit") },
+                { "number": 2, "root": tabs(kind) },
+            ] }));
+            let own = panel(&bench, 2, 0);
+            for (linked, maximized) in [(true, false), (false, false), (false, true), (true, true)]
+            {
+                bench.app.workspace.panel_mut(own).unwrap().linked = linked;
+                bench.app.workspace.window_mut(2).unwrap().maximized = maximized.then_some(own);
+                for width in (90..300).step_by(6) {
+                    bench.size = Some(vec2(width as f32, 300.0));
+                    bench.pass(2, Vec::new());
+                    let (shapes, _) = bench.pass(2, Vec::new());
+                    let is_title = |shape: &ClippedShape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == title);
+                    let index = shapes.iter().position(is_title).expect("a title");
+                    let ink = place(&shapes[index..], title).unwrap().shrink(1.0);
+                    let over = shapes[index + 1..].iter().any(|shape| {
+                        // A text without letters has no extent at all.
+                        let area = shape.shape.visual_bounding_rect();
+                        area.is_finite()
+                            && area.intersect(shape.clip_rect).intersect(ink).is_positive()
+                    });
+                    if over {
+                        faults.push((title, linked, maximized, width));
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{} {faults:?}", faults.len());
+    }
+
+    #[test]
+    fn help_is_there_when_a_panel_is_maximized() {
+        let mut bench = bench("maximized-help");
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.window_mut(MAIN).unwrap().maximized = Some(picture);
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        let title = place(&main, "Spectrogram").expect("a title");
+        // The first button after the title.
+        let mut at = pos2(title.right() + 5.0, title.center().y);
+        let shown = loop {
+            bench.pass(MAIN, click(at));
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            let texts: Vec<_> = texts(&main).into_iter().map(str::to_owned).collect();
+            if texts.iter().any(|text| text.starts_with("Hide the cursor")) {
+                break texts;
+            }
+            at.x += 10.0;
+            assert!(at.x < 3000.0, "no help");
+        };
+        assert!(!shown.iter().any(|text| text == "Reset panel"), "{shown:?}");
     }
 
     #[test]

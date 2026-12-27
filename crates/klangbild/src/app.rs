@@ -611,6 +611,7 @@ impl App {
             animated: false,
             shown: Shown::default(),
             marks: Vec::new(),
+            titles: Vec::new(),
         };
 
         let mut content = ui.new_child(UiBuilder::new().max_rect(area));
