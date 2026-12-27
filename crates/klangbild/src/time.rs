@@ -117,6 +117,56 @@ impl Column {
     pub fn gap(self) -> Option<Gap> {
         Gap::ALL.into_iter().find(|gap| self.gaps & gap.bit() != 0)
     }
+
+    /// Whether it touches the border between two sources. It then has neither a level nor a moment,
+    /// because they could be of either.
+    pub fn is_border(self) -> bool {
+        self.gaps & Gap::Border.bit() != 0
+    }
+}
+
+/// A part of the axis, divided into columns of pixels. Whatever is about a column asks this, so
+/// that the picture, the pointer and the stamps agree on where it begins and ends.
+#[derive(Clone, Copy, Debug)]
+pub struct Strip {
+    edge: f64,
+    step: f64,
+    width: usize,
+}
+
+impl Strip {
+    /// `span` samples up to `edge`.
+    pub fn new(edge: f64, span: f64, width: usize) -> Self {
+        let width = width.max(1);
+        Self {
+            edge,
+            step: span / width as f64,
+            width,
+        }
+    }
+
+    /// Where a column begins. The one before it ends there.
+    fn left(&self, x: usize) -> f64 {
+        self.edge - (self.width as f64 - x as f64) * self.step
+    }
+
+    pub fn centre(&self, x: usize) -> f64 {
+        (self.left(x) + self.left(x + 1)) / 2.0
+    }
+
+    /// The column that a position is in, or else the nearest one.
+    pub fn column(&self, position: f64) -> usize {
+        let guess = ((position - self.left(0)) / self.step).floor();
+        let mut x = guess.clamp(0.0, self.width as f64 - 1.0) as usize;
+        // Dividing can end up on the wrong side of an edge.
+        while x > 0 && position < self.left(x) {
+            x -= 1;
+        }
+        while x + 1 < self.width && position >= self.left(x + 1) {
+            x += 1;
+        }
+        x
+    }
 }
 
 /// Where a moment lies.
@@ -428,16 +478,14 @@ impl Timeline {
         gaps
     }
 
-    /// What `width` columns show between `edge - span` and `edge`. Where many rows share a column,
-    /// it has all whose centre is inside, so every row is in exactly one of them.
-    pub fn columns(&self, edge: f64, span: f64, width: usize) -> Vec<Column> {
+    /// What the columns show. Every row is in the one that its centre is in, whatever else is in
+    /// there, except where another source begins.
+    pub fn columns(&self, strip: &Strip) -> Vec<Column> {
         let gaps = self.gaps();
         let mut open = 0;
-        let step = span / width as f64;
-        let left = |x: usize| edge - (width - x) as f64 * step;
-        let mut columns = Vec::with_capacity(width);
-        for x in 0..width {
-            let (from, to) = (left(x), left(x + 1));
+        let mut columns = Vec::with_capacity(strip.width);
+        for x in 0..strip.width {
+            let (from, to) = (strip.left(x), strip.left(x + 1));
             let mut column = Column::default();
             while gaps.get(open).is_some_and(|gap| (gap.1 as f64) < from) {
                 open += 1;
@@ -452,15 +500,25 @@ impl Timeline {
                     column.gaps |= kind.bit();
                 }
             }
-            if step >= self.hop() {
+            if column.is_border() {
+                column.gaps = Gap::Border.bit();
+            } else {
                 self.gather(&mut column, from, to);
-            }
-            if column == Column::default() {
-                self.magnify(&mut column, (from + to) / 2.0);
+                if column.count == 0 {
+                    self.magnify(&mut column, strip.centre(x));
+                }
             }
             columns.push(column);
         }
         columns
+    }
+
+    /// The position that a column stands for, or `None` if there is no time in it.
+    pub fn position_in(&self, strip: &Strip, x: usize, column: Column) -> Option<f64> {
+        // The first and the last column can begin before the history, or end after it.
+        let at = strip.centre(x).max(self.oldest() as f64).min(self.end());
+        let inside = (strip.left(x)..strip.left(x + 1)).contains(&at);
+        (inside && !column.is_border()).then_some(at)
     }
 
     /// All rows whose centre is in a column.
@@ -505,11 +563,154 @@ fn slot(row: u64) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const HOP: u64 = 512;
     const WINDOW: u64 = 2048;
+
+    /// Two sources with single loud rows, losses and rows that were never delivered. Where
+    /// everything has to be is worked out here from the stamps alone.
+    pub struct Scene {
+        pub rows: Vec<Placed>,
+        /// End of the first source, and start of the second one.
+        pub border: [f64; 2],
+        pub end: f64,
+    }
+
+    pub struct Placed {
+        pub epoch: u64,
+        pub frame: u64,
+        pub lost: bool,
+        pub loud: bool,
+        pub at: f64,
+    }
+
+    /// What has to be seen in a column.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Seen {
+        Border,
+        /// A row, and whether one of them is loud.
+        Row(bool),
+        /// No row has its centre there, and whether a loud one covers a part of it.
+        Between(bool),
+    }
+
+    impl Scene {
+        pub fn new() -> Self {
+            let mut rows = Vec::new();
+            let mut source = |epoch, count, loud: &[u64], jumps: &[(u64, u64, bool)], from: f64| {
+                let mut frame = 1024;
+                for index in 0..count {
+                    let jump = jumps.iter().find(|jump| jump.0 == index);
+                    if index > 0 {
+                        frame += jump.map_or(HOP, |jump| jump.1);
+                    }
+                    rows.push(Placed {
+                        epoch,
+                        frame,
+                        lost: jump.is_some_and(|jump| jump.2),
+                        loud: loud.contains(&index),
+                        at: from + frame as f64,
+                    });
+                }
+                from + frame as f64 + 1024.0
+            };
+            // Loud rows alone between two losses, and at both sides of the border.
+            let lost = |index, samples| (index, WINDOW + samples, true);
+            let jumps = [lost(60, 511), lost(61, 1), (100, 4 * HOP, false)];
+            let first = source(1, 150, &[47, 60, 90, 149], &jumps, 0.0);
+            let border = [first, first + 4800.0];
+            let jumps = [lost(70, 77), lost(71, 5000)];
+            let end = source(2, 120, &[40, 70, 119], &jumps, border[1]);
+            Self { rows, border, end }
+        }
+
+        /// The edges of a column in a picture of the end.
+        pub fn column(&self, span: f64, width: usize, x: usize) -> [f64; 2] {
+            [x, x + 1].map(|x| self.end - (width as f64 - x as f64) * (span / width as f64))
+        }
+
+        pub fn seen(&self, [from, to]: [f64; 2]) -> Seen {
+            if from < self.border[1] && to > self.border[0] {
+                return Seen::Border;
+            }
+            let inside = |row: &&Placed| (from..to).contains(&row.at);
+            let loud = self.rows.iter().filter(inside).map(|row| row.loud);
+            if let Some(loud) = loud.reduce(|a, b| a || b) {
+                return Seen::Row(loud);
+            }
+            let half = HOP as f64 / 2.0;
+            let covers = |row: &Placed| row.loud && row.at + half >= from && row.at - half <= to;
+            Seen::Between(self.rows.iter().any(covers))
+        }
+
+        /// Columns where something can go wrong, and some others.
+        pub fn columns(&self, span: f64, width: usize) -> Vec<usize> {
+            let special = |row: &&Placed| row.loud || row.lost;
+            let special = self.rows.iter().filter(special).map(|row| row.at);
+            let mut columns = Vec::new();
+            for at in special.chain(self.border) {
+                let x = (at - self.end + span) / span * width as f64;
+                columns.extend([x - 1.0, x, x + 1.0]);
+            }
+            columns.extend([0.3, 0.9, 0.97].map(|part| part * width as f64));
+            columns.retain(|x| (0.0..width as f64).contains(x));
+            let mut columns: Vec<_> = columns.into_iter().map(|x| x as usize).collect();
+            columns.sort_unstable();
+            columns.dedup();
+            columns
+        }
+    }
+
+    #[test]
+    fn a_column_never_mixes_sources_and_never_hides_a_row() {
+        let scene = Scene::new();
+        let mut timeline = timeline(&[]);
+        for row in &scene.rows {
+            timeline.push(at(row.epoch, row.frame), row.lost);
+        }
+        assert_eq!(timeline.end(), scene.end);
+        let mut faults = std::collections::BTreeMap::new();
+        for width in (20..400).step_by(19).chain([1000, 1777, 3001]) {
+            for span in [0.3, 1.0, 1.9, 4.0, 12.0, 40.0].map(|seconds| seconds * 48_000.0) {
+                let strip = Strip::new(scene.end, span, width);
+                let columns = timeline.columns(&strip);
+                for (x, column) in columns.iter().enumerate() {
+                    let range = scene.column(span, width, x);
+                    let rows = column.first..column.first + column.count;
+                    let fault = match scene.seen(range) {
+                        Seen::Border if column.count > 0 => "a level on the border",
+                        Seen::Border if column.gap() != Some(Gap::Border) => "a border unnamed",
+                        Seen::Row(_) if rows.is_empty() => "a hidden row",
+                        Seen::Row(_) if column.toward != 0.0 => "a row that is mixed with others",
+                        _ => continue,
+                    };
+                    *faults.entry(fault).or_insert(0) += 1;
+                }
+                // Every row is where its stamp says.
+                for (slot, row) in scene.rows.iter().enumerate() {
+                    if row.at < scene.end - span {
+                        continue;
+                    }
+                    let x = strip.column(row.at);
+                    let [from, to] = scene.column(span, width, x);
+                    assert!((from..to).contains(&row.at));
+                    let column = columns[x];
+                    let rows = column.first..column.first + column.count;
+                    if !column.is_border() && !rows.contains(&(slot as u32)) {
+                        *faults.entry("a row elsewhere").or_insert(0) += 1;
+                    }
+                    let moment = timeline.position_in(&strip, x, column);
+                    let moment = moment.and_then(|position| timeline.moment(position));
+                    let era = moment.map(|moment| moment.era.epoch);
+                    let expected = (!column.is_border()).then_some(row.epoch);
+                    assert_eq!(era, expected, "{width} px, {span}: {column:?}");
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{faults:?}");
+    }
 
     fn at(epoch: u64, frame: u64) -> Moment {
         Moment {
@@ -536,7 +737,7 @@ mod tests {
     /// The gap at a moment, as a picture of this one sample shows it.
     fn gap(timeline: &Timeline, moment: Moment) -> Option<Gap> {
         let position = place(timeline, moment);
-        timeline.columns(position + 1.0, 1.0, 1)[0].gap()
+        timeline.columns(&Strip::new(position + 1.0, 1.0, 1))[0].gap()
     }
 
     #[test]
@@ -556,7 +757,7 @@ mod tests {
         // The picture has every row where its time is, at any magnification.
         for width in [40, 333, 5000] {
             let (edge, span) = (last + 2048.0, 30_000.0);
-            let columns = timeline.columns(edge, span, width);
+            let columns = timeline.columns(&Strip::new(edge, span, width));
             for row in 0..11 {
                 let centre = place(&timeline, at(1, 1024 + row * (WINDOW + 511)));
                 let x = (centre - (edge - span)) / span * width as f64;
@@ -594,7 +795,7 @@ mod tests {
         // A loss that leaves no space at all is still marked, in one column.
         timeline.push(at(1, after + HOP), true);
         for width in [16, 700] {
-            let columns = timeline.columns(timeline.end(), 1700.0, width);
+            let columns = timeline.columns(&Strip::new(timeline.end(), 1700.0, width));
             let lost = columns.iter().filter(|it| it.gap() == Some(Gap::Lost));
             assert_eq!(lost.count(), 1, "{width}");
         }
@@ -621,7 +822,7 @@ mod tests {
         assert_eq!(timeline.moment(new), Some(at(2, 2048)));
         assert!(timeline.age(new, timeline.end()).is_some());
         assert_eq!(timeline.earlier_source(new), None);
-        let columns = timeline.columns(timeline.end(), timeline.end(), 500);
+        let columns = timeline.columns(&Strip::new(timeline.end(), timeline.end(), 500));
         assert!(columns.iter().any(|it| it.gap() == Some(Gap::Border)));
         // No row is blended with one of the other source.
         for column in columns.iter().filter(|column| column.toward != 0.0) {
@@ -666,7 +867,12 @@ mod tests {
         let empty = Timeline::new(512, 2048, 48_000);
         assert_eq!(empty.find(at(1, 0)), Place::Later);
         assert_eq!((empty.moment(0.0), empty.end()), (None, 0.0));
-        assert!(empty.columns(0.0, 100.0, 4).iter().all(|it| it.count == 0));
+        assert!(
+            empty
+                .columns(&Strip::new(0.0, 100.0, 4))
+                .iter()
+                .all(|it| it.count == 0)
+        );
     }
 
     #[test]
@@ -692,7 +898,7 @@ mod tests {
         let oldest = timeline.oldest() as f64;
         assert_eq!(timeline.moment(oldest - 1.0), None);
         assert!(timeline.moment(oldest).is_some());
-        let columns = timeline.columns(oldest + 100.0, 200.0, 2);
+        let columns = timeline.columns(&Strip::new(oldest + 100.0, 200.0, 2));
         assert_eq!(columns[0].gap(), Some(Gap::Forgotten));
         assert_eq!((columns[0].count, columns[1].count), (0, 1));
 
@@ -716,7 +922,7 @@ mod tests {
         let end = timeline.end();
         for width in [7, 60, 211] {
             let mut rows = Vec::new();
-            for column in timeline.columns(end, end, width) {
+            for column in timeline.columns(&Strip::new(end, end, width)) {
                 rows.extend(column.first..column.first + column.count);
             }
             assert!(rows.is_sorted_by(|a, b| a < b), "{width}");

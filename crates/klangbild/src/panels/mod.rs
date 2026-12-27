@@ -362,6 +362,22 @@ fn pixels(ui: &Ui, rect: Rect) -> [f32; 2] {
     ]
 }
 
+/// The physical pixel under a point, counted from the top left of a rectangle as it is drawn. Next
+/// to the rectangle it is the nearest one inside.
+fn pixel_at(ui: &Ui, rect: Rect, at: egui::Pos2) -> [usize; 2] {
+    let scale = ui.ctx().pixels_per_point();
+    let [width, height] = pixels(ui, rect);
+    let along = |at: f32, from: f32, count: f32| {
+        // The pointer came as pixels. Points are rounded, which can put it just before an edge.
+        let pixel = (at * scale + 1.0 / 256.0).floor() - (from * scale).round();
+        pixel.clamp(0.0, count - 1.0) as usize
+    };
+    [
+        along(at.x, rect.left(), width),
+        along(at.y, rect.top(), height),
+    ]
+}
+
 #[cfg(test)]
 pub mod tests {
     use std::collections::VecDeque;

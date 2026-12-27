@@ -1879,6 +1879,8 @@ pub mod tests {
         time: f64,
         /// Of all windows, instead of the usual one.
         pub size: Option<Vec2>,
+        /// Physical pixels per point.
+        pub scale: f32,
         /// Windows that something wants to have drawn soon. Timers for later do not count.
         asked: Arc<Mutex<HashSet<ViewportId>>>,
     }
@@ -1916,6 +1918,7 @@ pub mod tests {
                 folder,
                 time: 0.0,
                 size: None,
+                scale: 1.0,
                 asked: Arc::default(),
             };
             let asked = Arc::clone(&bench.asked);
@@ -1962,7 +1965,13 @@ pub mod tests {
             let input = egui::RawInput {
                 viewport_id: viewport_id(number),
                 viewports: numbers
-                    .map(|number| (viewport_id(*number), Default::default()))
+                    .map(|number| {
+                        let info = egui::ViewportInfo {
+                            native_pixels_per_point: Some(self.scale),
+                            ..Default::default()
+                        };
+                        (viewport_id(*number), info)
+                    })
                     .collect(),
                 screen_rect: Some(Rect::from_min_size(Default::default(), size)),
                 time: Some(self.time),

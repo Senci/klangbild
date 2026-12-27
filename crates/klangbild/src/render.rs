@@ -40,12 +40,11 @@ pub struct HistoryView {
 }
 
 impl HistoryView {
-    /// What the pixel at `x`, `y` shows, counted from the top left. The same steps as in the
-    /// shader.
-    pub fn read(&self, ring: &Ring, columns: &[Column], x: f32, y: f32) -> Peak {
-        let y = y.floor();
+    /// What a pixel shows, counted from the top left. The same steps as in the shader.
+    pub fn read(&self, ring: &Ring, columns: &[Column], [x, y]: [usize; 2]) -> Peak {
+        let y = y as f32;
         let (low, high) = (self.bin_at(y + 1.0), self.bin_at(y));
-        let column = columns.get(x.max(0.0) as usize).copied();
+        let column = columns.get(x).copied();
         let column = column.unwrap_or_default();
         let row = |after: u32| row_level(ring, (column.first + after) % SLOTS, low, high);
         let mut level = (0..column.count).map(row).reduce(f32::max);
@@ -837,7 +836,7 @@ mod tests {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 
     use super::*;
-    use crate::time::{Gap, Moment, Timeline};
+    use crate::time::{Era, Gap, Moment, Strip, Timeline};
 
     const WIDTH: usize = 16;
     const HEIGHT: usize = 8;
@@ -1014,7 +1013,9 @@ mod tests {
                 panel: 1,
                 ring: Arc::clone(&self.ring),
                 total: self.ring.lock().unwrap().total(),
-                columns: self.timeline.columns(edge, step * WIDTH as f64, WIDTH),
+                columns: self
+                    .timeline
+                    .columns(&Strip::new(edge, step * WIDTH as f64, WIDTH)),
                 view,
             }
         }
@@ -1022,7 +1023,8 @@ mod tests {
 
     fn read(paint: &HistoryPaint, x: f32, y: f32) -> Peak {
         let ring = paint.ring.lock().unwrap();
-        paint.view.read(&ring, &paint.columns, x, y)
+        let pixel = [x as usize, y as usize];
+        paint.view.read(&ring, &paint.columns, pixel)
     }
 
     /// A quiet history with one loud value, or with one lost row.
@@ -1135,6 +1137,70 @@ mod tests {
             let error = drawn.0.abs_diff(expected);
             assert!(error <= 4, "{level} dB is {expected}, but drawn {drawn:?}");
         }
+    }
+
+    #[test]
+    fn every_loud_row_is_drawn_where_the_pointer_reads_it() {
+        use crate::time::tests::{Scene, Seen};
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let scene = Scene::new();
+        // The same rows twice, so that all that differs is what the loud ones are drawn as.
+        let [loud, quiet] = [-5.0, -80.0].map(|level| {
+            let mut history = History::new(BINS);
+            history.timeline = Timeline::new(512, 2048, 48_000);
+            for row in &scene.rows {
+                let epoch = row.epoch;
+                let era = Era { engine: 0, epoch };
+                let frame = row.frame;
+                history.timeline.push(Moment { era, frame }, row.lost);
+                let level = if row.loud { level } else { -80.0 };
+                history.ring.lock().unwrap().push(&[level; BINS]);
+            }
+            history
+        });
+        let mut faults = std::collections::BTreeMap::new();
+        for (width, seconds) in [(97, 40.0), (200, 40.0), (200, 4.0), (333, 1.9), (1000, 4.0)] {
+            let span = seconds * 48_000.0;
+            let strip = Strip::new(scene.end, span, width);
+            let mut drawn = 0;
+            for x in scene.columns(span, width) {
+                if x < drawn {
+                    continue;
+                }
+                // As much as fits on the screen, from there on.
+                let first = x.min(width - WIDTH);
+                drawn = first + WIDTH;
+                let [loud, quiet] = [&loud, &quiet].map(|history| {
+                    let columns = history.timeline.columns(&strip)[first..drawn].to_vec();
+                    let paint = HistoryPaint {
+                        columns,
+                        ..history.picture(1.0, 0.0, view())
+                    };
+                    (screen.draw(&paint), paint)
+                });
+                for column in 0..WIDTH {
+                    let place = |y: usize| y * WIDTH + column;
+                    let differs = (0..HEIGHT).any(|y| loud.0[place(y)] != quiet.0[place(y)]);
+                    let level = |paint| read(paint, column as f32, 4.0).level;
+                    let reads = level(&loud.1) != level(&quiet.1);
+                    let seen = scene.seen(scene.column(span, width, first + column));
+                    let fault = match seen {
+                        Seen::Border if differs || level(&loud.1).is_some() => {
+                            "a level on the border"
+                        }
+                        Seen::Row(true) if !differs => "a loud row that is not drawn",
+                        Seen::Row(false) if differs => "a loud row where there is none",
+                        _ if differs != reads => "a pixel that is read differently",
+                        _ => continue,
+                    };
+                    *faults.entry(fault).or_insert(0) += 1;
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{faults:?}");
     }
 
     #[test]

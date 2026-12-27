@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    Align2, Color32, Mesh, Rect, Response, RichText, Sense, Shape, Stroke, Ui, pos2, vec2,
+    Align2, Color32, Mesh, Rect, Response, RichText, Sense, Shape, Stroke, Ui,
+    emath::GuiRounding as _, pos2, vec2,
 };
 use klangbild_core::MEL_BANDS;
 
-use super::{PanelCx, notice, pixels, tag};
+use super::{PanelCx, notice, pixel_at, pixels, tag};
 use crate::{
     axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
     command::Command,
@@ -17,7 +18,7 @@ use crate::{
     render::{HistoryPaint, HistoryView, palette_row, premultiplied},
     settings::{Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
     theme::{self, font},
-    time::{Moment, Place},
+    time::{Moment, Place, Strip},
     widgets::{
         choose, elided, hertz, hertz_short, number, section, segmented, setting, slider, toggle,
     },
@@ -78,8 +79,9 @@ impl Projection {
         plot.right() - ((self.edge - position) / self.span) as f32 * plot.width()
     }
 
-    fn position(&self, plot: Rect, x: f32) -> f64 {
-        self.edge - f64::from((plot.right() - x) / plot.width()) * self.span
+    /// The columns of a picture that is so many pixels wide.
+    fn strip(&self, width: f32) -> Strip {
+        Strip::new(self.edge, self.span, width as usize)
     }
 
     fn y(&self, plot: Rect, hz: f32) -> f32 {
@@ -180,6 +182,9 @@ pub fn show(
         plot.min += vec2(38.0, 6.0);
         plot.max -= vec2(if scale_bar { 48.0 } else { 6.0 }, 20.0);
     }
+    // The GPU draws whole pixels, so everything on top of the picture has to start there as well.
+    let scale = ui.ctx().pixels_per_point();
+    let plot = plot.round_to_pixels(scale);
 
     let rate = cx.live.seen(cx.link.linked).sample_rate();
     let projection = Projection::new(view, mel, cx.live.seen(cx.link.linked));
@@ -203,7 +208,8 @@ pub fn show(
         ..projection.picture(view, size, bins, rate)
     };
     let timeline = &cx.live.seen(cx.link.linked).timeline;
-    let columns = timeline.columns(projection.edge, projection.span, size[0] as usize);
+    let strip = projection.strip(size[0]);
+    let columns = timeline.columns(&strip);
     let paint = HistoryPaint {
         panel,
         ring: Arc::clone(ring),
@@ -316,26 +322,32 @@ pub fn show(
         return;
     }
     navigate(ui, plot, panel, view.seconds, &projection, &response, cx);
+    // From here on the pointer is a pixel, and points at what that shows.
     let pointer = cx.link.pointer(ui, &response);
-    if let Some(at) = pointer {
-        let moment = cx
-            .live
-            .seen(cx.link.linked)
-            .timeline
-            .moment(projection.position(plot, at.x));
-        let hz = projection.hz(plot, at.y);
+    let pointer = pointer.map(|at| pixel_at(ui, plot, at));
+    let centre =
+        |[x, y]: [usize; 2]| plot.min + (vec2(x as f32, y as f32) + vec2(0.5, 0.5)) / scale;
+    let timeline = &cx.live.seen(cx.link.linked).timeline;
+    let mut position = pointer.and_then(|[x, _]| timeline.position_in(&strip, x, columns[x]));
+    if let Some(pixel) = pointer {
+        let moment = position.and_then(|position| timeline.moment(position));
+        let hz = projection.hz(plot, centre(pixel).y);
         cx.link.point(panel, moment, Some([hz, hz]));
     }
     let mark = cx.link.mark;
     let steered = cx.link.is_steered(panel);
     let steered = match (mark.time, mark.hz) {
-        (When::At(position), Some([hz, _])) if steered => {
-            Some(pos2(projection.x(plot, position), y(hz)))
+        (When::At(row), Some([hz, _])) if steered && pointer.is_none() => {
+            position = Some(row);
+            let at = pos2(projection.x(plot, row), y(hz));
+            // The column comes from the row itself. On screen it could look like the next one.
+            Some((at, [strip.column(row), pixel_at(ui, plot, at)[1]]))
         }
         _ => None,
     };
     let line = Stroke::new(1.0, tokens.text.gamma_multiply(0.35));
-    let Some(at) = pointer.or(steered) else {
+    let hovered = pointer.map(|pixel| (centre(pixel), pixel));
+    let Some((at, pixel)) = hovered.or(steered) else {
         // The cursor is somewhere else.
         if let When::At(position) = mark.time {
             let x = projection.x(plot, position);
@@ -357,23 +369,22 @@ pub fn show(
     ui.painter().vline(at.x, plot.y_range(), line);
     let hz = projection.hz(plot, at.y);
     let signal = cx.live.seen(cx.link.linked);
-    let position = projection.position(plot, at.x);
-    let when = match signal
-        .timeline
-        .age(position, cx.live.newest_edge(cx.link.linked))
-    {
-        Some(age) => format!("   {} s", number(-age as f32, 2)),
-        None => match signal.timeline.earlier_source(position) {
+    let newest = cx.live.newest_edge(cx.link.linked);
+    let timeline = &signal.timeline;
+    // On a border the level is of neither source, so there is no time to go with it either.
+    let position = position.filter(|_| !columns[pixel[0]].is_border());
+    let when = match position.map(|position| (timeline.age(position, newest), position)) {
+        Some((Some(age), _)) => format!("   {} s", number(-age as f32, 2)),
+        Some((None, position)) => match timeline.earlier_source(position) {
             Some("") => "   earlier source".to_owned(),
             Some(name) => format!("   from {name}"),
             None => String::new(),
         },
+        None => String::new(),
     };
     let ring = if mel { &signal.mel } else { &signal.stft };
-    // Exactly what the pixel under the pointer shows.
-    let pixel = (at - plot.min) / plot.size() * vec2(size[0], size[1]);
     let ring = ring.lock().expect("never poisoned");
-    let peak = uniforms.read(&ring, &columns, pixel.x, pixel.y);
+    let peak = uniforms.read(&ring, &columns, pixel);
     drop(ring);
     let level = peak.text(if mel { "dB in band" } else { "dBFS" });
     let text = format!("{}   {level}{when}", hertz(hz));
@@ -405,7 +416,8 @@ fn navigate(
     let frozen = cx.live.holds(cx.link.linked);
     if factor != 1.0 {
         // The newest moment stays at the edge while the picture runs.
-        let anchor = frozen.then(|| projection.position(plot, at.x));
+        let strip = projection.strip(pixels(ui, plot)[0]);
+        let anchor = frozen.then(|| strip.centre(pixel_at(ui, plot, at)[0]));
         let command = Command::Span(panel, seconds / factor, anchor);
         cx.commands.push(command);
     }
@@ -696,17 +708,17 @@ mod tests {
                     let ring = ring.lock().unwrap();
                     let size = [width, 200.0];
                     let picture = projection.picture(&view, size, ring.bins(), 48_000);
-                    let (edge, span) = (projection.edge, projection.span);
-                    let columns = signal.timeline.columns(edge, span, width as usize);
-                    let level = |x: f32| {
-                        let peak = picture.read(&ring, &columns, x, 100.0);
-                        peak.level.unwrap_or(-200.0)
-                    };
+                    let strip = projection.strip(width);
+                    let columns = signal.timeline.columns(&strip);
+                    let column = strip.column(position);
+                    let level = picture.read(&ring, &columns, [column, 100]).level;
+                    assert!(level.unwrap() > -11.0, "{width} px, {seconds} s: {level:?}");
+                    // The line that marks it is there as well.
                     let x = projection.x(plot, position) - plot.left();
-                    assert!(level(x) > -30.0, "{width} px, {seconds} s");
+                    assert!((x - column as f32 - 0.5).abs() < 0.51, "{x} {column}");
                     // And back: the pointer at this place means the same moment.
-                    let back = projection.position(plot, plot.left() + x);
-                    let back = signal.timeline.moment(back).unwrap();
+                    let back = signal.timeline.position_in(&strip, column, columns[column]);
+                    let back = signal.timeline.moment(back.unwrap()).unwrap();
                     let wanted = moment.unwrap();
                     let samples_per_px = projection.span / f64::from(width);
                     let error = back.frame.abs_diff(wanted.frame) as f64;

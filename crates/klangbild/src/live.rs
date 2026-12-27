@@ -942,7 +942,7 @@ pub mod tests {
     use klangbild_core::{Reading, SourceKind};
 
     use super::*;
-    use crate::time::{KEPT, Place};
+    use crate::time::{KEPT, Place, Strip};
 
     pub fn row(epoch: u64, frame: u64, level: f32) -> SpectrumRow {
         SpectrumRow {
@@ -1358,7 +1358,7 @@ pub mod tests {
         assert_eq!(live.view().edge, 51_300.0);
         // The last row is centred at 50176. What follows is neither stretched nor silent.
         let timeline = &live.view().timeline;
-        let gap = |frame: f64| timeline.columns(frame + 1.0, 1.0, 1)[0].gap();
+        let gap = |frame: f64| timeline.columns(&Strip::new(frame + 1.0, 1.0, 1))[0].gap();
         assert_eq!(gap(50_300.0), None);
         assert_eq!(gap(50_500.0), Some(Gap::Pending));
     }
@@ -1528,7 +1528,7 @@ pub mod tests {
         assert_eq!(total(now), 2);
         let (from, to) = (place(now, 1, 1024), place(now, 1, 1024 + 3 * 512));
         assert_eq!(to - from, 3.0 * 512.0);
-        let gap = |at: f64| now.timeline.columns(at + 1.0, 1.0, 1)[0].gap();
+        let gap = |at: f64| now.timeline.columns(&Strip::new(at + 1.0, 1.0, 1))[0].gap();
         assert_eq!(
             [from, from + 700.0, to].map(gap),
             [None, Some(Gap::Lost), None]

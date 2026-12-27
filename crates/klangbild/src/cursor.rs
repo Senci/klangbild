@@ -285,7 +285,10 @@ mod tests {
         let (main, _) = bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
         let cursor = bench.app.cursor.unwrap();
         assert!(cursor.moment.is_some() && cursor.hz.is_some());
-        assert_eq!(lines(&main, picture), (vec![pointer.x], vec![pointer.y]));
+        // On the pixel under the pointer.
+        let (vertical, horizontal) = lines(&main, picture);
+        let near = pos2(vertical[0], horizontal[0]) - pointer;
+        assert!(near.x.abs() <= 0.5 && near.y.abs() <= 0.5, "{near:?}");
 
         assert!(bench.is_asked(2) && bench.is_asked(4));
         assert!(!bench.is_asked(3), "a file has no part in this");
@@ -294,7 +297,7 @@ mod tests {
         let (vertical, horizontal) = lines(&second, mel);
         let expected = mel.left() + mel.width() * 3.0 / 5.0;
         assert!(
-            (vertical[0] - expected).abs() < 1.0,
+            (vertical[0] - expected).abs() < 1.1,
             "{vertical:?} {expected}"
         );
         let [low, high] = cursor.hz.unwrap();
@@ -440,6 +443,131 @@ mod tests {
         let (left, right) = (labels[labels.len() - 1], labels[0]);
         let shown = (right.1 - left.1) / picture.width() * 12.0;
         assert!((right.0 - left.0 - shown).abs() < 0.02, "{labels:?}");
+    }
+
+    #[test]
+    fn the_pointer_reads_its_own_pixel_at_every_size_and_scale() {
+        use crate::time::tests::{Scene, Seen};
+        let scene = Scene::new();
+        let mut bench = Bench::new("cursor-pixels");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        let picture = panel(&bench, MAIN, 0);
+        let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
+        for placed in &scene.rows {
+            if placed.epoch == 2 && placed.frame == 1024 {
+                events.push(running("output:2.1", 2, Channels::Stereo));
+            }
+            let level = if placed.loud { -5.0 } else { -80.0 };
+            let mut row = row(placed.epoch, placed.frame, level);
+            row.gap_before = placed.lost;
+            events.push(EngineEvent::Spectrum(row));
+        }
+        bench.feed(events);
+        bench.act(Action::Freeze);
+        assert!(bench.rest());
+
+        let (mut faults, mut checked) = (std::collections::BTreeMap::new(), 0);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            bench.scale = scale;
+            for (points, seconds) in [(200.0, 40.0), (200.0, 4.0), (411.0, 1.9), (730.0, 4.0)] {
+                bench.size = Some(vec2(points, 300.0));
+                bench.app.workspace.set_span(picture, seconds);
+                bench.rest();
+                let rect = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+                // As the renderer does it.
+                let left = (rect.left() * scale).round();
+                let width = ((rect.right() * scale).round() - left) as usize;
+                let span = f64::from(seconds) * 48_000.0;
+                for x in scene.columns(span, width) {
+                    for within in [0.0, 0.5] {
+                        let pointer = pos2((left + x as f32 + within) / scale, rect.center().y);
+                        let (main, _) = bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+                        let known = |text: &&str| {
+                            let says = ["dBFS", "changed", "analysed", "lost", "loss", "no data"];
+                            text.contains("Hz") && says.iter().any(|word| text.contains(word))
+                        };
+                        let texts = texts(&main);
+                        let reading = *texts.iter().find(|text| known(text)).expect("a readout");
+                        let moment = bench.app.cursor.unwrap().moment;
+                        let [from, to] = scene.column(span, width, x);
+                        let (loud, quiet) = (
+                            reading.contains("\u{2212}5.0 dBFS"),
+                            reading.contains("\u{2212}80.0 dBFS"),
+                        );
+                        let fault = match scene.seen([from, to]) {
+                            Seen::Border if !reading.contains("source changed") => "border unnamed",
+                            Seen::Border if reading.contains(" s") && reading.contains("dB") => {
+                                "a level on the border"
+                            }
+                            Seen::Border if moment.is_some() => "a moment on the border",
+                            Seen::Row(true) if quiet => "a loud row that is read as quiet",
+                            Seen::Row(true) if !loud => "a loud row that is not read",
+                            Seen::Row(false) if !quiet => "a quiet row that is not read",
+                            Seen::Between(false) if loud => "a loud row where there is none",
+                            _ => "",
+                        };
+                        // The moment lies in the same column as what is read.
+                        let start = |epoch| if epoch == 2 { scene.border[1] } else { 0.0 };
+                        let at = moment.map(|it| start(it.era.epoch) + it.frame as f64);
+                        let misplaced = at.is_some_and(|at| at < from - 1.0 || at > to + 1.0);
+                        let fault = if fault.is_empty() && misplaced {
+                            "a moment of another column"
+                        } else {
+                            fault
+                        };
+                        if !fault.is_empty() {
+                            *faults.entry(fault).or_insert(0) += 1;
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 600, "{checked}");
+        assert!(faults.is_empty(), "{faults:?} of {checked}");
+    }
+
+    #[test]
+    fn the_keyboard_reads_every_row_it_stops_at() {
+        let mut bench = Bench::new("cursor-rows");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": tabs("spectrogram") }] }));
+        let picture = panel(&bench, MAIN, 0);
+        let mut events = vec![running("output:1.5", 1, Channels::Stereo)];
+        // Every row has its own level.
+        let level = |index: u64| -80.0 + index as f32 / 4.0;
+        let row = |index| row(1, 1024 + index * 512, level(index));
+        events.extend((0..200).map(|index| EngineEvent::Spectrum(row(index))));
+        bench.feed(events);
+        bench.act(Action::Freeze);
+        bench.app.workspace.focus(MAIN, picture);
+        for (points, seconds) in [(300.0, 1.0), (977.0, 1.7), (1280.0, 1.0)] {
+            bench.size = Some(vec2(points, 300.0));
+            bench.app.workspace.set_span(picture, seconds);
+            bench.pass(MAIN, press(Key::Escape));
+            bench.rest();
+            for _ in 0..40 {
+                bench.pass(MAIN, press(Key::ArrowLeft));
+                let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
+                let expected = level((frame - 1024) / 512);
+                let (main, _) = bench.pass(MAIN, Vec::new());
+                let texts = texts(&main);
+                let reading = texts.iter().find(|text| text.contains("dBFS")).unwrap();
+                let read = reading.split("dBFS").next().unwrap().trim();
+                let read = read
+                    .rsplit(['\n', ' '])
+                    .next()
+                    .unwrap()
+                    .replace('\u{2212}', "-");
+                let read: f32 = read.parse().unwrap();
+                // Where several rows share a pixel, the loudest of them is drawn.
+                let near = f64::from(seconds) * 93.75 / f64::from(points - 100.0);
+                let near = near.ceil() as f32 / 4.0;
+                assert!(
+                    (read - expected).abs() <= near.max(0.06),
+                    "{reading} for {expected}"
+                );
+            }
+        }
     }
 
     #[test]
