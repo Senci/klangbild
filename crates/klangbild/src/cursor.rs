@@ -1324,7 +1324,7 @@ mod tests {
         let picture = panel(&bench, MAIN, 0);
         bench.app.workspace.focus(MAIN, picture);
         let (main, _) = bench.pass(MAIN, Vec::new());
-        assert!(texts(&main).contains(&"Mono \u{b7} Spectrogram"));
+        assert!(texts(&main).contains(&"Side, Mono \u{b7} Spectrogram"));
         // Each moment is named after its own source.
         let area = plot(&main, 0);
         for (x, name, level) in [(0.9, "Mono   ", "10.0"), (0.6, "Side   ", "30.0")] {
@@ -1337,6 +1337,13 @@ mod tests {
                 "{reading}"
             );
         }
+        // As soon as nothing else is in view there is no choice.
+        bench.feed(rows(2, 300..1300, &[(Stereo, -10.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        assert!(texts(&main).contains(&"Mono \u{b7} Spectrogram"));
         let reason = Some("This source has only one channel");
         for entry in crate::action::ACTIONS {
             if matches!(entry.action, Action::Channel(_)) {
@@ -1361,7 +1368,17 @@ mod tests {
             bench.app.obstacle(Action::Channel(ChannelMode::Mid), MAIN),
             None
         );
-        assert!(texts(&bench.pass(MAIN, Vec::new()).0).contains(&"Side \u{b7} Spectrogram"));
+        // Nothing of it is in view yet.
+        let title = |bench: &mut Bench, wanted: &str| {
+            let (main, _) = bench.pass(MAIN, Vec::new());
+            assert!(texts(&main).contains(&wanted), "{:?}", texts(&main));
+        };
+        title(&mut bench, "Mono \u{b7} Spectrogram");
+        bench.feed(rows(3, 0..300, &[(Side, -30.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        title(&mut bench, "Side, Mono \u{b7} Spectrogram");
     }
 
     /// The reading at a place in a picture, without moving the pointer there for good.
@@ -1374,6 +1391,211 @@ mod tests {
         let text = text.unwrap_or_default().replace('\n', "   ");
         bench.pass(window, vec![Event::PointerGone]);
         text
+    }
+
+    /// Where exactly this text is on screen.
+    fn placed(shapes: &[ClippedShape], wanted: &str) -> Vec<Rect> {
+        let place = |shape: &ClippedShape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == wanted => {
+                Some(text.galley.rect.translate(text.pos.to_vec2()))
+            }
+            _ => None,
+        };
+        shapes.iter().filter_map(place).collect()
+    }
+
+    fn named(label: &str, epoch: u64, channels: Channels) -> EngineEvent {
+        let mut event = running(&format!("output:{epoch}.5"), epoch, channels);
+        if let EngineEvent::Status(klangbild_core::Status::Running { label: old, .. }) = &mut event
+        {
+            label.clone_into(old);
+        }
+        event
+    }
+
+    #[test]
+    fn names_are_about_what_is_in_view() {
+        use Projection::{Right, Side, Stereo};
+        let picture = |kind: &str, name: &str, seconds: f32| {
+            let settings = json!({ "channel": name, "seconds": seconds });
+            json!({ "tabs": [{ "kind": kind, "settings": settings }], "active": 0 })
+        };
+        let arrange = |bench: &mut Bench, seconds| {
+            let pictures = [("spectrogram", "side"), ("mel", "right")];
+            let [first, second] = pictures.map(|(kind, name)| picture(kind, name, seconds));
+            let root = split(
+                "column",
+                split("column", first, second),
+                channel("scope", "mid"),
+            );
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        };
+        let cases = [Headers::Shown, Headers::Hover, Headers::Hidden]
+            .map(|headers| [(headers, 900.0), (headers, 250.0), (headers, 180.0)]);
+        for (headers, width) in cases.into_iter().flatten() {
+            let what = format!("{headers:?}, {width}");
+            let mut bench = Bench::new("channel-in-view");
+            bench.app.document.settings.appearance.headers = headers;
+            bench.size = Some(vec2(width, 800.0));
+            arrange(&mut bench, 12.0);
+            bench.feed(vec![named("Old mic", 1, Channels::Mono)]);
+            bench.feed(rows(1, 0..1200, &[(Stereo, -17.0)]));
+            bench.feed(vec![named("Player", 2, Channels::Stereo)]);
+            bench.feed(rows(2, 0..400, &[(Side, -47.0), (Right, -57.0)]));
+            let first = panel(&bench, MAIN, 0);
+            bench.app.workspace.focus(MAIN, first);
+            bench.act(Action::Freeze);
+            let look = |bench: &mut Bench, edge: Option<f64>, seconds: f64| {
+                let mut feed = bench.feed_lock();
+                let edge = edge.unwrap_or(feed.live.view().timeline.end());
+                feed.live.look_at(edge, seconds * 48_000.0);
+                drop(feed);
+                bench.pass(MAIN, Vec::new());
+                bench.pass(MAIN, Vec::new()).0
+            };
+            let titled = headers == Headers::Shown;
+            let choice = Action::Channel(ChannelMode::Left);
+
+            // Both ends of the earlier source are outside.
+            let shapes = look(&mut bench, Some(600_000.0), 12.0);
+            let found = texts(&shapes);
+            let wrong = |text: &&&str| {
+                text.contains("Side") || text.starts_with("Right") && !text.contains("click")
+            };
+            assert_eq!(found.iter().find(wrong), None, "{what}");
+            for title in ["Mono \u{b7} Spectrogram", "Mono \u{b7} Mel"] {
+                assert!(!titled || found.contains(&title), "{what}: {found:?}");
+            }
+            let names = found.iter().filter(|text| **text == "Mono").count();
+            assert_eq!(names, if titled { 0 } else { 2 }, "{what}: {found:?}");
+            // The oscilloscope has the newest trace, wherever the pictures are.
+            if titled {
+                assert!(found.contains(&"Mid \u{b7} Oscilloscope"), "{what}");
+            }
+            let plots = [0, 1].map(|index| plot(&shapes, index));
+            let sources = placed(&shapes, "Old mic");
+            assert_eq!(sources.len(), 2, "{what}: {found:?}");
+            for (plot, source) in plots.iter().zip(&sources) {
+                assert!(
+                    plot.expand2(vec2(0.0, 20.0)).contains_rect(*source),
+                    "{what}"
+                );
+            }
+            assert_eq!(bench.app.obstacle(choice, MAIN), None, "{what}");
+
+            // Parts of both.
+            let shapes = look(&mut bench, None, 12.0);
+            let found = texts(&shapes);
+            for title in ["Side, Mono \u{b7} Spectrogram", "Right, Mono \u{b7} Mel"] {
+                assert!(!titled || found.contains(&title), "{what}: {found:?}");
+            }
+            let plots = [0, 1].map(|index| plot(&shapes, index));
+            // The newer one has 4.3 of the 12 seconds.
+            for (plot, own) in plots.iter().zip(["Side", "Right"]) {
+                let border = plot.right() - 0.36 * plot.width();
+                let inside = |text| {
+                    let places = placed(&shapes, text).into_iter();
+                    places
+                        .filter(|it| plot.contains_rect(*it))
+                        .collect::<Vec<_>>()
+                };
+                let (own_name, mono) = (inside(own), inside("Mono"));
+                if width > 200.0 {
+                    let [own_name, mono] = [&own_name, &mono].map(|it| it.first().unwrap());
+                    assert!(own_name.left() > border && mono.right() < border, "{what}");
+                } else if !titled {
+                    let both = inside(&format!("{own}, Mono"));
+                    assert!(own_name.len() + both.len() == 1, "{what}: {found:?}");
+                }
+            }
+
+            // Only the newer one.
+            arrange(&mut bench, 2.0);
+            let shapes = look(&mut bench, None, 2.0);
+            let found = texts(&shapes);
+            let old = |text: &&&str| text.contains("Mono") || text.contains("Old mic");
+            assert_eq!(found.iter().find(old), None, "{what}");
+            let title = "Side \u{b7} Spectrogram";
+            assert!(!titled || found.contains(&title), "{what}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_gap_and_a_border_are_not_named_after_another_source() {
+        use Projection::Side;
+        let mut bench = Bench::new("channel-gap");
+        let root = channel("spectrogram", "side");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        bench.feed(vec![named("Player", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..400, &[(Side, -30.0)]));
+        // Nobody asked for anything during the mono source.
+        bench.feed(vec![named("Mic", 2, Channels::Mono)]);
+        bench.feed(rows(2, 0..300, &[]));
+        bench.feed(vec![named("Player", 3, Channels::Stereo)]);
+        bench.feed(rows(3, 0..300, &[(Side, -30.0)]));
+        bench.act(Action::Freeze);
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert_eq!(placed(&shapes, "Mono was not analysed").len(), 1);
+        assert!(placed(&shapes, "Side was not analysed").is_empty());
+        let border = {
+            let feed = bench.feed_lock();
+            let signal = feed.live.view();
+            let (from, to, _) = signal.timeline.borders().next().unwrap();
+            1.0 - (signal.edge - (from + to) / 2.0) / (12.0 * 48_000.0)
+        };
+        let text = reading(&mut bench, MAIN, 0, [border as f32, 0.5]);
+        assert!(text.contains("source changed"), "{text}");
+        assert!(!text.contains("Side") && !text.contains("Mono"), "{text}");
+    }
+
+    #[test]
+    fn a_stereo_part_in_view_can_be_chosen_from() {
+        use Projection::{Mid, Side, Stereo};
+        let mut bench = Bench::new("channel-part");
+        let root = channel("spectrogram", "side");
+        bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+        bench.feed(vec![named("Player", 1, Channels::Stereo)]);
+        bench.feed(rows(1, 0..600, &[(Side, -30.0), (Mid, -40.0)]));
+        bench.feed(vec![named("New mic", 2, Channels::Mono)]);
+        bench.feed(rows(2, 0..300, &[(Stereo, -10.0)]));
+        for _ in 0..80 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let picture = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, picture);
+        bench.act(Action::Freeze);
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert!(texts(&shapes).contains(&"Side, Mono \u{b7} Spectrogram"));
+        assert_eq!(
+            bench.app.obstacle(Action::Channel(ChannelMode::Mid), MAIN),
+            None
+        );
+        // Also by hand, in the menu of the panel.
+        let area = plot(&shapes, 0);
+        let button = |pressed| Event::PointerButton {
+            pos: area.center(),
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        bench.pass(MAIN, vec![Event::PointerMoved(area.center()), button(true)]);
+        bench.pass(MAIN, vec![button(false)]);
+        bench.pass(MAIN, Vec::new());
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert!(!texts(&shapes).contains(&"This source has only one channel."));
+        let mid = placed(&shapes, "Mid")[0].center();
+        let button = |pressed| Event::PointerButton {
+            pos: mid,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        bench.pass(MAIN, vec![Event::PointerMoved(mid), button(true)]);
+        bench.pass(MAIN, vec![button(false)]);
+        bench.pass(MAIN, press(Key::Escape));
+        bench.settle();
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert!(texts(&shapes).contains(&"Mid, Mono \u{b7} Spectrogram"));
     }
 
     #[test]
@@ -1559,10 +1781,11 @@ mod tests {
             (seed >> 16) % below
         };
         let sizes = crate::settings::FFT_SIZES;
-        for step in 0..250 {
+        let (mut epoch, mut channels) = (1, Channels::Stereo);
+        for step in 0..300 {
             let before = bench.app.document.settings.analysis.fft_size;
             let asked = observed(&bench);
-            match random(8) {
+            match random(9) {
                 0 => arrange(&mut bench, random(3) as usize),
                 1 => {
                     let size = sizes[random(sizes.len() as u32) as usize];
@@ -1570,6 +1793,11 @@ mod tests {
                 }
                 2 => bench.act(Action::Freeze),
                 3 => bench.act(Action::Undo),
+                4 => {
+                    epoch += 1;
+                    channels = [Channels::Mono, Channels::Stereo][random(2) as usize];
+                    bench.feed(vec![running("output:1.5", epoch, channels)]);
+                }
                 _ => {
                     let count = bench.app.workspace.panels().count() as u32;
                     let id = panel(&bench, MAIN, random(count) as usize);
@@ -1583,8 +1811,11 @@ mod tests {
             let after = bench.app.document.settings.analysis.fft_size;
             let now = observed(&bench);
             for (size, projections, count) in [(before, asked, 2), (after, now, 40)] {
-                let levels: Vec<_> = projections.iter().map(|it| (*it, level(*it))).collect();
-                let mut events = rows(1, at..at + count, &levels);
+                let mut levels: Vec<_> = projections.iter().map(|it| (*it, level(*it))).collect();
+                if channels == Channels::Mono {
+                    levels = vec![(Projection::Stereo, -75.0)];
+                }
+                let mut events = rows(epoch, at..at + count, &levels);
                 at += count;
                 for event in &mut events {
                     let EngineEvent::Spectrum(row) = event else {
@@ -1614,6 +1845,13 @@ mod tests {
                 let Some(reading) = texts.iter().find(is_reading) else {
                     continue;
                 };
+                let mono = "\u{2212}75.0 dB";
+                if reading.starts_with("Mono   ") {
+                    // It is known for every channel, also in a held picture.
+                    assert!(reading.contains(mono), "{step}: {reading}");
+                    read += 1;
+                    continue;
+                }
                 let known = |it: &&ChannelMode| match name(**it) {
                     Some(name) => reading.starts_with(&name),
                     None => ChannelMode::ALL[1..]
@@ -1633,7 +1871,9 @@ mod tests {
                 let text = format!("\u{2212}{:.1} dB", -level(channel.projection()));
                 let held = bench.app.is_frozen();
                 assert!(
-                    reading.contains(&text) || held && reading.contains("not analysed"),
+                    reading.contains(&text)
+                        || held && reading.contains("not analysed")
+                        || channel == ChannelMode::Stereo && reading.contains(mono),
                     "{step}, {after}: {reading}, not {text}"
                 );
                 read += 1;

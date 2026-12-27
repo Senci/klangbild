@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use klangbild_core::MEL_BANDS;
 
-use super::{PanelCx, channel_setting, faint, hint, name_channel, notice, pixel_at, pixels, tag};
+use super::{Kinds, PanelCx, faint, hint, label, name_channel, notice, pixel_at, pixels, tag};
 use crate::{
     axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
     command::Command,
@@ -16,9 +16,9 @@ use crate::{
     layout::{PanelId, Side},
     live::{STORED_DB, Signal},
     render::{HistoryPaint, HistoryView, palette_row, premultiplied},
-    settings::{Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
+    settings::{ChannelMode, Choice as _, FFT_SIZES, Palette, SPAN_RANGE, Spectrum},
     theme::{self, font},
-    time::{Moment, Place, Strip},
+    time::{Moment, Part, Place, Strip},
     widgets::{
         choose, elided, hertz, hertz_short, number, section, segmented, setting, slider, toggle,
     },
@@ -96,6 +96,12 @@ impl Projection {
     fn hz(&self, plot: Rect, y: f32) -> f32 {
         self.axis.hz((plot.bottom() - y) / plot.height())
     }
+}
+
+/// The sources in the picture, oldest first.
+pub fn parts<'a>(view: &Spectrum, mel: bool, signal: &'a Signal) -> Vec<Part<'a>> {
+    let projection = Projection::new(view, mel, signal);
+    signal.timeline.parts(&projection.strip(1.0))
 }
 
 pub fn mark(view: &Spectrum, mel: bool, signal: &Signal, cursor: &Cursor) -> Mark {
@@ -234,6 +240,7 @@ pub fn show(
     };
     ui.painter().add(paint.callback(plot));
 
+    let parts = cx.live.seen(cx.link.linked).timeline.parts(&strip);
     let y = |hz: f32| projection.y(plot, hz);
     let spacing = 26.0 / plot.height();
     let ticks = axis.ticks(spacing);
@@ -272,23 +279,25 @@ pub fn show(
         };
         time_labels(ui, plot, &times, tokens.text_faint);
         // Before that there are only names.
-        for (end, _, name) in signal.timeline.borders() {
-            let x = projection.x(plot, end) - 6.0;
-            let room = x - plot.left();
-            if name.is_empty() || room < 40.0 || x > plot.right() {
+        for (index, part) in parts.iter().enumerate().filter(|(_, it)| !it.is_newest) {
+            let x = projection.x(plot, part.to) - 6.0;
+            // Before the first one is nothing that could need the room.
+            let from = match index {
+                0 => plot.left(),
+                _ => projection.x(plot, part.from),
+            };
+            let room = x - from;
+            if part.name.is_empty() || room < 40.0 {
                 continue;
             }
-            let at = pos2(x, plot.bottom() + 11.0);
-            let color = tokens.text_faint;
-            let anchor = Align2::RIGHT_CENTER;
             elided(
                 ui.painter(),
-                at,
-                anchor,
+                pos2(x, plot.bottom() + 11.0),
+                Align2::RIGHT_CENTER,
                 room.min(160.0),
-                name,
+                part.name,
                 font::small(),
-                color,
+                tokens.text_faint,
             );
         }
     }
@@ -334,17 +343,22 @@ pub fn show(
     }
 
     let (from, to) = longest(&missing);
+    let mono = timeline.is_mono_at(strip.centre((from + to) / 2));
     let [from, to] = [from, to].map(|x| plot.left() + x as f32 / scale);
     if refused {
         let text = "The graphics card has no memory for this picture";
         hint(ui, &cx.look, plot, text);
     } else if to - from > 80.0 {
         // The lines there could also be a loss, or a source that delivered nothing.
-        let text = format!("{} was not analysed", view.channel.label());
+        let name = match mono {
+            Some(true) => "Mono",
+            _ => view.channel.label(),
+        };
+        let text = format!("{name} was not analysed");
         let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
         hint(ui, &cx.look, area, &text);
     }
-    name_channel(ui, plot, view.channel, cx);
+    name_parts(ui, plot, &projection, view.channel, &parts, labels, cx);
 
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
@@ -418,9 +432,11 @@ pub fn show(
     let peak = uniforms.read(&ring, &columns, pixel);
     drop(ring);
     let level = peak.text(if mel { "dB in band" } else { "dBFS" });
-    // The channel at that moment, which can be of another source than the newest one.
-    let mono = position.map_or(signal.is_mono(), |at| timeline.is_mono_at(at));
-    let channel = view.channel.name(mono).map(|name| format!("{name}   "));
+    // The channel at that moment, which can be of another source than the newest one. A border is
+    // of none.
+    let mono = position.and_then(|at| timeline.is_mono_at(at));
+    let channel = mono.and_then(|mono| view.channel.name(mono));
+    let channel = channel.map(|name| format!("{name}   "));
     let channel = channel.unwrap_or_default();
     let text = format!("{channel}{}   {level}{when}", hertz(hz));
     let left = at.x > plot.center().x;
@@ -431,6 +447,62 @@ pub fn show(
     };
     let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
     tag(ui, &cx.look, at + offset, anchor, &text, plot);
+}
+
+/// Says in the picture which part of it is from which channel and source, as far as nothing else
+/// does.
+fn name_parts(
+    ui: &Ui,
+    plot: Rect,
+    projection: &Projection,
+    channel: ChannelMode,
+    parts: &[Part<'_>],
+    ruler: bool,
+    cx: &PanelCx<'_>,
+) {
+    let area = |part: &Part<'_>| {
+        let [from, to] = [part.from, part.to].map(|at| projection.x(plot, at));
+        Rect::from_x_y_ranges(from.max(plot.left())..=to.min(plot.right()), plot.y_range())
+    };
+    // Neighbours of the same kind need one name only.
+    let mut kinds: Vec<(Rect, bool)> = Vec::new();
+    for part in parts {
+        match kinds.last_mut() {
+            Some((place, mono)) if *mono == part.is_mono => *place = place.union(area(part)),
+            _ => kinds.push((area(part), part.is_mono)),
+        }
+    }
+    if let [(_, mono)] = kinds[..] {
+        name_channel(ui, plot, channel.name(mono), cx);
+    } else if kinds.is_empty() {
+        let mono = cx.live.seen(cx.link.linked).is_mono();
+        name_channel(ui, plot, channel.name(mono), cx);
+    } else {
+        let fits = |(place, _): &(Rect, bool)| place.width() >= 56.0;
+        if cx.titled || kinds.iter().all(fits) {
+            for (place, mono) in kinds.iter().filter(|it| fits(it)) {
+                if let Some(name) = channel.name(*mono) {
+                    let at = place.min + vec2(6.0, 6.0);
+                    tag(ui, &cx.look, at, Align2::LEFT_TOP, name, *place);
+                }
+            }
+        } else {
+            let both = Kinds {
+                stereo: true,
+                mono: true,
+            };
+            name_channel(ui, plot, both.name(channel).as_deref(), cx);
+        }
+    }
+    if ruler {
+        return;
+    }
+    for part in parts
+        .iter()
+        .filter(|it| !it.is_newest && !it.name.is_empty())
+    {
+        label(ui, &cx.look, area(part), Align2::RIGHT_BOTTOM, part.name);
+    }
 }
 
 /// Where the longest stretch of columns begins and ends.
@@ -562,8 +634,6 @@ pub fn gradient(rect: Rect, palette: Palette, theme: eframe::egui::Theme, vertic
 pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let default = Spectrum::default();
-    let mono = cx.live.seen(cx.link.linked).is_mono();
-    channel_setting(ui, &look, &mut view.channel, mono);
     if !mel {
         setting(
             ui,

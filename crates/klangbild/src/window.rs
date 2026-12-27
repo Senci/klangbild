@@ -64,8 +64,7 @@ fn title(panel: &Panel, live: &Live) -> String {
         View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => "Spectrogram (linear)",
         view => view.kind().label(),
     };
-    let mono = live.seen(panel.linked).is_mono();
-    let channel = panel.view.channel().and_then(|it| it.name(mono));
+    let channel = panels::channel_name(panel, live);
     channel.map_or(title.to_owned(), |name| format!("{name} \u{b7} {title}"))
 }
 
@@ -458,7 +457,7 @@ impl Viewer<'_> {
 
     fn menu_items(&mut self, ui: &mut Ui, look: crate::widgets::Look, id: PanelId, panel: &Panel) {
         if let Some(old) = panel.view.channel() {
-            let mono = self.cx.live.seen(panel.linked).is_mono();
+            let mono = panels::has_one_channel(panel, self.cx.live);
             let mut channel = old;
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(9, 0))

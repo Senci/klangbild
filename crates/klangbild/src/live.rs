@@ -1899,7 +1899,7 @@ pub mod tests {
         assert_eq!(ring.level(0, 0).map(f32::round), Some(-10.0));
         assert_eq!(ring.level(1, 0).map(f32::round), Some(-20.0));
         let mono = |epoch| now.timeline.is_mono_at(place(now, epoch, 1024));
-        assert_eq!([mono(1), mono(2)], [false, true]);
+        assert_eq!([mono(1), mono(2)], [Some(false), Some(true)]);
     }
 
     #[test]

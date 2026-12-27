@@ -48,6 +48,18 @@ struct Piece {
     mono: bool,
 }
 
+/// What a picture shows of one source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part<'a> {
+    /// Where it begins and ends in the picture.
+    pub from: f64,
+    pub to: f64,
+    /// The name of the source, if that is known.
+    pub name: &'a str,
+    pub is_mono: bool,
+    pub is_newest: bool,
+}
+
 /// Rows that follow each other exactly one hop apart.
 #[derive(Clone, Debug, PartialEq)]
 struct Run {
@@ -333,8 +345,23 @@ impl Timeline {
         }
     }
 
-    pub fn is_mono_at(&self, position: f64) -> bool {
-        self.piece_at(position).is_some_and(|piece| piece.mono)
+    /// Whether the source at a position has only one channel, or `None` where there is none.
+    pub fn is_mono_at(&self, position: f64) -> Option<bool> {
+        self.piece_at(position).map(|piece| piece.mono)
+    }
+
+    /// The sources that a picture shows, oldest first.
+    pub fn parts(&self, strip: &Strip) -> Vec<Part<'_>> {
+        let first = strip.start.max(self.oldest());
+        let end = strip.start + strip.span;
+        let parts = self.pieces.iter().map(|piece| Part {
+            from: piece.from.max(first) as f64,
+            to: piece.to.min(end) as f64,
+            name: &piece.name,
+            is_mono: piece.mono,
+            is_newest: Some(piece) == self.pieces.back(),
+        });
+        parts.filter(|part| part.from < part.to).collect()
     }
 
     /// Rows ever written.
@@ -451,6 +478,7 @@ impl Timeline {
 
     /// Where each earlier source ends and the next one starts, with the name of the earlier one,
     /// from the newest one back.
+    #[cfg(test)]
     pub fn borders(&self) -> impl Iterator<Item = (f64, f64, &str)> {
         let pairs = self.pieces.iter().zip(self.pieces.iter().skip(1));
         pairs

@@ -16,10 +16,10 @@ use crate::{
     command::Command,
     cursor::{Cursor, Link, Mark, When},
     layout::{Panel, Side, View},
-    live::{Live, Parts},
+    live::{Live, Parts, Signal},
     settings::{ChannelMode, Settings, Trigger},
     theme::font,
-    time::Moment,
+    time::{Moment, Part},
     widgets::{Look, choose, elided, number, section, setting, toggle},
 };
 
@@ -194,6 +194,10 @@ pub fn has_cursor(view: &View) -> bool {
 pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let id = panel.id;
+    let mono = has_one_channel(panel, cx.live);
+    if let Some(channel) = panel.view.channel_mut() {
+        channel_setting(ui, &look, channel, mono);
+    }
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
         View::Mel(view) => spectrum::options(ui, id, view, true, cx),
@@ -255,16 +259,70 @@ pub fn projection(view: &View) -> Option<Projection> {
     }
 }
 
-/// Names the channel in the picture, if it is not the usual one and no header does it.
-fn name_channel(ui: &Ui, plot: Rect, channel: ChannelMode, cx: &PanelCx<'_>) {
-    let mono = cx.live.seen(cx.link.linked).is_mono();
-    if let Some(name) = channel.name(mono).filter(|_| !cx.titled) {
+/// The kinds of sources that a panel shows. It can still be about an earlier source while another one
+/// plays, or about several.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Kinds {
+    stereo: bool,
+    mono: bool,
+}
+
+impl Kinds {
+    fn of(view: &View, signal: &Signal) -> Self {
+        let mut kinds = Self::default();
+        for part in sources(view, signal) {
+            kinds.mono |= part.is_mono;
+            kinds.stereo |= !part.is_mono;
+        }
+        // The other views have only the newest readings, and an empty picture waits for some.
+        if kinds == Self::default() {
+            kinds.mono = signal.is_mono();
+            kinds.stereo = !kinds.mono;
+        }
+        kinds
+    }
+
+    /// What to call a channel of all of them, if it is not the usual one.
+    fn name(self, channel: ChannelMode) -> Option<String> {
+        let name = channel.name(!self.stereo)?;
+        Some(match (self.stereo, self.mono) {
+            (true, true) => format!("{name}, {}", channel.name(true)?),
+            _ => name.to_owned(),
+        })
+    }
+}
+
+/// The sources in a picture with a history, oldest first.
+fn sources<'a>(view: &View, signal: &'a Signal) -> Vec<Part<'a>> {
+    match view {
+        View::Spectrogram(view) => spectrum::parts(view, false, signal),
+        View::Mel(view) => spectrum::parts(view, true, signal),
+        _ => Vec::new(),
+    }
+}
+
+/// What to call the channel that a panel shows, if it is not the usual one.
+pub fn channel_name(panel: &Panel, live: &Live) -> Option<String> {
+    let kinds = Kinds::of(&panel.view, live.seen(panel.linked));
+    kinds.name(panel.view.channel()?)
+}
+
+/// Whether choosing a channel would change nothing, neither in the picture nor in what comes next.
+pub fn has_one_channel(panel: &Panel, live: &Live) -> bool {
+    let signal = live.seen(panel.linked);
+    signal.is_mono() && !Kinds::of(&panel.view, signal).stereo
+}
+
+/// Names the channel in a picture, if it is not the usual one and no header does it.
+fn name_channel(ui: &Ui, plot: Rect, name: Option<&str>, cx: &PanelCx<'_>) {
+    if let Some(name) = name.filter(|_| !cx.titled) {
         let at = plot.min + vec2(6.0, 6.0);
         tag(ui, &cx.look, at, Align2::LEFT_TOP, name, plot);
     }
 }
 
-/// The choice of the channel, in the options and in the menu of a panel.
+/// The choice of the channel, in the options and in the menu of a panel. `mono` says that there is
+/// none.
 pub fn channel_setting(ui: &mut Ui, look: &Look, channel: &mut ChannelMode, mono: bool) {
     ui.add_enabled_ui(!mono, |ui| {
         let default = ChannelMode::Stereo;
@@ -409,6 +467,21 @@ fn hint(ui: &Ui, look: &Look, area: Rect, text: &str) {
     job.halign = egui::Align::Center;
     let galley = ui.painter().layout_job(job);
     boxed(ui, look, area.center(), Align2::CENTER_CENTER, galley, area);
+}
+
+/// Names something in a corner of an area, cut off if there is too little room. Without enough for
+/// a few letters it says nothing.
+fn label(ui: &Ui, look: &Look, area: Rect, corner: Align2, text: &str) {
+    let width = area.width() - 22.0;
+    if width < 24.0 || area.height() < 34.0 {
+        return;
+    }
+    let (font, color) = (font::small(), look.tokens.text_muted);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let galley = ui.painter().layout_job(job);
+    let at = corner.pos_in_rect(&area);
+    boxed(ui, look, at, corner, galley, area);
 }
 
 fn boxed(

@@ -122,8 +122,8 @@ pub struct App {
     cursor_hidden: bool,
     /// Whether the linked panels stand still.
     frozen: bool,
-    /// Whether the signal of unlinked and of linked panels has only one channel.
-    mono: [bool; 2],
+    /// Panels in which there is no choice of a channel.
+    mono: HashSet<PanelId>,
     /// The change of a time span that is under way.
     turn: Option<Turn>,
     /// How the wheel moves in each window.
@@ -437,7 +437,7 @@ impl App {
             cursor: None,
             cursor_hidden: false,
             frozen: false,
-            mono: [false; 2],
+            mono: HashSet::new(),
             turn: None,
             wheels: HashMap::new(),
             spread,
@@ -495,7 +495,9 @@ impl App {
         let mut feed = feed.lock().expect("never poisoned");
         feed.live.advance(ctx.input(|input| input.time));
         self.frozen = feed.live.is_frozen();
-        self.mono = [false, true].map(|linked| feed.live.seen(linked).is_mono());
+        let panels = self.workspace.panels();
+        let mono = panels.filter(|panel| panels::has_one_channel(panel, &feed.live));
+        self.mono = mono.map(|panel| panel.id).collect();
 
         let bare = self
             .workspace
@@ -1292,9 +1294,9 @@ impl App {
         self.frozen
     }
 
-    /// Whether what a panel shows has only one channel.
-    pub fn is_mono(&self, panel: Option<&Panel>) -> bool {
-        self.mono[usize::from(panel.is_none_or(|panel| panel.linked))]
+    /// Whether a panel has nothing but one channel to show.
+    pub fn is_mono(&self, panel: PanelId) -> bool {
+        self.mono.contains(&panel)
     }
 
     /// Switches between the live engine and the demo.

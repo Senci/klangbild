@@ -70,7 +70,8 @@ impl ChannelMode {
         }
     }
 
-    /// What to call the channel on screen, if it is not the usual one. A mono source has only one.
+    /// What to call the channel of one source, if it is not the usual one. A mono source has only
+    /// one.
     pub fn name(self, mono: bool) -> Option<&'static str> {
         match self {
             Self::Stereo => None,

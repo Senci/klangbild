@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use klangbild_core::ScopeFrame;
 
-use super::{PanelCx, channel_setting, name_channel, notice, pixels, tag};
+use super::{PanelCx, name_channel, notice, pixels, tag};
 use crate::{
     axis::round_values,
     cursor::{Cursor, Mark, When},
@@ -304,7 +304,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Scope, cx: &mut 
         );
     }
     if !labels {
-        name_channel(ui, plot, view.channel, cx);
+        name_channel(ui, plot, view.channel.name(mono), cx);
     }
     if !notice(ui, plot, cx) {
         cursor(ui, plot, panel, milliseconds, view.channel, cx);
@@ -408,8 +408,6 @@ fn reduce(
 pub fn options(ui: &mut Ui, view: &mut Scope, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let default = Scope::default();
-    let mono = cx.live.seen(cx.link.linked).is_mono();
-    channel_setting(ui, &look, &mut view.channel, mono);
     if view.channel == ChannelMode::Stereo {
         let lanes = &mut view.lanes;
         setting(

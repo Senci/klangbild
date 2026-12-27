@@ -600,7 +600,10 @@ impl App {
                     if view.is_some_and(|view| view.channel().is_none()) {
                         (false, "Focus a spectrogram or the oscilloscope first")
                     } else {
-                        (!self.is_mono(panel), "This source has only one channel")
+                        (
+                            !panel.is_some_and(|it| self.is_mono(it.id)),
+                            "This source has only one channel",
+                        )
                     }
                 } else if matches!(
                     action,
