@@ -1,7 +1,7 @@
 ---
 title: User experience and customization
 type: concept
-updated: 2026-12-26
+updated: 2026-12-27
 sources:
   - docs/research/rendering.md
   - docs/research/benchmark-vision4x.md
@@ -46,6 +46,8 @@ Limits: 48 panels, 16 windows and 8 nested levels per layout. A change beyond th
 If something would be lost on quitting, such as an unsaved change, an unfinished file or a failure nobody dismissed, the app stays open and names it. Quitting again drops exactly what was named; anything newer is asked about first. Failures name their file and stay until they are resolved or dismissed.
 
 Mel bands without data are hatched, and the pointer says so. Commands that need a panel give that reason when none is focused.
+
+Klangbild never replaces a file whose content it does not know: exports only replace exported layouts or empty files, and settings changed from outside stay until the user chooses "Set aside".
 
 Settings are readable, versioned files. Unknown or invalid values fall back one by one, never by discarding the whole file.
 

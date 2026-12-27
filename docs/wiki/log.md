@@ -138,3 +138,15 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 
 - Opus 5.6 fixed the gap and saw the test fail first for 6 of 8 paths. The same order of steps was wrong when loading settings and when setting them aside; both are fixed.
 - The lead ran Astra's unchanged overwrite test: the settings stay as they are and the export is refused. 144 app and 85 engine tests pass.
+
+## 2026-12-27 | verify | Release check of linked time: not yet
+
+- Opus 5.6 fixed findings 2 to 13 of the second review. Astra 6.3 confirmed 12 of 13 as fixed and one as partly fixed.
+- Three new findings block linked time: a row exactly on the right edge, a rounding error that invents a source change at some widths, and a pan right after undo.
+- Two more ways to lose a file were found on `main`. Comparing paths kept missing cases, so exports get a rule about content instead: they may only replace an exported layout or an empty file.
+
+## 2026-12-27 | verify | Files are protected by content, not by path
+
+- Sonnet 5.6 replaced the path rules for exports and saving. Six of the seven new tests failed on the old code; one is a guard.
+- The lead ran Astra's unchanged probes: both ways to lose a file are closed. 151 app and 85 engine tests pass.
+- No second model has read this change yet.
