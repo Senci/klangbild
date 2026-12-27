@@ -169,3 +169,9 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Astra 6.3 confirmed the four earlier saving fixes and found that a file with a key such as `settings` was replaced without a copy. Sonnet 5.6 fixed this and two rare cases around "Set aside" and the lock file.
 - The lead ran Astra's three probes unchanged: every original survives. A copy of the owner's settings loads and saves without a notice or an extra file. 232 app and 86 engine tests pass.
 - No second model has read this change yet.
+
+## 2026-12-27 | verify | The copy of the original outlives the first save
+
+- Astra 6.3 confirmed that files of other programs are safe, and found that a copy moved back over the settings could be lost with the next save. Sonnet 5.6 fixed this and very long file names.
+- The lead ran Astra's restore case unchanged: one exact original is left. The case for long names was rewritten, because it demanded the old refusal. 236 app and 86 engine tests pass.
+- Review rounds now find ever rarer cases. These fixes are released after the reviewer's cases pass; the next full review comes with the waveform view.
