@@ -13,7 +13,8 @@
 use std::{collections::VecDeque, f64::consts::TAU, sync::Arc};
 
 use klangbild_core::{
-    AnalysisConfig, FLOOR_DB, MEL_BANDS, Projection, Reading, SpectrumRow, Stamp, WIDTH_BAND_EDGES,
+    AnalysisConfig, FLOOR_DB, MEL_BANDS, Projection, Reading, Series, SpectrumRow, Stamp,
+    WIDTH_BAND_EDGES,
 };
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
@@ -107,15 +108,23 @@ pub(crate) struct Stft {
     tone_square: Vec<f64>,
     /// One-sided windowed mean-square power per bin, of the same.
     pub power: Vec<f64>,
-    /// Mid and side power per bin; empty for mono.
+    /// Mid and side power per bin; empty for mono and where nobody needs it.
     pub mid_side: Vec<[f64; 2]>,
 }
 
 impl Stft {
     pub fn new(channels: usize, n: usize, hop: usize) -> Self {
+        let bins = n / 2 + 1;
+        Self {
+            mid_side: vec![[0.0; 2]; if channels == 2 { bins } else { 0 }],
+            ..Self::lowest(channels, n, hop, bins)
+        }
+    }
+
+    /// One that looks only at the first `bins`, and not at `mid_side`.
+    pub fn lowest(channels: usize, n: usize, hop: usize, bins: usize) -> Self {
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(n);
         let window = hann(n);
-        let bins = n / 2 + 1;
         Self {
             n,
             hop,
@@ -128,7 +137,7 @@ impl Stft {
             scratch: fft.make_scratch_vec(),
             tone_square: vec![0.0; bins],
             power: vec![0.0; bins],
-            mid_side: vec![[0.0; 2]; if channels == 2 { bins } else { 0 }],
+            mid_side: Vec::new(),
             fft,
         }
     }
@@ -179,7 +188,8 @@ impl Stft {
         let power_scale = self.power_scale();
         // For mono both are the only channel.
         let (left, right) = (&self.bins[0], self.bins.last().unwrap());
-        for (k, (&l, &r)) in left.iter().zip(right).enumerate() {
+        let count = self.power.len();
+        for (k, (&l, &r)) in left.iter().zip(right).take(count).enumerate() {
             let (l, r) = (widen(l), widen(r));
             let square = match projection {
                 Projection::Stereo => 0.5 * (l.norm_sqr() + r.norm_sqr()),
@@ -191,6 +201,20 @@ impl Stft {
             let d = one_sided(k, self.n);
             self.tone_square[k] = square * (d / self.window_sum).powi(2);
             self.power[k] = square * d * power_scale;
+        }
+    }
+
+    /// Tone levels in dBFS of what was projected last. Silence sits on the floor.
+    pub fn tones(&self) -> Arc<[f32]> {
+        self.tone_square.iter().map(|&a| floored_db(a)).collect()
+    }
+
+    /// The middle of the window whose last frame has the index `index`.
+    pub fn centre(&self, epoch: u64, index: u64) -> Stamp {
+        let n = self.n as u64;
+        Stamp {
+            epoch,
+            frame: index + 1 - n + n / 2,
         }
     }
 }
@@ -311,13 +335,11 @@ impl Spectrum {
         }
         let spectra = wanted.iter().map(|&projection| self.levels(projection));
         let spectra = spectra.collect();
-        let n = self.stft.n as u64;
         Some(SpectrumRow {
-            centre: Stamp {
-                epoch,
-                frame: index + 1 - n + n / 2,
-            },
+            series: Series::Main,
+            centre: self.stft.centre(epoch, index),
             sample_rate: self.rate,
+            fft_size: self.stft.n,
             hop: self.stft.hop,
             gap_before: std::mem::take(&mut self.gap_before),
             spectra,
@@ -327,13 +349,11 @@ impl Spectrum {
 
     fn levels(&mut self, projection: Projection) -> klangbild_core::Spectrum {
         self.stft.project(projection);
-        let tones = self.stft.tone_square.iter();
-        // Silence sits on the floor; a band without any FFT bin is −∞ and marked
-        // in `mel_supported`.
+        // A band without any FFT bin is −∞ and marked in `mel_supported`.
         let bands = self.mel.apply(&self.stft.power);
         klangbild_core::Spectrum {
             projection,
-            stft_db: tones.map(|&a| floored_db(a)).collect(),
+            stft_db: self.stft.tones(),
             mel_db: bands
                 .map(|p| p.map_or(f32::NEG_INFINITY, floored_db))
                 .collect(),

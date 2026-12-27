@@ -174,7 +174,7 @@ pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
 
 #[cfg(test)]
 mod tests {
-    use klangbild_core::{Event, Meters, Projection, Reading};
+    use klangbild_core::{BASS_FFT_SIZE, BASS_HOP, Event, Meters, Projection, Reading, Series};
 
     use super::*;
     use crate::capture::rt::{BLOCK, Broken, RING_BLOCKS, RtWriter};
@@ -363,6 +363,7 @@ mod tests {
         let wishes = Wishes {
             demand: Demand {
                 spectra: vec![Projection::Side, Projection::Left],
+                bass: vec![Projection::Side],
                 wave: true,
             },
             ..Wishes::default()
@@ -396,13 +397,22 @@ mod tests {
                 1 => vec![Projection::Stereo],
                 _ => vec![Projection::Left, Projection::Side],
             };
-            let mut count = 0;
+            let (mut count, mut bass) = (0, 0);
             for row in rows {
                 let found: Vec<_> = row.spectra.iter().map(|s| s.projection).collect();
+                if row.series == Series::Bass {
+                    assert_eq!(found, expected[expected.len() - 1..]);
+                    bass += 1;
+                    continue;
+                }
                 assert_eq!(found, expected);
                 count += 1;
             }
             assert!(count > 0);
+            assert_eq!(
+                bass,
+                (16 * BLOCK + BASS_HOP).saturating_sub(BASS_FFT_SIZE) / BASS_HOP
+            );
             assert_eq!(frames, 16 * BLOCK / 512 * 512);
         }
     }

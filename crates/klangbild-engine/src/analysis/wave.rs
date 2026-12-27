@@ -175,6 +175,7 @@ mod tests {
         let mut analyzer = Analyzer::new(rate, channels, 1, AnalysisConfig::default());
         analyzer.observe(&Demand {
             spectra: Vec::new(),
+            bass: Vec::new(),
             wave: true,
         });
         analyzer
@@ -452,6 +453,7 @@ mod tests {
         let all = 4096 / WAVE_BLOCK;
         let demand = |wave| Demand {
             spectra: vec![Projection::Stereo],
+            bass: Vec::new(),
             wave,
         };
         feed(&mut analyzer, &mut blocks, &tone);
@@ -502,6 +504,7 @@ mod tests {
                 let mut analyzer = Analyzer::new(F, 2, 1, AnalysisConfig::default());
                 analyzer.observe(&Demand {
                     spectra: Projection::ALL[..spectra].to_vec(),
+                    bass: Vec::new(),
                     wave,
                 });
                 let (start, mut slowest) = (std::time::Instant::now(), 0.0f64);
