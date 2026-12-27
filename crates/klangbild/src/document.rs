@@ -572,6 +572,11 @@ impl Lock {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
                 .map_err(failed)?;
+            // Anything else has a purpose of its own, and is not ours to lock or remove.
+            if !file.metadata().map_err(failed)?.is_file() {
+                let reason = format!("{LOCK_FILE} in it is not a regular file");
+                return Err(failed(io::Error::other(reason)));
+            }
             match file.try_lock() {
                 Ok(()) => {
                     let lock = Self {
@@ -605,7 +610,8 @@ impl Lock {
 impl Drop for Lock {
     fn drop(&mut self) {
         // Only what is certainly the lock file and holds nothing. Removed while still locked.
-        let empty = self.file.metadata().is_ok_and(|data| data.len() == 0);
+        let empty = self.file.metadata();
+        let empty = empty.is_ok_and(|data| data.is_file() && data.len() == 0);
         if empty && self.is_in_place() {
             let _ = fs::remove_file(&self.path);
         }
@@ -1606,6 +1612,27 @@ mod tests {
             .join("workspace.backup-1.json");
         assert_eq!(saver.take_moved(), Some(kept.clone()));
         assert_eq!(fs::read_to_string(kept).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn only_a_regular_file_serves_as_the_lock() {
+        let folder = Folder::new("pipe-lock");
+        let lock = folder.0.join(LOCK_FILE);
+        let made = std::process::Command::new("mkfifo").arg(&lock).status();
+        assert!(made.unwrap().success());
+        // With a reader, a pipe can be opened for writing and locked.
+        let _reader = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&lock)
+            .unwrap();
+        let mut saver = folder.saver(&Document::default(), false);
+        saver.save_now();
+        assert!(!saver.finish());
+        let error = saver.take_error().unwrap_or_default();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(fs::symlink_metadata(&lock).is_ok(), "the pipe is gone");
+        assert!(!folder.file().exists());
     }
 
     #[test]
