@@ -592,8 +592,10 @@ impl Live {
 
     /// Holds the picture up to the newest known input, where all readings end. Returns `false` if
     /// nothing of the current source has arrived: an earlier one must not be held in its name.
+    /// Neither can the picture be held without a running source, because it would go on saying so
+    /// when there is one again.
     pub fn freeze(&mut self) -> bool {
-        if self.signal.timeline.era().is_none() {
+        if !self.signal.is_running() || self.signal.timeline.era().is_none() {
             return false;
         }
         let mut signal = self.signal.snapshot();
@@ -1140,6 +1142,7 @@ pub mod tests {
     #[test]
     fn a_frozen_picture_can_be_looked_through_within_its_limits() {
         let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
         for index in 0..5000 {
             live.apply(Event::Spectrum(row(1, index * 512, -10.0)));
         }
@@ -1364,6 +1367,31 @@ pub mod tests {
     }
 
     #[test]
+    fn only_a_running_source_can_be_held() {
+        let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        live.apply(Event::Spectrum(row(1, 1024, -30.0)));
+        // One from before stays, whatever happens to the source.
+        assert!(live.freeze());
+        for status in [
+            Status::Connecting,
+            Status::Idle,
+            Status::Error("no PipeWire".to_owned()),
+            Status::Lost {
+                label: "Player".to_owned(),
+            },
+        ] {
+            live.apply(Event::Status(status.clone()));
+            assert!(live.view().is_running(), "{status:?}");
+            live.resume();
+            assert!(!live.freeze(), "{status:?}");
+            // The same run goes on, and its picture is still there.
+            live.apply(running("output:1.5", 1, Channels::Stereo));
+            assert!(live.freeze(), "{status:?}");
+        }
+    }
+
+    #[test]
     fn a_hold_never_shows_an_old_source_under_a_new_name() {
         let mut live = Live::new();
         live.apply(running("output:1.5", 1, Channels::Stereo));
@@ -1484,6 +1512,7 @@ pub mod tests {
     fn freezing_holds_the_picture_while_the_history_goes_on() {
         let mut live = Live::new();
         assert!(!live.freeze(), "there is nothing to hold yet");
+        live.apply(running("output:1.5", 1, Channels::Stereo));
         for index in 0..20 {
             live.apply(Event::Spectrum(row(1, index * 512, -10.0)));
         }
@@ -1502,7 +1531,7 @@ pub mod tests {
         assert_eq!((total(live.view()), live.view().edge), (20, edge));
         assert_eq!(edge, 19.0 * 512.0 + 1024.0);
         assert_eq!(level(live.view(), 19), Some(-10.0));
-        assert_eq!(live.view().status, Status::Connecting);
+        assert!(live.view().is_running());
         assert!(matches!(live.now().status, Status::Lost { .. }));
 
         live.resume();
@@ -1518,8 +1547,9 @@ pub mod tests {
     #[test]
     fn a_real_gap_during_a_hold_stays_visible() {
         let mut live = Live::new();
+        live.apply(running("output:1.5", 1, Channels::Stereo));
         live.apply(Event::Spectrum(row(1, 1024, -10.0)));
-        live.freeze();
+        assert!(live.freeze());
         let mut after = row(1, 1024 + 3 * 512, -10.0);
         after.gap_before = true;
         live.apply(Event::Spectrum(after));

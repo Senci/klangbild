@@ -1320,7 +1320,12 @@ impl App {
                 if feed.live.is_frozen() {
                     feed.live.resume();
                 } else if !feed.live.freeze() {
-                    self.notice = Some(Notice::brief("There is nothing to freeze yet"));
+                    let text = if feed.live.now().is_running() {
+                        "There is nothing to freeze yet"
+                    } else {
+                        "Only a running source can be frozen"
+                    };
+                    self.notice = Some(Notice::brief(text));
                 }
                 self.frozen = feed.live.is_frozen();
                 drop(feed);

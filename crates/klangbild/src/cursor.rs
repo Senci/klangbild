@@ -730,6 +730,26 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_is_connecting_is_not_frozen() {
+        let mut bench = bench("connecting");
+        bench.act(Action::Freeze);
+        let connecting = EngineEvent::Status(klangbild_core::Status::Connecting);
+        bench.feed(vec![connecting]);
+        bench.act(Action::Freeze);
+        assert!(!bench.app.is_frozen());
+        assert!(bench.notice().contains("running"), "{}", bench.notice());
+        // Then the source is there, and nothing says that it is connecting.
+        bench.feed(vec![
+            running("output:2.1", 2, Channels::Stereo),
+            EngineEvent::Spectrum(row(2, 1024, -30.0)),
+        ]);
+        bench.act(Action::Freeze);
+        assert!(bench.app.is_frozen());
+        let (main, _) = bench.pass(MAIN, Vec::new());
+        assert!(!texts(&main).iter().any(|text| text.contains("Connecting")));
+    }
+
+    #[test]
     fn freezing_holds_linked_panels_everywhere_and_nothing_else() {
         let mut bench = bench("link-freeze");
         let edge = |bench: &Bench, linked: bool| {
