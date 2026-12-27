@@ -6,7 +6,7 @@ use eframe::egui::{Align2, Color32, Mesh, Rect, RichText, Sense, Shape, Stroke, 
 use klangbild_core::{Reading, WaveLevel};
 
 use super::{
-    PanelCx, hint,
+    PanelCx, faint, hint,
     history::{
         TimeAxis, age_text, layout, longest, name_parts, navigate, ruler, span_setting,
         tell_forgotten,
@@ -678,8 +678,7 @@ fn diagonals(area: Rect, broken: bool, color: Color32) -> Mesh {
 pub fn legend(ui: &mut Ui, look: &Look) {
     let tokens = look.tokens;
     let accent = tokens.accent;
-    let note = "Mid and side have no marks. Their reading names the input that is too high.";
-    section(ui, look, "What it shows", note);
+    section(ui, look, "What it shows", "");
     let mark = |clip: Clip| (clip.height(7.0), tokens.warning);
     for ((height, color), text) in [
         ((9.0, peak_color(look, accent)), "Lowest and highest sample"),
@@ -695,6 +694,14 @@ pub fn legend(ui: &mut Ui, look: &Look) {
             ui.label(text.color(tokens.text_muted));
         });
     }
+    // A menu would spread the words over the whole line.
+    ui.horizontal_wrapped(|ui| {
+        faint(
+            ui,
+            look,
+            "Mid and side have no marks. Their reading names an input that is too high.",
+        );
+    });
     ui.add_space(6.0);
 }
 
