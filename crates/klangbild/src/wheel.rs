@@ -76,14 +76,19 @@ impl Wheel {
         };
         let smooth = unit == MouseWheelUnit::Point;
         if smooth {
-            match phase {
-                TouchPhase::Start => self.held = Some(keys),
-                TouchPhase::Move => {}
-                TouchPhase::End | TouchPhase::Cancel => self.held = None,
+            if phase == TouchPhase::Start {
+                self.held = Some(keys);
             }
             if let Some(held) = &mut self.held {
                 *held |= keys;
                 keys = *held;
+            }
+            // The last movement still belongs to the gesture, unless it was called off.
+            if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                self.held = None;
+            }
+            if phase == TouchPhase::Cancel {
+                return;
             }
         }
         let mut points = match unit {
@@ -274,5 +279,23 @@ mod tests {
         slide(TouchPhase::End, Modifiers::NONE);
         let next = slide(TouchPhase::Move, Modifiers::NONE);
         assert!(next.x == 0.0 && next.y > 0.0);
+    }
+
+    #[test]
+    fn the_last_movement_of_fingers_keeps_its_direction() {
+        for (end, last) in [(TouchPhase::End, 24.0), (TouchPhase::Cancel, 0.0)] {
+            let mut wheel = Wheel::default();
+            let mut slide = |phase, keys| {
+                let event = moved(MouseWheelUnit::Point, vec2(0.0, 24.0), phase, keys);
+                feed(&mut wheel, &event);
+                all(&mut wheel, 7).0
+            };
+            slide(TouchPhase::Start, Modifiers::SHIFT);
+            slide(TouchPhase::Move, Modifiers::NONE);
+            // A cancelled one was not meant.
+            assert_eq!(slide(end, Modifiers::NONE), vec2(last, 0.0), "{end:?}");
+            let next = slide(TouchPhase::Start, Modifiers::NONE);
+            assert!(next.x == 0.0 && next.y > 0.0);
+        }
     }
 }
