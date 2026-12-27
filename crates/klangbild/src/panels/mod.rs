@@ -529,17 +529,33 @@ fn link(ui: &mut Ui, look: &Look, at: Rect, text: &str) -> bool {
     response.clicked()
 }
 
-/// Label on the picture itself, readable on any colour.
+/// Label on the picture itself, readable on any colour. It takes as many lines as it needs, so that
+/// nothing of it is cut off: one for each reading, then one for each part of a reading, and in the
+/// end wherever there is a space, but never between a number and its unit.
 fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, text: &str, bounds: Rect) {
-    let tokens = look.tokens;
-    let layout = |text: String| {
-        ui.painter()
-            .layout_no_wrap(text, font::label(), tokens.text)
+    let color = look.tokens.text;
+    let room = (bounds.width() - 22.0).max(1.0);
+    let layout = |text: &str| {
+        let painter = ui.painter();
+        painter.layout_no_wrap(text.to_owned(), font::label(), color)
     };
-    let mut galley = layout(text.to_owned());
-    if galley.size().x + 22.0 > bounds.width() {
-        // One reading below the other.
-        galley = layout(text.replace("   ", "\n"));
+    let mut text = text.to_owned();
+    let mut galley = layout(&text);
+    for separator in ["   ", ", "] {
+        if galley.size().x > room {
+            text = text.replace(separator, "\n");
+            galley = layout(&text);
+        }
+    }
+    if galley.size().x > room {
+        let mut last = ' ';
+        let joined = text.chars().map(|letter| {
+            let is_unit = letter == ' ' && last.is_ascii_digit();
+            last = letter;
+            if is_unit { '\u{a0}' } else { letter }
+        });
+        let painter = ui.painter();
+        galley = painter.layout(joined.collect(), font::label(), color, room);
     }
     boxed(ui, look, at, anchor, galley, bounds);
 }

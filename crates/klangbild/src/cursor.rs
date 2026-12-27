@@ -2924,6 +2924,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_value_or_unit_of_a_reading_is_cut_off_in_a_narrow_panel() {
+        let mut faults = Vec::new();
+        for (kind, name) in [
+            ("waveform", "stereo"),
+            ("waveform", "side"),
+            ("spectrogram", "side"),
+            ("mel", "stereo"),
+            ("scope", "mid"),
+        ] {
+            let mut bench = Bench::new("narrow-reading");
+            bench.app.document.settings.appearance.headers = Headers::Hidden;
+            let root = channel(kind, name);
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": tabs("audit") },
+                { "number": 2, "root": root },
+            ] }));
+            let mut events = signal();
+            events.retain(|event| !matches!(event, EngineEvent::Spectrum(_)));
+            bench.feed(events);
+            let peaks = levels([1.06, 0.86, 0.3, 0.2], -18.8);
+            bench.feed(steady(1, 0..614_400, peaks));
+            let projections = [Projection::Side, Projection::Stereo].map(|it| (it, -20.0));
+            bench.feed(rows(1, 0..1197, &projections));
+            bench.act(Action::Freeze);
+            let mut checks = 0;
+            for width in (110..460).step_by(7) {
+                for height in [112.0, 155.0, 222.0] {
+                    for scale in [1.0, 1.25, 2.0] {
+                        bench.scale = scale;
+                        bench.size = Some(vec2(width as f32, height));
+                        bench.pass(2, vec![Event::PointerGone]);
+                        for x in [0.55, 0.8] {
+                            let at = pos2(width as f32 * x, height * 0.6);
+                            bench.pass(2, vec![Event::PointerMoved(at)]);
+                            let (shapes, _) = bench.pass(2, Vec::new());
+                            let is_reading = |text: &str| {
+                                [" ms", "dBFS", "dB in band"]
+                                    .iter()
+                                    .any(|it| text.contains(it))
+                                    && (kind != "scope" || text.starts_with("Mid"))
+                            };
+                            let mut readings =
+                                shapes.iter().filter_map(|shape| match &shape.shape {
+                                    Shape::Text(text) => {
+                                        let plain = text.galley.text().replace('\u{a0}', " ");
+                                        is_reading(&plain).then_some((shape.clip_rect, text, plain))
+                                    }
+                                    _ => None,
+                                });
+                            let Some((clip, text, plain)) = readings.next() else {
+                                continue;
+                            };
+                            checks += 1;
+                            let place = text.galley.rect.translate(text.pos.to_vec2());
+                            let window = Rect::from_min_size(Pos2::ZERO, bench.size.unwrap());
+                            let area = clip.intersect(window);
+                            // The longest one has too many lines for the smallest windows.
+                            let fits = width >= 145 || height >= 200.0;
+                            let whole = area.x_range().contains(place.left())
+                                && area.x_range().contains(place.right())
+                                && (!fits || area.contains_rect(place));
+                            // A unit stays with its number.
+                            let torn = text.galley.rows.iter().skip(1).any(|row| {
+                                let row = row.text();
+                                ["dBFS", "dB", "ms", "Hz", "kHz", "s"]
+                                    .contains(&row.split_whitespace().next().unwrap_or("s"))
+                            });
+                            if !whole || torn || text.galley.elided {
+                                faults.push(format!("{kind} {name} {width}x{height}: {plain:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(checks > 800, "{kind} {name}: {checks}");
+        }
+        faults.dedup();
+        assert!(
+            faults.is_empty(),
+            "{}: {:#?}",
+            faults.len(),
+            &faults[..faults.len().min(12)]
+        );
+    }
+
     /// Presses an arrow until the cursor stays where it is, and returns where it was.
     fn walk(bench: &mut Bench, key: Key) -> Vec<Moment> {
         let mut moments = Vec::new();
