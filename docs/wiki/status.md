@@ -12,9 +12,6 @@ sources:
 
 ## Now
 
-- [ ] Two ways left to lose a file, fixed first
-    - [ ] Exporting to a path written like a folder, such as `notes/`, replaces a regular file `notes`
-    - [ ] Settings behind a link that leads nowhere count as a first start, and can be replaced later without a backup
 - [ ] Linked cursor, freeze and time zoom on `feat/linked-time`: the release check left 3 findings that block and 2 that can wait
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
@@ -48,7 +45,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
-- [x] Exports never replace the settings, also through links and missing folders; quitting drops only what it names; failures stay visible
+- [x] Exports replace only exported layouts or empty files; settings that nobody has read are never replaced; quitting drops only what it names; failures stay visible
 - [x] All findings of the final review and of the second look at the fixes
 - [x] Install and update script with launcher entry and icon
 - [x] App: panels, separate windows, layouts, themes and demo, connected to the engine

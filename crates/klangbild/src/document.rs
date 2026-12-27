@@ -1,12 +1,16 @@
 //! The saved state: settings and named layouts, with undo and a versioned file format.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
+    fmt,
     fs::{self, File},
     io::{self, Read as _, Write as _},
     os::{
         fd::AsRawFd as _,
-        unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{MetadataExt as _, OpenOptionsExt as _},
+        },
     },
     path::{Path, PathBuf},
     sync::{
@@ -84,6 +88,26 @@ pub struct Document {
     /// Panels that can be reopened. Undo covers them, but they are not saved.
     #[serde(skip)]
     pub closed: Vec<(u32, Panel)>,
+    #[serde(skip)]
+    source: Source,
+}
+
+/// What the settings file held when the document was loaded, so that saving knows what it may
+/// replace. It is not part of what the document says and never makes two documents differ.
+#[derive(Clone, Default)]
+struct Source(Option<Arc<[u8]>>);
+
+impl fmt::Debug for Source {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let size = self.0.as_ref().map(|bytes| bytes.len());
+        write!(formatter, "Source({size:?})")
+    }
+}
+
+impl PartialEq for Source {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Default for Document {
@@ -94,6 +118,7 @@ impl Default for Document {
             current: BUILTIN[0].to_owned(),
             layouts: BUILTIN.map(NamedLayout::factory).to_vec(),
             closed: Vec::new(),
+            source: Source::default(),
         }
     }
 }
@@ -367,9 +392,12 @@ pub fn import(text: &str, issues: &mut Vec<String>) -> Result<(String, Layout), 
     Ok((name.unwrap_or("Imported layout").to_owned(), layout))
 }
 
-/// Writes a layout to a file of its own, but never in place of the settings.
+/// Writes a layout to a file of its own. It takes the place of an exported layout or of an empty
+/// file, never of anything else and never of the settings.
 pub fn export_file(path: &Path, text: &str, settings: &Path) -> io::Result<()> {
-    // A missing folder can change where a path leads, so it is created before anything is compared.
+    // Before any folder is made for it.
+    file_name(path)?;
+    // A missing folder can change where a path leads, so it is created before anything is checked.
     let mut created = Vec::new();
     let written = create_folders(folder_of(path), &mut created)
         .and_then(|()| Destination::open(path))
@@ -390,6 +418,19 @@ fn folder_of(path: &Path) -> &Path {
     } else {
         folder
     }
+}
+
+/// The name of the file that a path asks for. [`Path`] drops a trailing `/` or `/.` and would take
+/// `notes/`, which asks for a folder, for the file `notes`.
+fn file_name(path: &Path) -> io::Result<&OsStr> {
+    let mut parts = path.as_os_str().as_bytes().rsplit(|byte| *byte == b'/');
+    let name = path
+        .file_name()
+        .filter(|_| !matches!(parts.next(), Some(b"" | b"." | b"..")));
+    name.ok_or_else(|| {
+        let reason = "it is written like a folder, not like a file";
+        io::Error::new(io::ErrorKind::InvalidFilename, reason)
+    })
 }
 
 /// Like [`fs::create_dir_all`], but notes which folders are new.
@@ -420,7 +461,7 @@ struct Destination {
 
 impl Destination {
     fn open(path: &Path) -> io::Result<Self> {
-        let name = path.file_name().ok_or(io::ErrorKind::InvalidFilename)?;
+        let name = file_name(path)?;
         let folder = File::options()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
@@ -432,14 +473,8 @@ impl Destination {
     }
 
     fn replace(&self, text: &str, settings: &Path) -> io::Result<()> {
-        // The system leads this path to the open folder itself.
-        let folder = PathBuf::from(format!("/proc/self/fd/{}", self.folder.as_raw_fd()));
-        if node(&folder)? != Some(identity(&self.folder.metadata()?)) {
-            return Err(io::Error::other("the folder could not be identified"));
-        }
-        let path = folder.join(&self.name);
-        replace(&path, text, || match is_same_file(&path, settings) {
-            Ok(false) => Ok(()),
+        self.replace_if(text, |path| match is_same_file(path, settings) {
+            Ok(false) => may_take_an_export(path),
             Ok(true) => Err(io::Error::other(
                 "Klangbild keeps its settings in this file. Choose another name",
             )),
@@ -448,6 +483,49 @@ impl Destination {
             ))),
         })
     }
+
+    /// Replaces the file, unless `check` objects to what is there right before.
+    fn replace_if(
+        &self,
+        text: &str,
+        check: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // The system leads this path to the open folder itself.
+        let folder = PathBuf::from(format!("/proc/self/fd/{}", self.folder.as_raw_fd()));
+        if node(&folder)? != Some(identity(&self.folder.metadata()?)) {
+            return Err(io::Error::other("the folder could not be identified"));
+        }
+        let path = folder.join(&self.name);
+        replace(&path, text, || check(&path))
+    }
+}
+
+/// Whether there is nothing that would be lost if an export took the place of this: no file, an
+/// empty one or an exported layout.
+fn may_take_an_export(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let bytes = read(path).map_err(|error| {
+        io::Error::other(format!(
+            "what this file holds could not be read: {error}. Choose another name"
+        ))
+    })?;
+    if bytes.is_empty() || is_export(&bytes) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "this file does not hold an exported layout, so it is kept. Choose another name",
+        ))
+    }
+}
+
+/// Whether this is what [`export`] writes. The layout itself need not be one that can be imported:
+/// without any panel it cannot, and it is still ours to replace.
+fn is_export(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
+        value[EXPORTED] == VERSION && value["name"].is_string() && value["layout"].is_object()
+    })
 }
 
 /// Device and number, which are the same for all names of a file or folder.
@@ -632,26 +710,34 @@ pub fn load(path: &Path) -> Loaded {
         first_run: false,
         protected,
     };
+    let unread = |reason: String| {
+        let notice = format!("Settings could not be read: {reason}. {PROTECTED}");
+        loaded(Document::default(), Some(notice), true)
+    };
     let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
     let mut found = read(path);
     if found.as_ref().is_err_and(missing) {
         // Saving creates the folder, and `new/../file` leads to a file only once `new` exists.
-        // Without it, that file would be replaced without ever having been read.
-        let _ = fs::create_dir_all(folder_of(path));
+        // If it cannot be created, nobody knows what the path will lead to later.
+        if let Err(error) = reach(folder_of(path)) {
+            return unread(error.to_string());
+        }
         found = read(path);
     }
     let bytes = match found {
         Ok(bytes) => bytes,
         Err(error) if missing(&error) => {
-            return Loaded {
-                first_run: true,
-                ..loaded(Document::default(), None, false)
+            // Only if there is nothing at all, not even a link, is this a first start.
+            return match fs::symlink_metadata(path) {
+                Err(error) if missing(&error) => Loaded {
+                    first_run: true,
+                    ..loaded(Document::default(), None, false)
+                },
+                Ok(_) => unread("it is a link that leads nowhere".to_owned()),
+                Err(error) => unread(error.to_string()),
             };
         }
-        Err(error) => {
-            let notice = format!("Settings could not be read: {error}. {PROTECTED}");
-            return loaded(Document::default(), Some(notice), true);
-        }
+        Err(error) => return unread(error.to_string()),
     };
     let keep = |reason: String| match backup(path, &bytes) {
         Ok(kept) => {
@@ -669,7 +755,7 @@ pub fn load(path: &Path) -> Loaded {
     let parsed = std::str::from_utf8(&bytes)
         .map_err(|_| "it is not a text file".to_owned())
         .and_then(|text| Document::parse(text, &mut issues));
-    match parsed {
+    let mut result = match parsed {
         Ok(document) if issues.is_empty() => loaded(document, None, false),
         Ok(document) => {
             issues.dedup();
@@ -688,7 +774,9 @@ pub fn load(path: &Path) -> Loaded {
             let (notice, protected) = keep(format!("Settings could not be used: {reason}."));
             loaded(Document::default(), Some(notice), protected)
         }
-    }
+    };
+    result.document.source = Source(Some(bytes.into()));
+    result
 }
 
 const PROTECTED: &str = "Changes are not saved until you set that file aside.";
@@ -716,7 +804,7 @@ fn backup(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 /// Moves a file out of the way without reading it.
 fn set_aside(path: &Path) -> io::Result<()> {
     // As when loading: only then does the path lead to what saving would replace.
-    fs::create_dir_all(folder_of(path))?;
+    reach(folder_of(path))?;
     if fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
         return Ok(());
     }
@@ -727,10 +815,45 @@ fn set_aside(path: &Path) -> io::Result<()> {
     })
 }
 
+/// Creates the folder if it is missing. An error says that the path to it leads nowhere.
+fn reach(folder: &Path) -> io::Result<()> {
+    fs::create_dir_all(folder).map_err(|error| {
+        let reason = format!("its folder cannot be reached: {error}");
+        io::Error::new(error.kind(), reason)
+    })
+}
+
 /// Writes a file, and the folders to it if they are missing.
+#[cfg(test)]
 pub fn write(path: &Path, text: &str) -> io::Result<()> {
     fs::create_dir_all(folder_of(path))?;
     replace(path, text, || Ok(()))
+}
+
+/// Why the settings file is not replaced.
+const UNREAD: &str = "the settings file could not be read";
+const UNSEEN: &str = "the settings file holds something that Klangbild has not read. \
+                      It stays as it is until you set it aside";
+
+/// Writes the settings, but only where there is nothing, or in place of `known`, which is what was
+/// read or written there. Anything else stays and sets `unseen`.
+fn save(path: &Path, text: &str, known: Option<&[u8]>, unseen: &mut bool) -> io::Result<()> {
+    reach(folder_of(path))?;
+    Destination::open(path)?.replace_if(text, |file| {
+        match fs::symlink_metadata(file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            // The rename fails and says why.
+            Ok(data) if data.is_dir() => return Ok(()),
+            Ok(_) => {}
+        }
+        if read(file).is_ok_and(|bytes| Some(&bytes[..]) == known) {
+            Ok(())
+        } else {
+            *unseen = true;
+            Err(io::Error::other(UNSEEN))
+        }
+    })
 }
 
 /// Writes a sibling file and renames it, so that a crash never leaves half a file. Nothing is
@@ -782,7 +905,8 @@ struct Queue {
     error: Option<String>,
     /// The last attempt failed. The next change or an explicit request tries again.
     stuck: bool,
-    protected: bool,
+    /// Why the file must not be replaced until the user says so.
+    protected: Option<&'static str>,
     hurry: bool,
     closing: bool,
 }
@@ -790,8 +914,8 @@ struct Queue {
 impl Queue {
     /// Every change that is not saved says so, or the warning would be forgotten.
     fn refuse(&mut self) {
-        if self.protected {
-            self.error = Some("the settings file could not be read".to_owned());
+        if let Some(reason) = self.protected {
+            self.error = Some(reason.to_owned());
         }
     }
 }
@@ -805,13 +929,14 @@ impl Saver {
         wake: impl Fn() + Send + 'static,
     ) -> Self {
         let queue = Queue {
-            protected,
+            protected: protected.then_some(UNREAD),
             ..Queue::default()
         };
         let shared = Arc::new((Mutex::new(queue), Condvar::new()));
+        let known = document.source.0.clone();
         let worker = std::thread::spawn({
             let shared = Arc::clone(&shared);
-            move || save_all(&path, &shared, protected, wake)
+            move || save_all(&path, &shared, known, protected, wake)
         });
         Self {
             shared,
@@ -857,24 +982,24 @@ impl Saver {
     /// Lets a protected file be moved aside, and saves.
     pub fn replace(&self) {
         self.update(|queue| {
-            if queue.pending.is_none() && queue.protected {
+            if queue.pending.is_none() && queue.protected.is_some() {
                 queue.pending = Some(self.last.to_json());
                 queue.newest += 1;
             }
-            queue.protected = false;
+            queue.protected = None;
             queue.hurry = true;
         });
     }
 
-    /// Whether a file that could not be read is in the way.
+    /// Whether a file that nobody has read is in the way.
     pub fn is_protected(&self) -> bool {
-        self.queue().protected
+        self.queue().protected.is_some()
     }
 
     /// Whether the newest state is on disk.
     pub fn is_clean(&self) -> bool {
         let queue = self.queue();
-        queue.written == queue.newest && !queue.protected
+        queue.written == queue.newest && queue.protected.is_none()
     }
 
     /// Whether the file holds a layout with this name and content, or `None` while the newest
@@ -919,7 +1044,9 @@ impl Drop for Saver {
 fn save_all(
     path: &Path,
     shared: &(Mutex<Queue>, Condvar),
-    // Whether the file could not be read. It is moved before anything takes its place.
+    // What the file held when it was last read or written.
+    mut known: Option<Arc<[u8]>>,
+    // Whether the file has not been read. It is moved before anything takes its place.
     mut unread: bool,
     wake: impl Fn(),
 ) {
@@ -927,7 +1054,7 @@ fn save_all(
     loop {
         let waiting = |queue: &mut Queue| {
             let ready = queue.pending.is_some() && (!queue.stuck || queue.hurry);
-            !queue.closing && (queue.protected || !ready)
+            !queue.closing && (queue.protected.is_some() || !ready)
         };
         let guard = queue.lock().expect("never poisoned");
         let guard = changed.wait_while(guard, waiting).expect("never poisoned");
@@ -944,7 +1071,7 @@ fn save_all(
             }
             continue;
         };
-        if guard.protected {
+        if guard.protected.is_some() {
             eprintln!("klangbild: {} was not replaced", path.display());
             return;
         }
@@ -952,15 +1079,26 @@ fn save_all(
 
         // Slow writing does not hold up anyone who has something new.
         let result = if unread { set_aside(path) } else { Ok(()) };
-        unread &= result.is_err();
-        let result = result.and_then(|()| write(path, &text));
+        if unread && result.is_ok() {
+            (unread, known) = (false, None);
+        }
+        let mut unseen = false;
+        let result = result.and_then(|()| save(path, &text, known.as_deref(), &mut unseen));
 
         let mut guard = queue.lock().expect("never poisoned");
         match result {
-            Ok(()) => guard.written = number,
+            Ok(()) => {
+                guard.written = number;
+                known = Some(text.into_bytes().into());
+            }
             Err(error) => {
                 eprintln!("klangbild: cannot save {}: {error}", path.display());
                 guard.error = Some(error.to_string());
+                // The answer to set aside was about what was there then, so it is asked again.
+                unread |= unseen;
+                if unread {
+                    guard.protected = Some(if unseen { UNSEEN } else { UNREAD });
+                }
                 // Unless something newer waits already.
                 guard.pending.get_or_insert(text);
                 guard.stuck = true;
@@ -1224,7 +1362,8 @@ mod tests {
             saver.finish();
             assert_eq!(load(&folder.file()).document, start, "undo: {name}");
 
-            let mut saver = folder.saver(&undone, false);
+            // As after another start, which reads what it may replace.
+            let mut saver = folder.saver(&load(&folder.file()).document, false);
             let redone = history.redo().unwrap();
             saver.record(&mut history, &redone);
             saver.finish();
@@ -1339,7 +1478,7 @@ mod tests {
         for _ in 0..3 {
             larger.add("Copy", layout.clone());
         }
-        let mut saver = folder.saver(&document, false);
+        let mut saver = folder.saver(&loaded.document, false);
         saver.record(&mut history, &larger);
         saver.flush();
         assert!(wait_for(|| saver.take_error()).contains("4 MB"));
