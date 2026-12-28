@@ -15,7 +15,7 @@ A Linux desktop app, written in Rust, for seeing and auditing audio signals. Des
 - **Channels:** stereo, left, right, mid or side for each spectrogram, Mel, waveform and oscilloscope panel
 - **References:** compare your input with another track, from live audio or a file, per third octave
 - **Linked time:** point at a moment in one view and see it in the others, across windows; freeze and zoom them together
-- **Layouts:** drag, split and tab panels, or detach them into real windows that Hyprland can tile; save, export and switch layouts
+- **Layouts:** drag, split and tab panels, or detach them into real windows that Hyprland can tile; save, export and switch layouts, or start from one for mixing, bass, mastering or file audits
 - **Themes:** light and dark, following the system by default
 
 Measurements that are not fully validated are marked as such. Klangbild does not claim EBU compliance, and a cutoff is a hint, not proof, of a lossy source. Audio is analyzed in memory and never recorded.

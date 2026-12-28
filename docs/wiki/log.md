@@ -268,3 +268,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 fixed it. The lead repeated the test with a copy of real settings at five sizes: nothing changes, and a divider moved on purpose is still saved.
 - Astra passed the fixes after the references review.
 - This fix has not been read by a second model.
+
+## 2026-12-28 | release | Layouts by task
+
+- Opus 5.6 built the layouts. Astra 6.3 passed the values and old settings, and found three blockers: overwritten split shares (released before as a fix of its own), references that reached a copy of the layout, and options outside very small windows.
+- Opus 5.6 fixed them, one undo step per drag, and layout names in the palette.
+- The lead ran 10 of Astra's cases on the final code, with one call adapted to its new signature, and repeated the wrong-layout case, the palette and the smallest window in the real app with a copy of real settings.
+- These last fixes have not been read by a second model.
