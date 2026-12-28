@@ -27,6 +27,12 @@ Start the app in tests with `DBUS_SESSION_BUS_ADDRESS` pointing nowhere. With th
 
 After merging to `main` with green CI, run `scripts/install.sh` from an up-to-date `main` if `~/.local/share/klangbild/commit` exists. That file names the installed commit. A running app keeps its old version until it is restarted.
 
+## Settings across versions
+
+Use separate configuration directories to try an older build. Older format-2 builds don't know later built-ins such as Bass or Mix: an edited layout they don't recognize can become a personal layout on save. An unedited, unknown built-in has no draft for the older reader to load. A lossy rewrite requires a byte-for-byte backup; if the writer cannot protect the original, it refuses the rewrite. This does not make old binaries understand newer layouts.
+
+On upgrade, a personal layout's name and edits take precedence over a later built-in of the same name. The current reader cannot tell a converted layout from one you made yourself, so it leaves both cases alone. To recover the original built-in and its draft, close the app and restore the pre-conversion backup with the newer build. Keep a separate copy of the current file first: restoring the whole backup does not merge changes made since the backup. Alternatively, rename the personal layout; the factory layout is available again on the next start.
+
 ## Test safely
 
 - **Audio:** use synthetic signals. Test capture in an isolated PipeWire graph with `crates/klangbild-engine/tests/isolated-graph.sh`; never record the user's output or microphone, change default devices or restart audio services.
