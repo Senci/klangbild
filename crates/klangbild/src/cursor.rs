@@ -4409,4 +4409,34 @@ pub mod tests {
             assert_eq!(left, name != "right", "{name}: {stereo}");
         }
     }
+
+    #[test]
+    fn opening_the_menu_of_a_panel_moves_no_divider() {
+        for (ratio, axis) in [(0.97, "row"), (0.985, "column"), (0.6, "row")] {
+            let mut bench = Bench::new("menu-share");
+            let mut root = split(axis, tabs("spectrogram"), tabs("meters"));
+            root["ratio"] = json!(ratio);
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            bench.feed(signal());
+            bench.rest();
+            let before = bench.app.workspace.capture();
+            let to = pos2(500.0, 300.0);
+            let button = |pressed| Event::PointerButton {
+                pos: to,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+            bench.pass(MAIN, vec![button(true)]);
+            bench.pass(MAIN, vec![button(false)]);
+            let mut shown = String::new();
+            for _ in 0..4 {
+                shown = texts(&bench.pass(MAIN, Vec::new()).0).join("|");
+            }
+            let name = if axis == "row" { "Width" } else { "Height" };
+            assert!(shown.contains(name), "{shown}");
+            assert_eq!(bench.app.workspace.capture(), before, "{ratio} {axis}");
+        }
+    }
 }

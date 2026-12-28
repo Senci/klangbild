@@ -559,7 +559,9 @@ impl Viewer<'_> {
                         let default = percent;
                         setting(ui, &look, name, &mut percent, &default, |ui, value| {
                             let format = |value| format!("{} %", number(value, 0));
-                            slider(ui, value, 5.0..=95.0, false, format);
+                            // A divider can be further out, and must not move by itself.
+                            let range = value.min(5.0)..=value.max(95.0);
+                            slider(ui, value, range, false, format);
                         });
                     });
                 if (percent - share * 100.0).abs() > 0.01 {
