@@ -570,8 +570,14 @@ impl App {
             Some(panel) => Command::Reference(panel, path),
             None => Command::In(number, Box::new(Command::Audit(path))),
         }));
-        self.take_reference();
-
+        // On an idle pass the result can be shown at once. If a gesture is already open (or
+        // starting on this pass), the finish path will deliver it after that edit is committed.
+        let can_attach = self.settle == 0
+            && self.held.is_empty()
+            && !ctx.input(|input| input.pointer.any_down());
+        if can_attach && self.take_references() {
+            self.repaint_all(&ctx);
+        }
         let feed = Arc::clone(&self.feed);
         let mut feed = feed.lock().expect("never poisoned");
         feed.live.advance(ctx.input(|input| input.time));
@@ -611,6 +617,9 @@ impl App {
 
         self.run_commands(&ctx, number);
         self.finish(&ctx, number);
+        if !can_attach && self.settle == 0 && self.held.is_empty() && self.take_references() {
+            self.repaint_all(&ctx);
+        }
         if animated && self.vsync {
             ctx.request_repaint();
         } else if animated {
@@ -2076,20 +2085,28 @@ impl App {
         });
     }
 
-    /// Gives a new reference to the panel that it was measured for, and to no other. Without that one
-    /// it only stays in the list.
-    fn take_reference(&mut self) {
+    /// Attach finished measurements only after the current edit is recorded. Each attachment is
+    /// its own undo step; the reference itself stays in the list even if that step is undone.
+    fn take_references(&mut self) -> bool {
+        let mut changed = false;
+        while self.take_reference() {
+            changed = true;
+        }
+        changed
+    }
+
+    fn take_reference(&mut self) -> bool {
         let mut feed = self.feed.lock().expect("never poisoned");
         let references = &mut feed.live.references;
         let Some((owner, result)) = references.take_finished() else {
-            return;
+            return false;
         };
         let id = match result {
             Ok(id) => id,
             Err(why) => {
                 drop(feed);
                 self.tell_failure(owner, &why);
-                return;
+                return true;
             }
         };
         let entry = references
@@ -2097,17 +2114,16 @@ impl App {
             .map(|it| (it.reference(), it.obstacle(), it.profile.end));
         drop(feed);
         let Some((reference, obstacle, end)) = entry else {
-            return;
+            return true;
         };
-        // One step to undo, which brings back the one before it.
-        self.record();
         let place = self.edit_owner(owner, |view| {
             view.compare = true;
             view.reference = Some(reference);
         });
+        self.record();
         if let Some(why) = obstacle {
             self.notice = Some(Notice::brief(why));
-            return;
+            return true;
         }
         let mut text = match place {
             Place::Here => "The reference is ready.".to_owned(),
@@ -2123,6 +2139,7 @@ impl App {
         }
         text += " It is kept once it has a name";
         self.notice = Some(Notice::offering(text, Offer::Name(id)));
+        true
     }
 
     /// Tells why there is no reference, if the panel that says so is not on screen.
@@ -2185,6 +2202,7 @@ impl App {
     /// Saves what is pending and stops all threads before the process ends.
     fn shut_down(&mut self) {
         self.record();
+        self.take_references();
         if !self.saver.finish() {
             eprintln!("klangbild: the last changes are not saved");
         }

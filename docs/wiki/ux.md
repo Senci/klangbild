@@ -84,6 +84,7 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 - Samples at full scale have a thin bar at the edge of the lane, samples above it a thick one. Mid and side have none, because they can pass 1 without clipping; their reading names an input that is too high, for example "Left input over full scale".
 - Lost audio is hatched and never joined over. Scale (linear or dB) and gain are options with undo.
 - The arrow keys reach both ends of what the waveform holds and skip gaps. Narrow readings wrap between peak and RMS, never between number and unit.
+- A peak reading gives a **peak window** in seconds from the source's start, not an exact instant. It bounds a sample with that peak in the blocks used to draw the column. **Cursor** is a separate time: linked panels follow it and read their own columns, even at different widths or scales. Screen readers hear the same distinction.
 - The help and the options explain peaks, RMS and marks.
 - The panel is added from the menu or the palette; no existing layout changes.
 
@@ -130,10 +131,12 @@ Every plot has a text for screen readers: what is shown, from when, and the read
 - A reference goes to the panel and layout that asked for it. "Save as" takes a running capture along; a duplicate does not.
 - In very small windows options, dialogs and notices scroll as a whole, so that every control can be reached.
 - One drag of a divider is one undo step, however many windows are open.
+- A reference that finishes during a drag is attached after the drag settles, as a separate undo step. Undoing the attachment leaves the measurement in the reference list.
 
 ## Windows on Hyprland
 
 - A small window shows split panels with shares that fit, but keeps the ones the user set. They come back when there is room again. Only moving a divider, resetting a share or changing the arrangement changes them.
+- Floating groups inside a window fit temporarily, too. Saving while the window is small keeps their requested rectangles. Deliberately moving or resizing a group saves the parts of its rectangle that were edited.
 - Detached panels are real top-level windows, so Hyprland can tile, float, group, pin and move them between workspaces and monitors.
 - Each window has a stable, distinct app ID or title for window rules, documented for users. Titles do not change with the signal.
 - A bare mode hides all chrome, so a tiled window shows only the signal.

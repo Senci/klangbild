@@ -719,6 +719,79 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_arriving_during_a_drag_does_not_split_it() {
+        use crate::{
+            cursor::tests::{named, panel},
+            layout::View,
+            panels::compare::tests::profile,
+        };
+        use klangbild_core::{Channels, Event as EngineEvent, ProfileState, Projection};
+
+        let mut bench = pair("reference-during-drag");
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": split("column", tabs("spectrum"), tabs("scope")) },
+            { "number": 2, "root": split("column", tabs("mel"), tabs("bass")) },
+        ] }));
+        bench.feed(vec![named("Synth", 1, Channels::Stereo)]);
+        let owner = panel(&bench, MAIN, 0);
+        bench.run(Command::On(owner, Action::CaptureReference));
+        bench.settle();
+        let job = bench
+            .feed_lock()
+            .live
+            .references
+            .running
+            .as_ref()
+            .unwrap()
+            .id;
+        let (before, steps) = (now(&bench), bench.app.history.steps);
+        let top = groups(&bench, 2)[0];
+        let from = pos2(top.center().x, top.bottom());
+        bench.pass(2, vec![Event::PointerMoved(from)]);
+        bench.pass(2, vec![button(from, true)]);
+        bench.pass(2, vec![Event::PointerMoved(from - vec2(0.0, 40.0))]);
+        assert_ne!(now(&bench), before);
+        bench.feed(vec![EngineEvent::Profile {
+            id: job,
+            state: ProfileState::Done(Box::new(profile(48_000, Projection::Stereo, |_| -22.0))),
+        }]);
+        bench.pass(MAIN, Vec::new());
+        assert_eq!(
+            bench.app.history.steps, steps,
+            "no partial drag was recorded"
+        );
+        let to = from - vec2(0.0, 100.0);
+        bench.pass(2, vec![Event::PointerMoved(to)]);
+        bench.pass(2, vec![button(to, false)]);
+        bench.settle();
+        let after = now(&bench);
+        let reference = |bench: &Bench| {
+            let panel = bench
+                .app
+                .workspace
+                .panels()
+                .find(|panel| panel.id == owner)
+                .unwrap();
+            match &panel.view {
+                View::Spectrum(view) => view.reference.clone(),
+                _ => panic!("expected a spectrum"),
+            }
+        };
+        let result = reference(&bench).expect("attached to the requesting panel");
+        assert_eq!(bench.app.history.steps, steps + 2);
+        bench.act(Action::Undo);
+        assert_eq!(now(&bench), after);
+        assert!(reference(&bench).is_none());
+        assert!(bench.feed_lock().live.references.find(&result.id).is_some());
+        bench.act(Action::Undo);
+        assert_eq!(now(&bench), before);
+        bench.act(Action::Redo);
+        assert_eq!(now(&bench), after);
+        bench.act(Action::Redo);
+        assert_eq!(reference(&bench), Some(result));
+    }
+
+    #[test]
     fn a_window_that_closes_during_a_drag_holds_nothing_up() {
         let mut bench = pair("closes");
         let above = groups(&bench, 2)[0];

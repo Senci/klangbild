@@ -380,10 +380,10 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
         When::At(position) => strip.column(position).map(|x| (position, x)),
         _ => None,
     };
-    let steered = marked.filter(|_| cx.link.is_steered(panel) && pointer.is_none());
+    let read_mark = marked.filter(|_| view.readout || cx.link.is_steered(panel));
     let line = Stroke::new(1.0, tokens.text.gamma_multiply(0.35));
     let centre = |x: usize| plot.left() + (x as f32 + 0.5) / points;
-    let (x, y) = match (pointer, steered) {
+    let (x, y) = match (pointer, read_mark) {
         (Some((at, x)), _) => (x, at.y),
         (None, Some((moment, x))) => {
             position = Some(moment);
@@ -404,9 +404,10 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
     ui.painter().vline(centre(x), plot.y_range(), line);
     let timeline = &cx.live.seen(cx.link.linked).timeline;
     let mono = position.and_then(|at| timeline.is_mono_at(at));
-    let mut readout = read(&columns[x], &lanes, mono);
-    let age = position.and_then(|at| Age::new(cx.live, cx.link.linked, at));
-    readout.age(age.as_ref());
+    let mut readout = read(&columns[x], &lanes, mono, timeline.sample_rate());
+    if let Some(age) = position.and_then(|at| Age::new(cx.live, cx.link.linked, at)) {
+        readout.add(format!("Cursor {}", age.text()));
+    }
     cx.link.reading = Some(readout.spoken());
     let left = centre(x) > plot.center().x;
     let (anchor, offset) = if left {
@@ -419,7 +420,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
 }
 
 /// What a column shows, in words. `mono` is about the source there.
-fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>) -> Readout {
+fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>, rate: u32) -> Readout {
     let Some(levels) = &column.levels else {
         let gap = column.time.gap();
         return Readout::new(gap.map_or("no data", Gap::text));
@@ -443,6 +444,18 @@ fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>) -> Readout {
         };
         readout.add(format!("{} peak {peak} dBFS", lane.name));
         readout.detail(rms);
+        let [first, last] =
+            column.peak_frames[lane.level].map(|frame| u128::from(frame) * 1_000_000);
+        let rate = u128::from(rate.max(1));
+        // Round the endpoints outwards, not to the nearest number on either side.
+        let seconds = |us: u128| format!("{}.{:06}", us / 1_000_000, us % 1_000_000);
+        let (first, last) = (seconds(first / rate), seconds(last.div_ceil(rate)));
+        let name = if lanes.len() == 1 {
+            "Peak window".to_owned()
+        } else {
+            format!("{} peak window", lane.name)
+        };
+        readout.add(format!("{name} {first} to {last} s from source start"));
     }
     for text in inputs_at_full_scale(levels, lanes, mono == Some(true)) {
         readout.note(text);
@@ -708,6 +721,7 @@ pub fn legend(ui: &mut Ui, look: &Look) {
             look,
             "Mid and side have no marks. Their reading names an input that is too high.",
         );
+        faint(ui, look, "The peak window bounds a peak in the source; the cursor is a separate time. The exact sample within a block is not kept.");
     });
     ui.add_space(6.0);
 }
