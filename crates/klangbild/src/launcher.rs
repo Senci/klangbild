@@ -384,7 +384,7 @@ impl Then {
 pub struct Prompt {
     then: Then,
     text: String,
-    note: &'static str,
+    note: String,
     fresh: bool,
 }
 
@@ -393,8 +393,16 @@ impl Prompt {
         Self {
             then,
             text,
-            note: "",
+            note: String::new(),
             fresh: true,
+        }
+    }
+
+    /// Says which one of several things it is about.
+    pub fn about(then: Then, text: String, note: String) -> Self {
+        Self {
+            note,
+            ..Self::new(then, text)
         }
     }
 
@@ -406,7 +414,7 @@ impl Prompt {
             String::new()
         };
         Self {
-            note: "This desktop offers no file dialog. Enter a path instead.",
+            note: "This desktop offers no file dialog. Enter a path instead.".to_owned(),
             ..Self::new(then, text)
         }
     }
@@ -425,7 +433,7 @@ impl Prompt {
                 let title = RichText::new(self.then.title()).font(font::title());
                 ui.label(title.color(tokens.text));
                 if !self.note.is_empty() {
-                    let note = RichText::new(self.note).font(font::label());
+                    let note = RichText::new(&self.note).font(font::label());
                     ui.label(note.color(tokens.text_faint));
                 }
                 ui.add_space(8.0);

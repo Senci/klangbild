@@ -26,6 +26,8 @@ pub enum Command {
     Audit(PathBuf),
     /// Measures a file as a reference for a panel.
     Reference(PanelId, PathBuf),
+    /// Asks for a name of the reference with this ID.
+    AskName(String),
     /// Gives the reference that was asked about a name.
     NameReference(String),
     /// Deletes a reference and its file.

@@ -805,6 +805,8 @@ pub enum Change {
 
 /// Undo and redo for settings and layouts.
 pub struct History {
+    /// How many steps were ever recorded.
+    pub steps: u64,
     past: Vec<Step>,
     future: Vec<Step>,
     last: Document,
@@ -819,6 +821,7 @@ type Step = (Document, Option<Viewpoint>);
 impl History {
     pub fn new(document: Document) -> Self {
         Self {
+            steps: 0,
             past: Vec::new(),
             future: Vec::new(),
             last: document,
@@ -835,6 +838,7 @@ impl History {
         let changed = document.comparable() != self.last.comparable();
         let previous = std::mem::replace(&mut self.last, document.clone());
         if changed {
+            self.steps += 1;
             self.past.push((previous, before));
             self.future.clear();
             if self.past.len() > UNDO_STEPS {

@@ -22,6 +22,7 @@ use crate::{
     document::{keeps, put, read, take_away},
     layout::PanelId,
     settings::{ChannelMode, Choice as _},
+    widgets::number,
 };
 
 /// Marks the file of a reference, and holds the version of its format.
@@ -206,6 +207,11 @@ impl Entry {
         } else {
             format!("\u{201c}{}\u{201d}", self.name)
         }
+    }
+
+    /// Which one it is, beside its name.
+    pub fn about(&self) -> String {
+        format!("{}, {}", channel(&self.profile), seconds(&self.profile))
     }
 
     /// For the settings of a panel.
@@ -555,6 +561,21 @@ impl References {
                 Ok(format!("Deleted {label}"))
             }
         }
+    }
+}
+
+pub fn channel(profile: &Profile) -> &'static str {
+    let mut all = ChannelMode::ALL.iter().copied();
+    let mode = all.find(|it| it.projection() == profile.projection);
+    mode.map_or("", ChannelMode::label)
+}
+
+pub fn seconds(profile: &Profile) -> String {
+    let seconds = profile.frames as f32 / profile.sample_rate as f32;
+    if seconds < 90.0 {
+        format!("{} s", number(seconds, 0))
+    } else {
+        format!("{} min", number(seconds / 60.0, 1))
     }
 }
 

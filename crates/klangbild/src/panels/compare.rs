@@ -22,7 +22,7 @@ use crate::{
     cursor::Cursor,
     layout::{PanelId, Side},
     live::{Live, NoPast, Past},
-    reference::{Running, unequal},
+    reference::{self, Running, unequal},
     settings::{ChannelMode, Choice as _, Graph, OFFSET_RANGE},
     theme::font,
     widgets::{
@@ -925,7 +925,7 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
             }
             for entry in cx.live.references.all() {
                 let is_on = chosen.as_ref() == Some(&entry.id);
-                let about = about(&entry.profile);
+                let about = entry.about();
                 ui.push_id(&entry.id, |ui| {
                     if menu_item(ui, &look, icon(is_on), &entry.label(), &about).clicked() {
                         view.reference = Some(entry.reference());
@@ -974,7 +974,7 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
                     "Name\u{2026}"
                 };
                 if text_button(ui, &look, text, !entry.is_saved()).clicked() {
-                    cx.commands.push(act(Action::NameReference));
+                    cx.commands.push(Command::AskName(entry.id.clone()));
                 }
             }
             let text = if entry.is_saved() {
@@ -1068,26 +1068,6 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
     );
 }
 
-fn channel_of(profile: &Profile) -> &'static str {
-    let mut all = ChannelMode::ALL.iter().copied();
-    let mode = all.find(|it| it.projection() == profile.projection);
-    mode.map_or("", ChannelMode::label)
-}
-
-fn seconds(profile: &Profile) -> String {
-    let seconds = profile.frames as f32 / profile.sample_rate as f32;
-    if seconds < 90.0 {
-        format!("{} s", number(seconds, 0))
-    } else {
-        format!("{} min", number(seconds / 60.0, 1))
-    }
-}
-
-/// In a list.
-fn about(profile: &Profile) -> String {
-    format!("{}, {}", channel_of(profile), seconds(profile))
-}
-
 /// All about a reference, in one line.
 fn details(profile: &Profile) -> String {
     let end = match profile.end {
@@ -1097,8 +1077,8 @@ fn details(profile: &Profile) -> String {
     };
     format!(
         "{}, {} at {}, signal in {} of {} steps{end}",
-        channel_of(profile),
-        seconds(profile),
+        reference::channel(profile),
+        reference::seconds(profile),
         hertz(profile.sample_rate as f32),
         profile.active_rows,
         profile.rows
@@ -1987,6 +1967,116 @@ pub mod tests {
                 .iter()
                 .find(|it| it.0.starts_with("Spectrum (compare): "));
             assert!(own.unwrap().1.contains("input"), "{own:?}");
+        }
+    }
+
+    /// Presses a button of a notice and gives a name in the question that follows.
+    fn name_by_notice(bench: &mut Bench, name: &str) {
+        let button = "Name\u{2026}";
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let mut places = shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Text(it) if it.galley.text() == button => Some(it.pos + it.galley.size() / 2.0),
+            _ => None,
+        });
+        // The notice is drawn last.
+        let at = places.next_back().expect("a notice with a button");
+        let mut events = crate::cursor::tests::click(at);
+        for event in events.drain(..) {
+            bench.pass(MAIN, vec![event]);
+        }
+        assert!(bench.app.overlay.is_some(), "it asks for a name");
+        bench.app.overlay = None;
+        bench.run(Command::NameReference(name.to_owned()));
+        assert!(crate::live::wait_until(
+            std::time::Duration::from_secs(5),
+            || {
+                bench.frame();
+                bench.app.is_at_rest()
+            }
+        ));
+        bench.settle();
+    }
+
+    #[test]
+    fn a_ready_reference_is_named_whatever_has_the_focus() {
+        for what in ["panel", "window", "saved", "closed", "several"] {
+            let mut bench = Bench::new("ready-name");
+            let windows = if what == "window" {
+                json!([
+                    { "number": 1, "root": compare(json!({})) },
+                    { "number": 2, "root": compare(json!({})) },
+                ])
+            } else {
+                let two = split("row", compare(json!({})), compare(json!({})));
+                json!([{ "number": 1, "root": two }])
+            };
+            bench.arrange(json!({ "windows": windows }));
+            bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+            let left = panel(&bench, MAIN, 0);
+            let right = match what {
+                "window" => panel(&bench, 2, 0),
+                _ => panel(&bench, MAIN, 1),
+            };
+            measured(&mut bench, left, profile(F, Projection::Stereo, input));
+            let first = graph(&bench, left).reference.unwrap().id;
+            if what == "saved" {
+                name_by_notice(&mut bench, "Old");
+            }
+            bench.app.notice = None;
+            // Started for the right one and finished while the left one is in use.
+            let job = bench.feed_lock().live.references.start(right, None);
+            bench.app.workspace.focus(MAIN, left);
+            if what == "closed" {
+                bench.app.workspace.close_panel(MAIN, right);
+                bench.settle();
+            }
+            let state = ProfileState::Done(Box::new(profile(F, Projection::Stereo, other)));
+            bench.feed(vec![EngineEvent::Profile { id: job, state }]);
+            bench.settle();
+            if what == "several" {
+                // The user goes on to do something else.
+                bench.run(Command::On(left, Action::Compare));
+            }
+            let id_of = |bench: &Bench| {
+                let feed = bench.feed_lock();
+                let all = feed.live.references.all().iter();
+                let new: Vec<_> = all.filter(|it| it.id != first).cloned().collect();
+                assert_eq!(new.len(), 1);
+                new[0].clone()
+            };
+            name_by_notice(&mut bench, "New");
+            assert_eq!(id_of(&bench).name, "New", "{what}");
+            assert!(id_of(&bench).is_saved());
+            let old = bench
+                .feed_lock()
+                .live
+                .references
+                .find(&first)
+                .unwrap()
+                .name
+                .clone();
+            assert_eq!(old, if what == "saved" { "Old" } else { "" }, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_notice_about_a_reference_goes_with_it() {
+        for how in ["discarded", "named"] {
+            let (mut bench, id) = with_reference(json!({}));
+            measured(&mut bench, id, profile(F, Projection::Stereo, other));
+            assert!(bench.notice().contains("The reference is ready"));
+            let reference = graph(&bench, id).reference.unwrap().id;
+            if how == "discarded" {
+                bench.run(Command::DeleteReference(reference));
+            } else {
+                name_by_notice(&mut bench, "Mix");
+                assert!(bench.notice().contains("kept as"), "{}", bench.notice());
+            }
+            assert!(
+                !bench.notice().contains("is ready"),
+                "{how}: {}",
+                bench.notice()
+            );
         }
     }
 }

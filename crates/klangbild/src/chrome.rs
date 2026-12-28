@@ -23,10 +23,43 @@ use crate::{
     workspace::Window,
 };
 
+/// What the button of a notice is for. It is only offered as long as it would do just that, because
+/// the user goes on with other things while a notice is there.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Offer {
+    /// The change that the notice is about. Its step in the history is known once it is recorded.
+    Undo(Option<u64>),
+    Unlock,
+    /// A copy of the layout with this name.
+    SaveAs(String),
+    /// A name for the reference with this ID.
+    Name(String),
+}
+
+impl Offer {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Undo(_) => "Undo",
+            Self::Unlock => "Unlock",
+            Self::SaveAs(_) => "Save as\u{2026}",
+            Self::Name(_) => "Name\u{2026}",
+        }
+    }
+
+    fn command(&self) -> Command {
+        match self {
+            Self::Undo(_) => Command::Action(Action::Undo),
+            Self::Unlock => Command::Action(Action::LockLayout),
+            Self::SaveAs(_) => Command::Action(Action::SaveLayoutAs),
+            Self::Name(id) => Command::AskName(id.clone()),
+        }
+    }
+}
+
 /// A short message at the bottom of the window in use.
 pub struct Notice {
     text: String,
-    action: Option<(&'static str, Action)>,
+    pub offer: Option<Offer>,
     /// Seconds until it disappears.
     life: f64,
     until: Option<f64>,
@@ -36,7 +69,7 @@ impl Notice {
     fn new(text: impl Into<String>, life: f64) -> Self {
         Self {
             text: text.into(),
-            action: None,
+            offer: None,
             life,
             until: None,
         }
@@ -51,9 +84,9 @@ impl Notice {
         Self::new(text, 15.0)
     }
 
-    pub fn with_action(text: impl Into<String>, label: &'static str, action: Action) -> Self {
+    pub fn offering(text: impl Into<String>, offer: Offer) -> Self {
         Self {
-            action: Some((label, action)),
+            offer: Some(offer),
             ..Self::new(text, 7.0)
         }
     }
@@ -64,7 +97,7 @@ impl Notice {
     }
 
     pub fn undoable(text: impl Into<String>) -> Self {
-        Self::with_action(text, "Undo", Action::Undo)
+        Self::offering(text, Offer::Undo(None))
     }
 }
 
@@ -96,9 +129,10 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
                 problems(app, ui, look);
             }
             if let Some(notice) = &app.notice {
-                match message(ui, look, &notice.text, notice.action) {
-                    Some(Answer::Act(action)) => {
-                        app.commands.push(Command::Action(action));
+                let offer = notice.offer.as_ref();
+                match message(ui, look, &notice.text, offer.map(Offer::label)) {
+                    Some(Answer::Act) => {
+                        app.commands.extend(offer.map(Offer::command));
                         app.notice = None;
                     }
                     Some(Answer::Dismiss) => app.notice = None,
@@ -106,10 +140,9 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
                 }
             }
             if let Some(question) = &app.question {
-                let quit = Some(("Quit anyway", Action::Quit));
-                match message(ui, look, &question.text, quit) {
+                match message(ui, look, &question.text, Some("Quit anyway")) {
                     // It has to stay, because it is what the user agrees to.
-                    Some(Answer::Act(action)) => app.commands.push(Command::Action(action)),
+                    Some(Answer::Act) => app.commands.push(Command::Action(Action::Quit)),
                     Some(Answer::Dismiss) => app.question = None,
                     None => {}
                 }
@@ -125,9 +158,11 @@ fn problems(app: &mut App, ui: &mut Ui, look: &Look) {
         .show(ui, |ui| {
             let commands = &mut app.commands;
             app.problems.retain(|problem| {
-                let answer = message(ui, look, &problem.text, problem.action);
-                if let Some(Answer::Act(action)) = answer {
-                    commands.push(Command::Action(action));
+                let button = problem.action.map(|(label, _)| label);
+                let answer = message(ui, look, &problem.text, button);
+                if matches!(answer, Some(Answer::Act)) {
+                    let action = problem.action.map(|(_, action)| Command::Action(action));
+                    commands.extend(action);
                 }
                 answer.is_none()
             });
@@ -136,16 +171,11 @@ fn problems(app: &mut App, ui: &mut Ui, look: &Look) {
 
 #[derive(Clone, Copy)]
 enum Answer {
-    Act(Action),
+    Act,
     Dismiss,
 }
 
-fn message(
-    ui: &mut Ui,
-    look: &Look,
-    text: &str,
-    action: Option<(&'static str, Action)>,
-) -> Option<Answer> {
+fn message(ui: &mut Ui, look: &Look, text: &str, button: Option<&str>) -> Option<Answer> {
     let tokens = look.tokens;
     let screen = ui.ctx().content_rect();
     let frame = egui::Frame::new()
@@ -157,16 +187,16 @@ fn message(
     let mut answer = None;
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
-            let beside = if action.is_some() { 170.0 } else { 90.0 };
+            let beside = if button.is_some() { 170.0 } else { 90.0 };
             let width = (screen.width() - beside).clamp(60.0, 460.0);
             let galley = ui
                 .painter()
                 .layout(text.to_owned(), font::body(), tokens.text, width);
             ui.label(galley);
-            if let Some((label, action)) = action {
+            if let Some(label) = button {
                 ui.add_space(4.0);
                 if text_button(ui, look, label, false).clicked() {
-                    answer = Some(Answer::Act(action));
+                    answer = Some(Answer::Act);
                 }
             }
             if icon_button(ui, look, Icon::Close, "Dismiss", false).clicked() {

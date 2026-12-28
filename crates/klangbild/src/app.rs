@@ -25,7 +25,7 @@ use klangbild_core::{AnalysisConfig, Command as EngineCommand, Engine, SourceId,
 use crate::{
     action::{Action, Chord, Keymap},
     appearance::{Chosen, Portal},
-    chrome::{self, Notice},
+    chrome::{self, Notice, Offer},
     command::Command,
     cursor::{Cursor, Link, Mark, When},
     document::{self, Document, History, Kept, Loaded, Saver},
@@ -1256,6 +1256,7 @@ impl App {
                 feed.audit(path, || (self.start)(false, Arc::clone(&self.waker)).0);
             }
             Command::Reference(id, path) => self.capture(id, Some(path)),
+            Command::AskName(id) => self.ask_name(number, id),
             Command::NameReference(name) => {
                 let Some(id) = self.naming.take() else {
                     return;
@@ -1427,7 +1428,7 @@ impl App {
         let locked = self.workspace.locked;
         if locked && action.rearranges() {
             let text = "The layout is locked";
-            self.notice = Some(Notice::with_action(text, "Unlock", Action::LockLayout));
+            self.notice = Some(Notice::offering(text, Offer::Unlock));
             return;
         }
         if let Some(reason) = self
@@ -1563,9 +1564,7 @@ impl App {
                 else {
                     return;
                 };
-                let name = self.references.get(&id).cloned().unwrap_or_default();
-                self.naming = Some(id);
-                self.prompt(number, Then::NameReference, name);
+                self.ask_name(number, id);
             }
             Action::ResetMeters => self.send(EngineCommand::ResetMeters),
             Action::OpenFile => self.choose(ctx, Then::Audit),
@@ -1770,8 +1769,8 @@ impl App {
                 let current = self.document.current();
                 if current.builtin {
                     let text = "Built-in layouts keep their names";
-                    let save = Action::SaveLayoutAs;
-                    self.notice = Some(Notice::with_action(text, "Save as\u{2026}", save));
+                    let save = Offer::SaveAs(current.name.clone());
+                    self.notice = Some(Notice::offering(text, save));
                 } else {
                     let name = current.name.clone();
                     self.prompt(number, Then::Rename, name);
@@ -1925,7 +1924,7 @@ impl App {
             Some(why) => Notice::brief(why),
             None => {
                 let text = "The reference is ready. It is kept once it has a name";
-                Notice::with_action(text, "Name\u{2026}", Action::NameReference)
+                Notice::offering(text, Offer::Name(id))
             }
         });
     }
@@ -1995,6 +1994,47 @@ impl App {
         self.saver.record(&mut self.history, &self.document);
         if is_renamed {
             self.saver.renew(&self.document);
+        }
+        self.check_notice();
+    }
+
+    /// Takes a notice away whose button would do something else by now than it says.
+    fn check_notice(&mut self) {
+        let Some(offer) = self.notice.as_mut().and_then(|it| it.offer.as_mut()) else {
+            return;
+        };
+        let holds = match offer {
+            Offer::Undo(step) => *step.get_or_insert(self.history.steps) == self.history.steps,
+            Offer::Unlock => self.workspace.locked,
+            Offer::SaveAs(name) => *name == self.document.current().name,
+            Offer::Name(id) => {
+                let feed = self.feed.lock().expect("never poisoned");
+                let entry = feed.live.references.find(id);
+                entry.is_some_and(|entry| !entry.is_saved())
+            }
+        };
+        if !holds {
+            self.notice = None;
+        }
+    }
+
+    /// Asks for a name of one reference, whatever is in use.
+    fn ask_name(&mut self, number: u32, id: String) {
+        let feed = self.feed.lock().expect("never poisoned");
+        let entry = feed
+            .live
+            .references
+            .find(&id)
+            .ok_or("This reference is gone");
+        let asked = entry.and_then(|entry| match entry.obstacle() {
+            Some(why) => Err(why),
+            None => Ok((entry.name.clone(), entry.about())),
+        });
+        drop(feed);
+        if let Some((name, about)) = self.explain(asked) {
+            self.naming = Some(id);
+            let prompt = Prompt::about(Then::NameReference, name, about);
+            self.overlay = Some((number, Overlay::Prompt(prompt)));
         }
     }
 
@@ -3980,5 +4020,46 @@ pub mod tests {
             forget_viewport(ui.ctx(), second);
         });
         assert!(remaining.contains(&first) && !remaining.contains(&second));
+    }
+
+    #[test]
+    fn the_button_of_a_notice_does_nothing_but_what_it_was_offered_for() {
+        let mut bench = Bench::new("stale-notice");
+        let count = |bench: &Bench| bench.app.workspace.panels().count();
+        let before = count(&bench);
+        bench.act(Action::ClosePanel);
+        assert!(bench.notice().contains("Panel closed"));
+        bench.settle();
+        assert!(
+            bench.notice().contains("Panel closed"),
+            "it stays for a while"
+        );
+        // "Undo" would take this back instead.
+        bench.act(Action::ZoomIn);
+        assert_eq!(bench.notice(), "");
+        assert_eq!(count(&bench), before - 1);
+
+        // What does not add a step leaves it.
+        bench.act(Action::ClosePanel);
+        bench.act(Action::HideCursor);
+        assert!(bench.notice().contains("Panel closed"));
+        bench.act(Action::Undo);
+        assert_eq!(count(&bench), before - 1);
+
+        // The button would lock it again.
+        bench.act(Action::LockLayout);
+        bench.act(Action::ClosePanel);
+        assert!(bench.notice().contains("is locked"));
+        bench.app.workspace.locked = false;
+        bench.app.changed();
+        bench.settle();
+        assert_eq!(bench.notice(), "");
+
+        // And this one would save another layout.
+        bench.act(Action::RenameLayout);
+        assert!(bench.notice().contains("keep their names"));
+        let other = bench.app.document.layouts[1].name.clone();
+        bench.run(Command::Layout(other));
+        assert_eq!(bench.notice(), "");
     }
 }
