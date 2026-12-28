@@ -51,10 +51,14 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
         let [price, ..] = Price::of(cx.live.seen(panel.linked)).texts();
         name += &format!(", {price}");
     }
-    let is_main = matches!(
-        panel.view,
-        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_)
-    );
+    if let (Some(compared), Some(shown)) = (&link.scene.compared, &link.scene.spectrum) {
+        name += &format!(", {}", compared.describe(shown.end_name()));
+    }
+    let is_main = link.scene.compared.is_none()
+        && matches!(
+            panel.view,
+            View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_)
+        );
     let signal = cx.live.seen(panel.linked);
     let other = signal.other_size(cx.settings.analysis.fft_size);
     if let Some(size) = other.filter(|_| is_main) {

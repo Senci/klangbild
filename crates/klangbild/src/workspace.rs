@@ -1,11 +1,13 @@
 //! The windows on screen and the operations on them.
 
+use std::collections::HashMap;
+
 use eframe::egui::{Id, LayerId, Order, Rect, Ui, Vec2, pos2, vec2};
 use egui_dock::DockState;
 
 use crate::{
     layout::{
-        Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Places, Side, Space,
+        Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Places, Side, Space, View,
         WindowLayout, free_number, window_size,
     },
     settings::{OnClose, SPAN_RANGE},
@@ -203,6 +205,25 @@ impl Workspace {
         self.windows
             .iter()
             .flat_map(|window| window.dock.iter_all_tabs().map(|(_, panel)| panel))
+    }
+
+    /// Notes the names that references have now in the panels that use them. Returns whether one is
+    /// new.
+    pub fn rename_references(&mut self, names: &HashMap<String, String>) -> bool {
+        let mut is_new = false;
+        for window in &mut self.windows {
+            for (_, panel) in window.dock.iter_all_tabs_mut() {
+                if let View::Spectrum(view) = &mut panel.view
+                    && let Some(reference) = &mut view.reference
+                    && let Some(name) = names.get(&reference.id)
+                    && reference.name != *name
+                {
+                    reference.name.clone_from(name);
+                    is_new = true;
+                }
+            }
+        }
+        is_new
     }
 
     /// Number of the window with the first matching panel.

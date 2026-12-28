@@ -102,14 +102,63 @@ impl FrequencyAxis {
         }
     }
 
-    /// Round frequencies to label, at least `spacing` apart in axis units.
+    /// Round frequencies to label, at least `spacing` apart in axis units. There are at least two
+    /// if there is room for them in a range that can be set.
     pub fn ticks(self, spacing: f32) -> Vec<f32> {
-        let (Self::Linear { min, max } | Self::Log { min, max } | Self::Mel { min, max }) = self;
-        if let Self::Linear { .. } = self {
-            return round_values(min, max, 1.0, spacing).values;
-        }
         if spacing.is_nan() || spacing <= 0.0 {
             return Vec::new();
+        }
+        let ticks = self.usual_ticks(spacing);
+        if ticks.len() >= 2 || spacing > 1.0 {
+            return ticks;
+        }
+        self.finer_ticks(spacing).unwrap_or(ticks)
+    }
+
+    fn range(self) -> [f32; 2] {
+        let (Self::Linear { min, max } | Self::Log { min, max } | Self::Mel { min, max }) = self;
+        [min, max]
+    }
+
+    /// The smallest step between frequencies that [`hertz_short`](crate::widgets::hertz_short)
+    /// tells apart.
+    fn smallest_step(self) -> f32 {
+        if self.range()[1] >= 1000.0 {
+            100.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Multiples of the largest round step that leaves two of them.
+    fn finer_ticks(self, spacing: f32) -> Option<Vec<f32>> {
+        let [min, max] = self.range();
+        let decade = (max - min).log10().ceil() as i32;
+        let steps =
+            (0..4).flat_map(|down| [5.0, 2.0, 1.0].map(|it| it * 10f32.powi(decade - 1 - down)));
+        steps
+            .take_while(|step| *step >= self.smallest_step() * 0.999)
+            .map(|step| {
+                let mut ticks: Vec<f32> = Vec::new();
+                for index in (min / step).ceil() as u32..=(max / step).floor() as u32 {
+                    let hz = index as f32 * step;
+                    let is_free = ticks
+                        .last()
+                        .is_none_or(|last| self.position(hz) - self.position(*last) >= spacing);
+                    if is_free && (min..=max).contains(&hz) {
+                        ticks.push(hz);
+                    }
+                }
+                ticks
+            })
+            .find(|ticks| ticks.len() >= 2)
+    }
+
+    fn usual_ticks(self, spacing: f32) -> Vec<f32> {
+        let [min, max] = self.range();
+        if let Self::Linear { .. } = self {
+            let spacing = spacing.max(self.smallest_step() / (max - min));
+            return round_values(min, max, 1.0, spacing).values;
         }
         // Prefer decades, then 1-2-5, then the rest.
         let mut ticks: Vec<f32> = Vec::new();
@@ -288,5 +337,34 @@ mod tests {
         assert_eq!(levels.values[0], -60.0);
         assert_eq!(nice_step(0.3), 0.5);
         assert_eq!(nice_step(12.0), 20.0);
+    }
+
+    #[test]
+    fn every_range_that_can_be_set_shows_two_frequencies() {
+        for scale in Scale::ALL {
+            for step in 0..400 {
+                let min = 10.0 * 6400f32.powf(step as f32 / 400.0);
+                for wider in [1.0, 1.01, 1.2, 1.5, 2.0, 7.0, 100.0] {
+                    let max = (lowest_end(min) * wider).min(FREQUENCIES[1]);
+                    if !is_allowed([min, max], FREQUENCIES) {
+                        continue;
+                    }
+                    let axis = FrequencyAxis::new(*scale, min, max);
+                    // Lengths of pictures in which labels are shown.
+                    for spacing in [26.0 / 84.0, 26.0 / 300.0, 44.0 / 196.0, 44.0 / 1200.0] {
+                        let ticks = axis.ticks(spacing);
+                        let told = format!("{scale:?} {min}-{max} {spacing}: {ticks:?}");
+                        assert!(ticks.len() >= 2, "{told}");
+                        for pair in ticks.windows(2) {
+                            let apart = axis.position(pair[1]) - axis.position(pair[0]);
+                            assert!(apart >= spacing * 0.999, "{told}");
+                            let [low, high] = [pair[0], pair[1]].map(crate::widgets::hertz_short);
+                            assert_ne!(low, high, "{told}");
+                        }
+                        assert!(ticks.iter().all(|hz| (min..=max).contains(hz)), "{told}");
+                    }
+                }
+            }
+        }
     }
 }

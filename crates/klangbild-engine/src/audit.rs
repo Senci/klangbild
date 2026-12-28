@@ -3,7 +3,7 @@
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{FileExt, OpenOptionsExt},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -14,11 +14,13 @@ use klangbild_core::{
 };
 use symphonia::core::{
     audio::GenericAudioBufferRef,
-    codecs::audio::{AudioDecoderOptions, well_known::CODEC_ID_ALAC},
+    codecs::audio::{AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_ALAC},
     errors::Error,
-    formats::{FormatOptions, TrackType, probe::Hint},
+    formats::{FormatOptions, FormatReader, TrackType, probe::Hint},
     io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
+    packet::Packet,
+    units::Duration as Ticks,
 };
 
 use crate::{
@@ -137,6 +139,7 @@ struct Analysis {
     bandwidth: BandwidthMeter,
     frames: u64,
     incomplete: bool,
+    open_end: bool,
 }
 
 impl Analysis {
@@ -154,6 +157,7 @@ impl Analysis {
             bandwidth: BandwidthMeter::new(rate, channels),
             frames: 0,
             incomplete: false,
+            open_end: false,
         }
     }
 
@@ -203,6 +207,7 @@ impl Analysis {
             format: self.format,
             frames: self.frames,
             incomplete: self.incomplete,
+            open_end: self.open_end,
             meters: Meters {
                 end: Stamp {
                     epoch,
@@ -264,6 +269,141 @@ impl<F: Fn() -> bool + Send + Sync> MediaSource for Cancellable<F> {
     }
 }
 
+/// An open file and what it declares about its default track.
+pub(crate) struct Track<'s> {
+    reader: Box<dyn FormatReader + 's>,
+    pub decoder: Box<dyn AudioDecoder>,
+    id: u32,
+    /// Frames, if the file itself says how many. What a demuxer estimates from the size of the
+    /// file is always right for one whose end is missing, and often wrong for others.
+    pub expected: Option<u64>,
+    is_wave: bool,
+    /// Integer precision, if the file says so.
+    bits: Option<u32>,
+}
+
+impl<'s> Track<'s> {
+    /// Reads of the file fail once `cancelled` says so.
+    pub fn open(
+        path: &Path,
+        cancelled: impl Fn() -> bool + Send + Sync + 's,
+    ) -> Result<Self, String> {
+        let file = open(path)?;
+        let is_counted = counts_mp3_frames(&file).unwrap_or(false);
+        let source = Cancellable { file, cancelled };
+        let mut hint = Hint::new();
+        if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(extension);
+        }
+        let reader = symphonia::default::get_probe()
+            .probe(
+                &hint,
+                MediaSourceStream::new(Box::new(source), Default::default()),
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .map_err(|e| format!("unsupported file: {e}"))?;
+        let track = reader
+            .default_track(TrackType::Audio)
+            .ok_or("no audio track")?;
+        let (id, declared) = (track.id, track.num_frames.filter(|&n| n > 0));
+        let format = reader.format_info().short_name;
+        let expected = declared.filter(|_| match format {
+            "mp3" => is_counted,
+            "aac" => false,
+            _ => true,
+        });
+        let params = track
+            .codec_params
+            .as_ref()
+            .and_then(|p| p.audio())
+            .ok_or("no audio codec parameters")?;
+        // Refuse what the header declares before a decoder sizes anything by it.
+        if let Some(rate) = params.sample_rate {
+            check_rate(rate)?;
+        }
+        // ALAC in MP4 declares its precision only in the codec's own cookie.
+        let bits = params
+            .bits_per_coded_sample
+            .or(params.bits_per_sample)
+            .or_else(|| {
+                let cookie = params.extra_data.as_deref()?;
+                (params.codec == CODEC_ID_ALAC).then(|| cookie.get(5).map(|&b| b.into()))?
+            });
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .map_err(|e| format!("unsupported codec: {e}"))?;
+        Ok(Self {
+            reader,
+            decoder,
+            id,
+            expected,
+            is_wave: format == "wave",
+            bits,
+        })
+    }
+
+    /// The next packet of the track, or `None` at the end of the file.
+    pub fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
+        loop {
+            let packet = match self.reader.next_packet() {
+                // A WAV that was written to a pipe claims to be as long as possible.
+                Err(Error::IoError(error))
+                    if self.is_wave
+                        && self.expected.is_none()
+                        && error.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    None
+                }
+                packet => packet?,
+            };
+            let Some(mut packet) = packet else {
+                return Ok(None);
+            };
+            if packet.track_id != self.id {
+                continue;
+            }
+            if self.expected.is_none() {
+                // The demuxer has left out what is after its own estimate.
+                packet.trim_end = Ticks::ZERO;
+            }
+            return Ok(Some(packet));
+        }
+    }
+}
+
+/// Whether an MP3 file begins with a header that says how many frames there are.
+fn counts_mp3_frames(file: &File) -> io::Result<bool> {
+    let mut at = 0;
+    let mut head = [0; 10];
+    // Tags come first, and there can be several.
+    while file.read_exact_at(&mut head, at).is_ok() && head.starts_with(b"ID3") {
+        let size = head[6..]
+            .iter()
+            .fold(0, |size, byte| (size << 7) | u64::from(byte & 0x7f));
+        let footer = if head[5] & 0x10 != 0 { 10 } else { 0 };
+        at += 10 + size + footer;
+    }
+    let mut first = [0; 2048];
+    let count = file.read_at(&mut first, at)?;
+    let first = &first[..count];
+    let has_flag = |place: usize| first.get(place + 7).is_some_and(|flags| flags & 1 != 0);
+    Ok(first
+        .windows(4)
+        .enumerate()
+        .any(|(place, name)| match name {
+            b"Xing" | b"Info" => has_flag(place),
+            b"VBRI" => true,
+            _ => false,
+        }))
+}
+
+/// Frames that a file may have less than it declares: lossy decoders may
+/// legitimately differ from the container by a block.
+pub(crate) fn tolerance(lossless: bool) -> u64 {
+    if lossless { 0 } else { 4096 }
+}
+
 /// `progress` receives the fraction done. Once `cancelled` says so the result
 /// is `Ok(None)`, or an error that the ended session no longer delivers.
 pub(crate) fn audit(
@@ -276,46 +416,8 @@ pub(crate) fn audit(
     if cancelled() {
         return Ok(None);
     }
-    let source = Cancellable {
-        file: open(path)?,
-        cancelled: &cancelled,
-    };
-    let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(extension);
-    }
-    let mut reader = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            MediaSourceStream::new(Box::new(source), Default::default()),
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|e| format!("unsupported file: {e}"))?;
-    let track = reader
-        .default_track(TrackType::Audio)
-        .ok_or("no audio track")?;
-    let (track_id, expected) = (track.id, track.num_frames);
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or("no audio codec parameters")?;
-    // Refuse what the header declares before a decoder sizes anything by it.
-    if let Some(rate) = params.sample_rate {
-        check_rate(rate)?;
-    }
-    // ALAC in MP4 declares its precision only in the codec's own cookie.
-    let bits = params
-        .bits_per_coded_sample
-        .or(params.bits_per_sample)
-        .or_else(|| {
-            let cookie = params.extra_data.as_deref()?;
-            (params.codec == CODEC_ID_ALAC).then(|| cookie.get(5).map(|&b| b.into()))?
-        });
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(params, &AudioDecoderOptions::default())
-        .map_err(|e| format!("unsupported codec: {e}"))?;
+    let mut track = Track::open(path, &cancelled)?;
+    let (expected, bits) = (track.expected, track.bits);
 
     let mut pcm = Pcm::default();
     let mut analysis: Option<Analysis> = None;
@@ -331,7 +433,7 @@ pub(crate) fn audit(
                 .filter(|&n| n > 0)
                 .map(|n| (analysis.as_ref().map_or(0, |a| a.frames) as f32 / n as f32).min(1.0)),
         );
-        let packet = match reader.next_packet() {
+        let packet = match track.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
             Err(_) => {
@@ -339,10 +441,7 @@ pub(crate) fn audit(
                 break;
             }
         };
-        if packet.track_id != track_id {
-            continue;
-        }
-        let buffer = match decoder.decode(&packet) {
+        let buffer = match track.decoder.decode(&packet) {
             Ok(buffer) => buffer,
             Err(Error::DecodeError(_) | Error::IoError(_)) => {
                 match &mut analysis {
@@ -382,10 +481,9 @@ pub(crate) fn audit(
         return Ok(None);
     }
     let mut analysis = analysis.ok_or("no decodable audio")?;
-    // Lossy decoders may legitimately differ from the container by a block.
-    let tolerance = if lossless { 0 } else { 4096 };
-    let truncated = expected.is_some_and(|n| analysis.frames + tolerance < n);
+    let truncated = expected.is_some_and(|n| analysis.frames + tolerance(lossless) < n);
     analysis.incomplete |= failed || truncated;
+    analysis.open_end = !analysis.incomplete && expected.is_none();
     // Stricter than `truncated`: any missing frame could be the last one.
     let clean_end = !failed && expected.is_none_or(|n| decoded >= n);
     Ok(Some(analysis.report(id, path, epoch, clean_end)))

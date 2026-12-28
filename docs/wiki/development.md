@@ -21,6 +21,8 @@ Clippy checks all targets, including tests, and treats warnings as errors. The w
 
 Reproduce unbounded memory use only under a hard limit, for example `systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0`.
 
+Start the app in tests with `DBUS_SESSION_BUS_ADDRESS` pointing nowhere. With the user's session bus, a file command opens the portal's dialog on the real desktop, even if the app itself runs on another screen.
+
 ## Keep the installed copy current
 
 After merging to `main` with green CI, run `scripts/install.sh` from an up-to-date `main` if `~/.local/share/klangbild/commit` exists. That file names the installed commit. A running app keeps its old version until it is restarted.

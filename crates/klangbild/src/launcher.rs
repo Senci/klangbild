@@ -15,6 +15,7 @@ use crate::{
     appearance::parse_path,
     chrome::kind_label,
     command::Command,
+    layout::PanelId,
     live::{Live, source_name},
     settings::Choice as _,
     theme::font,
@@ -326,6 +327,9 @@ pub enum Then {
     Audit,
     Import,
     Export,
+    /// For this panel.
+    Reference(PanelId),
+    NameReference,
 }
 
 impl Then {
@@ -336,6 +340,8 @@ impl Then {
             Self::Audit => "Audit an audio file",
             Self::Import => "Import a layout",
             Self::Export => "Export this layout",
+            Self::Reference(_) => "Analyse a file as reference",
+            Self::NameReference => "Name this reference",
         }
     }
 
@@ -346,6 +352,8 @@ impl Then {
             Self::Audit => "Audit",
             Self::Import => "Import",
             Self::Export => "Export",
+            Self::Reference(_) => "Analyse",
+            Self::NameReference => "Keep",
         }
     }
 
@@ -354,17 +362,21 @@ impl Then {
             Self::Audit => Some(Command::Audit(path)),
             Self::Import => Some(Command::Import(path)),
             Self::Export => Some(Command::Export(path)),
-            Self::SaveAs | Self::Rename => None,
+            Self::Reference(panel) => Some(Command::Reference(panel, path)),
+            Self::SaveAs | Self::Rename | Self::NameReference => None,
         }
     }
 
     fn with_text(self, text: &str) -> Option<Command> {
         let name = text.trim();
         match self {
-            Self::SaveAs | Self::Rename if name.is_empty() => None,
+            Self::SaveAs | Self::Rename | Self::NameReference if name.is_empty() => None,
+            Self::NameReference => Some(Command::NameReference(name.to_owned())),
             Self::SaveAs => Some(Command::SaveAs(name.to_owned())),
             Self::Rename => Some(Command::Rename(name.to_owned())),
-            Self::Audit | Self::Import | Self::Export => self.with_path(parse_path(text)?),
+            Self::Audit | Self::Import | Self::Export | Self::Reference(_) => {
+                self.with_path(parse_path(text)?)
+            }
         }
     }
 }
@@ -372,7 +384,9 @@ impl Then {
 pub struct Prompt {
     then: Then,
     text: String,
-    note: &'static str,
+    note: String,
+    /// The layout that it is about, if it is about one.
+    pub layout: Option<String>,
     fresh: bool,
 }
 
@@ -381,9 +395,22 @@ impl Prompt {
         Self {
             then,
             text,
-            note: "",
+            note: String::new(),
+            layout: None,
             fresh: true,
         }
+    }
+
+    /// Says which one of several things it is about.
+    pub fn about(then: Then, text: String, note: String) -> Self {
+        Self {
+            note,
+            ..Self::new(then, text)
+        }
+    }
+
+    pub fn about_layout(self, layout: Option<String>) -> Self {
+        Self { layout, ..self }
     }
 
     /// Asks for a path because the desktop offers no file dialog.
@@ -394,7 +421,7 @@ impl Prompt {
             String::new()
         };
         Self {
-            note: "This desktop offers no file dialog. Enter a path instead.",
+            note: "This desktop offers no file dialog. Enter a path instead.".to_owned(),
             ..Self::new(then, text)
         }
     }
@@ -413,7 +440,7 @@ impl Prompt {
                 let title = RichText::new(self.then.title()).font(font::title());
                 ui.label(title.color(tokens.text));
                 if !self.note.is_empty() {
-                    let note = RichText::new(self.note).font(font::label());
+                    let note = RichText::new(&self.note).font(font::label());
                     ui.label(note.color(tokens.text_faint));
                 }
                 ui.add_space(8.0);

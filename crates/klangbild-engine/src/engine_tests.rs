@@ -7,7 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use klangbild_core::{AuditId, Command, Engine, Event, Status};
+use klangbild_core::{
+    AuditId, Command, Engine, Event, ProfileId, ProfileSource, ProfileState, Projection, Status,
+};
 
 use crate::{
     audit::tests::{Wav, float_wav, programme, wav},
@@ -292,4 +294,117 @@ fn capture_setup_is_retried() {
         error_containing(&mut engine, "not reachable");
         std::fs::remove_file(dir.join("client.conf")).unwrap();
     });
+}
+
+fn profile_of(id: u64, path: &Path) -> Command {
+    Command::CaptureProfile {
+        id: ProfileId(id),
+        from: ProfileSource::File(path.to_owned()),
+        projection: Projection::Stereo,
+    }
+}
+
+/// The next end of any job.
+fn profile_end(engine: &mut impl Engine) -> (u64, ProfileState) {
+    wait_for(engine, |event| match event {
+        Event::Profile { id, state } if !matches!(state, ProfileState::Running { .. }) => {
+            Some((id.0, state))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn files_have_profiles_without_a_daemon() {
+    if !offline(module_path!(), "files_have_profiles_without_a_daemon", &[]) {
+        return;
+    }
+    let file = float_wav("profile", 2, &programme(5));
+    let (mut engine, witness) = witnessed();
+    error_containing(&mut engine, "capture is unavailable");
+    engine.send(profile_of(1, &file.0));
+    let (id, state) = profile_end(&mut engine);
+    assert!(
+        id == 1 && matches!(state, ProfileState::Done(_)),
+        "{state:?}"
+    );
+    // A broken file only fails its own job.
+    engine.send(profile_of(2, Path::new("/nonexistent")));
+    assert!(matches!(
+        profile_end(&mut engine),
+        (2, ProfileState::Failed(_))
+    ));
+    engine.send(profile_of(3, &file.0));
+    assert!(matches!(
+        profile_end(&mut engine),
+        (3, ProfileState::Done(_))
+    ));
+    // An audit and a profile do not end each other, in either order.
+    engine.send(audit_of(1, &file));
+    engine.send(profile_of(4, &file.0));
+    let (mut audited, mut measured) = (false, false);
+    wait_for(&mut engine, |event| {
+        match event {
+            Event::Audit(_) => audited = true,
+            Event::Profile {
+                id: ProfileId(4),
+                state: ProfileState::Done(_),
+            } => measured = true,
+            _ => {}
+        }
+        (audited && measured).then_some(())
+    });
+    // Nothing plays here.
+    engine.send(Command::CaptureProfile {
+        id: ProfileId(5),
+        from: ProfileSource::Live,
+        projection: Projection::Stereo,
+    });
+    assert!(matches!(
+        profile_end(&mut engine),
+        (5, ProfileState::Failed(_))
+    ));
+    drops_promptly(engine, &witness);
+}
+
+#[test]
+fn drop_ends_a_running_profile() {
+    if !offline(module_path!(), "drop_ends_a_running_profile", &[]) {
+        return;
+    }
+    // As for audits: two gigabytes, and a file that is searched in a single read.
+    let data = 2u32 << 30;
+    let mut head = b"RIFF".to_vec();
+    head.extend((36 + data).to_le_bytes());
+    head.extend(b"WAVEfmt ");
+    for field in [16u32, 0x0002_0003, 48_000, 384_000, 0x0020_0008] {
+        head.extend(field.to_le_bytes());
+    }
+    head.extend(b"data");
+    head.extend(data.to_le_bytes());
+    let long = sparse(
+        "long-profile.wav",
+        &head,
+        head.len() as u64 + u64::from(data),
+    );
+    let mut frame = [0; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+    let junk = sparse("junk-profile.mp3", &frame.repeat(8), 16 << 30);
+    for file in [&long, &junk] {
+        let (mut engine, witness) = witnessed();
+        engine.send(profile_of(1, &file.0));
+        std::thread::sleep(Duration::from_millis(400));
+        while let Some(event) = engine.poll() {
+            let is_end = |state: &ProfileState| !matches!(state, ProfileState::Running { .. });
+            let is_over = matches!(&event, Event::Profile { state, .. } if is_end(state));
+            assert!(!is_over, "the job is too short: {event:?}");
+        }
+        // Replaced by another one first, which must not have to wait for it.
+        let small = float_wav("after-long", 2, &programme(2));
+        engine.send(profile_of(2, &small.0));
+        assert_eq!(profile_end(&mut engine).0, 2);
+        engine.send(profile_of(3, &file.0));
+        std::thread::sleep(Duration::from_millis(100));
+        drops_promptly(engine, &witness);
+    }
 }

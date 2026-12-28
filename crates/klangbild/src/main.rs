@@ -15,6 +15,7 @@ mod lenient;
 mod live;
 mod panels;
 mod preferences;
+mod reference;
 mod render;
 mod settings;
 mod slice;

@@ -5,13 +5,15 @@
 //! Threads: the *control* thread owns the PipeWire main loop and orders all
 //! commands; PipeWire's data thread only copies frames into a ring; the
 //! *analysis* thread drains it (or audits a file) and fills a bounded event
-//! queue for the UI.
+//! queue for the UI. The profile of a file is measured on a thread of its own, so
+//! that the live analysis goes on.
 
 mod analysis;
 mod audit;
 mod capture;
 mod events;
 mod mailbox;
+mod profile;
 mod worker;
 
 #[cfg(test)]

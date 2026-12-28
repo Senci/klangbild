@@ -9,11 +9,13 @@ use std::{
     },
 };
 
-use klangbild_core::{Event, Series, Status, Waker};
+use klangbild_core::{Event, ProfileState, Series, Status, Waker};
 
 pub(crate) const MAX_ROWS: usize = 256;
 /// Rows of the bass, which last as long as the others at the usual hop.
 const MAX_BASS: usize = 64;
+/// Rows of band powers, which have the same hop as the bass.
+const MAX_BANDS: usize = 64;
 /// Batches of wave blocks. They last at least as long as the rows.
 const MAX_WAVES: usize = 256;
 const MAX_STATUSES: usize = 64;
@@ -113,6 +115,31 @@ impl Events {
                     }
                 }
             }
+            Event::Bands(row) => {
+                let is_bands = |e: &Event| matches!(e, Event::Bands(_));
+                if queue.iter().filter(|e| is_bands(e)).count() == MAX_BANDS
+                    && let Some(at) = queue.iter().position(is_bands)
+                    && let Some(Event::Bands(old)) = queue.remove(at)
+                    && old.gap_before
+                {
+                    // As for the rows.
+                    let next = queue.iter_mut().find_map(|e| match e {
+                        Event::Bands(next) => Some(next),
+                        _ => None,
+                    });
+                    let next = next.unwrap_or(row);
+                    next.gap_before |= next.centre.epoch == old.centre.epoch;
+                }
+            }
+            // Progress is only worth its newest state. How a job ended is never dropped, and
+            // there are no more of those than somebody has started.
+            Event::Profile { .. } => queue.retain(|e| {
+                let state = match e {
+                    Event::Profile { state, .. } => Some(state),
+                    _ => None,
+                };
+                !matches!(state, Some(ProfileState::Running { .. }))
+            }),
             // Only the newest of these matters.
             Event::Scope(_)
             | Event::Stereo(_)
@@ -178,6 +205,7 @@ mod tests {
             },
             frames,
             incomplete: false,
+            open_end: false,
             meters: Meters::default(),
             bandwidth: Reading::Unavailable,
         })
@@ -351,5 +379,73 @@ mod tests {
         assert!(events.pop().is_none());
         events.push_current(new, row(2, false));
         assert!(events.pop().is_some());
+    }
+
+    fn bands(epoch: u64, index: u64, gap_before: bool) -> Event {
+        Event::Bands(klangbild_core::BandRow {
+            centre: Stamp {
+                epoch,
+                frame: 2048 * index,
+            },
+            sample_rate: 48_000,
+            gap_before,
+            bands: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn band_powers_are_bounded_and_keep_the_mark_of_a_loss() {
+        for (after, survives) in [(1, true), (2, false)] {
+            let events = Events::new(Arc::new(|| {}));
+            events.push(bands(1, 0, true));
+            for index in 1..=MAX_BANDS as u64 {
+                events.push(bands(after, index, false));
+            }
+            let marks: Vec<_> = std::iter::from_fn(|| events.pop())
+                .map(|event| match event {
+                    Event::Bands(row) => (row.centre.frame / 2048, row.gap_before),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(marks.len(), MAX_BANDS);
+            assert_eq!(marks[0], (1, survives));
+            assert!(marks[1..].iter().all(|it| !it.1));
+        }
+    }
+
+    #[test]
+    fn only_the_newest_progress_waits_but_every_end_of_a_job() {
+        use klangbild_core::ProfileId;
+        let events = Events::new(Arc::new(|| {}));
+        let push = |id, state| {
+            events.push(Event::Profile {
+                id: ProfileId(id),
+                state,
+            });
+        };
+        let running = |frames| ProfileState::Running {
+            frames,
+            sample_rate: 48_000,
+            total: None,
+            rows: 0,
+            active_rows: 0,
+        };
+        (0..100).for_each(|frames| push(1, running(frames)));
+        push(1, ProfileState::Failed("first".into()));
+        (0..100).for_each(|frames| push(2, running(frames)));
+        push(2, ProfileState::Failed("second".into()));
+        (0..100).for_each(|frames| push(3, running(frames)));
+        let left: Vec<_> = std::iter::from_fn(|| events.pop())
+            .map(|event| match event {
+                Event::Profile { id, state } => (id.0, state),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected = [
+            (1, ProfileState::Failed("first".into())),
+            (2, ProfileState::Failed("second".into())),
+            (3, running(99)),
+        ];
+        assert_eq!(left, expected);
     }
 }

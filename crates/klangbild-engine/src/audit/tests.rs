@@ -27,7 +27,14 @@ pub(crate) fn wav(name: &str, format: u16, bits: u16, channels: u16, data: &[u8]
     wav_at(48_000, name, format, bits, channels, data)
 }
 
-fn wav_at(rate: u32, name: &str, format: u16, bits: u16, channels: u16, data: &[u8]) -> Wav {
+pub(crate) fn wav_at(
+    rate: u32,
+    name: &str,
+    format: u16,
+    bits: u16,
+    channels: u16,
+    data: &[u8],
+) -> Wav {
     let block = channels.wrapping_mul(bits / 8);
     let mut file = Vec::new();
     file.extend(b"RIFF");
@@ -406,4 +413,149 @@ fn engine_audits_cancels_and_shuts_down() {
     let started = Instant::now();
     drop(engine);
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// A file with this content, removed on drop.
+pub(crate) fn raw(name: &str, content: &[u8]) -> Wav {
+    let path = std::env::temp_dir().join(format!("klangbild-{}-{name}", std::process::id()));
+    std::fs::write(&path, content).unwrap();
+    Wav(path)
+}
+
+/// Silent MP3 frames of 1152 samples each with these bit rates, by their index in the table.
+fn mp3(rates: &[u8]) -> Vec<u8> {
+    const KBPS: [usize; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    let frame = |rate: &u8| {
+        let mut frame = vec![0; 144 * KBPS[usize::from(*rate)] * 1000 / 48_000];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, (rate << 4) | 0b0100, 0]);
+        frame
+    };
+    rates.iter().flat_map(frame).collect()
+}
+
+/// The same with a header that says how many there are.
+fn counted_mp3(rates: &[u8], tag: &[u8; 4]) -> Vec<u8> {
+    let mut first = mp3(&[9]);
+    first[36..40].copy_from_slice(tag);
+    first[43] = 1;
+    first[44..48].copy_from_slice(&(rates.len() as u32).to_be_bytes());
+    first.extend(mp3(rates));
+    first
+}
+
+/// A square wave of 125 Hz as FLAC with frames of 192 samples, each with one value. The length is
+/// left out if it is 0.
+pub(crate) fn flac(frames: u32, length: u64) -> Vec<u8> {
+    let crc = |bytes: &[u8], width: u32, polynomial: u32| {
+        let top = 1u32 << (width - 1);
+        bytes.iter().fold(0u32, |crc, byte| {
+            (0..8).fold(crc ^ (u32::from(*byte) << (width - 8)), |crc, _| {
+                let next = crc << 1;
+                (if crc & top != 0 {
+                    next ^ polynomial
+                } else {
+                    next
+                }) & (2 * top - 1)
+            })
+        })
+    };
+    let mut file = b"fLaC\x80\x00\x00\x22".to_vec();
+    file.extend([0, 192, 0, 192, 0, 0, 0, 0, 0, 0]);
+    // 48 kHz, one channel, 16 bits.
+    file.extend(((48_000u64 << 44) | (15 << 36) | length).to_be_bytes());
+    file.extend([0; 16]);
+    for number in 0..frames {
+        let mut frame = vec![0xff, 0xf8, 0x1a, 0x08];
+        // The number is written like a letter in UTF-8.
+        let letter = char::from_u32(number).unwrap();
+        frame.extend(letter.encode_utf8(&mut [0; 4]).as_bytes());
+        frame.push(crc(&frame, 8, 0x07) as u8);
+        let value: i16 = if number % 2 == 0 { 8000 } else { -8000 };
+        frame.push(0);
+        frame.extend(value.to_be_bytes());
+        frame.extend((crc(&frame, 16, 0x8005) as u16).to_be_bytes());
+        file.extend(frame);
+    }
+    file
+}
+
+/// Silent AAC with 1024 samples in each frame.
+fn adts(frames: usize) -> Vec<u8> {
+    let data = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
+    let size = 7 + data.len() as u8;
+    let mut frame = vec![0xff, 0xf1, 0x4c, 0x80, size >> 3, (size << 5) | 0x1f, 0xfc];
+    frame.extend(data);
+    frame.repeat(frames)
+}
+
+#[test]
+fn an_end_that_nothing_confirms_is_told_and_no_fault() {
+    let usual = [9u8; 200];
+    let id3 = [&b"ID3\x04\x00\x00\x00\x00\x02\x00"[..], &[0; 256]].concat();
+    let whole = |file: &Wav| {
+        let report = report(file);
+        (report.frames, report.incomplete, report.open_end)
+    };
+    let all = 200 * 1152;
+    for (name, content, expected) in [
+        ("plain.mp3", mp3(&usual), (all, false, true)),
+        ("cut.mp3", mp3(&usual[..90]), (90 * 1152, false, true)),
+        (
+            "tagged.mp3",
+            [&id3[..], &mp3(&usual)].concat(),
+            (all, false, true),
+        ),
+        (
+            "xing.mp3",
+            counted_mp3(&usual, b"Xing"),
+            (all, false, false),
+        ),
+        (
+            "info.mp3",
+            counted_mp3(&usual, b"Info"),
+            (all, false, false),
+        ),
+        (
+            "both.mp3",
+            [&id3[..], &counted_mp3(&usual, b"Info")].concat(),
+            (all, false, false),
+        ),
+        ("plain.aac", adts(100), (102_400, false, true)),
+        ("pipe.flac", flac(500, 0), (96_000, false, true)),
+        ("whole.flac", flac(500, 96_000), (96_000, false, false)),
+    ] {
+        assert_eq!(whole(&raw(name, &content)), expected, "{name}");
+    }
+    // What says that something is missing is still believed.
+    let long = counted_mp3(&usual, b"Xing");
+    let (frames, incomplete, open_end) = whole(&raw("cut-xing.mp3", &long[..long.len() / 2]));
+    assert!(frames < all && incomplete && !open_end);
+    let (_, incomplete, open_end) = whole(&raw("cut.flac", &flac(300, 96_000)));
+    assert!(incomplete && !open_end);
+}
+
+#[test]
+fn an_estimated_length_cuts_nothing_off() {
+    // The first frames say little about how many there are: far more, or fewer.
+    let falling = [vec![14; 40], vec![5; 400]].concat();
+    let rising = [vec![1; 40], vec![14; 200]].concat();
+    for (name, rates) in [("falling.mp3", falling), ("rising.mp3", rising)] {
+        let report = report(&raw(name, &mp3(&rates)));
+        assert_eq!(report.frames, 1152 * rates.len() as u64, "{name}");
+        assert!(!report.incomplete && report.open_end, "{name}");
+    }
+}
+
+#[test]
+fn a_piped_wav_is_whole_and_says_that_nothing_confirms_it() {
+    let file = float_wav("piped", 2, &programme(1));
+    let mut content = std::fs::read(&file.0).unwrap();
+    content[4..8].copy_from_slice(&[0xff; 4]);
+    content[40..44].copy_from_slice(&[0xff; 4]);
+    std::fs::write(&file.0, content).unwrap();
+    let report = report(&file);
+    assert_eq!(report.frames, 48_000);
+    assert!(!report.incomplete && report.open_end);
 }

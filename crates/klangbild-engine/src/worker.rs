@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-use klangbild_core::{AnalysisConfig, AuditId, Demand};
+use klangbild_core::{
+    AnalysisConfig, AuditId, Demand, Event, ProfileEnd, ProfileId, ProfileState, Projection,
+};
 
 use crate::{
     analysis::Analyzer,
@@ -50,6 +52,8 @@ pub(crate) struct Live {
     dropped_base: u64,
     /// Losses already published.
     losses: u64,
+    /// A profile job that waits for the format of the stream.
+    waiting: Option<(ProfileId, Projection)>,
     pcm: Vec<f32>,
 }
 
@@ -62,6 +66,7 @@ impl Live {
             analyzer: None,
             dropped_base: 0,
             losses: 0,
+            waiting: None,
             pcm: Vec::new(),
         }
     }
@@ -73,6 +78,26 @@ impl Live {
         }
     }
 
+    fn capture(&mut self, id: ProfileId, projection: Projection) {
+        match &mut self.analyzer {
+            Some(analyzer) => analyzer.capture(id, projection),
+            None => self.waiting = Some((id, projection)),
+        }
+    }
+
+    /// Which profile job runs or waits here.
+    fn captures(&self) -> Option<ProfileId> {
+        let waiting = self.waiting.map(|(id, _)| id);
+        waiting.or_else(|| self.analyzer.as_ref()?.captures())
+    }
+
+    fn end_capture(&mut self, end: ProfileEnd) -> Option<Event> {
+        if let Some((id, _)) = self.waiting.take() {
+            return Some(failed(id, "nothing has arrived from the source yet"));
+        }
+        self.analyzer.as_mut()?.end_capture(end)
+    }
+
     /// The analyzer, created for the format published before the first block or
     /// loss, with the loss count brought up to date.
     fn analyzer(&mut self, wishes: &Wishes) -> &mut Analyzer {
@@ -81,6 +106,9 @@ impl Live {
             let channels = self.shared.channels.load(Ordering::Acquire) as usize;
             let mut analyzer = Analyzer::new(rate, channels, self.epoch, wishes.config);
             analyzer.observe(&wishes.demand);
+            if let Some((id, projection)) = self.waiting.take() {
+                analyzer.capture(id, projection);
+            }
             analyzer
         });
         analyzer.dropped_frames = self
@@ -94,7 +122,11 @@ impl Live {
     /// Analyses what is in the ring now; false if it was empty.
     pub fn drain(&mut self, wishes: &Wishes, events: &Events) -> bool {
         let epoch = self.epoch;
-        let mut publish = |event| events.push_current(epoch, event);
+        // A job names itself, so its result counts also after the source has ended.
+        let mut publish = |event| match event {
+            Event::Profile { .. } => events.push(event),
+            _ => events.push_current(epoch, event),
+        };
         let available = self.blocks.slots();
         for _ in 0..available {
             let Ok(block) = self.blocks.pop() else { break };
@@ -120,6 +152,11 @@ impl Live {
         }
         available > 0
     }
+}
+
+fn failed(id: ProfileId, why: &str) -> Event {
+    let state = ProfileState::Failed(why.to_owned());
+    Event::Profile { id, state }
 }
 
 pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
@@ -148,6 +185,13 @@ pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
             }
             wishes.demand = new;
         }
+        if pending.source.is_some()
+            && let Some(live) = &mut live
+        {
+            // Whatever comes next is not the same source.
+            let end = live.end_capture(ProfileEnd::Interrupted);
+            end.into_iter().for_each(|event| events.push(event));
+        }
         match pending.source {
             Some(Job::Stream {
                 epoch,
@@ -165,6 +209,21 @@ pub(crate) fn run(jobs: Arc<Mailbox<Job>>, events: Arc<Events>) {
             && let Some(live) = &mut live
         {
             live.reset_meters();
+        }
+        if let Some((id, _, projection)) = pending.profiles.start {
+            match &mut live {
+                Some(live) => live.capture(id, projection),
+                None => events.push(failed(id, "no source is running")),
+            }
+        }
+        if let Some((id, keep)) = pending.profiles.end
+            && let Some(live) = &mut live
+            && live.captures() == Some(id)
+        {
+            let end = live.end_capture(ProfileEnd::Stopped);
+            end.into_iter()
+                .filter(|_| keep)
+                .for_each(|event| events.push(event));
         }
         busy = live
             .as_mut()
@@ -398,6 +457,7 @@ mod tests {
             demand: Demand {
                 spectra: vec![Projection::Side, Projection::Left],
                 bass: vec![Projection::Side],
+                bands: Vec::new(),
                 wave: true,
             },
             ..Wishes::default()
@@ -457,6 +517,7 @@ mod tests {
             demand: Demand {
                 spectra: vec![Projection::Stereo],
                 bass: vec![Projection::Stereo],
+                bands: Vec::new(),
                 wave: true,
             },
             ..Wishes::default()
@@ -513,5 +574,201 @@ mod tests {
                 assert!(rows.iter().all(|count| *count > 10), "{rows:?}");
             }
         }
+    }
+
+    /// Runs the thread itself and plays noise until `stop` says so. Returns all events of jobs.
+    fn with_worker(act: impl FnOnce(&Mailbox<Job>, &dyn Fn(u64) -> Job, &dyn Fn() -> Vec<Event>)) {
+        let jobs = Arc::new(Mailbox::default());
+        let events = Arc::new(Events::new(Arc::new(|| {})));
+        let thread = std::thread::spawn({
+            let (jobs, events) = (jobs.clone(), events.clone());
+            move || super::run(jobs, events)
+        });
+        let playing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // It only goes on while somebody looks, so that no job ends by itself in between.
+        let budget = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let players = std::cell::RefCell::new(Vec::new());
+        let stream = |frames: u64| {
+            let shared = Arc::new(StreamShared::default());
+            let (mut writer, blocks) = RtWriter::new(shared.clone());
+            if frames > 0 {
+                shared.rate.store(48_000, Ordering::Relaxed);
+                shared.channels.store(1, Ordering::Relaxed);
+                shared.ready.store(true, Ordering::Release);
+                let (playing, budget) = (playing.clone(), budget.clone());
+                players.borrow_mut().push(std::thread::spawn(move || {
+                    // A square wave: a constant would have nothing in any band.
+                    let mut left = frames;
+                    let mut value = 0.5;
+                    while left > 0 && playing.load(Ordering::Relaxed) {
+                        // However slow the worker is, nothing gets lost.
+                        if writer.room() < 2 || budget.load(Ordering::Relaxed) == 0 {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        budget.fetch_sub(1, Ordering::Relaxed);
+                        feed(&mut writer, value, BLOCK);
+                        value = -value;
+                        left = left.saturating_sub(BLOCK as u64);
+                    }
+                }));
+            }
+            Job::Stream {
+                epoch: events.next_epoch(),
+                blocks,
+                shared,
+            }
+        };
+        let jobs_events = || {
+            budget.store(16, Ordering::Relaxed);
+            let all = std::iter::from_fn(|| events.pop());
+            all.filter(|it| matches!(it, Event::Profile { .. }))
+                .collect()
+        };
+        act(&jobs, &stream, &jobs_events);
+        playing.store(false, Ordering::Relaxed);
+        for player in players.into_inner() {
+            player.join().unwrap();
+        }
+        jobs.post(|pending| pending.shutdown = true);
+        thread.join().unwrap();
+    }
+
+    fn start(jobs: &Mailbox<Job>, id: u64) {
+        let (id, from) = (ProfileId(id), klangbild_core::ProfileSource::Live);
+        jobs.post(|pending| pending.profiles.start(id, from, Projection::Stereo));
+    }
+
+    /// Waits until a job says something that is not progress.
+    fn outcome(events: &dyn Fn() -> Vec<Event>) -> (u64, ProfileState) {
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < until {
+            for event in events() {
+                if let Event::Profile { id, state } = event
+                    && !matches!(state, ProfileState::Running { .. })
+                {
+                    return (id.0, state);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the job never ended");
+    }
+
+    /// Waits until a job has so many rows that it can have a result.
+    fn running(events: &dyn Fn() -> Vec<Event>, wanted: u64) {
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < until {
+            for event in events() {
+                match event {
+                    Event::Profile {
+                        id,
+                        state: ProfileState::Running { active_rows, .. },
+                    } if id.0 == wanted && active_rows > 25 => return,
+                    Event::Profile {
+                        state: ProfileState::Running { .. },
+                        ..
+                    } => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("no progress");
+    }
+
+    const LONG: u64 = 1 << 40;
+
+    #[test]
+    fn a_job_ends_with_its_source_and_says_so() {
+        for what in ["stop", "stream", "audit"] {
+            with_worker(|jobs, stream, events| {
+                let first = stream(LONG);
+                jobs.post(|pending| pending.source = Some(first));
+                start(jobs, 3);
+                running(events, 3);
+                let next = match what {
+                    "stop" => Job::Stop,
+                    "stream" => stream(LONG),
+                    _ => Job::Audit {
+                        epoch: 99,
+                        id: AuditId(1),
+                        path: "/nonexistent".into(),
+                    },
+                };
+                jobs.post(|pending| pending.source = Some(next));
+                let (id, state) = outcome(events);
+                let ProfileState::Done(profile) = state else {
+                    panic!("{what}: {state:?}");
+                };
+                assert_eq!((id, profile.end), (3, ProfileEnd::Interrupted), "{what}");
+                assert!(
+                    profile.active_rows > 25 && profile.rows < 700,
+                    "{profile:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_job_can_be_kept_cancelled_and_replaced() {
+        with_worker(|jobs, stream, events| {
+            let first = stream(LONG);
+            jobs.post(|pending| pending.source = Some(first));
+            start(jobs, 1);
+            running(events, 1);
+            // Another one is not meant.
+            jobs.post(|pending| pending.profiles.end(ProfileId(7), true));
+            running(events, 1);
+            std::thread::sleep(Duration::from_millis(50));
+            running(events, 1);
+            jobs.post(|pending| pending.profiles.end(ProfileId(1), true));
+            std::thread::sleep(Duration::from_millis(30));
+            jobs.post(|pending| pending.profiles.end(ProfileId(1), true));
+            let (id, state) = outcome(events);
+            let ProfileState::Done(profile) = state else {
+                panic!("{state:?}");
+            };
+            assert_eq!((id, profile.end), (1, ProfileEnd::Stopped));
+
+            // Cancelled and replaced ones say nothing more.
+            start(jobs, 2);
+            running(events, 2);
+            jobs.post(|pending| pending.profiles.end(ProfileId(2), false));
+            std::thread::sleep(Duration::from_millis(50));
+            start(jobs, 4);
+            running(events, 4);
+            start(jobs, 5);
+            running(events, 5);
+            jobs.post(|pending| pending.profiles.end(ProfileId(5), true));
+            assert_eq!(outcome(events).0, 5);
+        });
+    }
+
+    #[test]
+    fn a_job_that_never_got_a_sample_has_no_result() {
+        with_worker(|jobs, stream, events| {
+            start(jobs, 1);
+            let (id, state) = outcome(events);
+            let is = |state: &ProfileState, why: &str| matches!(state, ProfileState::Failed(it) if it.contains(why));
+            assert!(id == 1 && is(&state, "no source"), "{state:?}");
+            // Started and stopped at once, before the worker looked.
+            let silent = stream(0);
+            jobs.post(|pending| {
+                pending.source = Some(silent);
+                let from = klangbild_core::ProfileSource::Live;
+                pending
+                    .profiles
+                    .start(ProfileId(2), from, Projection::Stereo);
+                pending.profiles.end(ProfileId(2), true);
+            });
+            let (id, state) = outcome(events);
+            assert!(id == 2 && is(&state, "nothing has arrived"), "{state:?}");
+            // One that waits for its source begins with it.
+            start(jobs, 3);
+            std::thread::sleep(Duration::from_millis(20));
+            jobs.post(|pending| pending.source = Some(Job::Stop));
+            assert!(is(&outcome(events).1, "nothing has arrived"));
+        });
     }
 }

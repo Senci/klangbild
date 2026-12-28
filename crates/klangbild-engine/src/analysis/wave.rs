@@ -185,6 +185,7 @@ mod tests {
         analyzer.observe(&Demand {
             spectra: Vec::new(),
             bass: Vec::new(),
+            bands: Vec::new(),
             wave: true,
         });
         analyzer
@@ -463,6 +464,7 @@ mod tests {
         let demand = |wave| Demand {
             spectra: vec![Projection::Stereo],
             bass: Vec::new(),
+            bands: Vec::new(),
             wave,
         };
         feed(&mut analyzer, &mut blocks, &tone);
@@ -514,6 +516,7 @@ mod tests {
                 analyzer.observe(&Demand {
                     spectra: Projection::ALL[..spectra].to_vec(),
                     bass: Vec::new(),
+                    bands: Vec::new(),
                     wave,
                 });
                 let (start, mut slowest) = (std::time::Instant::now(), 0.0f64);

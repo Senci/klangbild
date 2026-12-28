@@ -1,4 +1,4 @@
-//! Reading and writing layout files without holding up the interface.
+//! Reading and writing files of layouts and references without holding up the interface.
 
 use std::{
     collections::VecDeque,
@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{layout::Layout, live::wait_until, workspace::Refused};
+use crate::{layout::Layout, live::wait_until, reference::Outcome, workspace::Refused};
 
 /// Requests that may wait for their turn.
 const WAITING: usize = 8;
@@ -21,6 +21,7 @@ pub enum Transfer {
     /// Name, layout and what was left out as invalid.
     Imported(Result<(String, Layout, Vec<String>), String>),
     Exported(Result<(), String>),
+    Reference(Outcome),
 }
 
 /// One file that was asked for.

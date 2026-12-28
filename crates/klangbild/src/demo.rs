@@ -15,10 +15,12 @@ use std::{
 
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{
-    AnalysisConfig, BASS_FFT_SIZE, BASS_HOP, ChannelMeter, Channels, Command, Demand, Edge, Engine,
-    Event, FLOOR_DB, Format, Loudness, MEL_BANDS, Meters, Projection, Reading, ScopeFrame, Series,
-    SourceId, SourceInfo, SourceKind, Spectrum, SpectrumRow, Stamp, Status, StereoFrame,
-    TriggerMode, WAVE_BLOCK, WIDTH_BAND_EDGES, Waker, WaveBlock, WaveLevel, bass_bins,
+    AnalysisConfig, BASS_FFT_SIZE, BASS_HOP, BandPowers, BandRow, BandSum, ChannelMeter, Channels,
+    Command, Demand, Edge, Engine, Event, FLOOR_DB, Format, Loudness, MEL_BANDS, Meters,
+    PROFILE_FFT_SIZE, PROFILE_HOP, PROFILE_SECONDS, ProfileEnd, ProfileId, ProfileSource,
+    ProfileState, Projection, Reading, ScopeFrame, Series, SourceId, SourceInfo, SourceKind,
+    Spectrum, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WAVE_BLOCK, WIDTH_BAND_EDGES,
+    Waker, WaveBlock, WaveLevel, band_bins, bass_bins,
 };
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
@@ -121,7 +123,13 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
     // Only display events may be dropped when the interface is slow.
     let send = |event: Event| {
         let sent = match event {
-            Event::Sources(_) | Event::Status(_) | Event::Audit(_) => events.send(event).is_ok(),
+            Event::Profile {
+                state: ProfileState::Running { .. },
+                ..
+            } => events.try_send(event).is_ok(),
+            Event::Sources(_) | Event::Status(_) | Event::Audit(_) | Event::Profile { .. } => {
+                events.send(event).is_ok()
+            }
             _ => events.try_send(event).is_ok(),
         };
         waker();
@@ -196,6 +204,11 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                 Err(_) => return,
             },
         };
+        if let Some(Command::FollowDefaultOutput | Command::Select(_) | Command::Stop) = command
+            && let Job::Play { analyzer, .. } = &mut job
+        {
+            analyzer.end_capture(ProfileEnd::Interrupted).map(send);
+        }
         match command {
             Some(Command::FollowDefaultOutput) => {
                 job = connect(0);
@@ -237,6 +250,34 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                 let reason = "the demo does not read files".to_owned();
                 send(Event::Status(Status::AuditFailed { id, path, reason }));
             }
+            Some(Command::CaptureProfile {
+                id,
+                from,
+                projection,
+            }) => {
+                let why = match (&mut job, from) {
+                    (_, ProfileSource::File(_)) => "the demo does not read files",
+                    (Job::Play { analyzer, .. }, _) => {
+                        analyzer.capture(id, projection);
+                        continue;
+                    }
+                    _ => "no source is running",
+                };
+                let state = ProfileState::Failed(why.to_owned());
+                send(Event::Profile { id, state });
+            }
+            Some(Command::EndProfile { id, keep }) => {
+                if let Job::Play { analyzer, .. } = &mut job
+                    && analyzer
+                        .bands
+                        .capture
+                        .as_ref()
+                        .is_some_and(|it| it.id == id)
+                {
+                    let end = analyzer.end_capture(ProfileEnd::Stopped);
+                    end.filter(|_| keep).map(send);
+                }
+            }
             None => {}
         }
 
@@ -257,6 +298,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
         }
         let seconds = *frame as f32 / RATE as f32;
         if *source == 2 && seconds > LIFETIME {
+            analyzer.end_capture(ProfileEnd::Interrupted).map(send);
             send(Event::Status(Status::Lost {
                 label: SOURCES[2].2.to_owned(),
             }));
@@ -461,6 +503,44 @@ impl Bass {
     }
 }
 
+/// Levels per third octave, for the interface and for one reference, by the rules of the engine.
+struct Bands {
+    wanted: Vec<Projection>,
+    /// How many samples there are since it was asked for, or since the last gap.
+    samples: usize,
+    loss: Loss,
+    capture: Option<Capture>,
+    fft: Arc<dyn RealToComplex<f32>>,
+    window: Vec<f32>,
+}
+
+struct Capture {
+    id: ProfileId,
+    projection: Projection,
+    samples: usize,
+    sum: BandSum,
+    /// Samples are missing after those that it has.
+    is_broken: bool,
+}
+
+impl Bands {
+    fn new() -> Self {
+        Self {
+            wanted: Vec::new(),
+            samples: 0,
+            loss: Loss::default(),
+            capture: None,
+            fft: RealFftPlanner::new().plan_fft_forward(PROFILE_FFT_SIZE),
+            window: hann(PROFILE_FFT_SIZE),
+        }
+    }
+
+    /// Whether a row ends with the last of so many samples.
+    fn is_due(samples: usize) -> bool {
+        samples >= PROFILE_FFT_SIZE && (samples - PROFILE_FFT_SIZE).is_multiple_of(PROFILE_HOP)
+    }
+}
+
 fn hann(size: usize) -> Vec<f32> {
     let window = |index: usize| 0.5 - 0.5 * (TAU * index as f32 / size as f32).cos();
     (0..size).map(window).collect()
@@ -500,6 +580,7 @@ struct Analyzer {
     /// Only while somebody needs it.
     bass: Option<Bass>,
     bass_loss: Loss,
+    bands: Bands,
     /// Only while somebody needs it.
     wave: Option<WaveState>,
     wave_loss: Loss,
@@ -530,6 +611,7 @@ impl Analyzer {
             wanted: vec![Projection::Stereo],
             bass: None,
             bass_loss: Loss::default(),
+            bands: Bands::new(),
             wave: None,
             wave_loss: Loss::default(),
             mono,
@@ -598,6 +680,11 @@ impl Analyzer {
             wanted,
             ..self.bass.take().unwrap_or_else(Bass::new)
         });
+        let wanted = asked(&demand.bands);
+        if self.bands.wanted.is_empty() {
+            self.bands.samples = 0;
+        }
+        self.bands.wanted = wanted;
     }
 
     fn reset_meters(&mut self) {
@@ -612,6 +699,11 @@ impl Analyzer {
         self.gap_before = true;
         self.bass_loss.note(self.bass.is_some());
         self.wave_loss.note(self.wave.is_some());
+        self.bands.loss.note(!self.bands.wanted.is_empty());
+        self.bands.samples = 0;
+        if let Some(capture) = &mut self.bands.capture {
+            capture.is_broken = capture.samples > 0;
+        }
         if let Some(bass) = &mut self.bass {
             bass.samples = 0;
         }
@@ -641,14 +733,102 @@ impl Analyzer {
             events.push(Event::Spectrum(self.spectrum()));
         }
         events.extend(self.bass(samples.len()).map(Event::Spectrum));
+        events.extend(self.bands(samples.len()));
+        events.extend(self.collect(samples.len()));
         self.since_publish += samples.len();
         if self.since_publish >= RATE / 30 {
             self.since_publish = 0;
             events.extend(self.scope().map(Event::Scope));
             events.push(Event::Stereo(self.stereo()));
             events.push(Event::Meters(self.meters(skipped)));
+            events.extend(self.progress());
         }
         events
+    }
+
+    /// The band powers of the newest samples.
+    fn powers(&self, wanted: &[Projection]) -> Vec<(Projection, BandPowers)> {
+        let Bands { fft, window, .. } = &self.bands;
+        let frames = &self.recent[self.recent.len() - PROFILE_FFT_SIZE..];
+        let [left, right] = transform(frames, window, fft.as_ref());
+        let squares: f32 = window.iter().map(|it| it * it).sum();
+        let scale = 2.0 / (PROFILE_FFT_SIZE as f32 * squares);
+        let powers = |projection| {
+            let power = |bin: usize| square(projection, left[bin], right[bin]) * scale;
+            std::array::from_fn(|band| band_bins(RATE as u32, band).map(power).sum())
+        };
+        wanted.iter().map(|it| (*it, powers(*it))).collect()
+    }
+
+    fn bands(&mut self, count: usize) -> Option<Event> {
+        if self.bands.wanted.is_empty() {
+            return None;
+        }
+        self.bands.samples += count;
+        if !Bands::is_due(self.bands.samples) {
+            return None;
+        }
+        Some(Event::Bands(BandRow {
+            centre: self.stamp(PROFILE_FFT_SIZE / 2),
+            sample_rate: RATE as u32,
+            gap_before: self.bands.loss.take(),
+            bands: self.powers(&self.bands.wanted),
+        }))
+    }
+
+    fn capture(&mut self, id: ProfileId, projection: Projection) {
+        self.bands.capture = Some(Capture {
+            id,
+            projection: if self.mono {
+                Projection::Stereo
+            } else {
+                projection
+            },
+            samples: 0,
+            sum: BandSum::default(),
+            is_broken: false,
+        });
+    }
+
+    fn end_capture(&mut self, end: ProfileEnd) -> Option<Event> {
+        let capture = self.bands.capture.take()?;
+        Some(Event::Profile {
+            id: capture.id,
+            state: capture.sum.finish(capture.projection, RATE as u32, end),
+        })
+    }
+
+    /// Feeds the reference that is being measured. Returns its result once there is one.
+    fn collect(&mut self, count: usize) -> Option<Event> {
+        let capture = self.bands.capture.as_mut()?;
+        if capture.is_broken {
+            return self.end_capture(ProfileEnd::Interrupted);
+        }
+        capture.samples += count;
+        let (samples, projection) = (capture.samples, capture.projection);
+        if Bands::is_due(samples) {
+            let [(_, powers)] = self.powers(&[projection])[..] else {
+                unreachable!("one was asked for");
+            };
+            self.bands.capture.as_mut()?.sum.add(&powers);
+        }
+        (samples >= RATE * PROFILE_SECONDS as usize)
+            .then(|| self.end_capture(ProfileEnd::Complete))
+            .flatten()
+    }
+
+    fn progress(&self) -> Option<Event> {
+        let capture = self.bands.capture.as_ref()?;
+        Some(Event::Profile {
+            id: capture.id,
+            state: ProfileState::Running {
+                frames: capture.samples as u64,
+                sample_rate: RATE as u32,
+                total: Some(RATE as u64 * u64::from(PROFILE_SECONDS)),
+                rows: capture.sum.rows,
+                active_rows: capture.sum.active_rows,
+            },
+        })
     }
 
     /// Blocks of the newest samples, by the same rules as in the engine. The power of the last
@@ -1075,6 +1255,7 @@ mod tests {
                 analyzer.observe(&Demand {
                     spectra: Vec::new(),
                     bass: Vec::new(),
+                    bands: Vec::new(),
                     wave,
                 });
                 let mut blocks = Vec::new();
@@ -1335,6 +1516,393 @@ mod tests {
             analyzer.observe(&all);
             play(&mut analyzer, 100);
             assert_eq!(marks, [1; 3], "{off_before} {off_after}");
+        }
+    }
+
+    #[test]
+    fn the_input_on_screen_is_what_a_reference_of_the_same_samples_would_be() {
+        use crate::{
+            app::tests::Bench,
+            cursor::tests::{named, tabs},
+        };
+        for (projection, mono) in [
+            (Projection::Stereo, false),
+            (Projection::Side, false),
+            (Projection::Side, true),
+        ] {
+            let mut bench = Bench::new("same-profile");
+            bench.arrange(serde_json::json!({ "windows": [
+                { "number": 1, "root": tabs("spectrum") }
+            ] }));
+            let channels = if mono {
+                Channels::Mono
+            } else {
+                Channels::Stereo
+            };
+            bench.feed(vec![named("Deck", 1, channels)]);
+            let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), mono);
+            analyzer.observe(&Demand {
+                spectra: vec![projection],
+                bands: vec![projection],
+                ..Demand::default()
+            });
+            analyzer.capture(ProfileId(1), projection);
+            let mut result = None;
+            let mut phase = 0.0;
+            for block in 0..RATE * PROFILE_SECONDS as usize / BLOCK {
+                let frames = [(); BLOCK].map(|()| {
+                    // It rises in pitch, so that every row differs.
+                    phase += TAU * (100.0 + block as f32) / RATE as f32;
+                    let right = if mono {
+                        phase.sin()
+                    } else {
+                        (0.7 * phase).cos()
+                    };
+                    [0.4 * phase.sin(), 0.4 * right]
+                });
+                let mut events = analyzer.process(&frames, 0);
+                if let Some(at) = events.iter().position(|event| {
+                    matches!(
+                        event,
+                        Event::Profile {
+                            state: ProfileState::Done(_),
+                            ..
+                        }
+                    )
+                }) {
+                    result = Some(events.remove(at));
+                }
+                bench.feed(events);
+            }
+            let Some(Event::Profile {
+                state: ProfileState::Done(profile),
+                ..
+            }) = result
+            else {
+                panic!("{result:?}");
+            };
+            assert_eq!((profile.rows, profile.active_rows), (700, 700));
+            let feed = bench.feed_lock();
+            let signal = feed.live.now();
+            let past = signal.past(projection, signal.timeline.end()).unwrap();
+            for (a, b) in past.mean.iter().zip(profile.mean) {
+                assert!((a - b).abs() <= b * 1e-12, "{a} {b}");
+            }
+            assert_eq!((past.seconds * 48_000.0) as u64, profile.frames);
+        }
+    }
+
+    /// A tone of 1500 Hz with another amplitude from time to time, played into a comparison.
+    struct Played {
+        bench: crate::app::tests::Bench,
+        panel: crate::layout::PanelId,
+        analyzer: Analyzer,
+        samples: Vec<f32>,
+    }
+
+    /// The band that the tone is in.
+    const TONE: usize = 17;
+
+    impl Played {
+        fn new(name: &str) -> Self {
+            use crate::cursor::tests::{named, panel};
+            let mut bench = crate::app::tests::Bench::new(name);
+            bench.ctx.enable_accesskit();
+            let settings = serde_json::json!({ "compare": true });
+            bench.arrange(serde_json::json!({ "windows": [{ "number": 1, "root": {
+                "tabs": [{ "kind": "spectrum", "settings": settings }], "active": 0
+            } }] }));
+            bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+            let panel = panel(&bench, crate::layout::MAIN, 0);
+            let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), false);
+            analyzer.observe(&bench.feed_lock().observed().unwrap().clone());
+            Self {
+                bench,
+                panel,
+                analyzer,
+                samples: Vec::new(),
+            }
+        }
+
+        /// Plays up to a frame. Returns what the engine says instead of telling it.
+        fn events(&mut self, until: usize, amplitude: impl Fn(usize) -> f32) -> Vec<Event> {
+            let mut events = Vec::new();
+            while self.samples.len() < until {
+                let from = self.samples.len();
+                let frames: [_; BLOCK] = std::array::from_fn(|index| {
+                    let at = from + index;
+                    let phase = (at % 32) as f32 * TAU / 32.0;
+                    [amplitude(at) * phase.sin(); 2]
+                });
+                self.samples.extend(frames.iter().map(|it| it[0]));
+                events.extend(self.analyzer.process(&frames, 0));
+            }
+            events
+        }
+
+        fn play(&mut self, until: usize, amplitude: impl Fn(usize) -> f32) {
+            let events = self.events(until, amplitude);
+            self.bench.feed(events);
+        }
+
+        /// Switches the comparison, as the user does.
+        fn switch(&mut self) {
+            let compare = crate::action::Action::Compare;
+            self.bench
+                .run(crate::command::Command::On(self.panel, compare));
+            let demand = self.bench.feed_lock().observed().unwrap().clone();
+            self.analyzer.observe(&demand);
+        }
+
+        fn point(&mut self, frame: Option<usize>) {
+            let era = crate::time::Era {
+                engine: 0,
+                epoch: 1,
+            };
+            self.bench.app.cursor = Some(crate::cursor::Cursor {
+                panel: self.panel,
+                window: crate::layout::MAIN,
+                linked: true,
+                moment: frame.map(|frame| crate::time::Moment {
+                    era,
+                    frame: frame as u64,
+                }),
+                hz: Some([1500.0; 2]),
+                by_key: true,
+            });
+        }
+
+        /// What the panel says at a moment, and what screen readers hear.
+        fn read(&mut self, frame: Option<usize>) -> String {
+            self.point(frame);
+            self.bench.pass(crate::layout::MAIN, Vec::new());
+            let (shapes, _) = self.bench.pass(crate::layout::MAIN, Vec::new());
+            let mut all: Vec<_> = crate::cursor::tests::texts(&shapes)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let spoken = self.bench.spoken.iter();
+            all.extend(spoken.flat_map(|it| [it.0.clone(), it.1.clone()]));
+            all.join("|").replace('\u{a0}', " ")
+        }
+
+        /// The level of the tone from its samples in a time in which it does not change.
+        fn steady(&self, range: std::ops::Range<usize>) -> f64 {
+            let squares = self.samples[range.clone()].iter();
+            let sum: f64 = squares.map(|it| f64::from(*it).powi(2)).sum();
+            10.0 * (sum / range.len() as f64).log10()
+        }
+
+        /// The mean of all whole windows from one frame up to another, by the definition of the
+        /// transform and from nothing but the samples.
+        fn windows(&self, from: usize, to: usize) -> f64 {
+            const N: usize = 8192;
+            let turn = std::f64::consts::TAU / N as f64;
+            let window: Vec<f64> = (0..N)
+                .map(|n| 0.5 - 0.5 * (turn * n as f64).cos())
+                .collect();
+            let squares: f64 = window.iter().map(|it| it * it).sum();
+            // 1269.9 to 1600 Hz. An attack is in all of them.
+            let bins = 217..=273;
+            let waves: Vec<Vec<(f64, f64)>> = bins
+                .map(|bin| {
+                    (0..N)
+                        .map(|n| (turn * (bin * n % N) as f64).sin_cos())
+                        .collect()
+                })
+                .collect();
+            let mut powers = Vec::new();
+            let mut start = from;
+            while start + N <= to {
+                let part = &self.samples[start..start + N];
+                let power = waves.iter().map(|wave| {
+                    let mut sum = (0.0, 0.0);
+                    for ((sample, window), (sin, cos)) in part.iter().zip(&window).zip(wave) {
+                        sum.0 += f64::from(*sample) * window * cos;
+                        sum.1 += f64::from(*sample) * window * sin;
+                    }
+                    2.0 * (sum.0 * sum.0 + sum.1 * sum.1) / (N as f64 * squares)
+                });
+                powers.push(power.sum::<f64>());
+                start += 2048;
+            }
+            10.0 * (powers.iter().sum::<f64>() / powers.len() as f64).log10()
+        }
+
+        /// The level and the time that the panel has at a moment.
+        fn past(&self, frame: Option<usize>) -> (f64, f64) {
+            let feed = self.bench.feed_lock();
+            let panels: Vec<_> = self.bench.app.workspace.panels().collect();
+            let panel = panels.iter().find(|it| it.id == self.panel).unwrap();
+            let cursor = self.bench.app.cursor.filter(|_| frame.is_some());
+            let past = crate::panels::compare::tests::past(panel, &feed.live, cursor.as_ref());
+            (10.0 * past.mean[TONE].log10(), past.seconds)
+        }
+    }
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 0.02,
+            "{actual} is not {expected}"
+        );
+    }
+
+    #[test]
+    fn a_compared_time_is_one_run_without_a_hole() {
+        const S: usize = RATE;
+        for how in ["switched", "queue", "both"] {
+            let mut played = Played::new("one-run");
+            played.play(5 * S, |_| 0.5);
+            let first = played.samples.len();
+            if how == "queue" {
+                // Full, but nothing was lost of the audio, so nobody calls it a loss.
+                let mut events = played.events(15 * S, |_| 0.5);
+                let quiet = played.samples.len();
+                events.extend(played.events(quiet + 8192, |_| 0.005));
+                events.retain(|event| !matches!(event, Event::Bands(_)));
+                played.bench.feed(events);
+            } else {
+                played.switch();
+                played.play(15 * S, |_| 0.5);
+                played.switch();
+            }
+            let border = (15 * S).next_multiple_of(BLOCK);
+            // Not enough of the new run yet, whatever there was before it.
+            played.play(border + S / 2, |_| 0.005);
+            let shown = played.read(None);
+            let told = shown.contains(" of 20 steps") && !shown.contains("input \u{2212}");
+            assert!(told, "{how}: {shown}");
+            if how == "both" {
+                let mut events = played.events(border + 3 * S, |_| 0.005);
+                events.retain(|event| !matches!(event, Event::Bands(_)));
+                played.bench.feed(events);
+            }
+            let start = played.samples.len();
+            played.play(start + 5 * S, |_| 0.005);
+            let shown = played.read(None);
+            assert!(shown.contains("input \u{2212}49.0 dB"), "{how}: {shown}");
+            let (level, seconds) = played.past(None);
+            close(level, played.steady(border..played.samples.len()));
+            // As long as the run, which lost less than a window and a step at both ends.
+            let since = if how == "both" { start } else { border };
+            let whole = (played.samples.len() - since) as f64 / S as f64;
+            let slack = if how == "switched" { 0.05 } else { 0.18 };
+            assert!((whole - seconds).abs() < slack, "{how}: {whole} {seconds}");
+
+            // What was measured before is still there to look back at.
+            played.bench.act(crate::action::Action::Freeze);
+            let shown = played.read(Some(first));
+            assert!(shown.contains("input \u{2212}9.0 dB"), "{how}: {shown}");
+            let (level, seconds) = played.past(Some(first));
+            close(level, played.steady(0..first));
+            assert!(seconds > 4.9 && seconds <= 5.01, "{how}: {seconds}");
+            // And in between there is nothing.
+            let shown = played.read(Some(10 * S));
+            assert!(
+                shown.contains("was not compared at this moment"),
+                "{how}: {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_after_the_chosen_moment_is_in_what_is_before_it() {
+        const S: usize = RATE;
+        // Somewhere between all grids.
+        let attack = 98_401 + 3 * S;
+        let mut played = Played::new("attack");
+        let loud = move |at: usize| if at < attack { 0.005 } else { 0.5 };
+        played.play(attack + 2 * S, loud);
+        let end = played.samples.len();
+        let before = |played: &Played, moment: usize| played.steady(0..moment);
+        // It runs. Its end is the end of the audio, up to which the last whole window reaches.
+        let (level, seconds) = played.past(None);
+        close(level, played.windows(0, end));
+        assert!(end as f64 / S as f64 - seconds < 2048.0 / S as f64);
+
+        for frozen in [false, true] {
+            if frozen {
+                played.bench.act(crate::action::Action::Freeze);
+                let (level, _) = played.past(None);
+                close(level, played.windows(0, end));
+                let shown = played.read(None);
+                assert!(shown.contains("7.0 s before the freeze"), "{shown}");
+                assert!(!shown.contains(" 0.00 s"), "{shown}");
+            }
+            for moment in [
+                attack - 9000,
+                attack - 4096,
+                attack - 97,
+                attack - 1,
+                attack,
+            ] {
+                let shown = played.read(Some(moment));
+                assert!(shown.contains("input \u{2212}49.0 dB"), "{moment}: {shown}");
+                let (level, seconds) = played.past(Some(moment));
+                close(level, before(&played, moment));
+                let named = format!(
+                    "{} s before the cursor",
+                    crate::widgets::number(seconds as f32, 1)
+                );
+                assert!(shown.contains(&named), "{named}: {shown}");
+                let whole = moment as f64 / S as f64;
+                assert!(
+                    (0.0..2048.5 / S as f64).contains(&(whole - seconds)),
+                    "{whole} {seconds}"
+                );
+            }
+            // After it, whole windows count that end there at the latest.
+            for later in [500, 3000, 9000, 40_000] {
+                let moment = attack + later;
+                played.point(Some(moment));
+                close(played.past(Some(moment)).0, played.windows(0, moment));
+            }
+        }
+        // The same for a frozen picture whose right edge is moved to before the attack.
+        for edge in [attack - 2000, attack - 1] {
+            let mut feed = played.bench.feed_lock();
+            feed.live.look_at(edge as f64, 1000.0);
+            drop(feed);
+            let shown = played.read(None);
+            assert!(shown.contains("input \u{2212}49.0 dB"), "{edge}: {shown}");
+            assert!(shown.contains("s before this moment"), "{edge}: {shown}");
+            close(played.past(None).0, before(&played, edge));
+        }
+    }
+
+    #[test]
+    fn mean_and_maximum_of_the_graph_never_reach_over_rows_that_are_missing() {
+        const S: usize = RATE;
+        for holes in [1, 3, 200] {
+            let mut played = Played::new("graph-hole");
+            played.switch();
+            let max = |view: &mut crate::settings::Graph| (view.mean, view.max) = (true, true);
+            played.bench.app.edit_graph(played.panel, max);
+            played.bench.settle();
+            played.play(3 * S, |_| 0.5);
+            let before = played.read(None);
+            assert!(before.contains("mean \u{2212}6.0 dB"), "{before}");
+            // A full queue drops rows without a loss of audio, so no row tells of one.
+            let mut left = holes;
+            let mut events = played.events(3 * S + 250 * 512, |_| 0.5);
+            events.retain(|event| {
+                let is_row = matches!(event, Event::Spectrum(_));
+                let is_dropped = is_row && left > 0;
+                left -= usize::from(is_dropped);
+                !is_dropped
+            });
+            let from = events.len().saturating_sub(1);
+            assert!(from > 0);
+            // Right after the hole there is too little for either.
+            let mut rows = 0;
+            events.retain(|event| {
+                rows += usize::from(matches!(event, Event::Spectrum(_)));
+                rows <= 20
+            });
+            played.bench.feed(events);
+            let shown = played.read(None);
+            assert!(shown.contains("mean not ready"), "{holes}: {shown}");
+            assert!(shown.contains("max not ready"), "{holes}: {shown}");
         }
     }
 }

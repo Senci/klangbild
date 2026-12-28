@@ -65,6 +65,12 @@ impl RtWriter {
         )
     }
 
+    /// How many blocks fit in before one is lost.
+    #[cfg(test)]
+    pub fn room(&self) -> usize {
+        self.ring.slots()
+    }
+
     /// Takes one buffer chunk of interleaved little-endian `f32`. `broken` means
     /// the graph flagged it as corrupted or discontinuous.
     pub fn chunk(&mut self, data: &[u8], offset: u32, size: u32, stride: i32, broken: Broken) {

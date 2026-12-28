@@ -4,6 +4,10 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+mod profile;
+
+pub use profile::*;
+
 /// Lower display limit for spectral levels, in dB.
 pub const FLOOR_DB: f32 = -110.0;
 /// Rows in the Mel pseudo-spectrogram.
@@ -128,6 +132,8 @@ pub struct Demand {
     /// The same for rows of [`Series::Bass`]. Without any there are no such rows and
     /// nothing is computed for them.
     pub bass: Vec<Projection>,
+    /// The same for [`Event::Bands`].
+    pub bands: Vec<Projection>,
     /// Whether to publish [`Event::Wave`].
     pub wave: bool,
 }
@@ -137,6 +143,7 @@ impl Default for Demand {
         Self {
             spectra: vec![Projection::Stereo],
             bass: Vec::new(),
+            bands: Vec::new(),
             wave: false,
         }
     }
@@ -204,6 +211,21 @@ pub enum Command {
     /// What to publish from now on, instead of [`Demand::default`]. Holds for
     /// every later source. All other events are not affected.
     Observe(Demand),
+    /// Measure a [`Profile`]. There is one such job at a time: a newer one ends the
+    /// one before it without a result. Nothing else is affected, neither by a live
+    /// nor by a file job.
+    CaptureProfile {
+        id: ProfileId,
+        from: ProfileSource,
+        /// A mono source answers every request with [`Projection::Stereo`].
+        projection: Projection,
+    },
+    /// End a job early. With `keep` its result is what was measured until then,
+    /// without there is none. Does nothing to any other job.
+    EndProfile {
+        id: ProfileId,
+        keep: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -379,6 +401,9 @@ pub struct AuditReport {
     pub frames: u64,
     /// Decoding errors or gaps occurred; whole-file readings are partial.
     pub incomplete: bool,
+    /// Nothing in the file says how long it should be, so nobody can tell whether its end is
+    /// missing. That is usual for some formats and no fault.
+    pub open_end: bool,
     pub meters: Meters,
     pub bandwidth: Reading<Bandwidth>,
 }
@@ -397,6 +422,11 @@ pub enum Event {
     Stereo(StereoFrame),
     Meters(Meters),
     Audit(AuditReport),
+    Bands(BandRow),
+    Profile {
+        id: ProfileId,
+        state: ProfileState,
+    },
 }
 
 /// Called off the UI thread when events are ready; must be cheap.

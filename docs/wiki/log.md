@@ -247,3 +247,17 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 fixed them and merged the branch with the notes, the Mid + Side blend and the meter reset, which another session had released meanwhile. It also fixed missing names of mono parts in the blend and a divider that moved when a panel's menu opened.
 - The lead ran 12 of Astra's cases on the merged code; one needed a new field. All give the right result. Range, notes and two close tones were checked in the real app. The help of the blend no longer covers the picture; it stays on the legend and in the options.
 - The last fixes and the merge have not been read by a second model.
+
+## 2026-12-28 | build | References
+
+- Opus 5.6 built contract, engine and comparison. 39 of 40 deliberate faults were caught by tests. 416 app, 144 engine and 2 core tests pass.
+- The lead analysed a generated WAV file and compared it with known tones through the real engine: +6.0 and -6.0 dB, as calculated. The saved levels were within 0.001 dB.
+- One test run of the lead used the user's session bus and may have opened a file dialog on the real desktop; tests are cut off from it now.
+- Not verified: real audio devices, a real Hyprland desktop, real file drop, compressed files as references.
+
+## 2026-12-28 | release | References
+
+- Astra 6.3 confirmed the band levels within 0.0014 dB and passed the bass fixes, the notes, the Mid + Side blend and the meter reset. It found four blockers in the references: averages across a break, audio after the cursor, a notice that named another reference, and long names that could not be read back.
+- Opus 5.6 fixed them and eight smaller points. It also fixed released faults: MP3s without a length header were measured only in part, an intact piped WAV was called damaged, and some file commands could act on another layout or window than the one that asked.
+- The lead ran 10 of Astra's cases on the final code, compared known tones again (+6.0 dB as calculated), and clicked "Name…" in the real app with another reference in focus.
+- These last fixes have not been read by a second model.

@@ -107,6 +107,16 @@ Every plot has a text for screen readers: what is shown, from when, and the read
 - After a change of the FFT size a line marks where the older rows were cleared, and a frozen picture names its own size.
 - The built-in layout "Bass" stacks waveform, spectrogram and bass. It comes after the user's layouts and gives way to one of the same name.
 
+## Compare with a reference
+
+- "Compare" in the spectrum graph switches to levels per third octave: the mean of the last 30 s of the input as a heavy line, the reference dashed, its maximum as a thin line. "Difference" shows input minus reference around zero. There are no verdict colours.
+- A reference comes from the next 30 s of the input or from a file. It is only in memory until it has a name. An interrupted capture can be viewed but not kept.
+- The offset moves the reference, never the input, and belongs to the panel. The reading gives the band, its number of bins, both levels and the difference.
+- The input's mean is one unbroken run, and its label gives the length of that run. Before a cursor it holds nothing after the cursor.
+- Small panels keep a label with name and time that opens the options. Differences beyond the axis get a mark. Bands with up to 4 bins say that nearby notes can spill into them.
+- The button of a notice acts on what the notice is about, whatever has the focus. A path form opens in the window that asked for it.
+- Only the same channel and method are compared; otherwise the panel says why not. A missing reference is named, and another can be chosen.
+
 ## Windows on Hyprland
 
 - Detached panels are real top-level windows, so Hyprland can tile, float, group, pin and move them between workspaces and monitors.

@@ -142,6 +142,11 @@ impl Stft {
         }
     }
 
+    #[cfg(test)]
+    pub fn capacities(&self) -> Vec<usize> {
+        self.history.iter().map(Vec::capacity).collect()
+    }
+
     pub fn clear(&mut self) {
         self.history.iter_mut().for_each(Vec::clear);
     }

@@ -40,6 +40,13 @@ pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
         empty_view(&mut content, area, cx);
     }
 
+    if cx.takes_files.is_none() {
+        invite_drop(ui, rect, "Drop to audit", cx);
+    }
+}
+
+/// Says what happens to a file that is held over the window.
+pub fn invite_drop(ui: &Ui, rect: Rect, text: &str, cx: &PanelCx<'_>) {
     let hovering = ui.input(|input| !input.raw.hovered_files.is_empty());
     if hovering {
         let tokens = cx.look.tokens;
@@ -52,7 +59,7 @@ pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
         ui.painter().text(
             frame.center(),
             Align2::CENTER_CENTER,
-            "Drop to audit",
+            text,
             font::strong(),
             tokens.text,
         );
@@ -221,6 +228,9 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
     if report.incomplete {
         let text = "Parts of the file could not be decoded. Readings marked * cover the rest.";
         note(ui, text, tokens.warning);
+    } else if report.open_end {
+        let text = "The file does not say how long it should be, so a missing end would not show.";
+        note(ui, text, tokens.text_faint);
     }
 
     ui.add_space(6.0);

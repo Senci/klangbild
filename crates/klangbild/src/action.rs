@@ -24,6 +24,14 @@ pub enum Action {
     Pan(Side),
     LinkPanel,
     Channel(ChannelMode),
+    /// Shows a spectrum beside a reference, or not.
+    Compare,
+    /// Measures the next half minute as a reference.
+    CaptureReference,
+    ReferenceFile,
+    KeepReference,
+    CancelReference,
+    NameReference,
     OpenFile,
     FollowDefault,
     PlayDemo,
@@ -142,6 +150,12 @@ pub const ACTIONS: &[Entry] = &[
     entry(Action::Add(Kind::Stereo), "add-stereo", "Add stereo field", "Panels", None),
     entry(Action::Add(Kind::Meters), "add-meters", "Add meters", "Panels", None),
     entry(Action::Add(Kind::Audit), "add-audit", "Add file audit", "Panels", None),
+    entry(Action::Compare, "compare", "Compare spectrum with a reference", "Compare", None),
+    entry(Action::CaptureReference, "capture-reference", "Use the next 30 s as reference", "Compare", None),
+    entry(Action::ReferenceFile, "reference-file", "Analyse a file as reference…", "Compare", None),
+    entry(Action::KeepReference, "keep-reference", "Stop the reference and keep it", "Compare", None),
+    entry(Action::CancelReference, "cancel-reference", "Cancel the reference", "Compare", None),
+    entry(Action::NameReference, "name-reference", "Name or rename reference…", "Compare", None),
     entry(Action::PanelOptions, "panel-options", "Panel options", "Panels", Some("O")),
     entry(Action::Maximize, "maximize", "Maximize or restore panel", "Panels", Some("M")),
     entry(Action::DuplicatePanel, "duplicate-panel", "Duplicate panel", "Panels", Some("Ctrl+D")),
@@ -234,6 +248,12 @@ impl Action {
             Self::Channel(ChannelMode::Right) => "r only solo",
             Self::Channel(ChannelMode::Mid) => "m sum centre center",
             Self::Channel(ChannelMode::Side) => "s difference width",
+            Self::Compare => "difference match track mix third octave bands profile spectrum a b",
+            Self::CaptureReference => "capture record profile compare live track",
+            Self::ReferenceFile => "analyze profile compare track song master wav",
+            Self::KeepReference => "finish profile capture",
+            Self::CancelReference => "abort profile capture",
+            Self::NameReference => "save keep profile compare",
             Self::OpenFile => "analyse analyze measure check",
             Self::Add(Kind::Spectrum) => {
                 "graph analyser analyzer fft frequency curve average peak eq"
@@ -266,6 +286,14 @@ impl Action {
             Self::DeleteLayout => "remove",
             _ => "",
         }
+    }
+
+    /// Whether this acts on a spectrum, which need not be the panel in use.
+    pub fn needs_spectrum(self) -> bool {
+        matches!(
+            self,
+            Self::Compare | Self::CaptureReference | Self::ReferenceFile | Self::NameReference
+        )
     }
 
     /// Whether this acts on the panel in use.
