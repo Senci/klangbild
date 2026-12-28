@@ -593,9 +593,9 @@ pub fn section(ui: &mut Ui, look: &Look, title: &str, note: &str) {
     ui.add_space(2.0);
 }
 
-/// What a scroll bar takes from the content. A press this close to it would move the bar as well and
-/// scroll the target away, so controls keep more distance than egui looks around the pointer.
-pub const BAR: f32 = 16.0;
+/// The width of a scroll bar, which floats over the content. A control below it would scroll away
+/// when it is pressed there.
+pub const BAR: f32 = 10.0;
 
 /// The inside of a popup with settings. All of it scrolls, because in a small window nothing beside
 /// the scrolled part would leave room for it.

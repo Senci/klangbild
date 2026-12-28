@@ -345,9 +345,9 @@ fn the_outermost_choices_take_real_clicks() {
                 let target = find(&mut bench, choice.id);
                 let target = target.unwrap_or_else(|| panic!("{case} is never there"));
                 let edge = if is_left {
-                    target.rect.left() + 2.0
+                    target.rect.left() + 0.5
                 } else {
-                    target.rect.right() - 2.0
+                    target.rect.right() - 0.5
                 };
                 click(&mut bench, Pos2::new(edge, target.rect.center().y));
                 let mut now = targets(&bench, true).into_iter();
