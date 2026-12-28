@@ -18,6 +18,7 @@ mod preferences;
 mod reference;
 mod render;
 mod settings;
+mod shares;
 mod slice;
 #[cfg(test)]
 mod tasks;

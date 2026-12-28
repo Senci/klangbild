@@ -119,6 +119,7 @@ Every plot has a text for screen readers: what is shown, from when, and the read
 
 ## Windows on Hyprland
 
+- A small window shows split panels with shares that fit, but keeps the ones the user set. They come back when there is room again. Only moving a divider, resetting a share or changing the arrangement changes them.
 - Detached panels are real top-level windows, so Hyprland can tile, float, group, pin and move them between workspaces and monitors.
 - Each window has a stable, distinct app ID or title for window rules, documented for users. Titles do not change with the signal.
 - A bare mode hides all chrome, so a tiled window shows only the signal.

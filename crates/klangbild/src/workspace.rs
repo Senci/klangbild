@@ -2,15 +2,16 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{Id, LayerId, Order, Rect, Ui, Vec2, pos2, vec2};
+use eframe::egui::{Context, Id, LayerId, Order, Rect, Vec2, pos2, vec2};
 use egui_dock::DockState;
 
 use crate::{
     layout::{
-        Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Places, Side, Space, View,
-        WindowLayout, free_number, window_size,
+        Axis, Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Places, Side, Space,
+        View, WindowLayout, free_number, window_size,
     },
     settings::{OnClose, SPAN_RANGE},
+    shares::Fits,
 };
 
 const REOPENABLE: usize = 20;
@@ -27,6 +28,7 @@ pub struct Window {
     pub number: u32,
     pub dock: DockState<Panel>,
     places: Places,
+    fits: Fits,
     /// Whether the floating groups were drawn at their real size already.
     placed: bool,
     /// Size asked for when the window opens. It stays constant, so that a resize by the
@@ -49,6 +51,7 @@ impl Window {
             number: layout.number,
             dock,
             places,
+            fits: Fits::default(),
             placed: false,
             requested: size,
             size,
@@ -62,15 +65,23 @@ impl Window {
         Space::from_dock(&self.dock, &self.places)
     }
 
+    /// Lets the dock draw into an area, with shares that fit there. Those that the user asked for
+    /// stay, unless a divider is dragged.
+    pub fn draw(&mut self, ctx: &Context, area: Rect, draw: impl FnOnce(&mut DockState<Panel>)) {
+        let may_drop = ctx.input(|input| input.pointer.any_released());
+        self.fits = Fits::draw(&mut self.dock, area, &self.places, may_drop, draw);
+        self.note_places(ctx);
+    }
+
     /// Notes where the floating groups are. Called right after the dock was drawn into `ui`.
-    pub fn note_places(&mut self, ui: &Ui) {
+    fn note_places(&mut self, ctx: &Context) {
         if !std::mem::replace(&mut self.placed, true) {
             // egui does not know the size of a new window at first and can move it away from an
             // edge, so it is placed once more.
             for (surface, [x, y, ..]) in &self.places {
                 if let Some(state) = self.dock.get_window_state_mut(*surface) {
                     state.set_position(pos2(*x, *y));
-                    ui.ctx().request_repaint();
+                    ctx.request_repaint();
                 }
             }
             return;
@@ -79,7 +90,7 @@ impl Window {
         for (surface, _) in self.dock.iter_surfaces_indexed() {
             // The dock draws them as egui windows with this ID.
             let id = Id::unique(format!("window {surface:?}"));
-            let drawn = ui.memory(|memory| {
+            let drawn = ctx.memory(|memory| {
                 // egui also remembers windows that are gone.
                 let layer = LayerId::new(Order::Middle, id);
                 let visible = memory.areas().is_visible(&layer);
@@ -139,6 +150,7 @@ impl Window {
 
     fn show(&mut self, space: &Space, focus: Option<PanelId>) {
         (self.dock, self.places) = space.to_dock(focus);
+        self.fits = Fits::default();
         self.placed = false;
         let exists = |id| space.group(id).is_some();
         self.maximized = self.maximized.filter(|id| exists(*id));
@@ -322,6 +334,22 @@ impl Workspace {
         Ok(result)
     }
 
+    /// Makes a panel larger or smaller by a part of what its divider divides, beginning with what is
+    /// on screen. Nothing changes if there is no room for that.
+    pub fn resize(
+        &mut self,
+        number: u32,
+        id: PanelId,
+        axis: Axis,
+        step: f32,
+    ) -> Result<(), Refused> {
+        let window = self.window(number).ok_or(NO_WINDOW)?;
+        let Some(share) = window.fits.step(&window.dock, id, axis, step) else {
+            return Ok(());
+        };
+        self.edit(number, |space| space.set_share(id, axis, share))
+    }
+
     /// Adds a panel next to the focused one: beside it if there is room, otherwise as a tab.
     pub fn add(&mut self, number: u32, panel: Panel) -> Result<(), Refused> {
         let id = panel.id;
@@ -497,7 +525,7 @@ mod tests {
         layout::{Floating, Kind, View, builtin},
         settings::Choice as _,
     };
-    use eframe::egui::{Context, RawInput, WidgetText};
+    use eframe::egui::{RawInput, Ui, WidgetText};
     use egui_dock::{DockArea, TabViewer};
     use serde_json::json;
 
@@ -829,10 +857,11 @@ mod tests {
                     ..Default::default()
                 };
                 let output = ctx.run_ui(input, |ui| {
-                    DockArea::new(&mut window.dock)
-                        .window_bounds(screen)
-                        .show_inside(ui, &mut Blank);
-                    window.note_places(ui);
+                    window.draw(&ctx, screen, |dock| {
+                        DockArea::new(dock)
+                            .window_bounds(screen)
+                            .show_inside(ui, &mut Blank);
+                    });
                 });
                 output.drop_without_applying_deltas();
             }

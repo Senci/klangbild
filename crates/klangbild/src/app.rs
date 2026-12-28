@@ -730,17 +730,18 @@ impl App {
             } else {
                 look.metrics.header
             };
-            DockArea::new(&mut window.dock)
-                .id(Id::unique(("dock", number)))
-                .style(theme::dock_style(&look.tokens, header, locked))
-                .draggable_tabs(!locked)
-                .show_close_buttons(!locked)
-                .tab_context_menus(false)
-                .show_leaf_close_all_buttons(false)
-                .show_leaf_collapse_buttons(false)
-                .window_bounds(area)
-                .show_inside(&mut content, &mut viewer);
-            window.note_places(&content);
+            window.draw(ui.ctx(), area, |dock| {
+                DockArea::new(dock)
+                    .id(Id::unique(("dock", number)))
+                    .style(theme::dock_style(&look.tokens, header, locked))
+                    .draggable_tabs(!locked)
+                    .show_close_buttons(!locked)
+                    .tab_context_menus(false)
+                    .show_leaf_close_all_buttons(false)
+                    .show_leaf_collapse_buttons(false)
+                    .window_bounds(area)
+                    .show_inside(&mut content, &mut viewer);
+            });
         }
         let Viewer {
             closed,
@@ -1810,15 +1811,10 @@ impl App {
             Action::Resize(side) => {
                 let grow = matches!(side, Side::Right | Side::Below);
                 let step = if grow { 0.03 } else { -0.03 };
-                let axis = side.axis();
-                let resized = self.workspace.edit(number, |space| {
-                    if let Some(id) = focused
-                        && let Some(share) = space.share(id, axis)
-                    {
-                        space.set_share(id, axis, share + step);
-                    }
-                });
-                self.explain(resized);
+                if let Some(id) = focused {
+                    let resized = self.workspace.resize(number, id, side.axis(), step);
+                    self.explain(resized);
+                }
             }
             Action::Equalize => {
                 let equal = self.workspace.edit(number, |space| space.equalize());
