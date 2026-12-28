@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     layout::{Panel, View},
-    widgets::number,
+    widgets::{hertz, hertz_apart, number, with_note},
 };
 
 /// Whether anybody listens. Nothing has to be put into words otherwise.
@@ -40,6 +40,12 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
             (time, link.reading.as_ref())
         }
     };
+    // A linked crosshair may mark a frequency without a local tooltip.
+    let linked_frequency = match (reading, link.mark.hz) {
+        (None, Some([low, high])) if low == high => cursor(&panel.view, low),
+        _ => None,
+    };
+    let reading = reading.map(String::as_str).or(linked_frequency.as_deref());
     let mut name = format!("{}: {time}", title(panel, &link.scene));
     if let View::Bass(_) = panel.view {
         let [price, ..] = Price::of(cx.live.seen(panel.linked)).texts();
@@ -54,11 +60,15 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
     if let Some(size) = other.filter(|_| is_main) {
         name += &format!(", FFT size {size}");
     }
+    if matches!(&panel.view, View::Spectrogram(view) if view.mid_side) {
+        name.push_str(". ");
+        name.push_str(super::spectrum::MID_SIDE_HELP);
+    }
     ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
         node.set_role(Role::Figure);
         node.set_label(name);
         if let Some(reading) = reading {
-            node.set_value(reading.as_str());
+            node.set_value(reading);
         }
     });
 }
@@ -85,4 +95,14 @@ fn time_of_reading(panel: &Panel, cx: &PanelCx<'_>) -> String {
     texts.extend(time);
     texts.extend(trigger.map(str::to_lowercase));
     texts.join(", ")
+}
+
+/// The frequency of a cursor that is set in another panel, with the digits of the readings here.
+fn cursor(view: &View, hz: f32) -> Option<String> {
+    let frequency = match view {
+        View::Bass(_) => hertz_apart(hz, 0.1),
+        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) => hertz(hz),
+        _ => return None,
+    };
+    Some(format!("Cursor {}", with_note(frequency, hz)))
 }

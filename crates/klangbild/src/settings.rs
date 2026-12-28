@@ -230,6 +230,9 @@ impl Checked for Settings {
 /// Display settings of a spectrogram or Mel panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spectrum {
+    /// Simultaneous Mid + Side colour blend. Spectrogram only; never changes the channel choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mid_side: bool,
     #[serde(
         default = "ChannelMode::usual",
         skip_serializing_if = "ChannelMode::is_usual"
@@ -252,6 +255,7 @@ pub struct Spectrum {
 impl Default for Spectrum {
     fn default() -> Self {
         Self {
+            mid_side: false,
             channel: ChannelMode::Stereo,
             scale: Scale::Log,
             min_hz: 30.0,
@@ -337,13 +341,15 @@ impl Default for Graph {
     }
 }
 
-/// Writes only the fields that differ from the default. Fails to compile if one is forgotten.
+/// Writes only the fields that differ from the default. Fails to compile if one is forgotten that is
+/// not named as unused.
 macro_rules! changed_fields {
-    ($settings:expr, $usual:expr, $serializer:expr, $type:ident { $($name:ident),+ $(,)? }) => {{
+    ($settings:expr, $usual:expr, $serializer:expr, $type:ident { $($name:ident),+ $(,)? }
+        $(without $unused:ident)?) => {{
         use serde::ser::SerializeMap as _;
         let usual = $usual;
         let mut map = $serializer.serialize_map(None)?;
-        let $type { $($name),+ } = $settings;
+        let $type { $($name,)+ $($unused: _)? } = $settings;
         $(if *$name != usual.$name {
             map.serialize_entry(stringify!($name), $name)?;
         })+
@@ -361,8 +367,8 @@ impl Serialize for Graph {
     }
 }
 
-/// Display settings of a bass panel: those of a spectrogram with other defaults. Only what differs
-/// from them is saved.
+/// Display settings of a bass panel: those of a spectrogram with other defaults, and without the
+/// blend of Mid and Side. Only what differs from them is saved.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bass(pub Spectrum);
 
@@ -386,7 +392,7 @@ impl Serialize for Bass {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         changed_fields!(&self.0, Self::default().0, serializer, Spectrum {
             channel, scale, min_hz, max_hz, min_db, max_db, seconds, palette, grid, labels, readout,
-        })
+        } without mid_side)
     }
 }
 
@@ -394,7 +400,8 @@ impl<'de> Deserialize<'de> for Bass {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
         let mut all = serde_json::to_value(Self::default().0).map_err(D::Error::custom)?;
-        let changed = serde_json::Map::deserialize(deserializer)?;
+        let mut changed = serde_json::Map::deserialize(deserializer)?;
+        changed.remove("mid_side");
         all.as_object_mut()
             .expect("settings are an object")
             .extend(changed);

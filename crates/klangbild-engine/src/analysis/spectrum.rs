@@ -131,7 +131,7 @@ impl Stft {
             window_sum: window.iter().map(|&w| w as f64).sum(),
             window_square_sum: window.iter().map(|&w| (w as f64).powi(2)).sum(),
             window,
-            history: vec![Vec::with_capacity(n); channels],
+            history: (0..channels).map(|_| Vec::with_capacity(n)).collect(),
             input: fft.make_input_vec(),
             bins: vec![fft.make_output_vec(); channels],
             scratch: fft.make_scratch_vec(),
@@ -359,5 +359,22 @@ impl Spectrum {
 
     pub fn width(&self) -> [Reading<f32>; WIDTH_BANDS] {
         self.width.readings()
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn every_channel_history_is_preallocated() {
+        for channels in [1, 2] {
+            let stft = Stft::new(channels, 256, 128);
+            assert!(
+                stft.history
+                    .iter()
+                    .all(|history| history.capacity() >= stft.n)
+            );
+        }
     }
 }

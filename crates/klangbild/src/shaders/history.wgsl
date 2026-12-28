@@ -14,7 +14,8 @@ struct View {
     level_offset: f32,
     logarithmic: u32,
     palette: u32,
-    _padding: vec2f,
+    // Mid + Side blend enabled, light theme enabled.
+    blend: vec2f,
     // Premultiplied colour of the lines that mark time without data.
     gap: vec4f,
 }
@@ -25,6 +26,7 @@ struct View {
 @group(0) @binding(2) var palettes: texture_2d<f32>;
 // First slot, number of rows, share of the next or (negative) previous row, and kinds of gaps.
 @group(0) @binding(3) var columns: texture_2d<u32>;
+@group(0) @binding(4) var side_history: texture_2d<u32>;
 
 // Bits of `Gap`.
 const LOST = 1u;
@@ -80,6 +82,66 @@ fn row_level(row: u32, low: f32, high: f32) -> f32 {
     return select(f32(loudest), 0.0, loudest <= 1u);
 }
 
+// Both components ALWAYS come from the same bin and row. Never combine independent maxima.
+fn bin_pair(row: u32, bin: i32) -> vec2f {
+    let slot = i32(row % textureDimensions(history).y);
+    let at = vec2i(clamp(bin, 0, i32(textureDimensions(history).x) - 1), slot);
+    let stored = vec2u(textureLoad(history, at, 0).r, textureLoad(side_history, at, 0).r);
+    if any(stored <= vec2u(1u)) { return vec2f(-1.0); }
+    let db = -110.0 + (vec2f(stored) - 1.0) * (130.0 / 65534.0);
+    return select(pow(vec2f(10.0), db * 0.1), vec2f(0.0), stored <= vec2u(2u));
+}
+
+fn pair_sum(pair: vec2f) -> f32 { return pair.x + pair.y; }
+
+fn row_pair(row: u32, low: f32, high: f32) -> vec2f {
+    if high - low < 1.0 {
+        let centre = (low + high) * 0.5;
+        let base = i32(floor(centre));
+        let a = bin_pair(row, base);
+        let b = bin_pair(row, base + 1);
+        if a.x < 0.0 || b.x < 0.0 { return select(b, a, fract(centre) < 0.5); }
+        return mix(a, b, fract(centre));
+    }
+    let last_bin = i32(textureDimensions(history).x) - 1;
+    let first = clamp(i32(ceil(low)), 0, last_bin);
+    let last = clamp(i32(ceil(high)) - 1, first, last_bin);
+    var pair = vec2f(-1.0);
+    for (var bin = first; bin <= last; bin++) {
+        let candidate = bin_pair(row, bin);
+        if pair_sum(candidate) > pair_sum(pair) { pair = candidate; }
+    }
+    return pair;
+}
+
+fn column_pair(column: vec4u, low: f32, high: f32) -> vec2f {
+    var pair = vec2f(-1.0);
+    for (var row = 0u; row < column.y; row++) {
+        let candidate = row_pair(column.x + row, low, high);
+        if pair_sum(candidate) > pair_sum(pair) { pair = candidate; }
+    }
+    let toward = bitcast<f32>(column.z);
+    if toward != 0.0 && pair.x >= 0.0 {
+        let slots = textureDimensions(history).y;
+        let other = row_pair(column.x + select(slots - 1u, 1u, toward > 0.0), low, high);
+        if other.x >= 0.0 { pair = mix(pair, other, abs(toward)); }
+    }
+    return pair;
+}
+
+fn blend_colour(fraction: f32, unit: f32) -> vec3f {
+    // Fixed luminance across hue: brightness follows stereo-equivalent mean power only.
+    let blue = vec3f(0.22, 0.52, 0.95);
+    let neutral = vec3f(0.55);
+    let amber = vec3f(0.95, 0.55, 0.12);
+    var hue = mix(blue, neutral, fraction * 2.0);
+    if fraction >= 0.5 { hue = mix(neutral, amber, (fraction - 0.5) * 2.0); }
+    hue *= 0.40 / dot(hue, vec3f(0.2126, 0.7152, 0.0722));
+    var background = vec3f(0.025, 0.030, 0.040);
+    if view.blend.y == 1.0 { background = vec3f(0.96); }
+    return mix(background, hue, unit);
+}
+
 @fragment
 fn fragment(in: Vertex) -> @location(0) vec4f {
     // Edges of this pixel, equal to those of its neighbours.
@@ -92,13 +154,25 @@ fn fragment(in: Vertex) -> @location(0) vec4f {
     let column = textureLoad(columns, vec2i(clamp(i32(pixel.x), 0, last), 0), 0);
     let toward = bitcast<f32>(column.z);
     var level = -1.0;
-    for (var row = 0u; row < column.y; row++) {
-        level = max(level, row_level(column.x + row, low, high));
+    if view.blend.x != 1.0 {
+        for (var row = 0u; row < column.y; row++) {
+            level = max(level, row_level(column.x + row, low, high));
+        }
+        if toward != 0.0 && level > 0.0 {
+            let other = row_level(column.x + select(slots - 1u, 1u, toward > 0.0), low, high);
+            if other > 0.0 {
+                level = mix(level, other, abs(toward));
+            }
+        }
     }
-    if toward != 0.0 && level > 0.0 {
-        let other = row_level(column.x + select(slots - 1u, 1u, toward > 0.0), low, high);
-        if other > 0.0 {
-            level = mix(level, other, abs(toward));
+
+    var pair = vec2f(-1.0);
+    if view.blend.x == 1.0 {
+        pair = column_pair(column, low, high);
+        level = -1.0;
+        if pair.x >= 0.0 {
+            let db = max(-110.0, 10.0 * log2(max(pair_sum(pair) * 0.5, 1e-11)) / log2(10.0));
+            level = 1.0 + (db + 110.0) * (65534.0 / 130.0);
         }
     }
 
@@ -125,6 +199,11 @@ fn fragment(in: Vertex) -> @location(0) vec4f {
     let a = textureLoad(palettes, vec2i(base, palette), 0).rgb;
     let b = textureLoad(palettes, vec2i(min(base + 1, 255), palette), 0).rgb;
     var colour = mix(a, b, fract(position));
+    if view.blend.x == 1.0 {
+        var fraction = 0.5;
+        if pair_sum(pair) > 0.0 { fraction = pair.y / pair_sum(pair); }
+        colour = blend_colour(fraction, position / 255.0);
+    }
     if missing {
         // Only a part of this pixel's time has no data: a veil marks it, and the peak shows through.
         let veil = min(view.gap * 2.0, vec4f(0.8));

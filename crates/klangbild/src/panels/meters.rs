@@ -7,7 +7,9 @@ use klangbild_core::{ChannelMeter, Meters as Values, Reading};
 
 use super::{PanelCx, notice, spoken::is_heard};
 use crate::{
+    action::Action,
     axis::round_values,
+    command::Command,
     cursor::{Cursor, Mark, ONLY_NEWEST, When},
     live::Signal,
     settings::{Choice as _, MeterItem, Meters},
@@ -156,6 +158,8 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
                             values,
                             view.target_lufs,
                             note.zip(Some(is_other)),
+                            cx.live.now().is_running() && !cx.live.holds(cx.link.linked),
+                            cx.commands,
                         );
                         rest = others;
                     }
@@ -337,7 +341,15 @@ pub fn grouped(count: u64) -> String {
 }
 
 /// `note` replaces the caption. Its flag says whether it is about the moment of the readings.
-fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, note: Option<(&str, bool)>) {
+fn loudness(
+    ui: &mut Ui,
+    look: &Look,
+    meters: &Values,
+    target: f32,
+    note: Option<(&str, bool)>,
+    enabled: bool,
+    commands: &mut Vec<Command>,
+) {
     let tokens = look.tokens;
     let [(_, main), others @ ..] = loudness_readings(meters);
     let painter = ui.painter().clone();
@@ -377,6 +389,44 @@ fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, note: Option
     let at = Rect::from_min_size(rect.left_top() + vec2(-1.0, 2.0), big.size());
     ui.painter().galley(at.min, big, tokens.text);
     let big = at;
+    let id = ui.scope_id().with("reset-loudness");
+    let help = "Reset loudness and all live meters, including peaks, clipping, DC, quiet-block RMS and lost-sample count. Measurement restarts; signal history is kept.";
+    let mut requested = ui.data(|data| data.get_temp::<f64>(id));
+    if enabled {
+        let response = ui.interact(big.expand(3.0), id, Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, "Reset loudness and live meters")
+        });
+        if response.clicked() {
+            commands.push(Command::Action(Action::ResetMeters));
+            let at = ui.input(|input| input.time);
+            requested = Some(at);
+            ui.data_mut(|data| data.insert_temp(id, at));
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                big.expand(3.0),
+                2.0,
+                Stroke::new(1.0, tokens.text),
+                egui::StrokeKind::Outside,
+            );
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if main.note.is_empty() {
+                help.to_owned()
+            } else {
+                format!("{}\n{help}", main.note)
+            });
+    } else {
+        ui.interact(big, id, Sense::hover())
+            .on_hover_text("Reset is available on a live, unheld reading.");
+    }
+    let feedback = requested.is_some_and(|at| ui.input(|input| input.time) - at < 1.5);
+    if feedback {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
     // Without room beside the number, the unit goes to the line below.
     let beside = big.right() + 6.0 + unit.size().x <= rect.right();
     let below = match distance(meters, target) {
@@ -405,7 +455,13 @@ fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, note: Option
         caption,
         Align2::LEFT_CENTER,
         width,
-        note.map_or(&below, |(text, _)| text),
+        if feedback {
+            "Reset requested"
+        } else if matches!(meters.loudness.integrated, Reading::Pending) && note.is_none() {
+            "Warming up"
+        } else {
+            note.map_or(&below, |(text, _)| text)
+        },
         font::label(),
         if note.is_some() {
             tokens.text_muted
@@ -413,7 +469,9 @@ fn loudness(ui: &mut Ui, look: &Look, meters: &Values, target: f32, note: Option
             tokens.text_faint
         },
     );
-    hint(ui, big, "integrated", main.note);
+    if !enabled {
+        hint(ui, big, "integrated", main.note);
+    }
     if let Some((_, true)) = note {
         let place = Rect::from_center_size(caption + vec2(used / 2.0, 0.0), vec2(used, 12.0));
         hint(ui, place, "moment", ONLY_NEWEST);
@@ -869,6 +927,83 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Meters) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicking_integrated_loudness_requests_reset() {
+        let ctx = egui::Context::default();
+        let look = crate::widgets::tests::look();
+        let values = Values::default();
+        let enabled = std::cell::Cell::new(false);
+        let mut commands = Vec::new();
+        let mut draw = |ui: &mut Ui| {
+            loudness(
+                ui,
+                &look,
+                &values,
+                -14.0,
+                None,
+                enabled.get(),
+                &mut commands,
+            );
+        };
+        let input = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input(vec![]), &mut draw);
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "\u{2013}" => {
+                    Some(text.pos + vec2(2.0, 2.0))
+                }
+                _ => None,
+            })
+            .unwrap();
+        output.drop_without_applying_deltas();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = || {
+            vec![
+                egui::Event::PointerMoved(position),
+                button(true),
+                button(false),
+            ]
+        };
+        let output = ctx.run_ui(input(events()), &mut draw);
+        output.drop_without_applying_deltas();
+        enabled.set(true);
+        let output = ctx.run_ui(input(vec![]), &mut draw);
+        output.drop_without_applying_deltas();
+        let output = ctx.run_ui(input(events()), &mut draw);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Reset requested")));
+        output.drop_without_applying_deltas();
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // A pointer click need not give a button keyboard focus. Navigate to it first.
+        let output = ctx.run_ui(input(vec![key(egui::Key::Tab)]), &mut draw);
+        output.drop_without_applying_deltas();
+        let output = ctx.run_ui(input(vec![key(egui::Key::Enter)]), &mut draw);
+        output.drop_without_applying_deltas();
+        assert_eq!(
+            commands,
+            vec![
+                Command::Action(Action::ResetMeters),
+                Command::Action(Action::ResetMeters)
+            ]
+        );
+    }
 
     #[test]
     fn a_problem_in_the_last_channel_is_named_first() {

@@ -288,7 +288,7 @@ fn the_pointer_reads_what_its_column_has_everywhere() {
                                 [place.floor(), place.ceil()].map(|it| f64::from(level(it as u64)));
                             Some(low + (high - low) * place.fract())
                         });
-                        let time = number_in(&parts[2]);
+                        let time = number_in(parts.last().unwrap());
                         let wanted = -(end as f64 - (from + to) / 2.0) / 48_000.0;
                         assert!(
                             (time - wanted).abs() < 0.0062 + span / pixels as f64 / 48_000.0,

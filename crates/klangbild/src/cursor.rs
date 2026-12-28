@@ -824,7 +824,9 @@ pub mod tests {
                     let texts = texts(&main);
                     let read = texts.iter().find_map(|text| text.split_once(" dBFS"));
                     let read = read.map(|(read, _)| read.replace('\u{2212}', "-"));
-                    let read = read.and_then(|read| read.rsplit(' ').next()?.parse::<f32>().ok());
+                    // A narrower tooltip can put the level on its own line.
+                    let read = read
+                        .and_then(|read| read.split_whitespace().next_back()?.parse::<f32>().ok());
                     let fits = read.is_some_and(|read| (read - loudest).abs() < 0.06);
                     if own.is_none() || !fits {
                         faults.push((points, scale, frame, read, loudest));
@@ -1988,6 +1990,69 @@ pub mod tests {
     }
 
     #[test]
+    fn mid_side_hover_and_accessibility_describe_pairs_mono_and_missing() {
+        use Projection::{Mid, Side, Stereo};
+        for (name, channels, spectra) in [
+            (
+                "paired",
+                Channels::Stereo,
+                vec![(Mid, -3.0103), (Side, -110.0)],
+            ),
+            ("missing", Channels::Stereo, vec![(Mid, -3.0103)]),
+            ("mono", Channels::Mono, vec![(Stereo, -15.0)]),
+        ] {
+            let mut bench = Bench::new(&format!("mid-side-{name}"));
+            bench.ctx.enable_accesskit();
+            let mut root = tabs("spectrogram");
+            root["tabs"][0]["settings"] = json!({"mid_side": true, "channel": "right"});
+            bench.arrange(json!({"windows": [{"number": 1, "root": root}]}));
+            bench.feed(vec![named("Synthetic", 1, channels)]);
+            bench.feed(rows(1, 0..1200, &spectra));
+            bench.act(Action::Freeze);
+            let text = reading(&mut bench, MAIN, 0, [0.8, 0.5]);
+            let title = if channels == Channels::Mono {
+                "Mono · Spectrogram"
+            } else {
+                "Mid + Side · Spectrogram"
+            };
+            // `reading` deliberately removes the pointer; put it back for the spoken value.
+            let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+            bench.pass(MAIN, vec![Event::PointerMoved(at(area, 0.8, 0.5))]);
+            let (label, value, shown) = heard(&mut bench, MAIN, title);
+            assert!(label.contains("(Mid power + Side power) / 2"), "{label}");
+            assert!(label.contains("Mono is neutral"), "{label}");
+            match name {
+                "paired" => {
+                    assert!(
+                        text.contains("Side share") && text.contains("6.0"),
+                        "{text}"
+                    );
+                    assert!(
+                        value.contains("Mid") && value.contains("Side share"),
+                        "{value}"
+                    );
+                    for label in ["Mid", "Equal", "Side"] {
+                        assert!(shown.iter().any(|s| s == label), "{shown:?}");
+                    }
+                }
+                "missing" => {
+                    assert!(text.contains("not analysed"), "{text}");
+                    assert!(!value.contains("Side share"), "{value}");
+                }
+                "mono" => {
+                    assert!(text.contains("M/S unavailable: mono source"), "{text}");
+                    assert!(!value.contains("Side share"), "{value}");
+                    assert!(
+                        shown.iter().any(|s| s == "Mono · M/S unavailable"),
+                        "{shown:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
     fn screen_readers_hear_what_a_plot_shows_from_when_and_at_the_cursor() {
         let mut bench = bench("spoken");
         bench.ctx.enable_accesskit();
@@ -2022,7 +2087,7 @@ pub mod tests {
         let shown = reading(&mut bench, MAIN, 0, [0.5, 0.5]);
         let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
         bench.pass(MAIN, vec![Event::PointerMoved(at(area, 0.5, 0.5))]);
-        assert!(shown.contains("dBFS"), "{shown}");
+        assert!(shown.contains("dBFS") && shown.contains("cents"), "{shown}");
         assert_eq!(
             hear(&mut bench, MAIN, "Spectrogram").1,
             shown.replace("   ", ", ")

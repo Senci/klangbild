@@ -94,11 +94,15 @@ impl Curve {
     }
 
     /// A line through these points in the way of this curve.
-    fn draw(self, points: &[eframe::egui::Pos2], look: &Look) -> Shape {
+    fn draw(
+        self,
+        points: impl AsRef<[eframe::egui::Pos2]> + Into<Vec<eframe::egui::Pos2>>,
+        look: &Look,
+    ) -> Shape {
         let stroke = self.stroke(look);
         match self {
-            Self::Highest => dashed(points, stroke),
-            _ => Shape::line(points.to_vec(), stroke),
+            Self::Highest => dashed(points.as_ref(), stroke),
+            _ => Shape::line(points.into(), stroke),
         }
     }
 }
@@ -399,9 +403,9 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         [pixels.start, pixels.end].map(|x| plot.left() + x as f32 / scale)
     };
     // The heavy line first, so that the fine ones stay visible on it.
-    let mut order: Vec<_> = traces.iter().collect();
-    order.sort_by_key(|trace| trace.curve != Curve::Mean);
-    for trace in order {
+    let mean = traces.iter().filter(|trace| trace.curve == Curve::Mean);
+    let others = traces.iter().filter(|trace| trace.curve != Curve::Mean);
+    for trace in mean.chain(others) {
         let Some(levels) = &trace.levels else {
             continue;
         };
@@ -418,7 +422,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
                     painter.rect_filled(bar, 0.0, tokens.text_muted.gamma_multiply(0.45));
                 } else {
                     let ends = [pos2(left, top), pos2(right - gap, top)];
-                    painter.add(trace.curve.draw(&ends, &cx.look));
+                    painter.add(trace.curve.draw(ends, &cx.look));
                 }
             }
             continue;
@@ -428,7 +432,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
             .into_iter()
             .map(|(bin, level)| pos2(x(partition.position(bin)), y(level)))
             .collect();
-        painter.add(trace.curve.draw(&points, &cx.look));
+        painter.add(trace.curve.draw(points, &cx.look));
     }
 
     if let Some(line) = legend {
@@ -511,6 +515,12 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let mut readout = Readout::default();
     readout.channel(shown.mono.and_then(|mono| view.channel.name(mono)));
     readout.0.extend(found.readout.0);
+    let hz = if pointer.is_some() {
+        axis.hz((pixel as f32 + 0.5) / width as f32)
+    } else {
+        mark.hz.expect("keyboard cursor has a frequency")[0]
+    };
+    readout.detail(format!("Cursor {}", crate::widgets::cursor_frequency(hz)));
     readout.age(shown.age.as_ref().filter(|_| !shown.is_now()));
     cx.link.reading = Some(readout.spoken());
     let left = centre(pixel) > plot.center().x;
@@ -703,7 +713,7 @@ fn show_legend(
             pos2(place.left() + SAMPLE, y - 2.5),
         ];
         if on {
-            ui.painter().add(curve.draw(&sample, &cx.look));
+            ui.painter().add(curve.draw(sample, &cx.look));
         }
         let at = pos2(place.left() + SAMPLE + 5.0, y - galley.size().y / 2.0);
         if !on {
@@ -734,7 +744,7 @@ pub fn legend(ui: &mut Ui, look: &Look) {
                 pos2(place.left(), place.center().y),
                 pos2(place.right(), place.center().y),
             ];
-            ui.painter().add(curve.draw(&ends, look));
+            ui.painter().add(curve.draw(ends, look));
             let text = RichText::new(curve.about()).font(font::label());
             ui.label(text.color(look.tokens.text_muted));
         });
@@ -1516,7 +1526,7 @@ mod tests {
         bench.feed(rows(2, 60..107, &[(Projection::Side, -50.0)]));
         put(&mut bench, id, None, Some(1500.0));
         let text = show(&mut bench).2;
-        let expected = "Side | 1.5 kHz | \u{2212}50.0 dBFS | mean \u{2212}50.0 dB | max not ready";
+        let expected = "Side | 1.5 kHz | \u{2212}50.0 dBFS | mean \u{2212}50.0 dB | max not ready | Cursor 1.5 kHz (F#6 +23 cents)";
         assert_eq!(text, expected);
 
         // A frozen graph shows any of them, and says which one it is.
@@ -1736,6 +1746,22 @@ mod tests {
             assert!(entry.score(wanted, "", "").is_some(), "{wanted}");
         }
         assert!(Kind::ALL.contains(&Kind::Spectrum));
+    }
+
+    #[test]
+    fn solid_curves_reuse_the_points_allocation() {
+        for curve in [Curve::Live, Curve::Mean] {
+            let points = vec![pos2(1.0, 2.0), pos2(3.0, 4.0), pos2(5.0, 6.0)];
+            let original = points.as_ptr();
+            let Shape::Path(path) = curve.draw(points, &look()) else {
+                panic!("expected a solid path");
+            };
+            assert_eq!(
+                path.points.as_ptr(),
+                original,
+                "{curve:?} copied its points"
+            );
+        }
     }
 
     #[test]

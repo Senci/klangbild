@@ -1,7 +1,7 @@
 ---
 title: Log
 type: log
-updated: 2026-12-27
+updated: 2026-12-28
 sources: []
 ---
 
@@ -221,3 +221,22 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 built contract, engine, panel and layout, and checked its tests with 23 deliberate faults. 359 app and 114 engine tests pass.
 - The lead played two tones 11.7 Hz apart through the real engine in a private PipeWire graph: two lines in the bass view, one pulsing band in the spectrogram.
 - Not verified: real audio devices, a real Hyprland desktop, a real screen reader, GPU load.
+
+## 2026-12-28 | build | Live loudness reset
+
+- The live integrated reading requests the existing meter reset, with hover scope, keyboard focus and brief request feedback. The worker starts fresh measurements without restarting the stream.
+- Tested with synthetic input and a headless UI; real audio, a desktop and a screen reader were not tested.
+
+## 2026-12-28 | build | Analysis buffers and spectrum drawing
+
+- Reserve each channel separately for the FFT and bandwidth meter. Tests check the capacity for mono and stereo.
+- Draw the mean first without sorting a temporary list. Solid curves hand their points to the painter without copying; a test checks allocation reuse.
+- Added [workspace Clippy checks](development.md#check). No claim about overall frame time or live CPU load.
+
+## 2026-12-28 | build | Mid + Side spectrogram
+
+- Added a per-panel blend with paired Mid and Side readings, a balance legend and stereo-mean brightness. Mono is labelled separately. See [rendering](rendering.md).
+
+## 2026-12-28 | build | Musical crosshair
+
+- Spectrogram, Mel and spectrum graph readings now relate cursor frequency to the nearest note. This is a conversion, not pitch detection.

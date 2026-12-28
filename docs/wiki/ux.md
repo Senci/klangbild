@@ -1,7 +1,7 @@
 ---
 title: User experience and customization
 type: concept
-updated: 2026-12-27
+updated: 2026-12-28
 sources:
   - docs/research/rendering.md
   - docs/research/benchmark-vision4x.md
@@ -47,6 +47,8 @@ If something would be lost on quitting, such as an unsaved change, an unfinished
 
 Mel bands without data are hatched, and the pointer says so. Commands that need a panel give that reason when none is focused.
 
+In a live, unheld meters panel, the integrated LUFS reading is a button: click it or focus and activate it to request a reset of all live meters. Its hover text names the scope; a brief "Reset requested" is not an acknowledgement. The existing Reset meters action and its configurable shortcut remain available.
+
 Klangbild never replaces a file whose content it does not know: exports only replace exported layouts or empty files, and settings changed from outside stay until the user chooses "Set aside".
 
 A settings file is read only if it holds `version`, `settings`, `current` and `layouts`, as every released version wrote them. Broken, partial and foreign files stay where they are, and the app says what is missing. If saving would drop or change anything in one of our own files, a checked copy is made first and its path is shown. The copy has to exist right before the first replacement; if it is gone, it is made again, and without one nothing is replaced.
@@ -57,6 +59,7 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 
 ## Linked time
 
+- The spectrogram, Mel and spectrum graph crosshair keeps Hz and adds the nearest equal-tempered note, octave and signed cents (A4 = 440 Hz, middle C = C4). This describes the cursor frequency, not a detected pitch or the strongest bin. Zero frequency has no note.
 - Pointing at a moment or frequency marks it in every linked panel and window. The value shown always belongs to the pixel and the moment pointed at.
 - Freeze and time zoom are shared. The wheel or `+`, `-` and `0` zoom, Shift with the wheel or the left and right arrows moves a frozen picture, Escape hides the cursor until the pointer moves.
 - `L` or the link button in the header gives a panel its own time. Without room for the button, the panel menu and the key remain; titles come first.
@@ -66,6 +69,7 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 
 ## Channels
 
+- Spectrogram options also offer **Mid + Side blend**, off by default and saved per panel. While it is on, channel selection is unavailable in options, the panel menu, palette and shortcuts; the controls explain that it resumes when the blend is off. Turning it off restores the unchanged channel choice and palette; Mel is unaffected. Its blue–neutral–amber legend explains balance and stereo-mean brightness. Tiny tiles omit the legend but retain the title and hover explanation. Mono is named as mono, never as measured equal Mid/Side. See [rendering](rendering.md) for pairing and missing-data behavior.
 - Spectrogram, Mel and oscilloscope each show stereo, left, right, mid or side, chosen in the options, the menu or the palette, with undo. Stereo is the default and looks as before.
 - The channel leads the title and every reading, except for stereo. Time for which a channel was not computed says so, for example "Side was not analysed"; it is never filled in.
 - Titles and names in the plot follow what is in view, not the newest source: "Mono", or "Side, Mono" for a mixed picture. The name of an earlier source stays readable while its end is out of view, and the toolbar names a frozen source only if that holds for every linked panel on screen. Otherwise it tells the picture and its end apart, for example "Frozen: Mic, end: DAW".

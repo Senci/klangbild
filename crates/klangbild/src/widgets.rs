@@ -709,6 +709,38 @@ pub fn hertz(hz: f32) -> String {
     }
 }
 
+/// Nearest equal-tempered note to a frequency, not a detected pitch.
+pub fn musical_note(hz: f32) -> Option<String> {
+    if !hz.is_finite() || hz <= 0.0 {
+        return None;
+    }
+    let semitones = 69.0 + 12.0 * (f64::from(hz) / 440.0).log2();
+    let nearest = semitones.round() as i32;
+    let cents = ((semitones - f64::from(nearest)) * 100.0).round() as i32;
+    let names = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    Some(format!(
+        "{}{} {:+} cents",
+        names[nearest.rem_euclid(12) as usize],
+        nearest.div_euclid(12) - 1,
+        cents
+    ))
+}
+
+/// Frequency and its nearest note, derived from the unrounded frequency.
+pub fn cursor_frequency(hz: f32) -> String {
+    with_note(hertz(hz), hz)
+}
+
+/// The same for a frequency that is already written down.
+pub fn with_note(frequency: String, hz: f32) -> String {
+    match musical_note(hz) {
+        Some(note) => format!("{frequency} ({note})"),
+        None => frequency,
+    }
+}
+
 /// Like [`hertz`], with as many digits as it takes to tell frequencies apart that are `step` Hz from
 /// each other.
 pub fn hertz_apart(hz: f32, step: f32) -> String {
@@ -744,6 +776,20 @@ pub mod tests {
         settings::{Accent, Density, ThemeChoice},
         theme,
     };
+
+    #[test]
+    fn musical_notes_use_exact_frequency_and_handle_non_notes() {
+        assert_eq!(cursor_frequency(440.0), "440 Hz (A4 +0 cents)");
+        assert_eq!(musical_note(261.62558).as_deref(), Some("C4 +0 cents"));
+        assert_eq!(musical_note(220.0).as_deref(), Some("A3 +0 cents"));
+        assert_eq!(musical_note(445.0).as_deref(), Some("A4 +20 cents"));
+        assert_eq!(musical_note(435.0).as_deref(), Some("A4 -20 cents"));
+        assert_ne!(musical_note(440.4), musical_note(440.0));
+        for hz in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(musical_note(hz), None);
+        }
+        assert_eq!(cursor_frequency(0.0), "0 Hz");
+    }
 
     pub fn look() -> Look {
         Look {

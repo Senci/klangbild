@@ -254,6 +254,40 @@ mod tests {
         })
     }
 
+    #[test]
+    fn resetting_live_meters_restarts_loudness_without_restarting_the_stream() {
+        let (mut writer, mut live, events) = setup();
+        for _ in 0..300 {
+            feed(&mut writer, 0.5, BLOCK);
+            live.drain(&Wishes::default(), &events);
+        }
+        let before = drain(&mut live, &events);
+        assert!(matches!(
+            meters(&before).unwrap().loudness.integrated,
+            Reading::Valid(_)
+        ));
+        let frame = live.analyzer.as_ref().unwrap().frame();
+        live.reset_meters();
+        assert_eq!(live.analyzer.as_ref().unwrap().frame(), frame);
+        for _ in 0..8 {
+            feed(&mut writer, 0.1, BLOCK);
+        }
+        let first = drain(&mut live, &events);
+        let first = meters(&first).unwrap();
+        assert_eq!(first.loudness.integrated, Reading::Pending);
+        assert!(first.channels[0].max_peak_dbfs < -19.0);
+        for _ in 0..300 {
+            feed(&mut writer, 0.1, BLOCK);
+            live.drain(&Wishes::default(), &events);
+        }
+        let after = drain(&mut live, &events);
+        assert!(matches!(
+            meters(&after).unwrap().loudness.integrated,
+            Reading::Valid(_)
+        ));
+        assert!(live.analyzer.as_ref().unwrap().frame() > frame);
+    }
+
     /// A chunk the graph flags as corrupted, after which nothing more arrives.
     fn corrupt(writer: &mut RtWriter, frames: usize) {
         let data = vec![0; frames * 4];
