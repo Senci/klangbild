@@ -674,4 +674,66 @@ mod tests {
             assert!(quiet[2].height() > LEAST - 1.5, "{quiet:?}");
         }
     }
+
+    /// Two windows with a divider each.
+    fn pair(name: &str) -> Bench {
+        let root = |a, b| split("column", tabs(a), tabs(b));
+        let mut bench = Bench::new(&format!("shares-{name}"));
+        bench.size = Some(vec2(700.0, 500.0));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": root("spectrogram", "scope") },
+            { "number": 2, "root": root("mel", "bass") },
+        ] }));
+        bench.settle();
+        bench
+    }
+
+    #[test]
+    fn one_drag_is_one_step_whichever_window_is_drawn_in_between() {
+        for (dragged, other) in [(MAIN, 2), (2, MAIN)] {
+            let mut bench = pair("steps");
+            let (before, steps) = (now(&bench), bench.app.history.steps);
+            let above = groups(&bench, dragged)[0];
+            let from = pos2(above.center().x, above.bottom());
+            bench.pass(dragged, vec![Event::PointerMoved(from)]);
+            bench.pass(dragged, vec![button(from, true)]);
+            for step in 1..=8 {
+                let at = from - vec2(0.0, 10.0 * step as f32);
+                bench.pass(dragged, vec![Event::PointerMoved(at)]);
+                for _ in 0..4 {
+                    // The pointer passes over it as well.
+                    bench.pass(other, vec![Event::PointerMoved(at)]);
+                }
+                assert_eq!(bench.app.history.steps, steps, "{dragged}: still held");
+            }
+            bench.pass(dragged, vec![button(from - vec2(0.0, 80.0), false)]);
+            bench.settle();
+            assert_eq!(bench.app.history.steps, steps + 1, "{dragged}");
+            let after = now(&bench);
+            assert!(after != before);
+            bench.act(Action::Undo);
+            assert_eq!(now(&bench), before, "{dragged}");
+            bench.act(Action::Redo);
+            assert_eq!(now(&bench), after, "{dragged}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_closes_during_a_drag_holds_nothing_up() {
+        let mut bench = pair("closes");
+        let above = groups(&bench, 2)[0];
+        let from = pos2(above.center().x, above.bottom());
+        bench.pass(2, vec![Event::PointerMoved(from)]);
+        bench.pass(2, vec![button(from, true)]);
+        bench.pass(2, vec![Event::PointerMoved(from - vec2(0.0, 40.0))]);
+        bench.closing = vec![2];
+        bench.frame();
+        bench.closing.clear();
+        assert!(bench.app.workspace.window(2).is_none());
+        // It would never end if something still waited for the button.
+        for _ in 0..20 {
+            bench.pass(MAIN, Vec::new());
+        }
+        assert_eq!(bench.app.settle, 0);
+    }
 }

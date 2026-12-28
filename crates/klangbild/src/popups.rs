@@ -455,3 +455,59 @@ fn options_close_as_they_did() {
     let mut panels = bench.app.workspace.panels();
     assert!(panels.all(|it| matches!(it.view, View::Spectrum(_))));
 }
+
+#[test]
+fn a_number_being_typed_is_one_step_whichever_window_is_drawn_in_between() {
+    let mut bench = Bench::new("popup-typed");
+    bench.ctx.enable_accesskit();
+    bench.size = Some(vec2(900.0, 700.0));
+    bench.arrange(json!({ "windows": [
+        { "number": 1, "root": tabs("spectrum") },
+        { "number": 2, "root": tabs("spectrum") },
+    ] }));
+    open_options(&mut bench);
+    let value = |bench: &Bench| {
+        let layout = serde_json::to_string(&bench.app.workspace.capture()).unwrap();
+        layout.contains("\"min_hz\":40")
+    };
+    let fields = targets(&bench, true).into_iter();
+    let mut fields = fields.filter(|it| it.role == Role::SpinButton);
+    let field = fields.next().unwrap();
+    click(&mut bench, field.rect.center());
+    let steps = bench.app.history.steps;
+    let keys = Modifiers::COMMAND;
+    let all = Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: keys,
+    };
+    bench.pass(MAIN, vec![all]);
+    for typed in ["4", "0"] {
+        bench.pass(MAIN, vec![Event::Text(typed.to_owned())]);
+        for _ in 0..4 {
+            bench.pass(2, vec![Event::PointerMoved(Pos2::new(9.0, 9.0))]);
+        }
+        assert_eq!(bench.app.history.steps, steps, "{typed}");
+    }
+    for event in press(Key::Enter) {
+        bench.pass(MAIN, vec![event]);
+    }
+    // The popup is still open, but nothing is being typed.
+    bench.pass(MAIN, Vec::new());
+    bench.settle();
+    assert!(value(&bench), "{:?}", bench.app.workspace.capture());
+    assert_eq!(bench.app.history.steps, steps + 1);
+
+    // A field that is left open there holds up nothing here.
+    click(&mut bench, field.rect.center());
+    bench.app.in_use = 2;
+    bench.pass(MAIN, vec![Event::WindowFocused(false)]);
+    bench.app.commands.push(Command::Action(Action::LockLayout));
+    bench.pass(2, vec![Event::WindowFocused(true)]);
+    for _ in 0..4 {
+        bench.pass(2, Vec::new());
+    }
+    assert_eq!(bench.app.settle, 0);
+}

@@ -111,7 +111,9 @@ pub struct App {
     configured: Option<AnalysisConfig>,
     styled: Option<(Look, f32, bool)>,
     /// Passes until changes are recorded, so that the dock can finish a drag first.
-    settle: u8,
+    pub settle: u8,
+    /// Windows with a drag or a number being typed, which no other window may record half done.
+    held: HashSet<u32>,
     /// Windows that closed but are still known to egui.
     leaving: Vec<u32>,
     /// The window that had the keyboard focus last.
@@ -488,6 +490,7 @@ impl App {
             configured: None,
             styled: None,
             settle: 0,
+            held: HashSet::new(),
             leaving: Vec::new(),
             in_use: MAIN,
             shown: vec![MAIN],
@@ -2268,8 +2271,18 @@ impl App {
             self.changed();
         }
         // One drag or one typed value is one step to undo.
-        let busy = ctx.input(|input| input.pointer.any_down()) || ctx.text_edit_focused();
-        if self.settle == 0 || busy {
+        let is_down = ctx.input(|input| input.pointer.any_down());
+        let is_typing = ctx.text_edit_focused();
+        // A field that was left open in a window without the keyboard holds up nothing elsewhere.
+        if is_down || (is_typing && self.in_use == number) {
+            self.held.insert(number);
+        } else {
+            self.held.remove(&number);
+        }
+        let workspace = &self.workspace;
+        self.held
+            .retain(|it| *it == MAIN || workspace.window(*it).is_some());
+        if self.settle == 0 || is_typing || !self.held.is_empty() {
             return;
         }
         // Neither does a turn of the wheel end between two notches.
