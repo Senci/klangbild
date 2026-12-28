@@ -2,10 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use klangbild_core::{AnalysisConfig, Edge, FLOOR_DB, Projection, TriggerMode};
+use klangbild_core::{AnalysisConfig, BASS_TOP_HZ, Edge, FLOOR_DB, Projection, TriggerMode};
 use serde::{Deserialize, Serialize};
 
-use crate::{action::Chord, lenient::Checked};
+use crate::{
+    action::Chord,
+    axis::{FREQUENCIES, is_allowed},
+    lenient::Checked,
+};
 
 /// One of a few named options.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -111,6 +115,12 @@ choices!(MeterItem {
 pub const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.7..=2.0;
 /// Time that a spectrogram can show, in seconds.
 pub const SPAN_RANGE: std::ops::RangeInclusive<f32> = 1.0..=40.0;
+// A slider changes what it cannot show, so all of them have the limits of the settings.
+pub const SCOPE_MS_RANGE: std::ops::RangeInclusive<f32> = 1.0..=200.0;
+pub const TRIGGER_RANGE: std::ops::RangeInclusive<f32> = -1.0..=1.0;
+/// Magnification and line width of oscilloscope and stereo field.
+pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 1.0..=64.0;
+pub const LINE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=5.0;
 pub const FFT_SIZES: [usize; 4] = [1024, 2048, 4096, 8192];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -207,8 +217,8 @@ impl Checked for Settings {
     fn check(&self) -> bool {
         SCALE_RANGE.contains(&self.appearance.scale)
             && FFT_SIZES.contains(&self.analysis.fft_size)
-            && (1.0..=200.0).contains(&self.analysis.scope_ms)
-            && (-1.0..=1.0).contains(&self.analysis.trigger_level)
+            && SCOPE_MS_RANGE.contains(&self.analysis.scope_ms)
+            && TRIGGER_RANGE.contains(&self.analysis.trigger_level)
             && self
                 .shortcuts
                 .values()
@@ -261,14 +271,18 @@ impl Default for Spectrum {
     }
 }
 
+/// Lowest and highest level that a panel can be set to, and how far apart its own are at least.
+pub const LEVELS: [f32; 2] = [FLOOR_DB, 20.0];
+pub const LEAST_DB: f32 = 10.0;
+
+fn are_levels(min: f32, max: f32) -> bool {
+    min >= LEVELS[0] && max <= LEVELS[1] && max >= min + LEAST_DB
+}
+
 impl Checked for Spectrum {
     fn check(&self) -> bool {
-        self.min_hz >= 10.0
-            && self.max_hz <= 96_000.0
-            && self.max_hz >= self.min_hz * 1.5
-            && self.min_db >= FLOOR_DB
-            && self.max_db <= 20.0
-            && self.max_db >= self.min_db + 10.0
+        is_allowed([self.min_hz, self.max_hz], FREQUENCIES)
+            && are_levels(self.min_db, self.max_db)
             && SPAN_RANGE.contains(&self.seconds)
     }
 }
@@ -327,36 +341,86 @@ impl Default for Graph {
     }
 }
 
-impl Serialize for Graph {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+/// Writes only the fields that differ from the default. Fails to compile if one is forgotten that is
+/// not named as unused.
+macro_rules! changed_fields {
+    ($settings:expr, $usual:expr, $serializer:expr, $type:ident { $($name:ident),+ $(,)? }
+        $(without $unused:ident)?) => {{
         use serde::ser::SerializeMap as _;
-        let usual = Self::default();
-        let mut map = serializer.serialize_map(None)?;
-        macro_rules! fields {
-            ($($name:ident),+) => {
-                // Fails to compile if one is forgotten.
-                let Self { $($name),+ } = self;
-                $(if *$name != usual.$name {
-                    map.serialize_entry(stringify!($name), $name)?;
-                })+
-            };
-        }
-        fields!(
-            channel, scale, min_hz, max_hz, min_db, max_db, live, mean, max, columns, grid, labels,
-            readout
-        );
+        let usual = $usual;
+        let mut map = $serializer.serialize_map(None)?;
+        let $type { $($name,)+ $($unused: _)? } = $settings;
+        $(if *$name != usual.$name {
+            map.serialize_entry(stringify!($name), $name)?;
+        })+
         map.end()
+    }};
+}
+
+impl Serialize for Graph {
+    #[rustfmt::skip]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        changed_fields!(self, Self::default(), serializer, Self {
+            channel, scale, min_hz, max_hz, min_db, max_db, live, mean, max, columns, grid, labels,
+            readout,
+        })
+    }
+}
+
+/// Display settings of a bass panel: those of a spectrogram with other defaults, and without the
+/// blend of Mid and Side. Only what differs from them is saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bass(pub Spectrum);
+
+impl Bass {
+    /// Lowest and highest frequency that it can show.
+    pub const RANGE: [f32; 2] = [FREQUENCIES[0], BASS_TOP_HZ as f32];
+}
+
+impl Default for Bass {
+    fn default() -> Self {
+        Self(Spectrum {
+            min_hz: 20.0,
+            max_hz: Self::RANGE[1],
+            ..Spectrum::default()
+        })
+    }
+}
+
+impl Serialize for Bass {
+    #[rustfmt::skip]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        changed_fields!(&self.0, Self::default().0, serializer, Spectrum {
+            channel, scale, min_hz, max_hz, min_db, max_db, seconds, palette, grid, labels, readout,
+        } without mid_side)
+    }
+}
+
+impl<'de> Deserialize<'de> for Bass {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut all = serde_json::to_value(Self::default().0).map_err(D::Error::custom)?;
+        let mut changed = serde_json::Map::deserialize(deserializer)?;
+        changed.remove("mid_side");
+        all.as_object_mut()
+            .expect("settings are an object")
+            .extend(changed);
+        Spectrum::deserialize(all)
+            .map(Self)
+            .map_err(D::Error::custom)
+    }
+}
+
+impl Checked for Bass {
+    fn check(&self) -> bool {
+        self.0.check() && is_allowed([self.0.min_hz, self.0.max_hz], Self::RANGE)
     }
 }
 
 impl Checked for Graph {
     fn check(&self) -> bool {
-        self.min_hz >= 10.0
-            && self.max_hz <= 96_000.0
-            && self.max_hz >= self.min_hz * 1.5
-            && self.min_db >= FLOOR_DB
-            && self.max_db <= 20.0
-            && self.max_db >= self.min_db + 10.0
+        is_allowed([self.min_hz, self.max_hz], FREQUENCIES)
+            && are_levels(self.min_db, self.max_db)
             && self.columns.is_none_or(|it| Self::COLUMNS.contains(&it))
     }
 }
@@ -435,7 +499,7 @@ impl Default for Scope {
 
 impl Checked for Scope {
     fn check(&self) -> bool {
-        (1.0..=64.0).contains(&self.gain) && (0.5..=5.0).contains(&self.width)
+        ZOOM_RANGE.contains(&self.gain) && LINE_RANGE.contains(&self.width)
     }
 }
 
@@ -463,11 +527,15 @@ impl Default for Stereo {
     }
 }
 
+impl Stereo {
+    pub const AFTERGLOW: std::ops::RangeInclusive<f32> = 0.02..=3.0;
+}
+
 impl Checked for Stereo {
     fn check(&self) -> bool {
-        (1.0..=64.0).contains(&self.gain)
-            && (0.5..=5.0).contains(&self.width)
-            && (0.02..=3.0).contains(&self.afterglow)
+        ZOOM_RANGE.contains(&self.gain)
+            && LINE_RANGE.contains(&self.width)
+            && Self::AFTERGLOW.contains(&self.afterglow)
     }
 }
 
@@ -494,13 +562,19 @@ impl Default for Meters {
     }
 }
 
+impl Meters {
+    pub const TARGETS: std::ops::RangeInclusive<f32> = -40.0..=-5.0;
+    pub const PEAK_LIMITS: std::ops::RangeInclusive<f32> = -20.0..=3.0;
+    pub const FLOORS: std::ops::RangeInclusive<f32> = -90.0..=-20.0;
+}
+
 impl Checked for Meters {
     fn check(&self) -> bool {
         let unique = |(index, item)| !self.items[..index].contains(item);
         self.items.iter().enumerate().all(unique)
-            && (-40.0..=-5.0).contains(&self.target_lufs)
-            && (-20.0..=3.0).contains(&self.peak_limit)
-            && (-90.0..=-20.0).contains(&self.floor_db)
+            && Self::TARGETS.contains(&self.target_lufs)
+            && Self::PEAK_LIMITS.contains(&self.peak_limit)
+            && Self::FLOORS.contains(&self.floor_db)
     }
 }
 

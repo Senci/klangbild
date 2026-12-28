@@ -2,7 +2,7 @@
 //! sources on it, and the ways to move along it.
 
 use eframe::egui::{
-    Align2, Color32, Pos2, Rect, Response, Ui, emath::GuiRounding as _, pos2, vec2,
+    Align2, Color32, Pos2, Rect, Response, Stroke, Ui, emath::GuiRounding as _, pos2, vec2,
 };
 
 use super::{Kinds, PanelCx, Readout, faint, label, name_channel, pixel_at, pixels, tag};
@@ -11,8 +11,8 @@ use crate::{
     command::Command,
     cursor::When,
     layout::PanelId,
-    live::{Live, Signal},
-    settings::{ChannelMode, SPAN_RANGE},
+    live::{Layer, Live, Signal},
+    settings::SPAN_RANGE,
     theme::font,
     time::{Moment, Part, Place, Strip, Timeline},
     widgets::{elided, hertz, number, setting, slider},
@@ -64,25 +64,27 @@ impl TimeAxis {
     /// place to start from it is the middle.
     ///
     /// `held` returns a position if the view has something there, or else the next one in a
-    /// direction (forward if that is set). What it does not have is stepped over.
+    /// direction (forward if that is set). What it does not have is stepped over. `hop` is how far
+    /// apart its rows are.
     pub fn step(
         &self,
         timeline: &Timeline,
+        hop: f64,
         held: impl Fn(f64, bool) -> Option<f64>,
         known: Option<f64>,
         towards: f64,
     ) -> Option<Moment> {
         let first = (self.edge - self.span).max(timeline.oldest() as f64);
         let start = known.unwrap_or((first + self.edge) / 2.0);
-        let far = (self.span / 100.0).max(timeline.hop());
+        let far = (self.span / 100.0).max(hop);
         let shown = |place: &f64| *place >= first && self.holds(*place);
         let next = |forward| held(start + towards * far, forward).filter(shown);
         // The last place on screen in a direction, for a step that is too long for what is left.
         let last = |forward: bool| {
             let (edge, back) = if forward {
-                (self.edge - 1.0, -timeline.hop())
+                (self.edge - 1.0, -hop)
             } else {
-                (first, timeline.hop())
+                (first, hop)
             };
             let nearest = held(edge, !forward)?;
             // The nearest one can be just outside.
@@ -295,13 +297,54 @@ pub fn tell_forgotten(ui: &Ui, plot: Rect, axis: &TimeAxis, cx: &PanelCx<'_>) {
     }
 }
 
+/// Says where the rows of another FFT size end, and why they are gone.
+pub fn tell_cleared(ui: &Ui, plot: Rect, axis: &TimeAxis, cx: &PanelCx<'_>) {
+    let signal = cx.live.seen(cx.link.linked);
+    let timeline = &signal.timeline;
+    let Some(end) = timeline.resized() else {
+        return;
+    };
+    let (from, to) = (axis.x(plot, timeline.oldest() as f64), axis.x(plot, end));
+    if to <= plot.left() || to >= plot.right() {
+        return;
+    }
+    let color = cx.look.tokens.text_faint;
+    ui.painter()
+        .vline(to, plot.y_range(), Stroke::new(1.0, color));
+    let from = from.max(plot.left());
+    let size = signal.fft_size(Layer::Stft);
+    if to - from > 76.0 {
+        elided(
+            ui.painter(),
+            pos2((from + to) / 2.0, plot.center().y),
+            Align2::CENTER_CENTER,
+            to - from - 16.0,
+            &format!("Cleared when the FFT size changed to {size}"),
+            font::small(),
+            color,
+        );
+    }
+}
+
+/// Names the FFT size of a picture that nothing is added to, if that is not the one that is set.
+pub fn tell_size(ui: &Ui, plot: Rect, cx: &PanelCx<'_>) {
+    let signal = cx.live.seen(cx.link.linked);
+    if let Some(size) = signal.other_size(cx.settings.analysis.fft_size) {
+        let text = format!("FFT {size}");
+        label(ui, &cx.look, plot, Align2::LEFT_BOTTOM, &text);
+    }
+}
+
+/// What a reading says there.
+pub const CLEARED: &str = "cleared by another FFT size";
+
 /// Says in the picture which part of it is from which channel and source, as far as nothing else
 /// does.
 pub fn name_parts(
     ui: &Ui,
     plot: Rect,
     axis: &TimeAxis,
-    channel: ChannelMode,
+    name: impl Fn(bool) -> Option<&'static str>,
     parts: &[Part<'_>],
     ruler: bool,
     cx: &PanelCx<'_>,
@@ -319,15 +362,15 @@ pub fn name_parts(
         }
     }
     if let [(_, mono)] = kinds[..] {
-        name_channel(ui, plot, channel.name(mono), cx);
+        name_channel(ui, plot, name(mono), cx);
     } else if kinds.is_empty() {
         let mono = cx.live.seen(cx.link.linked).is_mono();
-        name_channel(ui, plot, channel.name(mono), cx);
+        name_channel(ui, plot, name(mono), cx);
     } else {
         let fits = |(place, _): &(Rect, bool)| place.width() >= 56.0;
         if cx.titled || kinds.iter().all(fits) {
             for (place, mono) in kinds.iter().filter(|it| fits(it)) {
-                if let Some(name) = channel.name(*mono) {
+                if let Some(name) = name(*mono) {
                     let at = place.min + vec2(6.0, 6.0);
                     let name = Readout::new(name);
                     tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, *place);
@@ -338,7 +381,7 @@ pub fn name_parts(
                 stereo: true,
                 mono: true,
             };
-            name_channel(ui, plot, both.name(channel).as_deref(), cx);
+            name_channel(ui, plot, both.name(name).as_deref(), cx);
         }
     }
     if ruler {

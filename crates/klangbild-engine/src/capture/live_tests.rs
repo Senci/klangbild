@@ -11,8 +11,8 @@ use std::{
 };
 
 use klangbild_core::{
-    Channels, Command, Demand, Engine, Event, Meters, Projection, SourceId, SourceInfo, SourceKind,
-    SpectrumRow, Status, WaveBlock,
+    Channels, Command, Demand, Engine, Event, Meters, Projection, Series, SourceId, SourceInfo,
+    SourceKind, SpectrumRow, Status, WaveBlock,
 };
 
 use crate::{
@@ -116,6 +116,7 @@ struct Ui<E> {
     sources: Vec<SourceInfo>,
     statuses: Vec<Status>,
     rows: Vec<SpectrumRow>,
+    bass: Vec<SpectrumRow>,
     waves: Vec<WaveBlock>,
     meters: Option<Meters>,
     stereo_frames: usize,
@@ -128,6 +129,7 @@ impl<E: Engine> Ui<E> {
             sources: Vec::new(),
             statuses: Vec::new(),
             rows: Vec::new(),
+            bass: Vec::new(),
             waves: Vec::new(),
             meters: None,
             stereo_frames: 0,
@@ -142,6 +144,7 @@ impl<E: Engine> Ui<E> {
                     println!("status: {s:?}");
                     self.statuses.push(s);
                 }
+                Event::Spectrum(row) if row.series == Series::Bass => self.bass.push(row),
                 Event::Spectrum(row) => self.rows.push(row),
                 Event::Wave { blocks, .. } => self.waves.extend_from_slice(&blocks),
                 Event::Meters(m) => self.meters = Some(m),
@@ -456,10 +459,57 @@ fn live_capture_in_an_isolated_graph() {
         ui.sources
     );
 
+    println!("two low notes, which only the bass series splits");
+    create_node("kb_low", "Audio/Sink", "FL FR");
+    let _low = play(&dir, "kb_low_a", "kb_low", 46.875, 0.25, 2);
+    let _high = play(&dir, "kb_low_b", "kb_low", 58.593_75, 0.25, 2);
+    ui.until("the source", |ui| {
+        ui.source(SourceKind::Output, "kb_low").is_some()
+    });
+    ui.engine.send(Command::Observe(Demand {
+        bass: Projection::ALL.to_vec(),
+        ..Demand::default()
+    }));
+    let low = ui.id(SourceKind::Output, "kb_low");
+    let (_, rows) = ui.capture(Command::Select(low), "kb_low");
+    ui.settle(Duration::from_millis(1500));
+    let epoch = rows[0].centre.epoch;
+    let bass: Vec<_> = ui.bass.iter().filter(|r| r.centre.epoch == epoch).collect();
+    // At least one second of rows that follow each other.
+    assert!(bass.len() > 24, "{}", bass.len());
+    for pair in bass.windows(2) {
+        let step = pair[1].centre.frame - pair[0].centre.frame;
+        assert!(pair[1].gap_before || step == 2048, "{step}");
+    }
+    let levels = |projection| {
+        let spectra = &bass.last().unwrap().spectra;
+        let own = spectra.iter().find(|it| it.projection == projection);
+        own.unwrap().stft_db.clone()
+    };
+    let side = levels(Projection::Side);
+    for projection in [Projection::Stereo, Projection::Left, Projection::Right] {
+        let levels = levels(projection);
+        println!(
+            "  {projection:?}: bin 16 {:.2}, 18 {:.2}, 20 {:.2} dBFS",
+            levels[16], levels[18], levels[20]
+        );
+        assert!((levels[16] + 12.04).abs() < 0.1 && (levels[20] + 12.04).abs() < 0.1);
+        assert!(levels[18] < -90.0);
+    }
+    // Mid is 3 dB more than each of two equal channels, and nothing is in side.
+    assert!((levels(Projection::Mid)[16] + 9.03).abs() < 0.1);
+    assert!(side.iter().all(|level| *level < -100.0), "{side:?}");
+    ui.engine.send(Command::Observe(Demand::default()));
+    ui.settle(Duration::from_millis(200));
+    ui.bass.clear();
+    ui.settle(Duration::from_millis(400));
+    assert!(ui.bass.is_empty(), "nobody asks for it any more");
+
     println!("single channels, also of the next source");
     let asked = vec![Projection::Side, Projection::Mid];
     ui.engine.send(Command::Observe(Demand {
         spectra: asked,
+        bass: vec![Projection::Mid],
         wave: true,
     }));
     let (_, rows) = ui.capture(Command::FollowDefaultOutput, "kb_a");

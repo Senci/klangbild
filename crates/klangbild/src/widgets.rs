@@ -730,8 +730,15 @@ pub fn musical_note(hz: f32) -> Option<String> {
 
 /// Frequency and its nearest note, derived from the unrounded frequency.
 pub fn cursor_frequency(hz: f32) -> String {
-    let frequency = hertz(hz);
-    musical_note(hz).map_or(frequency.clone(), |note| format!("{frequency} ({note})"))
+    with_note(hertz(hz), hz)
+}
+
+/// The same for a frequency that is already written down.
+pub fn with_note(frequency: String, hz: f32) -> String {
+    match musical_note(hz) {
+        Some(note) => format!("{frequency} ({note})"),
+        None => frequency,
+    }
 }
 
 /// Like [`hertz`], with as many digits as it takes to tell frequencies apart that are `step` Hz from

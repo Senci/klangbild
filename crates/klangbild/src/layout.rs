@@ -16,7 +16,8 @@ use serde_json::Value;
 use crate::{
     lenient,
     settings::{
-        ChannelMode, Choice as _, Graph, Meters, Scale, Scope, Spectrum, Stereo, Wave, choices,
+        Bass, ChannelMode, Choice as _, Graph, Meters, Scale, Scope, Spectrum, Stereo, Wave,
+        choices,
     },
 };
 
@@ -41,6 +42,7 @@ choices!(
     Kind {
         Spectrogram = "Spectrogram",
         Mel = "Mel",
+        Bass = "Bass",
         Spectrum = "Spectrum",
         Waveform = "Waveform",
         Scope = "Oscilloscope",
@@ -83,6 +85,7 @@ impl Side {
 pub enum View {
     Spectrogram(Spectrum),
     Mel(Spectrum),
+    Bass(Bass),
     Spectrum(Graph),
     Waveform(Wave),
     Scope(Scope),
@@ -96,6 +99,7 @@ impl View {
         match kind {
             Kind::Spectrogram => Self::Spectrogram(Spectrum::default()),
             Kind::Mel => Self::Mel(Spectrum::default()),
+            Kind::Bass => Self::Bass(Bass::default()),
             Kind::Spectrum => Self::Spectrum(Graph::default()),
             Kind::Waveform => Self::Waveform(Wave::default()),
             Kind::Scope => Self::Scope(Scope::default()),
@@ -108,7 +112,9 @@ impl View {
     /// Seconds of history on screen, if it shows any.
     pub fn span(&self) -> Option<f32> {
         match self {
-            Self::Spectrogram(view) | Self::Mel(view) => Some(view.seconds),
+            Self::Spectrogram(view) | Self::Mel(view) | Self::Bass(Bass(view)) => {
+                Some(view.seconds)
+            }
             Self::Waveform(view) => Some(view.seconds),
             _ => None,
         }
@@ -116,7 +122,9 @@ impl View {
 
     pub fn span_mut(&mut self) -> Option<&mut f32> {
         match self {
-            Self::Spectrogram(view) | Self::Mel(view) => Some(&mut view.seconds),
+            Self::Spectrogram(view) | Self::Mel(view) | Self::Bass(Bass(view)) => {
+                Some(&mut view.seconds)
+            }
             Self::Waveform(view) => Some(&mut view.seconds),
             _ => None,
         }
@@ -125,7 +133,9 @@ impl View {
     /// Which channel it shows, if that can be chosen.
     pub fn channel(&self) -> Option<ChannelMode> {
         match self {
-            Self::Spectrogram(view) | Self::Mel(view) => Some(view.channel),
+            Self::Spectrogram(view) | Self::Mel(view) | Self::Bass(Bass(view)) => {
+                Some(view.channel)
+            }
             Self::Spectrum(view) => Some(view.channel),
             Self::Waveform(view) => Some(view.channel),
             Self::Scope(view) => Some(view.channel),
@@ -135,7 +145,9 @@ impl View {
 
     pub fn channel_mut(&mut self) -> Option<&mut ChannelMode> {
         match self {
-            Self::Spectrogram(view) | Self::Mel(view) => Some(&mut view.channel),
+            Self::Spectrogram(view) | Self::Mel(view) | Self::Bass(Bass(view)) => {
+                Some(&mut view.channel)
+            }
             Self::Spectrum(view) => Some(&mut view.channel),
             Self::Waveform(view) => Some(&mut view.channel),
             Self::Scope(view) => Some(&mut view.channel),
@@ -147,6 +159,7 @@ impl View {
         match self {
             Self::Spectrogram(_) => Kind::Spectrogram,
             Self::Mel(_) => Kind::Mel,
+            Self::Bass(_) => Kind::Bass,
             Self::Spectrum(_) => Kind::Spectrum,
             Self::Waveform(_) => Kind::Waveform,
             Self::Scope(_) => Kind::Scope,
@@ -156,7 +169,7 @@ impl View {
         }
     }
 
-    fn parse(value: &Value, issues: &mut Vec<String>) -> Option<Self> {
+    pub fn parse(value: &Value, issues: &mut Vec<String>) -> Option<Self> {
         let kind = Kind::ALL
             .iter()
             .find(|kind| serde_json::to_value(kind).ok().as_ref() == value.get("kind"))?;
@@ -166,6 +179,7 @@ impl View {
         Some(match kind {
             Kind::Spectrogram => Self::Spectrogram(lenient::read(settings, issues)),
             Kind::Mel => Self::Mel(lenient::read(settings, issues)),
+            Kind::Bass => Self::Bass(lenient::read(settings, issues)),
             Kind::Spectrum => Self::Spectrum(lenient::read(settings, issues)),
             Kind::Waveform => Self::Waveform(lenient::read(settings, issues)),
             Kind::Scope => Self::Scope(lenient::read(settings, issues)),
@@ -1030,7 +1044,17 @@ pub fn free_number(windows: &[WindowLayout]) -> u32 {
 }
 
 /// Built-in layouts in menu order.
-pub const BUILTIN: [&str; 5] = ["Overview", "Spectrum", "Stereo", "Metering", "Two windows"];
+pub const BUILTIN: [&str; 6] = [
+    "Overview",
+    "Spectrum",
+    "Stereo",
+    "Metering",
+    "Two windows",
+    LATER,
+];
+/// The one that came later. It is listed after those of the user, so that these keep their places
+/// and shortcuts, and is left out if one of them has its name.
+pub const LATER: &str = "Bass";
 
 pub fn builtin(name: &str) -> Option<Layout> {
     let tabs = |kinds: &[Kind]| {
@@ -1080,6 +1104,11 @@ pub fn builtin(name: &str) -> Option<Layout> {
             0.55,
             tabs(&[Kind::Stereo]),
             column(0.45, tabs(&[Kind::Scope]), tabs(&[Kind::Spectrogram])),
+        )),
+        LATER => main(column(
+            0.3,
+            tabs(&[Kind::Waveform]),
+            column(0.5, tabs(&[Kind::Spectrogram]), tabs(&[Kind::Bass])),
         )),
         "Metering" => main(row(0.5, tabs(&[Kind::Meters]), tabs(&[Kind::Audit]))),
         "Two windows" => vec![

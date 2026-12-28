@@ -112,11 +112,9 @@ impl Link {
         self.cursor.is_some_and(steered)
     }
 
-    /// Says quietly in a corner what this view shows instead of the moment.
-    pub fn caption(&self, ui: &Ui, look: &Look, area: Rect, corner: Align2) {
-        let Some(text) = &self.note else {
-            return;
-        };
+    /// Says quietly in a corner what this view shows instead of the moment. Returns where.
+    pub fn caption(&self, ui: &Ui, look: &Look, area: Rect, corner: Align2) -> Option<Rect> {
+        let text = self.note.as_ref()?;
         let area = area.with_min_y(area.top().max(self.clear).min(area.bottom()));
         let tokens = look.tokens;
         let mut job = eframe::egui::text::LayoutJob::simple_singleline(
@@ -129,7 +127,7 @@ impl Link {
         let galley = ui.painter().layout_job(job);
         let size = galley.size() + vec2(8.0, 4.0);
         if width < 40.0 || size.y > area.height() {
-            return;
+            return None;
         }
         let place = corner.align_size_within_rect(size, area.shrink(4.0));
         ui.painter()
@@ -140,6 +138,7 @@ impl Link {
             ui.interact(place, ui.scope_id().with("note"), Sense::hover())
                 .on_hover_text(ONLY_NEWEST);
         }
+        Some(place)
     }
 }
 
@@ -158,6 +157,7 @@ pub mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::live::Layer;
     use crate::{
         action::Action,
         app::tests::Bench,
@@ -1129,7 +1129,7 @@ pub mod tests {
             (
                 signal.edge,
                 signal
-                    .ring(Default::default(), false)
+                    .ring(Default::default(), Layer::Stft)
                     .lock()
                     .unwrap()
                     .total(),
@@ -2496,7 +2496,7 @@ pub mod tests {
         let signal = feed.live.now();
         for projection in [Stereo, Left, Right] {
             let strip = Strip::new(signal.timeline.end() - 768.0, 690.0 * 512.0, 690);
-            let (columns, missing) = signal.columns(projection, &strip);
+            let (columns, missing) = signal.columns(projection, Layer::Stft, &strip);
             let gaps = columns.iter().filter(|column| column.gap().is_some());
             assert_eq!(gaps.count(), 0, "{projection:?}");
             assert!(!missing.contains(&true), "{projection:?}");
@@ -2532,6 +2532,7 @@ pub mod tests {
                 let EngineEvent::Spectrum(mut row) = event else {
                     unreachable!()
                 };
+                row.fft_size = fft_size;
                 for spectrum in &mut row.spectra {
                     spectrum.stft_db = vec![-20.0; fft_size / 2 + 1].into();
                 }
@@ -2553,9 +2554,12 @@ pub mod tests {
                     );
                     let feed = bench.feed_lock();
                     let signal = feed.live.view();
-                    let ring = signal.ring(Projection::ALL[index], false).lock().unwrap();
+                    let ring = signal
+                        .ring(Projection::ALL[index], Layer::Stft)
+                        .lock()
+                        .unwrap();
                     assert_eq!(ring.bins(), fft_size / 2 + 1);
-                    assert!(ring.stored(49, 7) > 1);
+                    assert!(ring.stored(at as u32 - 1, 7) > 1);
                 }
             }
             bench.act(Action::Freeze);
@@ -2630,6 +2634,7 @@ pub mod tests {
                     let EngineEvent::Spectrum(row) = event else {
                         unreachable!()
                     };
+                    row.fft_size = size;
                     for spectrum in &mut row.spectra {
                         let level = spectrum.stft_db[0];
                         spectrum.stft_db = vec![level; size / 2 + 1].into();
@@ -2691,7 +2696,9 @@ pub mod tests {
             let feed = bench.feed_lock();
             // At most every channel once for the running and once for the held picture.
             let one = (sizes.iter().max().unwrap() / 2 + 1 + klangbild_core::MEL_BANDS) * 2 * 4096;
-            assert!(crate::live::tests::memory(&feed.live) <= 10 * one);
+            assert!(
+                crate::live::tests::memory(&feed.live, klangbild_core::Series::Main) <= 10 * one
+            );
         }
         assert!(read > 250, "{read}");
     }
@@ -3048,6 +3055,7 @@ pub mod tests {
             ("spectrogram", "side"),
             ("spectrum", "side"),
             ("mel", "stereo"),
+            ("bass", "side"),
             ("scope", "mid"),
         ] {
             let mut bench = Bench::new("narrow-reading");
@@ -3059,6 +3067,11 @@ pub mod tests {
             ] }));
             let mut events = signal();
             events.retain(|event| !matches!(event, EngineEvent::Spectrum(_)));
+            if kind == "bass" {
+                // In the order in which it would arrive.
+                let low = [(Projection::Side, -18.8)];
+                events.splice(1..1, crate::panels::bass::bass(1, 0..290, &low));
+            }
             bench.feed(events);
             let peaks = levels([1.06, 0.86, 0.3, 0.2], -18.8);
             bench.feed(steady(1, 0..614_400, peaks));
@@ -3408,9 +3421,9 @@ pub mod tests {
     fn the_waveform_is_easy_to_find_and_changes_no_layout() {
         use crate::{
             action::ACTIONS,
-            layout::{BUILTIN, builtin},
+            layout::{BUILTIN, LATER, builtin},
         };
-        for name in BUILTIN {
+        for name in BUILTIN.into_iter().filter(|name| *name != LATER) {
             let layout = serde_json::to_string(&builtin(name).unwrap()).unwrap();
             assert!(!layout.contains("waveform"), "{name}");
         }
@@ -4239,7 +4252,7 @@ pub mod tests {
     #[test]
     fn a_header_has_room_for_its_state() {
         let mut bench = bench("header-room");
-        for kind in ["spectrogram", "mel", "scope", "stereo", "meters"] {
+        for kind in ["spectrogram", "mel", "bass", "scope", "stereo", "meters"] {
             bench.arrange(json!({ "windows": [
                 { "number": 1, "root": tabs("audit") },
                 { "number": 2, "root": tabs(kind) },
@@ -4273,6 +4286,7 @@ pub mod tests {
         for (kind, title) in [
             ("spectrogram", "Spectrogram"),
             ("mel", "Mel"),
+            ("bass", "Bass"),
             ("scope", "Oscilloscope"),
             ("stereo", "Stereo field"),
             ("meters", "Meters"),
@@ -4393,6 +4407,36 @@ pub mod tests {
             let stereo = read(1190.0);
             let left = stereo.contains("Left input over full scale");
             assert_eq!(left, name != "right", "{name}: {stereo}");
+        }
+    }
+
+    #[test]
+    fn opening_the_menu_of_a_panel_moves_no_divider() {
+        for (ratio, axis) in [(0.97, "row"), (0.985, "column"), (0.6, "row")] {
+            let mut bench = Bench::new("menu-share");
+            let mut root = split(axis, tabs("spectrogram"), tabs("meters"));
+            root["ratio"] = json!(ratio);
+            bench.arrange(json!({ "windows": [{ "number": 1, "root": root }] }));
+            bench.feed(signal());
+            bench.rest();
+            let before = bench.app.workspace.capture();
+            let to = pos2(500.0, 300.0);
+            let button = |pressed| Event::PointerButton {
+                pos: to,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+            bench.pass(MAIN, vec![button(true)]);
+            bench.pass(MAIN, vec![button(false)]);
+            let mut shown = String::new();
+            for _ in 0..4 {
+                shown = texts(&bench.pass(MAIN, Vec::new()).0).join("|");
+            }
+            let name = if axis == "row" { "Width" } else { "Height" };
+            assert!(shown.contains(name), "{shown}");
+            assert_eq!(bench.app.workspace.capture(), before, "{ratio} {axis}");
         }
     }
 }

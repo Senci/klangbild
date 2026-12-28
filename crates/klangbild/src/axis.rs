@@ -4,6 +4,44 @@ use klangbild_core::WIDTH_BAND_EDGES;
 
 use crate::settings::Scale;
 
+/// Lowest and highest frequency that a panel can be set to.
+pub const FREQUENCIES: [f32; 2] = [10.0, 96_000.0];
+/// How many times the lowest frequency the highest one has to be at least.
+const NARROWEST: f32 = 1.5;
+
+/// The highest frequency that a range can begin with if it ends with this one.
+pub fn highest_start(max: f32) -> f32 {
+    max / NARROWEST
+}
+
+/// The lowest frequency that a range can end with if it begins with this one.
+pub fn lowest_end(min: f32) -> f32 {
+    min * NARROWEST
+}
+
+/// Whether a range is wide enough. Whatever [`highest_start`] and [`lowest_end`] allow is, also
+/// after rounding.
+fn is_range(min: f32, max: f32) -> bool {
+    min <= highest_start(max) * 1.00001
+}
+
+/// Whether a panel with these limits can be set to a range.
+pub fn is_allowed([min, max]: [f32; 2], [lowest, highest]: [f32; 2]) -> bool {
+    min >= lowest && max <= highest && is_range(min, max)
+}
+
+/// What is shown of a range where there is only something between these limits: the range that is
+/// set, as far as they reach. If too little is left of it, the narrowest one below its end.
+pub fn shown_range([min, max]: [f32; 2], [lowest, highest]: [f32; 2]) -> [f32; 2] {
+    let max = max.max(lowest_end(lowest)).min(highest);
+    let min = min.max(lowest);
+    if is_range(min, max) {
+        [min, max]
+    } else {
+        [highest_start(max), max]
+    }
+}
+
 /// Frequency axis of a spectrogram: 0 is the bottom, 1 the top.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FrequencyAxis {
@@ -20,10 +58,18 @@ pub fn mel_to_hz(mel: f32) -> f32 {
     700.0 * (10f32.powf(mel / 2595.0) - 1.0)
 }
 
-/// Lowest and highest edge of the Mel filter bank.
+/// Lowest and highest edge of the Mel filter bank in Hz.
+pub fn mel_limits(sample_rate: u32) -> [f32; 2] {
+    [
+        WIDTH_BAND_EDGES[0],
+        (sample_rate as f32 / 2.0).min(20_000.0),
+    ]
+}
+
+/// The same in Mel.
 pub fn mel_range(sample_rate: u32) -> (f32, f32) {
-    let top = (sample_rate as f32 / 2.0).min(20_000.0);
-    (hz_to_mel(WIDTH_BAND_EDGES[0]), hz_to_mel(top))
+    let [low, high] = mel_limits(sample_rate).map(hz_to_mel);
+    (low, high)
 }
 
 impl FrequencyAxis {
@@ -136,8 +182,8 @@ fn nice_step(minimum: f32) -> f32 {
 }
 
 /// Texture column of a frequency in an STFT row, as a fractional bin.
-pub fn stft_bin(hz: f32, bins: usize, sample_rate: u32) -> f32 {
-    hz * 2.0 * (bins - 1) as f32 / sample_rate as f32
+pub fn stft_bin(hz: f32, fft_size: usize, sample_rate: u32) -> f32 {
+    hz * fft_size as f32 / sample_rate as f32
 }
 
 #[cfg(test)]
@@ -194,7 +240,7 @@ mod tests {
     #[test]
     fn bins_match_the_signal_definition() {
         // 1500 Hz at 48 kHz: STFT bin 64, and Mel band 26 centred at 1505.69 Hz.
-        assert_eq!(stft_bin(1500.0, 1025, 48_000), 64.0);
+        assert_eq!(stft_bin(1500.0, 2048, 48_000), 64.0);
     }
 
     #[test]

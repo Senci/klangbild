@@ -13,6 +13,19 @@ pub const WIDTH_BAND_EDGES: [f32; 6] = [20.0, 125.0, 500.0, 1000.0, 4000.0, 8000
 /// Samples in a whole [`WaveBlock`].
 pub const WAVE_BLOCK: usize = 32;
 
+/// Samples behind each row of [`Series::Bass`], from one row to the next, and the
+/// highest frequency in it.
+pub const BASS_FFT_SIZE: usize = 16_384;
+pub const BASS_HOP: usize = 2_048;
+pub const BASS_TOP_HZ: usize = 300;
+
+/// Bins of a row of [`Series::Bass`]: from 0 Hz to the last one that is not above
+/// [`BASS_TOP_HZ`] or Nyquist.
+pub fn bass_bins(sample_rate: u32) -> usize {
+    let last = BASS_TOP_HZ * BASS_FFT_SIZE / sample_rate.max(1) as usize;
+    last.min(BASS_FFT_SIZE / 2) + 1
+}
+
 /// A measurement that may not exist or may not be fully trustworthy.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Reading<T> {
@@ -90,6 +103,21 @@ impl Projection {
     pub const ALL: [Self; 5] = [Self::Stereo, Self::Left, Self::Right, Self::Mid, Self::Side];
 }
 
+/// Which analysis a [`SpectrumRow`] is from. Each has its own steps in time and
+/// frequency, its own gaps and its own delay, so their rows are never part of one
+/// history or one picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Series {
+    /// All frequencies, with the size and hop of [`AnalysisConfig`].
+    #[default]
+    Main,
+    /// Up to [`BASS_TOP_HZ`] with [`BASS_FFT_SIZE`] and [`BASS_HOP`], whatever the
+    /// configuration says. Finer in frequency than the main one, but each row takes
+    /// more time in: its level is spread over `BASS_FFT_SIZE` samples, and it comes
+    /// half as many after its centre.
+    Bass,
+}
+
 /// What is published besides readings that cost next to nothing. The union of
 /// what all views need.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +125,9 @@ pub struct Demand {
     /// Each one is computed once, however often it is named. Without any the
     /// rows go on empty, so that the time axis has no hole.
     pub spectra: Vec<Projection>,
+    /// The same for rows of [`Series::Bass`]. Without any there are no such rows and
+    /// nothing is computed for them.
+    pub bass: Vec<Projection>,
     /// Whether to publish [`Event::Wave`].
     pub wave: bool,
 }
@@ -105,6 +136,7 @@ impl Default for Demand {
     fn default() -> Self {
         Self {
             spectra: vec![Projection::Stereo],
+            bass: Vec::new(),
             wave: false,
         }
     }
@@ -210,26 +242,35 @@ pub enum Status {
 #[derive(Clone, Debug)]
 pub struct Spectrum {
     pub projection: Projection,
-    /// `fft_size / 2 + 1` tone levels in dBFS, bin `k` at `k * rate / fft_size`.
+    /// Tone levels in dBFS from 0 Hz on, bin `k` at `k * rate / fft_size`. The main
+    /// series has `fft_size / 2 + 1` of them, the bass [`bass_bins`].
     pub stft_db: Arc<[f32]>,
-    /// `MEL_BANDS` integrated band powers in dB. Not comparable to tone dBFS.
+    /// `MEL_BANDS` integrated band powers in dB. Not comparable to tone dBFS. Empty
+    /// for the bass.
     pub mel_db: Arc<[f32]>,
 }
 
 /// One spectrogram column in time.
 #[derive(Clone, Debug)]
 pub struct SpectrumRow {
+    pub series: Series,
+    /// The middle of the `fft_size` samples that the row is taken from. All of them
+    /// are of one source without a loss, so the first row comes that many after the
+    /// start, after a loss, or after the series was asked for.
     pub centre: Stamp,
     pub sample_rate: u32,
+    pub fft_size: usize,
     pub hop: usize,
-    /// Samples were lost since the previous row.
+    /// Samples were lost since the previous row of this series, whatever was asked for
+    /// in between. For its first row in a session: since it was asked for.
     pub gap_before: bool,
     /// All of the same samples: one for each projection asked for, in the order of
     /// [`Projection::ALL`]. A mono source has nothing but [`Projection::Stereo`]
     /// and answers every request with it. Empty if none was asked for.
     pub spectra: Vec<Spectrum>,
     /// For each Mel band, whether any FFT bin falls inside it. Where none does
-    /// there is no data: its `mel_db` entry is not a level and not silence.
+    /// there is no data: its `mel_db` entry is not a level and not silence. Empty for
+    /// the bass.
     pub mel_supported: Arc<[bool]>,
 }
 
@@ -257,9 +298,9 @@ pub struct WaveBlock {
     pub start: Stamp,
     /// How many samples it stands for, from `start` on. At least one.
     pub frames: u32,
-    /// Samples were lost right before `start`. Where a block does not begin at
-    /// the end of the one before it and this is not set, there was no
-    /// publication, and nothing is known about a loss.
+    /// Samples were lost since the block before it, whatever was asked for in
+    /// between. Where a block does not begin at the end of that one and this is not
+    /// set, there was only no publication.
     pub gap_before: bool,
     /// Left, right, mid and side. The last two are computed from the samples as
     /// in [`Projection`], never from the extremes of left and right. They can

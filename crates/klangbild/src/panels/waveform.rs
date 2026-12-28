@@ -57,7 +57,9 @@ pub fn step(view: &Wave, signal: &Signal, from: Mark, side: Side) -> Option<Mome
         _ => 0.0,
     };
     let held = |position, forward| signal.wave.held_from(position, forward);
-    TimeAxis::new(view.seconds, signal).step(&signal.timeline, held, known, towards)
+    let timeline = &signal.timeline;
+    let hop = timeline.hop(klangbild_core::Series::Main);
+    TimeAxis::new(view.seconds, signal).step(timeline, hop, held, known, towards)
 }
 
 /// One trace with a place of its own.
@@ -340,7 +342,8 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
         let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
         hint(ui, &cx.look, area, "The waveform was not analysed");
     }
-    name_parts(ui, plot, &axis, view.channel, &parts, labels, cx);
+    let name = |mono| view.channel.name(mono);
+    name_parts(ui, plot, &axis, name, &parts, labels, cx);
     if view.channel == ChannelMode::Stereo && !mono {
         // Both lanes show the only channel there.
         for part in parts.iter().filter(|part| part.is_mono) {

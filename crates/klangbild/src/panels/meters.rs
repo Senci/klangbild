@@ -844,7 +844,7 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Meters) {
         target,
         &default.target_lufs,
         |ui, value| {
-            slider(ui, value, -40.0..=-5.0, false, lufs);
+            slider(ui, value, Meters::TARGETS, false, lufs);
         },
     );
     let limit = &mut view.peak_limit;
@@ -855,7 +855,7 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Meters) {
         limit,
         &default.peak_limit,
         |ui, value| {
-            slider(ui, value, -20.0..=3.0, false, decibels);
+            slider(ui, value, Meters::PEAK_LIMITS, false, decibels);
         },
     );
     setting(
@@ -865,7 +865,7 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Meters) {
         &mut view.floor_db,
         &default.floor_db,
         |ui, value| {
-            slider(ui, value, -90.0..=-20.0, false, decibels);
+            slider(ui, value, Meters::FLOORS, false, decibels);
         },
     );
 

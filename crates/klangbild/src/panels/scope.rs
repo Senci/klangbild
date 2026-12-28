@@ -14,7 +14,10 @@ use crate::{
     layout::{PanelId, Side},
     live::Signal,
     render::{self, Segment, premultiplied},
-    settings::{Analysis, Channel, ChannelMode, Choice as _, Lanes, Scope, Trigger},
+    settings::{
+        Analysis, Channel, ChannelMode, Choice as _, LINE_RANGE, Lanes, SCOPE_MS_RANGE, Scope,
+        TRIGGER_RANGE, Trigger, ZOOM_RANGE,
+    },
     theme::font,
     time::Moment,
     widgets::{choose, number, section, setting, slider, toggle},
@@ -329,14 +332,10 @@ fn cursor(
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
     let pointer = cx.link.pointer(ui, &response);
     let signal = cx.live.seen(cx.link.linked);
-    // The tag at the pointer is above it, so this one gives way to the top.
-    let low = pointer.is_some_and(|at| at.y > plot.center().y);
-    let corner = if low {
-        Align2::RIGHT_TOP
-    } else {
-        Align2::RIGHT_BOTTOM
-    };
-    cx.link.caption(ui, &cx.look, plot, corner);
+    let note = cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_BOTTOM);
+    // It stays where it is, so that one can point at it. That is about the note then, and not about
+    // the trace behind it.
+    let pointer = pointer.filter(|at| !note.is_some_and(|note| note.contains(*at)));
     let Some(frame) = &signal.scope else {
         return;
     };
@@ -389,7 +388,12 @@ fn cursor(
             (Align2::LEFT_BOTTOM, 8.0)
         };
         let at = pos2(x + offset, pointer.map_or(plot.center().y, |at| at.y) - 8.0);
-        tag(ui, &cx.look, at, anchor, &readout, plot);
+        // The reading keeps clear of the note if there is room above it.
+        let mut bounds = plot;
+        if let Some(note) = note.filter(|note| note.top() - plot.top() > 60.0) {
+            bounds.max.y = note.top();
+        }
+        tag(ui, &cx.look, at, anchor, &readout, bounds);
     }
 }
 
@@ -450,7 +454,7 @@ pub fn options(ui: &mut Ui, view: &mut Scope, cx: &mut PanelCx<'_>) {
         &mut view.gain,
         &default.gain,
         |ui, value| {
-            slider(ui, value, 1.0..=64.0, true, |value| {
+            slider(ui, value, ZOOM_RANGE, true, |value| {
                 format!("{} \u{d7}", number(value, 1))
             });
         },
@@ -462,7 +466,7 @@ pub fn options(ui: &mut Ui, view: &mut Scope, cx: &mut PanelCx<'_>) {
         &mut view.width,
         &default.width,
         |ui, value| {
-            slider(ui, value, 0.5..=5.0, false, |value| number(value, 1));
+            slider(ui, value, LINE_RANGE, false, |value| number(value, 1));
         },
     );
     for (label, value, default) in [
@@ -493,7 +497,7 @@ pub fn trigger_settings(ui: &mut Ui, cx: &mut PanelCx<'_>) {
         &mut value.scope_ms,
         &default.scope_ms,
         |ui, value| {
-            slider(ui, value, 1.0..=200.0, true, |value| {
+            slider(ui, value, SCOPE_MS_RANGE, true, |value| {
                 format!("{} ms", number(value, 1))
             });
         },
@@ -538,7 +542,7 @@ pub fn trigger_settings(ui: &mut Ui, cx: &mut PanelCx<'_>) {
         level,
         &default.trigger_level,
         |ui, value| {
-            slider(ui, value, -1.0..=1.0, false, |value| number(value, 2));
+            slider(ui, value, TRIGGER_RANGE, false, |value| number(value, 2));
         },
     );
 }

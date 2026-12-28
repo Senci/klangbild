@@ -16,8 +16,8 @@ use std::{
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
     AnalysisConfig, AuditId, AuditReport, ChannelMeter, Channels, Command, Demand, Engine, Event,
-    Format, MEL_BANDS, Meters, Projection, ScopeFrame, SourceId, SourceInfo, Spectrum, SpectrumRow,
-    Stamp, Status, StereoFrame, Waker, WaveBlock,
+    Format, MEL_BANDS, Meters, Projection, ScopeFrame, Series, SourceId, SourceInfo, Spectrum,
+    SpectrumRow, Stamp, Status, StereoFrame, Waker, WaveBlock, bass_bins,
 };
 
 use crate::{
@@ -178,12 +178,30 @@ impl Ring {
     }
 }
 
+/// The kinds of rows that a picture can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Stft,
+    Mel,
+    Bass,
+}
+
+impl Layer {
+    pub fn series(self) -> Series {
+        match self {
+            Self::Stft | Self::Mel => Series::Main,
+            Self::Bass => Series::Bass,
+        }
+    }
+}
+
 /// The levels of one projection. Its rings have a row for each one of the timeline, also where there
 /// was no analysis of this projection. Rows of mono sources are in the rings of all of them.
 struct History {
     projection: Projection,
     stft: Arc<Mutex<Ring>>,
-    mel: Arc<Mutex<Ring>>,
+    /// The bass has none.
+    mel: Option<Arc<Mutex<Ring>>>,
     /// Numbers of the stereo rows that were analysed for this projection, in order.
     known: VecDeque<Range<u64>>,
 }
@@ -204,11 +222,12 @@ fn note_row(rows: &mut VecDeque<Range<u64>>, row: Option<u64>, total: u64) {
 }
 
 impl History {
-    fn new(projection: Projection, bins: usize, total: u64) -> Self {
+    fn new(series: Series, projection: Projection, bins: usize, total: u64) -> Self {
+        let ring = |bins| Arc::new(Mutex::new(Ring::new(bins, total)));
         Self {
             projection,
-            stft: Arc::new(Mutex::new(Ring::new(bins, total))),
-            mel: Arc::new(Mutex::new(Ring::new(MEL_BANDS, total))),
+            stft: ring(bins),
+            mel: (series == Series::Main).then(|| ring(MEL_BANDS)),
             known: VecDeque::new(),
         }
     }
@@ -222,21 +241,25 @@ impl History {
         Self {
             projection,
             stft: copy(&self.stft),
-            mel: copy(&self.mel),
+            mel: self.mel.as_deref().map(copy),
             known: VecDeque::new(),
         }
     }
 
     fn push(&mut self, spectrum: Option<&Spectrum>, supported: &[bool], mono: bool) {
         let mut stft = self.stft.lock().expect("never poisoned");
-        let mut mel = self.mel.lock().expect("never poisoned");
+        let mel = self.mel.as_ref();
+        let mel = mel.map(|mel| mel.lock().expect("never poisoned"));
         let row = stft.total;
-        if let Some(spectrum) = spectrum {
-            stft.push(&spectrum.stft_db);
-            mel.push_supported(&spectrum.mel_db, supported);
-        } else {
-            stft.skip();
-            mel.skip();
+        match spectrum {
+            Some(spectrum) => stft.push(&spectrum.stft_db),
+            None => stft.skip(),
+        }
+        if let Some(mut mel) = mel {
+            match spectrum {
+                Some(spectrum) => mel.push_supported(&spectrum.mel_db, supported),
+                None => mel.skip(),
+            }
         }
         let own = spectrum.filter(|_| !mono).map(|_| row);
         note_row(&mut self.known, own, row + 1);
@@ -247,10 +270,112 @@ impl History {
         Self {
             projection: self.projection,
             stft: Ring::hold(&self.stft),
-            mel: Ring::hold(&self.mel),
+            mel: self.mel.as_ref().map(Ring::hold),
             known: self.known.clone(),
         }
     }
+}
+
+/// What is kept of one series. Nothing of another one ever gets in here.
+struct Spectra {
+    series: Series,
+    /// The projections that the engine is asked for.
+    wanted: Vec<Projection>,
+    /// At least one, and besides those above others that were shown before, until nothing is left
+    /// of them.
+    histories: Vec<History>,
+    /// Numbers of the analysed rows of mono sources, in order. They belong to no choice of a
+    /// channel, so they are in all histories.
+    mono: VecDeque<Range<u64>>,
+}
+
+impl Spectra {
+    /// Empty after `total` rows, which count as written.
+    fn new(series: Series, wanted: Vec<Projection>, bins: usize, total: u64) -> Self {
+        let first = wanted.first().copied().unwrap_or_default();
+        Self {
+            series,
+            histories: vec![History::new(series, first, bins, total)],
+            wanted,
+            mono: VecDeque::new(),
+        }
+    }
+
+    fn snapshot(&self) -> Self {
+        Self {
+            series: self.series,
+            wanted: self.wanted.clone(),
+            histories: self.histories.iter().map(History::snapshot).collect(),
+            mono: self.mono.clone(),
+        }
+    }
+
+    fn bins(&self) -> usize {
+        let ring = self.histories[0].stft.lock().expect("never poisoned");
+        ring.bins
+    }
+
+    /// Whether anything of it was ever analysed.
+    fn has_levels(&self) -> bool {
+        !self.mono.is_empty() || self.histories.iter().any(|it| !it.known.is_empty())
+    }
+
+    fn history(&self, projection: Projection) -> Option<&History> {
+        let mut histories = self.histories.iter();
+        histories.find(|history| history.projection == projection)
+    }
+
+    /// Numbers of the rows that say something about a projection, in order.
+    fn known(&self, projection: Projection) -> Vec<Range<u64>> {
+        let own = self.history(projection).map(|it| &it.known);
+        let known = own.into_iter().flatten().chain(&self.mono);
+        let mut known: Vec<_> = known.cloned().collect();
+        known.sort_unstable_by_key(|range| range.start);
+        known
+    }
+
+    /// Makes histories for what is asked for and has arrived. Mono sources need none of their own.
+    fn admit(&mut self, row: &SpectrumRow, is_mono: bool) {
+        if is_mono {
+            return;
+        }
+        for projection in self.wanted.clone() {
+            if self.history(projection).is_none() && part(row, projection, false).is_some() {
+                let new = self.histories[0].beside(projection, &self.mono);
+                self.histories.push(new);
+            }
+        }
+    }
+
+    /// Adds a row, before which there were `total`.
+    fn push(&mut self, row: &SpectrumRow, is_mono: bool, total: u64) {
+        self.admit(row, is_mono);
+        for history in &mut self.histories {
+            let part = part(row, history.projection, is_mono);
+            history.push(part, &row.mel_supported, is_mono);
+        }
+        let measured = is_mono && !row.spectra.is_empty();
+        note_row(&mut self.mono, measured.then_some(total), total + 1);
+        // During a mono source, those that are asked for have nothing of their own either.
+        let needed = |it: &History| !is_mono && self.wanted.contains(&it.projection);
+        let is_empty = |it: &History| it.known.is_empty() && !needed(it);
+        if let Some(at) = self.histories.iter().position(is_empty)
+            && self.histories.len() > 1
+        {
+            // Nothing of it is left. Others follow with the next row.
+            self.histories.remove(at);
+        }
+    }
+}
+
+/// The part of a row that belongs into the history of a projection. The only channel of a mono
+/// source belongs into all of them.
+fn part(row: &SpectrumRow, projection: Projection, is_mono: bool) -> Option<&Spectrum> {
+    if is_mono {
+        return row.spectra.first();
+    }
+    let mut spectra = row.spectra.iter();
+    spectra.find(|spectrum| spectrum.projection == projection)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -338,14 +463,8 @@ pub struct Signal {
     pub status: Status,
     /// The run that all readings below belong to. It outlasts the loss of its source.
     pub stream: Option<Stream>,
-    /// The projections that the engine is asked for.
-    wanted: Vec<Projection>,
-    /// At least one, and besides those above others that were shown before, until nothing is left
-    /// of them.
-    histories: Vec<History>,
-    /// Numbers of the analysed rows of mono sources, in order. They belong to no choice of a
-    /// channel, so they are in all histories.
-    mono: VecDeque<Range<u64>>,
+    main: Spectra,
+    bass: Spectra,
     /// On the same axis as the rows. Empty where no panel needed it.
     pub wave: Waveform,
     /// Where the rows of all rings lie in time, and what the input was. It also knows a source of
@@ -374,9 +493,8 @@ impl Signal {
         Self {
             status: Status::Connecting,
             stream: None,
-            wanted: vec![Projection::Stereo],
-            histories: vec![History::new(Projection::Stereo, 1025, 0)],
-            mono: VecDeque::new(),
+            main: Spectra::new(Series::Main, vec![Projection::Stereo], 1025, 0),
+            bass: Spectra::new(Series::Bass, Vec::new(), bass_bins(48_000), 0),
             wave: Waveform::default(),
             timeline: Timeline::new(512, 2048, 48_000),
             engine: 0,
@@ -397,11 +515,10 @@ impl Signal {
         Self {
             status: self.status.clone(),
             stream: self.stream.clone(),
-            wanted: self.wanted.clone(),
-            histories: self.histories.iter().map(History::snapshot).collect(),
-            mono: self.mono.clone(),
+            main: self.main.snapshot(),
+            bass: self.bass.snapshot(),
             wave: self.wave.clone(),
-            timeline: self.timeline.clone(),
+            timeline: self.timeline.held(),
             scope: self.scope.clone(),
             stereo: self.stereo.clone(),
             meters: self.meters.clone(),
@@ -520,7 +637,8 @@ impl Signal {
         });
         if rate != self.sample_rate() {
             // Samples of another length cannot share an axis.
-            self.restart(self.bins(), self.timeline.hop() as usize, rate);
+            let hop = self.timeline.hop(Series::Main) as usize;
+            self.restart(self.fft_size(Layer::Stft), hop, rate);
         }
         let era = Era {
             engine: self.engine,
@@ -533,47 +651,74 @@ impl Signal {
         }
     }
 
-    /// Starts an empty history of rows with another format. The old rings stay as they are for a
-    /// picture that is about to be drawn from them.
-    fn restart(&mut self, bins: usize, hop: usize, sample_rate: u32) {
-        let first = self.wanted.first().copied().unwrap_or_default();
-        self.histories = vec![History::new(first, bins, 0)];
-        self.mono.clear();
+    /// Starts an empty history with another format. The old rings stay as they are for a picture that
+    /// is about to be drawn from them.
+    fn restart(&mut self, fft_size: usize, hop: usize, sample_rate: u32) {
+        let [main, bass] =
+            [&mut self.main, &mut self.bass].map(|it| std::mem::take(&mut it.wanted));
+        self.main = Spectra::new(Series::Main, main, fft_size / 2 + 1, 0);
+        self.bass = Spectra::new(Series::Bass, bass, bass_bins(sample_rate), 0);
         // It lies on the axis that ends here.
         self.wave = Waveform::default();
-        self.timeline = Timeline::new(hop, 2 * bins.saturating_sub(1), sample_rate);
+        self.timeline = Timeline::new(hop, fft_size, sample_rate);
+        self.timeline.want_bass(!self.bass.wanted.is_empty());
         self.edge = 0.0;
     }
 
+    /// Bins of the main series.
     pub fn bins(&self) -> usize {
-        let ring = self.histories[0].stft.lock().expect("never poisoned");
-        ring.bins
+        self.main.bins()
     }
 
-    fn history(&self, projection: Projection) -> Option<&History> {
-        let mut histories = self.histories.iter();
-        histories.find(|history| history.projection == projection)
+    fn spectra(&self, series: Series) -> &Spectra {
+        match series {
+            Series::Main => &self.main,
+            Series::Bass => &self.bass,
+        }
+    }
+
+    /// Samples behind each row.
+    pub fn fft_size(&self, layer: Layer) -> usize {
+        self.timeline.window(layer.series())
+    }
+
+    /// The FFT size behind a picture of the main series that nothing is added to, if that is not the
+    /// one that is set.
+    pub fn other_size(&self, set: usize) -> Option<usize> {
+        let size = self.fft_size(Layer::Stft);
+        let is_still = self.is_held || !self.is_running();
+        (is_still && self.main.has_levels() && size != set).then_some(size)
     }
 
     /// The rows of a projection. One without a history has only those of mono sources, which every
     /// other one has as well. [`Self::columns`] shows nothing else of it.
-    pub fn ring(&self, projection: Projection, mel: bool) -> &Arc<Mutex<Ring>> {
-        let history = self.history(projection).unwrap_or(&self.histories[0]);
-        if mel { &history.mel } else { &history.stft }
+    pub fn ring(&self, projection: Projection, layer: Layer) -> &Arc<Mutex<Ring>> {
+        let spectra = self.spectra(layer.series());
+        let history = spectra.history(projection);
+        let history = history.unwrap_or(&spectra.histories[0]);
+        match layer {
+            Layer::Mel => history.mel.as_ref().expect("the main series has it"),
+            Layer::Stft | Layer::Bass => &history.stft,
+        }
     }
 
     /// What the columns of a picture show of a projection, and whether each of them would show more
-    /// of another one.
-    pub fn columns(&self, projection: Projection, strip: &Strip) -> (Vec<Column>, Vec<bool>) {
-        let all = self.timeline.columns(strip);
+    /// of another one, or if somebody had asked for this series before.
+    pub fn columns(
+        &self,
+        projection: Projection,
+        layer: Layer,
+        strip: &Strip,
+    ) -> (Vec<Column>, Vec<bool>) {
+        let series = layer.series();
+        let all = self.timeline.columns(series, strip);
         let mut columns = all.clone();
-        let own = self.history(projection).map(|it| &it.known);
-        let known = own.into_iter().flatten().chain(&self.mono);
-        let mut known: Vec<_> = known.cloned().collect();
-        known.sort_unstable_by_key(|range| range.start);
-        self.timeline.restrict(&mut columns, &known);
+        let known = self.spectra(series).known(projection);
+        self.timeline.restrict(series, &mut columns, &known);
         let pairs = all.iter().zip(&columns);
-        let missing = pairs.map(|(all, own)| all.count > 0 && own.count == 0);
+        // The main series always runs.
+        let never = |own: &Column| series == Series::Bass && own.gap() == Some(Gap::Unanalysed);
+        let missing = pairs.map(|(all, own)| own.count == 0 && (all.count > 0 || never(own)));
         let missing = missing.collect();
         (columns, missing)
     }
@@ -581,9 +726,9 @@ impl Signal {
     /// Simultaneous Mid/Side coverage, plus mono rows (which have no stereo balance).
     /// Intersect *row ranges*, not per-pixel component maxima or independently trimmed columns.
     pub fn paired_columns(&self, strip: &Strip) -> (Vec<Column>, Vec<bool>) {
-        let all = self.timeline.columns(strip);
-        let mid = self.history(Projection::Mid).map(|h| &h.known);
-        let side = self.history(Projection::Side).map(|h| &h.known);
+        let all = self.timeline.columns(Series::Main, strip);
+        let mid = self.main.history(Projection::Mid).map(|h| &h.known);
+        let side = self.main.history(Projection::Side).map(|h| &h.known);
         let mut known = Vec::new();
         if let (Some(mid), Some(side)) = (mid, side) {
             let (mut m, mut s) = (0, 0);
@@ -600,10 +745,10 @@ impl Signal {
                 }
             }
         }
-        known.extend(self.mono.iter().cloned());
+        known.extend(self.main.mono.iter().cloned());
         known.sort_unstable_by_key(|range| range.start);
         let mut columns = all.clone();
-        self.timeline.restrict(&mut columns, &known);
+        self.timeline.restrict(Series::Main, &mut columns, &known);
         let missing = all
             .iter()
             .zip(&columns)
@@ -633,42 +778,18 @@ impl Signal {
         let Some(row) = self.timeline.row_at(position) else {
             return Err(Missing::Row(self.timeline.gap_at(position)));
         };
-        let own = self.history(projection).map(|it| &it.known);
-        let mut known = own.into_iter().flatten().chain(&self.mono);
-        let Some(known) = known.find(|range| range.contains(&row.number)) else {
+        let known = self.main.known(projection);
+        let Some(known) = known.iter().find(|range| range.contains(&row.number)) else {
             return Err(Missing::Channel);
         };
-        let ring = self.ring(projection, false);
+        let ring = self.ring(projection, Layer::Stft);
         Ok(Slice {
             ring: ring.lock().expect("never poisoned"),
             row: row.number,
             before: row.before.min(row.number - known.start),
-            hop: self.timeline.hop() as i64,
+            hop: self.timeline.hop(Series::Main) as i64,
             sample_rate: self.sample_rate(),
         })
-    }
-
-    /// The part of a row that belongs into the history of a projection. The only channel of a mono
-    /// source belongs into all of them.
-    fn part<'a>(&self, row: &'a SpectrumRow, projection: Projection) -> Option<&'a Spectrum> {
-        if self.is_mono() {
-            return row.spectra.first();
-        }
-        let mut spectra = row.spectra.iter();
-        spectra.find(|spectrum| spectrum.projection == projection)
-    }
-
-    /// Makes histories for what is asked for and has arrived. Mono sources need none of their own.
-    fn admit(&mut self, row: &SpectrumRow) {
-        if self.is_mono() {
-            return;
-        }
-        for projection in self.wanted.clone() {
-            if self.history(projection).is_none() && self.part(row, projection).is_some() {
-                let new = self.histories[0].beside(projection, &self.mono);
-                self.histories.push(new);
-            }
-        }
     }
 
     /// Returns whether the row belongs to the current source.
@@ -676,41 +797,56 @@ impl Signal {
         if self.stream.is_some() && !self.belongs(row.centre) {
             return false;
         }
-        // A row without spectra goes with those of any FFT size.
-        let own = self.bins();
-        let bins = row.spectra.first().map_or(own, |it| it.stft_db.len());
-        let (hop, rate) = (self.timeline.hop() as usize, self.sample_rate());
-        if (own, hop, rate) != (bins, row.hop, row.sample_rate) {
-            // Rows of another format cannot be compared, so their time is forgotten with them.
-            self.restart(bins, row.hop, row.sample_rate);
+        let series = row.series;
+        let stream = self.stream.as_ref();
+        let rate = stream.map_or(row.sample_rate, |it| it.format.sample_rate);
+        let [main_hop, bass_hop] =
+            [Series::Main, Series::Bass].map(|it| self.timeline.hop(it) as usize);
+        // What a row says about itself counts. It can be without spectra, and those of the bass end
+        // long before its FFT does.
+        let (bins, is_odd) = match series {
+            Series::Main => (row.fft_size / 2 + 1, false),
+            Series::Bass => {
+                let own = (self.fft_size(Layer::Bass), bass_hop);
+                (bass_bins(rate), own != (row.fft_size, row.hop))
+            }
+        };
+        let fits = |it: &Spectrum| it.stft_db.len() == bins;
+        if is_odd || rate != row.sample_rate || !row.spectra.iter().all(fits) {
+            // Not what a row of this source looks like.
+            return false;
+        }
+        let (size, hop) = match series {
+            Series::Main => (row.fft_size, row.hop),
+            Series::Bass => (self.fft_size(Layer::Stft), main_hop),
+        };
+        if (main_hop, self.sample_rate()) != (hop, rate) {
+            // Samples of another length cannot share an axis, so all time is forgotten.
+            self.restart(size, hop, rate);
             if self.stream.is_some() {
                 self.end_source();
             }
+        } else if self.fft_size(Layer::Stft) != size {
+            // Rows of another size cannot be compared. The bass and the waveform have nothing to do
+            // with that.
+            let total = self.timeline.total(series);
+            let had_levels = self.main.has_levels();
+            let wanted = std::mem::take(&mut self.main.wanted);
+            self.main = Spectra::new(series, wanted, bins, total);
+            self.timeline.resize(size, had_levels);
         }
-        let total = self.timeline.total();
-        if !self.timeline.push(self.moment(row.centre), row.gap_before) {
+        let total = self.timeline.total(series);
+        let moment = self.moment(row.centre);
+        if !self.timeline.push(series, moment, row.gap_before) {
             return false;
         }
         self.wave.forget(self.timeline.oldest());
-        self.admit(row);
         let is_mono = self.is_mono();
-        let mut histories = std::mem::take(&mut self.histories);
-        for history in &mut histories {
-            let part = self.part(row, history.projection);
-            history.push(part, &row.mel_supported, is_mono);
-        }
-        let measured = is_mono && !row.spectra.is_empty();
-        note_row(&mut self.mono, measured.then_some(total), total + 1);
-        // During a mono source, those that are asked for have nothing of their own either.
-        let needed = |it: &History| !is_mono && self.wanted.contains(&it.projection);
-        let is_empty = |it: &History| it.known.is_empty() && !needed(it);
-        if let Some(at) = histories.iter().position(is_empty)
-            && histories.len() > 1
-        {
-            // Nothing of it is left. Others follow with the next row.
-            histories.remove(at);
-        }
-        self.histories = histories;
+        let spectra = match series {
+            Series::Main => &mut self.main,
+            Series::Bass => &mut self.bass,
+        };
+        spectra.push(row, is_mono, total);
         true
     }
 
@@ -905,9 +1041,12 @@ impl Live {
         self.held.as_ref().map_or(&self.signal, |held| &held.signal)
     }
 
-    /// Notes which projections the engine is asked for.
-    pub fn want(&mut self, projections: &[Projection]) {
-        projections.clone_into(&mut self.signal.wanted);
+    /// Notes what the engine is asked for.
+    pub fn want(&mut self, demand: &Demand) {
+        let signal = &mut self.signal;
+        demand.spectra.clone_into(&mut signal.main.wanted);
+        demand.bass.clone_into(&mut signal.bass.wanted);
+        signal.timeline.want_bass(!demand.bass.is_empty());
     }
 
     pub fn is_frozen(&self) -> bool {
@@ -983,7 +1122,7 @@ impl Live {
     pub fn resume(&mut self) {
         if self.held.take().is_some() {
             let timeline = &self.signal.timeline;
-            self.signal.edge = (timeline.end() - LAG * timeline.hop()).max(0.0);
+            self.signal.edge = (timeline.end() - LAG * timeline.hop(Series::Main)).max(0.0);
         }
     }
 
@@ -1019,7 +1158,8 @@ impl Live {
         self.last = self.last.max(now);
         self.clock += elapsed;
         let signal = &mut self.signal;
-        let (newest, hop) = (signal.timeline.end(), signal.timeline.hop());
+        let timeline = &signal.timeline;
+        let (newest, hop) = (timeline.end(), timeline.hop(Series::Main));
         let target = newest - LAG * hop;
         signal.edge += elapsed * f64::from(signal.sample_rate());
         signal.edge += (target - signal.edge) * (elapsed * 4.0).min(1.0);
@@ -1047,7 +1187,10 @@ impl Live {
             }
             // Only the file engine is asked for audits.
             Event::Audit(_) => return Parts::NONE,
-            Event::Spectrum(row) if signal.push_row(&row) => Parts::SPECTRA,
+            Event::Spectrum(row) if signal.push_row(&row) => match row.series {
+                Series::Main => Parts::SPECTRA,
+                Series::Bass => Parts::BASS,
+            },
             Event::Wave {
                 sample_rate,
                 blocks,
@@ -1093,8 +1236,9 @@ impl Parts {
     /// The source, its state and the list of sources. Every window reacts to these.
     pub const STATUS: Self = Self(32);
     pub const WAVE: Self = Self(64);
+    pub const BASS: Self = Self(128);
     /// For a window that was not drawn yet.
-    pub const ALL: Self = Self(127);
+    pub const ALL: Self = Self(255);
 
     fn overlaps(self, other: Self) -> bool {
         self.0 & other.0 != 0
@@ -1195,7 +1339,7 @@ impl Feed {
     /// Asks the engine for what the open panels need, if that is something else than before.
     pub fn observe(&mut self, needed: Demand) {
         if self.observed.as_ref() != Some(&needed) {
-            self.live.want(&needed.spectra);
+            self.live.want(&needed);
             self.observed = Some(needed.clone());
             self.send(Command::Observe(needed));
         }
@@ -1335,10 +1479,20 @@ pub mod tests {
         }
     }
 
+    /// Demand for these spectra and nothing else.
+    pub fn asked(spectra: &[Projection]) -> Demand {
+        Demand {
+            spectra: spectra.to_vec(),
+            ..Demand::default()
+        }
+    }
+
     pub fn row(epoch: u64, frame: u64, level: f32) -> SpectrumRow {
         SpectrumRow {
             centre: Stamp { epoch, frame },
+            series: Series::Main,
             sample_rate: 48_000,
+            fft_size: 2048,
             hop: 512,
             gap_before: false,
             spectra: vec![spectrum(Projection::Stereo, level)],
@@ -1479,7 +1633,8 @@ pub mod tests {
         // Opening another window does not forget what the others show.
         let new = ViewportId::from_hash_of(3);
         feed.set_windows([main, audit, scope, new].into_iter());
-        feed.set_shown(new, Shown::default());
+        // A bass view needs nothing of the other series.
+        feed.set_shown(new, linked(&[Parts::BASS]));
 
         let mut redrawn = |event: Event| {
             source.emit(event);
@@ -1488,6 +1643,15 @@ pub mod tests {
         };
         assert_eq!(redrawn(running("output:1.5", 1, Channels::Stereo)).len(), 4);
         assert_eq!(redrawn(Event::Spectrum(row(1, 0, -10.0))), [main]);
+        let bass = |centre| {
+            Event::Spectrum(crate::panels::bass::row(
+                1,
+                centre,
+                &[(Projection::Stereo, -10.0)],
+            ))
+        };
+        assert_eq!(redrawn(bass(8192)), [new]);
+        assert_eq!(redrawn(bass(8192)), [], "the same one again");
         assert_eq!(redrawn(stereo(1)), []);
         let frame = ScopeFrame {
             start: Stamp { epoch: 1, frame: 0 },
@@ -1756,9 +1920,10 @@ pub mod tests {
         assert_eq!(live.view().edge, 51_300.0);
         // The last row is centred at 50176. What follows is neither stretched nor silent.
         let timeline = &live.view().timeline;
-        let gap = |frame: f64| timeline.columns(&Strip::new(frame + 1.0, 1.0, 1))[0].gap();
+        let gap =
+            |frame: f64| timeline.columns(Series::Main, &Strip::new(frame + 1.0, 1.0, 1))[0].gap();
         assert_eq!(gap(50_300.0), None);
-        assert_eq!(gap(50_500.0), Some(Gap::Pending));
+        assert_eq!(gap(50_500.0), Some(Gap::Unfinished));
     }
 
     #[test]
@@ -1869,7 +2034,7 @@ pub mod tests {
         let mut live = Live::new();
         live.apply(running("output:1.5", 1, Channels::Stereo));
         live.apply(Event::Spectrum(row(1, 1024, -30.0)));
-        let old = Arc::clone(live.now().ring(Projection::Stereo, false));
+        let old = Arc::clone(live.now().ring(Projection::Stereo, Layer::Stft));
         let Event::Status(Status::Running {
             label,
             source,
@@ -1908,10 +2073,13 @@ pub mod tests {
 
         // Another FFT size within the same source keeps its times.
         let mut other = row(2, 200_000, -10.0);
-        (other.sample_rate, other.spectra[0].stft_db) = (96_000, vec![-10.0; 513].into());
+        (other.sample_rate, other.fft_size) = (96_000, 1024);
+        other.spectra[0].stft_db = vec![-10.0; 513].into();
         live.apply(Event::Spectrum(other));
         let now = live.now();
-        assert_eq!(total(now), 1);
+        // The one before counts, but nothing of it is there.
+        assert_eq!((total(now), level(now, 0)), (2, None));
+        assert_eq!(level(now, 1), Some(-10.0));
         assert_eq!(
             now.timeline.moment(place(now, 2, 200_000)).unwrap().frame,
             200_000
@@ -1921,12 +2089,12 @@ pub mod tests {
     }
 
     fn total(signal: &Signal) -> u64 {
-        let ring = signal.ring(Projection::Stereo, false);
+        let ring = signal.ring(Projection::Stereo, Layer::Stft);
         ring.lock().unwrap().total()
     }
 
     fn level(signal: &Signal, row: u64) -> Option<f32> {
-        let ring = signal.ring(Projection::Stereo, false);
+        let ring = signal.ring(Projection::Stereo, Layer::Stft);
         ring.lock().unwrap().level(row, 0).map(f32::round)
     }
 
@@ -1943,8 +2111,8 @@ pub mod tests {
     /// analysed.
     fn picture(signal: &Signal, projection: Projection, rows: usize) -> Vec<Option<f32>> {
         let strip = Strip::new(signal.timeline.end() - 768.0, rows as f64 * 512.0, rows);
-        let (columns, missing) = signal.columns(projection, &strip);
-        let ring = signal.ring(projection, false).lock().unwrap();
+        let (columns, missing) = signal.columns(projection, Layer::Stft, &strip);
+        let ring = signal.ring(projection, Layer::Stft).lock().unwrap();
         let level = |(column, missing): (&Column, &bool)| {
             assert_eq!(column.count, u32::from(!missing));
             assert_eq!(column.gap(), missing.then_some(Gap::Unanalysed));
@@ -1961,7 +2129,7 @@ pub mod tests {
         live.apply(running("output:1.5", 1, Channels::Stereo));
         let mut frame = 1024;
         let mut play = |live: &mut Live, wanted: &[Projection], levels: &[_], rows: usize| {
-            live.want(wanted);
+            live.want(&asked(wanted));
             for _ in 0..rows {
                 live.apply(Event::Spectrum(row_of(1, frame, levels)));
                 frame += 512;
@@ -1999,10 +2167,10 @@ pub mod tests {
             [vec![None; 6], vec![Some(-70.0); 2]].concat()
         );
         // Nothing of the left channel is kept any longer, so neither is its memory.
-        assert!(live.now().history(Left).is_none() && live.now().history(Side).is_some());
+        assert!(live.now().main.history(Left).is_none() && live.now().main.history(Side).is_some());
         // Several rows in one column: only the known ones count, and the rest is named.
         let strip = Strip::new(live.now().timeline.end() - 768.0, 8.0 * 512.0, 1);
-        let column = live.now().columns(Stereo, &strip).0[0];
+        let column = live.now().columns(Stereo, Layer::Stft, &strip).0[0];
         assert_eq!((column.count, column.gap()), (2, Some(Gap::Unanalysed)));
 
         // A hole between two parts holds nothing of the loud rows that had its slots before.
@@ -2011,9 +2179,9 @@ pub mod tests {
         play(&mut live, &[], &[], 4);
         play(&mut live, &[Left], &[(Left, -80.0)], 1);
         let strip = Strip::new(live.now().timeline.end() - 768.0, 6.0 * 512.0, 1);
-        let column = live.now().columns(Left, &strip).0[0];
+        let column = live.now().columns(Left, Layer::Stft, &strip).0[0];
         assert_eq!(column.count, 6);
-        let ring = live.now().ring(Left, false).lock().unwrap();
+        let ring = live.now().ring(Left, Layer::Stft).lock().unwrap();
         let slots = (0..6).map(|row| (column.first + row) % HISTORY as u32);
         let loudest = slots.map(|slot| ring.stored(slot, 0)).max().unwrap();
         assert_eq!(dequantize(f32::from(loudest)).round(), -80.0);
@@ -2023,7 +2191,7 @@ pub mod tests {
     fn mid_side_coverage_requires_simultaneous_rows_and_preserves_mono() {
         use Projection::{Mid, Side, Stereo};
         let mut live = Live::new();
-        live.want(&[Mid, Side]);
+        live.want(&asked(&[Mid, Side]));
         live.apply(running("output:1.5", 1, Channels::Stereo));
         let spectra = [
             vec![(Mid, -3.0)],
@@ -2068,13 +2236,13 @@ pub mod tests {
     fn a_projection_goes_on_through_a_mono_source() {
         use Projection::{Side, Stereo};
         let mut live = Live::new();
-        live.want(&[Side]);
+        live.want(&asked(&[Side]));
         live.apply(running("output:1.5", 1, Channels::Stereo));
         live.apply(Event::Spectrum(row_of(1, 1024, &[(Side, -10.0)])));
         live.apply(running("input:1.5", 2, Channels::Mono));
         live.apply(Event::Spectrum(row_of(2, 1024, &[(Stereo, -20.0)])));
         let now = live.now();
-        let ring = now.ring(Side, false).lock().unwrap();
+        let ring = now.ring(Side, Layer::Stft).lock().unwrap();
         assert_eq!(ring.level(0, 0).map(f32::round), Some(-10.0));
         assert_eq!(ring.level(1, 0).map(f32::round), Some(-20.0));
         let mono = |epoch| now.timeline.is_mono_at(place(now, epoch, 1024));
@@ -2110,26 +2278,26 @@ pub mod tests {
         let level = |signal: &Signal, projection, epoch, index: u64| {
             let centre = place(signal, epoch, 1024 + index * 512);
             let strip = Strip::new(centre + 256.0, 512.0, 1);
-            let (columns, missing) = signal.columns(projection, &strip);
+            let (columns, missing) = signal.columns(projection, Layer::Stft, &strip);
             assert_eq!(columns[0].count == 0, missing[0]);
-            let read = |mel| {
-                let ring = signal.ring(projection, mel).lock().unwrap();
+            let read = |layer| {
+                let ring = signal.ring(projection, layer).lock().unwrap();
                 let stored = (columns[0].count > 0).then(|| ring.stored(columns[0].first, 0));
                 stored.map(|stored| dequantize(f32::from(stored)).round())
             };
-            assert_eq!(read(false), read(true));
-            read(false)
+            assert_eq!(read(Layer::Stft), read(Layer::Mel));
+            read(Layer::Stft)
         };
         let mut live = Live::new();
-        live.want(&[Side]);
+        live.want(&asked(&[Side]));
         live.apply(running("output:1.5", 1, Channels::Stereo));
         play(&mut live, 1, 0, 3, &[(Side, -10.0)]);
         live.apply(running("input:1.5", 2, Channels::Mono));
         play(&mut live, 2, 0, 3, &[(Stereo, -20.0)]);
         // Nobody asked for anything, so this is a real gap.
-        live.want(&[]);
+        live.want(&asked(&[]));
         play(&mut live, 2, 3, 2, &[]);
-        live.want(&[Mid]);
+        live.want(&asked(&[Mid]));
         play(&mut live, 2, 5, 2, &[(Stereo, -25.0)]);
         live.apply(running("output:1.5", 3, Channels::Stereo));
         play(&mut live, 3, 0, 3, &[(Mid, -30.0)]);
@@ -2138,7 +2306,7 @@ pub mod tests {
         assert!(live.freeze());
         // A channel that is asked for only now has them as well.
         live.apply(running("output:1.5", 5, Channels::Stereo));
-        live.want(&[Left]);
+        live.want(&asked(&[Left]));
         play(&mut live, 5, 0, 3, &[(Left, -50.0)]);
 
         for signal in [live.now(), live.view()] {
@@ -2161,12 +2329,15 @@ pub mod tests {
     fn rows_that_are_gone_are_not_noted_any_longer() {
         use Projection::{Side, Stereo};
         let mut live = Live::new();
-        live.want(&[Stereo, Side]);
+        live.want(&asked(&[Stereo, Side]));
         let check = |live: &Live| {
             let signal = live.now();
-            let oldest = signal.timeline.total().saturating_sub(HISTORY as u64);
-            let known = signal.histories.iter().map(|history| &history.known);
-            for range in known.chain([&signal.mono]).flatten() {
+            let oldest = signal
+                .timeline
+                .total(Series::Main)
+                .saturating_sub(HISTORY as u64);
+            let known = signal.main.histories.iter().map(|history| &history.known);
+            for range in known.chain([&signal.main.mono]).flatten() {
                 assert!(range.start >= oldest, "{range:?} of {oldest}");
             }
         };
@@ -2240,7 +2411,7 @@ pub mod tests {
 
         // Another size of the FFT in the middle of a source.
         let mut row = row(2, 200 * 512, -20.0);
-        row.sample_rate = 44_100;
+        (row.sample_rate, row.fft_size) = (44_100, 4096);
         row.spectra[0].stft_db = vec![-20.0; 2049].into();
         live.apply(Event::Spectrum(row));
         feed(&mut live, &mut wave(2, 44_100, 200..400, 0.3));
@@ -2251,7 +2422,7 @@ pub mod tests {
     fn a_mono_source_takes_the_memory_of_one_channel() {
         let one = (1025 + MEL_BANDS) * HISTORY * size_of::<u16>();
         let mut live = Live::new();
-        live.want(&Projection::ALL);
+        live.want(&asked(&Projection::ALL));
         live.apply(running("output:1.5", 1, Channels::Stereo));
         let levels = Projection::ALL.map(|it| (it, -20.0));
         for index in 0..100 {
@@ -2264,18 +2435,26 @@ pub mod tests {
             }
         };
         play(&mut live, 0);
-        assert_eq!(memory(&live), one, "all channels are the same one");
+        assert_eq!(
+            memory(&live, Series::Main),
+            one,
+            "all channels are the same one"
+        );
         assert!(live.freeze());
         play(&mut live, 5000);
-        assert_eq!(memory(&live), 2 * one);
+        assert_eq!(memory(&live, Series::Main), 2 * one);
         // Channels that come next share these rows, except in blocks that get others.
         live.resume();
         live.apply(running("output:1.5", 3, Channels::Stereo));
         live.apply(Event::Spectrum(row_of(3, 1024, &levels)));
         let blocks = 5 * one / (HISTORY / BLOCK);
-        assert!(memory(&live) <= one + 2 * blocks, "{}", memory(&live));
+        assert!(
+            memory(&live, Series::Main) <= one + 2 * blocks,
+            "{}",
+            memory(&live, Series::Main)
+        );
         for it in Projection::ALL {
-            let ring = live.now().ring(it, false).lock().unwrap();
+            let ring = live.now().ring(it, Layer::Stft).lock().unwrap();
             let newest = ring.total() - 1;
             assert_eq!(ring.level(newest, 0).map(f32::round), Some(-20.0));
             let mut rows = newest + 1 - HISTORY as u64..newest;
@@ -2299,7 +2478,7 @@ pub mod tests {
         play(&mut live, -20.0, HISTORY + 1000);
         assert!(live.freeze());
         let place = |signal: &Signal, slot: usize| {
-            let ring = signal.ring(Stereo, false).lock().unwrap();
+            let ring = signal.ring(Stereo, Layer::Stft).lock().unwrap();
             ring.rows(&(slot..slot + 1)).0.as_ptr()
         };
         let shared = |live: &Live| {
@@ -2311,10 +2490,10 @@ pub mod tests {
         for (rows, left) in [(1, HISTORY - 64), (200, HISTORY - 4 * 64), (HISTORY, 0)] {
             play(&mut live, -60.0, rows);
             assert!(shared(&live) >= left, "only what changes is copied");
-            let held = live.view().ring(Stereo, false).lock().unwrap();
+            let held = live.view().ring(Stereo, Layer::Stft).lock().unwrap();
             let level = |ring: &Ring, slot| dequantize(f32::from(ring.stored(slot, 9))).round();
             assert!((0..HISTORY as u32).all(|slot| level(&held, slot) == -20.0));
-            let now = live.now().ring(Stereo, false).lock().unwrap();
+            let now = live.now().ring(Stereo, Layer::Stft).lock().unwrap();
             let newest = slot(now.total() - 1) as u32;
             assert_eq!(level(&now, newest), -60.0);
         }
@@ -2322,10 +2501,13 @@ pub mod tests {
     }
 
     /// Memory of all histories in bytes, held ones included. What they share counts once.
-    pub fn memory(live: &Live) -> usize {
+    pub fn memory(live: &Live, series: Series) -> usize {
         let held = live.held.iter().map(|held| &held.signal);
-        let histories = held.chain([&live.signal]).flat_map(|it| &it.histories);
-        let rings = histories.flat_map(|it| [&it.stft, &it.mel]);
+        let histories = held.chain([&live.signal]).map(|it| it.spectra(series));
+        let histories = histories.flat_map(|it| &it.histories);
+        let rings = histories
+            .flat_map(|it| [Some(&it.stft), it.mel.as_ref()])
+            .flatten();
         let blocks = rings.flat_map(|ring| ring.lock().unwrap().blocks.clone());
         let sizes = blocks.map(|block| (block.as_ptr(), size_of_val(&block[..])));
         sizes.collect::<HashMap<_, _>>().values().sum()
@@ -2336,14 +2518,15 @@ pub mod tests {
         let bins = 4097 + MEL_BANDS;
         let one = bins * HISTORY * size_of::<u16>();
         let mut live = Live::new();
-        live.want(&Projection::ALL);
+        live.want(&asked(&Projection::ALL));
         live.apply(running("output:1.5", 1, Channels::Stereo));
         let mut frame = 100_000;
         let mut play = |live: &mut Live, rows: usize| {
             for _ in 0..rows {
                 // As the engine does it: only what it was asked for.
-                let wanted = live.now().wanted.iter().map(|it| (*it, -20.0));
+                let wanted = live.now().main.wanted.iter().map(|it| (*it, -20.0));
                 let mut row = row_of(1, frame, &wanted.collect::<Vec<_>>());
+                row.fft_size = 8192;
                 for spectrum in &mut row.spectra {
                     spectrum.stft_db = vec![-20.0; 4097].into();
                 }
@@ -2354,23 +2537,31 @@ pub mod tests {
         // Blocks that were never written are shared as well.
         let spare = one / (HISTORY / BLOCK) * 5;
         play(&mut live, BLOCK);
-        assert!(memory(&live) <= 2 * spare);
+        assert!(memory(&live, Series::Main) <= 2 * spare);
         play(&mut live, HISTORY);
-        assert_eq!(memory(&live), 5 * one);
+        assert_eq!(memory(&live, Series::Main), 5 * one);
         for _ in 0..3 {
             assert!(live.freeze());
-            assert_eq!(memory(&live), 5 * one, "holding takes nothing yet");
+            assert_eq!(
+                memory(&live, Series::Main),
+                5 * one,
+                "holding takes nothing yet"
+            );
             play(&mut live, 1000);
-            assert!(memory(&live) <= 5 * one + 17 * spare);
+            assert!(memory(&live, Series::Main) <= 5 * one + 17 * spare);
         }
         play(&mut live, HISTORY);
-        assert_eq!(memory(&live), 10 * one, "nothing is shared any longer");
+        assert_eq!(
+            memory(&live, Series::Main),
+            10 * one,
+            "nothing is shared any longer"
+        );
         live.resume();
-        assert_eq!(memory(&live), 5 * one);
+        assert_eq!(memory(&live, Series::Main), 5 * one);
         // What nobody asks for goes when nothing is left of it.
-        live.want(&Projection::ALL[..1]);
+        live.want(&asked(&Projection::ALL[..1]));
         play(&mut live, HISTORY + 5);
-        assert_eq!(memory(&live), one);
+        assert_eq!(memory(&live, Series::Main), one);
     }
 
     #[test]
@@ -2379,6 +2570,7 @@ pub mod tests {
         let source = Fake::default();
         let mut feed = Feed::new(Box::new(source.clone()));
         let demand = |needed: &[Projection], wave| Demand {
+            bass: Vec::new(),
             spectra: needed.to_vec(),
             wave,
         };
@@ -2457,7 +2649,11 @@ pub mod tests {
         assert_eq!(total(now), 2);
         let (from, to) = (place(now, 1, 1024), place(now, 1, 1024 + 3 * 512));
         assert_eq!(to - from, 3.0 * 512.0);
-        let gap = |at: f64| now.timeline.columns(&Strip::new(at + 1.0, 1.0, 1))[0].gap();
+        let gap = |at: f64| {
+            now.timeline
+                .columns(Series::Main, &Strip::new(at + 1.0, 1.0, 1))[0]
+                .gap()
+        };
         assert_eq!(
             [from, from + 700.0, to].map(gap),
             [None, Some(Gap::Lost), None]
@@ -2476,7 +2672,10 @@ pub mod tests {
         // Sample 1500 is part of the first window, so it is known to have arrived.
         let now = live.now();
         let at = place(now, 1, 1500);
-        let gap = now.timeline.columns(&Strip::new(at + 1.0, 1.0, 1))[0].gap();
+        let gap = now
+            .timeline
+            .columns(Series::Main, &Strip::new(at + 1.0, 1.0, 1))[0]
+            .gap();
         let peak = |level| Peak {
             level,
             gap,

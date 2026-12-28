@@ -15,7 +15,7 @@ use klangbild_core::{WaveBlock, WaveLevel};
 
 use crate::{
     live::HISTORY,
-    time::{Column, Covered, Gap, Strip, Timeline},
+    time::{Column, Covered, Strip, Timeline},
 };
 
 /// Blocks in memory. Usually the timeline forgets earlier. This is for a source that is torn into
@@ -134,11 +134,11 @@ impl Waveform {
     pub fn columns(&self, timeline: &Timeline, strip: &Strip) -> Vec<WaveColumn> {
         // What is missing at the end is on its way, or was never asked for.
         let last = self.covered.back().map_or(i64::MIN, |it| it.to);
-        let tail = match last.saturating_add(LATE) >= timeline.end() as i64 {
-            true => Gap::Pending,
-            false => Gap::Unanalysed,
+        let pending = match last.saturating_add(LATE) >= timeline.end() as i64 {
+            true => i64::MIN,
+            false => i64::MAX,
         };
-        let gaps = timeline.gaps_in(strip, self.covered.iter().copied(), tail);
+        let gaps = timeline.gaps_in(strip, self.covered.iter().copied(), pending);
         let first = strip.samples(0).start.max(timeline.oldest());
         let skip = self.batches.partition_point(|batch| batch.end() <= first);
         let mut blocks = self.batches.range(skip..).flat_map(Batch::placed);
@@ -177,7 +177,7 @@ pub mod tests {
     use klangbild_core::{Reading, Stamp, WAVE_BLOCK};
 
     use super::*;
-    use crate::time::{Era, Moment};
+    use crate::time::{Era, Gap, Moment};
 
     const BLOCK: u64 = WAVE_BLOCK as u64;
 

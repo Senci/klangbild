@@ -98,6 +98,15 @@ Every plot has a text for screen readers: what is shown, from when, and the read
 - The reading names the bin, or says "nearest bin" where a pixel has none. 24, 48 or 96 columns show the peak in each; the chosen one is shaded, with a dot at its peak bin. Different bins never print as the same frequency.
 - In very small tiles, readings drop RMS first, then notes; level, time and the whole name of the source stay.
 
+## Bass
+
+- 20 to 300 Hz with 2.9 Hz per bin at 48 kHz, on the shared time axis. It separates notes that are one band in the spectrogram, and says what that costs: "0.17 s behind input, 0.34 s window". Readings name the note; above the last bin they name the nearest one.
+- The part at the right that cannot be analysed yet is shown as pending; in a frozen picture it says "not analysed before the freeze". It is no gap. Bass and spectrogram are never joined into one picture.
+- Cursor, freeze, zoom, own time, channels and names follow the rules of the other histories. The spectrum graph keeps reading the spectrogram's rows.
+- Every view with a frequency axis shows exactly the range that is set; if the source cannot show it, the options say what is shown.
+- After a change of the FFT size a line marks where the older rows were cleared, and a frozen picture names its own size.
+- The built-in layout "Bass" stacks waveform, spectrogram and bass. It comes after the user's layouts and gives way to one of the same name.
+
 ## Windows on Hyprland
 
 - Detached panels are real top-level windows, so Hyprland can tile, float, group, pin and move them between workspaces and monitors.

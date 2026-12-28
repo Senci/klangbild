@@ -2,6 +2,7 @@
 //! how the input is split into blocks never changes the results.
 
 pub(crate) mod bandwidth;
+pub(crate) mod bass;
 pub(crate) mod levels;
 pub(crate) mod loudness;
 pub(crate) mod scope;
@@ -15,6 +16,7 @@ use klangbild_core::{
     AnalysisConfig, Demand, Event, Meters, Projection, Reading, Stamp, StereoFrame,
 };
 
+use bass::Bass;
 use levels::{Meter, Span};
 use scope::Scope;
 use spectrum::Spectrum;
@@ -116,6 +118,27 @@ impl Ring {
     }
 }
 
+/// Whether samples were lost that a series has not told about yet. It outlives the
+/// analysis of the series, which starts over with other settings and other wishes.
+#[derive(Default)]
+pub(crate) struct Loss {
+    is_new: bool,
+    /// Whether the series has published anything that samples can be missing after.
+    has_begun: bool,
+}
+
+impl Loss {
+    fn note(&mut self, is_running: bool) {
+        self.is_new |= is_running || self.has_begun;
+    }
+
+    /// What the next publication says.
+    pub fn take(&mut self) -> bool {
+        self.has_begun = true;
+        std::mem::take(&mut self.is_new)
+    }
+}
+
 /// Live analysis of one mono or FL/FR stream.
 pub(crate) struct Analyzer {
     rate: u32,
@@ -126,11 +149,16 @@ pub(crate) struct Analyzer {
     config: AnalysisConfig,
     meter: Meter,
     spectrum: Spectrum,
+    spectrum_loss: Loss,
     /// The spectra to compute, without repetition and in a fixed order.
     wanted: Vec<Projection>,
+    /// Only while somebody needs it, with the spectra to compute.
+    bass: Option<(Bass, Vec<Projection>)>,
+    bass_loss: Loss,
     scope: Scope,
     /// Only while somebody needs it.
     wave: Option<Wave>,
+    wave_loss: Loss,
     /// Display publications happen every `tick` frames, about 30 Hz.
     tick: usize,
     until_tick: usize,
@@ -152,9 +180,13 @@ impl Analyzer {
             config,
             meter: Meter::new(rate, channels, Span::Live),
             spectrum: Spectrum::new(rate, channels, &config),
+            spectrum_loss: Loss::default(),
             wanted: vec![Projection::Stereo],
+            bass: None,
+            bass_loss: Loss::default(),
             scope: Scope::new(rate, &config, tick),
             wave: None,
+            wave_loss: Loss::default(),
             tick,
             until_tick: tick,
             unpublished_loss: false,
@@ -174,6 +206,12 @@ impl Analyzer {
         self.meter.gap();
         self.spectrum.gap();
         self.scope.gap();
+        self.spectrum_loss.note(true);
+        self.bass_loss.note(self.bass.is_some());
+        self.wave_loss.note(self.wave.is_some());
+        if let Some((bass, _)) = &mut self.bass {
+            bass.gap();
+        }
         if let Some(wave) = &mut self.wave {
             wave.gap();
         }
@@ -209,28 +247,54 @@ impl Analyzer {
         if (config.fft_size, config.hop) != (self.config.fft_size, self.config.hop) {
             self.spectrum = Spectrum::new(self.rate, self.channels, &config);
         }
-        if config != self.config {
+        // The spectra have nothing to do with the oscilloscope.
+        let AnalysisConfig { fft_size, hop, .. } = self.config;
+        if (AnalysisConfig {
+            fft_size,
+            hop,
+            ..config
+        }) != self.config
+        {
             self.scope = Scope::new(self.rate, &config, self.tick);
         }
         self.config = config;
     }
 
-    /// Changes which spectra the next rows have, and whether there is a
+    /// The spectra to compute for a request.
+    fn asked(&self, projections: &[Projection]) -> Vec<Projection> {
+        match self.channels {
+            _ if projections.is_empty() => Vec::new(),
+            2 => {
+                let all = Projection::ALL.into_iter();
+                all.filter(|it| projections.contains(it)).collect()
+            }
+            _ => vec![Projection::Stereo],
+        }
+    }
+
+    /// Changes which spectra the next rows have, and whether there is a bass and a
     /// waveform. Everything else goes on.
     pub fn observe(&mut self, demand: &Demand) {
-        let Demand { spectra, wave } = demand;
+        let Demand {
+            spectra,
+            bass,
+            wave,
+        } = demand;
         if !wave {
-            self.wave = None;
+            let old = self.wave.take();
+            // Some of its blocks can still be waiting for their publication.
+            self.wave_loss.is_new |= old.is_some_and(|wave| wave.holds_loss());
         } else if self.wave.is_none() {
             self.wave = Some(Wave::new(self.rate));
         }
-        self.wanted.clear();
-        if self.channels == 2 {
-            let asked = Projection::ALL.into_iter().filter(|p| spectra.contains(p));
-            self.wanted.extend(asked);
-        } else if !spectra.is_empty() {
-            self.wanted.push(Projection::Stereo);
-        }
+        self.wanted = self.asked(spectra);
+        let asked = self.asked(bass);
+        self.bass = (!asked.is_empty()).then(|| {
+            // Other channels are taken from the same transforms.
+            let running = self.bass.take().map(|(bass, _)| bass);
+            let bass = running.unwrap_or_else(|| Bass::new(self.rate, self.channels));
+            (bass, asked)
+        });
     }
 
     pub fn reset_meters(&mut self) {
@@ -262,13 +326,20 @@ impl Analyzer {
                 let row = self
                     .spectrum
                     .push(frame, self.epoch, self.frame, &self.wanted);
-                if let Some(row) = row {
+                if let Some(mut row) = row {
+                    row.gap_before = self.spectrum_loss.take();
+                    out(Event::Spectrum(row));
+                }
+                if let Some((bass, wanted)) = &mut self.bass
+                    && let Some(mut row) = bass.push(frame, self.epoch, self.frame, wanted)
+                {
+                    row.gap_before = self.bass_loss.take();
                     out(Event::Spectrum(row));
                 }
                 self.scope.push(self.frame, lr);
                 let at = self.end();
                 if let Some(wave) = &mut self.wave
-                    && let Some(event) = wave.push(at, lr, ch == 1)
+                    && let Some(event) = wave.push(at, lr, ch == 1, &mut self.wave_loss)
                 {
                     out(event);
                 }

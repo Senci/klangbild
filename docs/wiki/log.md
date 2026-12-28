@@ -216,6 +216,12 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 fixed them with one decision per frame, and the small points. The lead ran 12 of Astra's cases on the result: all give the right result. In one, the check of the printed frequency was replaced by the position of the dot, because names have more digits now.
 - The last fixes have not been read by a second model.
 
+## 2026-12-27 | build | Bass view
+
+- Opus 5.6 built contract, engine, panel and layout, and checked its tests with 23 deliberate faults. 359 app and 114 engine tests pass.
+- The lead played two tones 11.7 Hz apart through the real engine in a private PipeWire graph: two lines in the bass view, one pulsing band in the spectrogram.
+- Not verified: real audio devices, a real Hyprland desktop, a real screen reader, GPU load.
+
 ## 2026-12-28 | build | Live loudness reset
 
 - The live integrated reading requests the existing meter reset, with hover scope, keyboard focus and brief request feedback. The worker starts fresh measurements without restarting the stream.
@@ -234,3 +240,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 ## 2026-12-28 | build | Musical crosshair
 
 - Spectrogram, Mel and spectrum graph readings now relate cursor frequency to the nearest note. This is a conversion, not pitch detection.
+
+## 2026-12-28 | release | Bass view
+
+- Astra 6.3 confirmed the levels in 9,048 comparisons and passed the last spectrum graph fixes. It found three blockers: a time axis that could end after the audio, a narrow frequency range that was not kept, and a loss mark erased by a change of the FFT size.
+- Opus 5.6 fixed them and merged the branch with the notes, the Mid + Side blend and the meter reset, which another session had released meanwhile. It also fixed missing names of mono parts in the blend and a divider that moved when a panel's menu opened.
+- The lead ran 12 of Astra's cases on the merged code; one needed a new field. All give the right result. Range, notes and two close tones were checked in the real app. The help of the blend no longer covers the picture; it stays on the legend and in the options.
+- The last fixes and the merge have not been read by a second model.

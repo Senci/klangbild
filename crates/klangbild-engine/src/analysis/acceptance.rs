@@ -53,6 +53,7 @@ fn project(samples: &[f32]) -> Out {
 fn spectra(projections: &[Projection]) -> Demand {
     Demand {
         spectra: projections.to_vec(),
+        bass: Vec::new(),
         wave: false,
     }
 }

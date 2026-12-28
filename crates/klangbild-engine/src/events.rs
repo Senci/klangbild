@@ -9,9 +9,11 @@ use std::{
     },
 };
 
-use klangbild_core::{Event, Status, Waker};
+use klangbild_core::{Event, Series, Status, Waker};
 
 pub(crate) const MAX_ROWS: usize = 256;
+/// Rows of the bass, which last as long as the others at the usual hop.
+const MAX_BASS: usize = 64;
 /// Batches of wave blocks. They last at least as long as the rows.
 const MAX_WAVES: usize = 256;
 const MAX_STATUSES: usize = 64;
@@ -71,19 +73,22 @@ impl Events {
         let queue = &mut state.queue;
         match &mut event {
             Event::Spectrum(row) => {
-                let rows = queue
-                    .iter()
-                    .filter(|e| matches!(e, Event::Spectrum(_)))
-                    .count();
-                if rows == MAX_ROWS
-                    && let Some(at) = queue.iter().position(|e| matches!(e, Event::Spectrum(_)))
+                // Each series for itself, so that neither displaces the other.
+                let series = row.series;
+                let same = |e: &Event| matches!(e, Event::Spectrum(it) if it.series == series);
+                let most = match series {
+                    Series::Main => MAX_ROWS,
+                    Series::Bass => MAX_BASS,
+                };
+                if queue.iter().filter(|e| same(e)).count() == most
+                    && let Some(at) = queue.iter().position(same)
                     && let Some(Event::Spectrum(old)) = queue.remove(at)
                     && old.gap_before
                 {
                     // The loss mark must survive the row that carried it, but it says nothing
                     // about another session.
                     let next = queue.iter_mut().find_map(|e| match e {
-                        Event::Spectrum(next) => Some(next),
+                        Event::Spectrum(next) if next.series == series => Some(next),
                         _ => None,
                     });
                     let next = next.unwrap_or(row);
@@ -196,8 +201,10 @@ mod tests {
 
     fn row(frame: u64, gap_before: bool) -> Event {
         Event::Spectrum(SpectrumRow {
+            series: Series::Main,
             centre: Stamp { epoch: 0, frame },
             sample_rate: 48_000,
+            fft_size: 2048,
             hop: 512,
             gap_before,
             spectra: Vec::new(),
@@ -239,6 +246,48 @@ mod tests {
 
         events.push(Event::Status(Status::Idle));
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_slow_ui_loses_each_series_for_itself() {
+        let events = Events::new(Arc::new(|| {}));
+        let bass = |frame, gap_before| {
+            let Event::Spectrum(row) = row(frame, gap_before) else {
+                unreachable!()
+            };
+            Event::Spectrum(SpectrumRow {
+                series: Series::Bass,
+                ..row
+            })
+        };
+        // The first row of each has a loss before it, at different times.
+        events.push(row(0, false));
+        events.push(bass(0, true));
+        for frame in 1..1000 {
+            events.push(row(frame, frame == 500));
+            if frame % 4 == 0 {
+                events.push(bass(frame, false));
+            }
+        }
+        let of = |rows: &[SpectrumRow], series| {
+            let own = rows.iter().filter(|row| row.series == series);
+            own.map(|row| (row.centre.frame, row.gap_before)).unzip()
+        };
+        let rows: Vec<_> = std::iter::from_fn(|| events.pop())
+            .filter_map(|event| match event {
+                Event::Spectrum(row) => Some(row),
+                _ => None,
+            })
+            .collect();
+        for (series, count, step) in [(Series::Main, MAX_ROWS, 1), (Series::Bass, MAX_BASS, 4)] {
+            let (frames, marks): (Vec<u64>, Vec<bool>) = of(&rows, series);
+            // The newest ones in order, and one mark, at the first of them.
+            let newest = 1000 / step * step - step;
+            let first = newest - (count as u64 - 1) * step;
+            let expected: Vec<_> = (first..=newest).step_by(step as usize).collect();
+            assert_eq!(frames, expected, "{series:?}");
+            assert!(marks[0] && !marks[1..].contains(&true), "{series:?}");
+        }
     }
 
     #[test]

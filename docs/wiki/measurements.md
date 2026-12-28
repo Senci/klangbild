@@ -31,6 +31,7 @@ Formulas, defaults and tolerances live in the [signal research](../research/sign
 - Average channel power, not samples: averaging left and right first hides out-of-phase sound.
 - Mid is `(L + R) / √2` and side `(L − R) / √2`. Equal channels are 3.01 dB higher in mid than in each channel. Stereo is the mean power of the channels, not the spectrum of their sum.
 - Measured by the builder on a Ryzen 5 5600X: 0.86, 0.95 and 1.24 % of one core for one, two and five channels. App memory with five channels is 66 MiB at FFT 2048 and 186 MiB at 8192, and up to 349 MiB with a held picture; the GPU needs up to 320 MiB more.
+- The bass series uses 16384 samples and a hop of 2048, whatever the settings say, and publishes the bins up to 300 Hz. Tones 12 Hz apart are separated at 48 kHz. It costs about 0.1 % of one core on the builder's machine.
 - `SpectrumRow::mel_supported` marks Mel bands that contain an FFT bin. A band without one has no data; never show it as silence or fill it by interpolation.
 - `Meters::unvalidated` says that the sample rate is not validated, also when a reading can only say `Partial`. Show both facts.
 - True peak is valid at 48 kHz only and provisional at other rates. At 96 kHz it can read more than 1 dB low.

@@ -1,6 +1,8 @@
 //! What the panels show, and the options each of them has.
 
 mod audit;
+#[cfg(test)]
+pub mod bass;
 mod graph;
 mod history;
 mod meters;
@@ -20,7 +22,7 @@ use crate::{
     command::Command,
     cursor::{Cursor, Link, Mark, When},
     layout::{Panel, Side, View},
-    live::{Live, Parts, Signal},
+    live::{Layer, Live, Parts, Signal},
     settings::{ChannelMode, Choice as _, Scale, Settings, Trigger},
     theme::font,
     time::{Moment, Part},
@@ -54,6 +56,8 @@ pub struct PanelCx<'a> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub mark: Mark,
+    /// Whether the cursor was set in this panel.
+    is_own: bool,
     /// The moment that a spectrum is of.
     spectrum: Option<graph::Shown>,
     /// What to call the channel, if it is not the usual one.
@@ -73,18 +77,15 @@ impl Scene {
         };
         let kinds = Kinds::of(&sources(&panel.view, signal, spectrum.as_ref()), signal);
         let channel = match &panel.view {
-            View::Spectrogram(view) if view.mid_side => Some(
-                match (kinds.stereo, kinds.mono) {
-                    (true, true) => "Mid + Side, Mono",
-                    (true, false) => "Mid + Side",
-                    _ => "Mono",
-                }
-                .to_owned(),
-            ),
-            _ => panel.view.channel().and_then(|it| kinds.name(it)),
+            View::Spectrogram(view) => kinds.name(|mono| spectrum::name(view, Layer::Stft, mono)),
+            view => {
+                let channel = view.channel();
+                kinds.name(|mono| channel.and_then(|it| it.name(mono)))
+            }
         };
         Self {
             mark,
+            is_own: cursor.is_some_and(|it| it.panel == panel.id),
             spectrum,
             channel,
             has_one_channel: signal.is_mono() && !kinds.stereo,
@@ -96,6 +97,7 @@ impl Scene {
 pub fn title(panel: &Panel, scene: &Scene) -> String {
     let title = match &panel.view {
         View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => "Spectrogram (linear)",
+        View::Bass(bass) if bass.0.scale == Scale::Linear => "Bass (linear)",
         view => view.kind().label(),
     };
     let channel = scene.channel.as_ref();
@@ -111,8 +113,9 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     }
     cx.link.reading = None;
     match &mut panel.view {
-        View::Spectrogram(view) => spectrum::show(ui, rect, id, view, false, cx),
-        View::Mel(view) => spectrum::show(ui, rect, id, view, true, cx),
+        View::Spectrogram(view) => spectrum::show(ui, rect, id, view, Layer::Stft, cx),
+        View::Mel(view) => spectrum::show(ui, rect, id, view, Layer::Mel, cx),
+        View::Bass(view) => spectrum::show(ui, rect, id, &mut view.0, Layer::Bass, cx),
         View::Spectrum(_) => graph::show(ui, rect, panel, cx),
         View::Waveform(view) => waveform::show(ui, rect, id, view, cx),
         View::Scope(view) => scope::show(ui, rect, id, view, cx),
@@ -130,8 +133,9 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
         return Mark::default();
     };
     match &panel.view {
-        View::Spectrogram(view) => spectrum::mark(view, false, signal, cursor),
-        View::Mel(view) => spectrum::mark(view, true, signal, cursor),
+        View::Spectrogram(view) => spectrum::mark(view, Layer::Stft, signal, cursor),
+        View::Mel(view) => spectrum::mark(view, Layer::Mel, signal, cursor),
+        View::Bass(view) => spectrum::mark(&view.0, Layer::Bass, signal, cursor),
         View::Spectrum(view) => graph::mark(view, signal, cursor),
         View::Waveform(view) => waveform::mark(view, signal, cursor),
         View::Scope(_) => scope::mark(live.scope_ms, signal, cursor),
@@ -200,7 +204,7 @@ pub fn note(panel: &Panel, live: &Live, scene: &Scene, told: bool) -> Option<Str
     match scene.mark.time {
         When::Absent(text) => Some(text.to_owned()),
         // Pointing at an old trace does not make it any younger.
-        When::At(_) if !waits => None,
+        When::At(_) if !waits && !(looks_back && scene.is_own) => None,
         When::Unmarked if !waits && !looks_back => None,
         _ if held => {
             let age = age?;
@@ -244,7 +248,7 @@ pub fn gestures(view: &View, keymap: &Keymap) -> Vec<(String, &'static str)> {
     }
     if matches!(
         view,
-        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_)
+        View::Spectrogram(_) | View::Mel(_) | View::Bass(_) | View::Spectrum(_)
     ) {
         let frequency = [Side::Above, Side::Below].map(Action::Cursor);
         all.push((keys(&frequency), "Move the cursor in frequency."));
@@ -274,8 +278,9 @@ pub fn step(
     let from = mark(panel, live, cursor);
     let signal = live.seen(panel.linked);
     match &panel.view {
-        View::Spectrogram(view) => Some(spectrum::step(view, false, signal, from, side)),
-        View::Mel(view) => Some(spectrum::step(view, true, signal, from, side)),
+        View::Spectrogram(view) => Some(spectrum::step(view, Layer::Stft, signal, from, side)),
+        View::Mel(view) => Some(spectrum::step(view, Layer::Mel, signal, from, side)),
+        View::Bass(view) => Some(spectrum::step(&view.0, Layer::Bass, signal, from, side)),
         View::Spectrum(view) => {
             let own = cursor.filter(|it| it.reaches(panel.id, panel.linked));
             let set = own.and_then(|it| it.moment);
@@ -292,6 +297,7 @@ pub fn has_cursor(view: &View) -> bool {
     match view {
         View::Spectrogram(_)
         | View::Mel(_)
+        | View::Bass(_)
         | View::Spectrum(_)
         | View::Waveform(_)
         | View::Scope(_) => true,
@@ -309,8 +315,9 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         channel_setting(ui, &look, channel, reason);
     }
     match &mut panel.view {
-        View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
-        View::Mel(view) => spectrum::options(ui, id, view, true, cx),
+        View::Spectrogram(view) => spectrum::options(ui, id, view, Layer::Stft, cx),
+        View::Mel(view) => spectrum::options(ui, id, view, Layer::Mel, cx),
+        View::Bass(view) => spectrum::options(ui, id, &mut view.0, Layer::Bass, cx),
         View::Spectrum(view) => graph::options(ui, id, view, cx),
         View::Waveform(view) => waveform::options(ui, id, view, cx),
         View::Scope(view) => scope::options(ui, view, cx),
@@ -348,7 +355,7 @@ pub fn has_options(view: &View) -> bool {
 pub fn is_animated(panel: &Panel, live: &Live) -> bool {
     let scrolling = live.is_scrolling(panel.linked);
     match panel.view {
-        View::Spectrogram(_) | View::Mel(_) | View::Waveform(_) => scrolling,
+        View::Spectrogram(_) | View::Mel(_) | View::Bass(_) | View::Waveform(_) => scrolling,
         // The light also has to fade.
         View::Stereo(_) => scrolling && live.seen(panel.linked).stereo_reading().is_some(),
         _ => false,
@@ -358,16 +365,15 @@ pub fn is_animated(panel: &Panel, live: &Live) -> bool {
 /// Whether a panel looks different if the right edge of the held picture moves. `turned` says that
 /// it begins or ends to look back, which even a view without a history tells.
 pub fn follows_edge(view: &View, turned: bool) -> bool {
-    match view {
-        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) | View::Waveform(_) => true,
-        _ => turned && shows_only_newest(view),
-    }
+    let has_history = view.span().is_some() || matches!(view, View::Spectrum(_));
+    has_history || (turned && shows_only_newest(view))
 }
 
 /// The data that a panel draws.
 pub fn parts(view: &View, trigger: Trigger) -> Parts {
     match view {
         View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) => Parts::SPECTRA,
+        View::Bass(_) => Parts::BASS,
         View::Waveform(_) => Parts::WAVE,
         // A trace that waits for its trigger gets older with everything else that arrives.
         View::Scope(_) if trigger == Trigger::Normal => {
@@ -386,6 +392,7 @@ pub fn parts(view: &View, trigger: Trigger) -> Parts {
 pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
     let mut demand = Demand {
         spectra: Vec::new(),
+        bass: Vec::new(),
         wave: false,
     };
     for panel in panels {
@@ -396,6 +403,7 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
             View::Spectrogram(view) | View::Mel(view) => {
                 demand.spectra.push(view.channel.projection());
             }
+            View::Bass(view) => demand.bass.push(view.0.channel.projection()),
             View::Spectrum(view) => demand.spectra.push(view.channel.projection()),
             // It has all channels, so another choice shows no gap.
             View::Waveform(_) => demand.wave = true,
@@ -403,9 +411,11 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
             _ => {}
         }
     }
-    let asked = std::mem::take(&mut demand.spectra);
-    let all = Projection::ALL.into_iter();
-    demand.spectra = all.filter(|it| asked.contains(it)).collect();
+    for spectra in [&mut demand.spectra, &mut demand.bass] {
+        let asked = std::mem::take(spectra);
+        let all = Projection::ALL.into_iter();
+        *spectra = all.filter(|it| asked.contains(it)).collect();
+    }
     demand
 }
 
@@ -432,12 +442,13 @@ impl Kinds {
         kinds
     }
 
-    /// What to call a channel of all of them, if it is not the usual one.
-    fn name(self, channel: ChannelMode) -> Option<String> {
-        let name = channel.name(!self.stereo)?;
+    /// What to call the channel of all of them, if it is not the usual one. `name` knows it for one
+    /// source, which can be mono.
+    fn name(self, name: impl Fn(bool) -> Option<&'static str>) -> Option<String> {
+        let first = name(!self.stereo)?;
         Some(match (self.stereo, self.mono) {
-            (true, true) => format!("{name}, {}", channel.name(true)?),
-            _ => name.to_owned(),
+            (true, true) => format!("{first}, {}", name(true)?),
+            _ => first.to_owned(),
         })
     }
 }
@@ -445,8 +456,9 @@ impl Kinds {
 /// The sources in a view with a history, oldest first.
 fn sources<'a>(view: &View, signal: &'a Signal, spectrum: Option<&graph::Shown>) -> Vec<Part<'a>> {
     match view {
-        View::Spectrogram(view) => spectrum::parts(view, false, signal),
-        View::Mel(view) => spectrum::parts(view, true, signal),
+        View::Spectrogram(view) => spectrum::parts(view, Layer::Stft, signal),
+        View::Mel(view) => spectrum::parts(view, Layer::Mel, signal),
+        View::Bass(view) => spectrum::parts(&view.0, Layer::Bass, signal),
         View::Spectrum(_) => spectrum.map_or_else(Vec::new, |it| it.parts(signal)),
         View::Waveform(view) => waveform::parts(view, signal),
         _ => Vec::new(),
@@ -635,8 +647,17 @@ struct Item {
     text: String,
     /// What says more about it, and goes first if there is too little room.
     details: Vec<String>,
-    /// Goes next.
-    is_note: bool,
+    room: Room,
+}
+
+/// What an item is worth where there is too little room, the first to go last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Room {
+    /// Always has some.
+    Kept,
+    Note,
+    /// Follows from something else in the reading.
+    Derived,
 }
 
 impl Readout {
@@ -648,16 +669,23 @@ impl Readout {
 
     /// Something that always stays, such as a level, a time or a source.
     fn add(&mut self, text: impl Into<String>) {
-        self.0.push(Item {
-            text: text.into(),
-            details: Vec::new(),
-            is_note: false,
-        });
+        self.push(text, Room::Kept);
     }
 
     fn note(&mut self, text: impl Into<String>) {
-        self.add(text);
-        self.0.last_mut().expect("just added").is_note = true;
+        self.push(text, Room::Note);
+    }
+
+    fn derived(&mut self, text: impl Into<String>) {
+        self.push(text, Room::Derived);
+    }
+
+    fn push(&mut self, text: impl Into<String>, room: Room) {
+        self.0.push(Item {
+            text: text.into(),
+            details: Vec::new(),
+            room,
+        });
     }
 
     /// Says more about what was added last.
@@ -699,8 +727,10 @@ impl Readout {
             self.0.iter_mut().for_each(|item| item.details.clear());
             return true;
         }
-        let note = self.0.iter().position(|item| item.is_note);
-        note.map(|note| self.0.remove(note)).is_some()
+        let least = self.0.iter().map(|item| item.room).max();
+        let least = least.filter(|room| *room != Room::Kept);
+        let at = least.and_then(|room| self.0.iter().position(|item| item.room == room));
+        at.map(|at| self.0.remove(at)).is_some()
     }
 }
 

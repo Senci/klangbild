@@ -7,16 +7,18 @@ use eframe::egui::{
     vec2,
 };
 
+use klangbild_core::Series;
+
 use super::{
     OLD, PanelCx, Readout, hint,
-    history::{Age, layout},
+    history::{Age, CLEARED, layout, tell_size},
     name_channel, notice, pixel_at, pixels, spectrum, tag,
 };
 use crate::{
-    axis::{FrequencyAxis, round_values, stft_bin},
+    axis::{FREQUENCIES, FrequencyAxis, round_values, stft_bin},
     cursor::{Cursor, Mark, When},
     layout::{Panel, PanelId, Side},
-    live::{Live, Missing, Peak, Signal},
+    live::{Layer, Live, Missing, Peak, Signal},
     settings::{ChannelMode, Choice as _, Graph},
     slice::{Edges, Partition, Strongest},
     theme::font,
@@ -269,7 +271,11 @@ pub fn step(
     let row = |towards: f64| match set {
         Some(at) => {
             let known = timeline.row_at(at).map_or(at, |row| row.centre);
-            let next = timeline.row_from(known + towards * timeline.hop(), towards > 0.0);
+            let next = timeline.row_from(
+                Series::Main,
+                known + towards * timeline.hop(Series::Main),
+                towards > 0.0,
+            );
             next.or(Some(at))
         }
         None => signal.row_now(),
@@ -282,9 +288,9 @@ pub fn step(
         Side::Below => (chosen, -1.0),
     };
     let axis = axis(view, signal);
-    let bins = signal.bins();
-    let bin = |hz: f32| stft_bin(hz, bins, signal.sample_rate());
-    let hz = |bin: f32| bin / stft_bin(1.0, bins, signal.sample_rate());
+    let size = signal.fft_size(Layer::Stft);
+    let bin = |hz: f32| stft_bin(hz, size, signal.sample_rate());
+    let hz = |bin: f32| bin / stft_bin(1.0, size, signal.sample_rate());
     let (lowest, highest) = (bin(axis.hz(0.0)).ceil(), bin(axis.hz(1.0)).floor());
     let to = match from.hz {
         Some([low, high]) => {
@@ -310,7 +316,7 @@ pub fn step(
 fn is_old(signal: &Signal, position: f64) -> bool {
     // The newest row is always as old as half of the samples behind it.
     let age = signal.timeline.age(position, signal.timeline.end());
-    age.is_none_or(|age| age > OLD + signal.timeline.support())
+    age.is_none_or(|age| age > OLD + signal.timeline.support(Series::Main))
 }
 
 /// What there is to draw of one curve.
@@ -375,7 +381,11 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let (traces, why) = match traces {
         Some(Ok(traces)) => (traces, None),
         Some(Err(missing)) => {
-            let why = explain(missing, view.channel, shown.mono);
+            let is_cleared = shown.at.is_some_and(|at| signal.timeline.is_cleared(at));
+            let why = match missing {
+                Missing::Row(_) if is_cleared => capital(CLEARED),
+                _ => explain(missing, view.channel, shown.mono),
+            };
             (Vec::new(), Some(why))
         }
         None => match shown.state {
@@ -433,6 +443,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         cx.link.reading = Some(text.clone());
     }
     name_channel(ui, plot, scene.channel.as_deref(), cx);
+    tell_size(ui, plot, cx);
 
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
@@ -530,11 +541,12 @@ fn explain(missing: Missing, channel: ChannelMode, mono: Option<bool>) -> String
     };
     match missing {
         Missing::Channel => format!("{name} was not analysed"),
-        Missing::Row(gap) => {
-            let text = gap.map_or("no data", Gap::text);
-            text[..1].to_uppercase() + &text[1..]
-        }
+        Missing::Row(gap) => capital(gap.map_or("no data", Gap::text)),
     }
+}
+
+fn capital(text: &str) -> String {
+    text[..1].to_uppercase() + &text[1..]
 }
 
 /// What a column shows, in words, and the bin that the first curve has there.
@@ -745,7 +757,10 @@ pub fn options(ui: &mut Ui, _: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>) 
     let default = Graph::default();
     spectrum::scale_setting(ui, &look, &mut view.scale, &default.scale);
     let range = [&mut view.min_hz, &mut view.max_hz];
-    spectrum::frequency_settings(ui, &look, range, [default.min_hz, default.max_hz]);
+    let usual = [default.min_hz, default.max_hz];
+    let rate = cx.live.seen(cx.link.linked).sample_rate();
+    let there = (rate, spectrum::limits(rate));
+    spectrum::frequency_settings(ui, &look, range, usual, FREQUENCIES, there);
     let names = ["Lowest level", "Highest level"];
     let range = [&mut view.min_db, &mut view.max_db];
     spectrum::level_settings(ui, &look, names, range, [default.min_db, default.max_db]);
@@ -826,6 +841,7 @@ mod tests {
             mel_db: vec![-50.0; 80].into(),
         };
         SpectrumRow {
+            fft_size: 2 * (bins - 1),
             spectra: projections.iter().map(spectrum).collect(),
             ..row(epoch, frame, 0.0)
         }
@@ -1988,6 +2004,7 @@ mod tests {
         for kind in [
             "spectrogram",
             "mel",
+            "bass",
             "spectrum",
             "waveform",
             "scope",
@@ -2245,6 +2262,7 @@ mod tests {
         for (kind, hidden) in [
             ("spectrum", false),
             ("spectrogram", false),
+            ("bass", false),
             ("waveform", false),
             ("scope", false),
             ("stereo", false),
@@ -2397,6 +2415,7 @@ mod tests {
                 ("spectrum", "side"),
                 ("spectrogram", "side"),
                 ("mel", "stereo"),
+                ("bass", "side"),
                 ("waveform", "stereo"),
                 ("waveform", "side"),
             ] {
@@ -2414,6 +2433,7 @@ mod tests {
                     bench.feed(vec![named(name, epoch, Channels::Stereo)]);
                     let all = [Projection::Side, Projection::Stereo].map(|it| (it, -4.0));
                     bench.feed(rows(epoch, 0..150, &all));
+                    bench.feed(crate::panels::bass::bass(epoch, 0..30, &all));
                     let peaks = levels([1.06, 0.86, 0.3, 0.2], -18.8);
                     bench.feed(steady(epoch, 0..76_800, peaks));
                 }
@@ -2427,7 +2447,8 @@ mod tests {
                 ] {
                     bench.size = Some(vec2(w, h));
                     let moment = at(&bench, 1, 1024 + 120 * 512);
-                    put(&mut bench, id, moment, Some(1500.0));
+                    let hz = if kind == "bass" { 150.0 } else { 1500.0 };
+                    put(&mut bench, id, moment, Some(hz));
                     bench.app.cursor.as_mut().unwrap().window = 2;
                     bench.pass(2, Vec::new());
                     let (shapes, _) = bench.pass(2, Vec::new());
@@ -2536,5 +2557,67 @@ mod tests {
         let text = said(&bench.pass(MAIN, Vec::new()).0);
         assert!(text.starts_with("10.248 kHz | "), "{text}");
         assert!(text.contains("at 10.242 kHz"), "{text}");
+    }
+
+    #[test]
+    fn the_note_of_an_oscilloscope_stays_where_it_is_and_explains_itself() {
+        for (width, height) in [(1280.0, 800.0), (420.0, 330.0), (250.0, 160.0)] {
+            for scale in [1.0, 1.25] {
+                let mut bench = Bench::new("scope-note");
+                bench.scale = scale;
+                bench.arrange(json!({ "windows": [
+                    { "number": 1, "root": tabs("spectrogram") },
+                    { "number": 2, "root": tabs("scope") },
+                ] }));
+                bench.feed(crate::cursor::tests::signal());
+                bench.act(Action::Freeze);
+                bench.feed_lock().live.look_at(200_000.0, 48_000.0);
+                bench.rest();
+                bench.size = Some(vec2(width, height));
+                let find = |shapes: &[ClippedShape]| {
+                    let shown = texts(shapes);
+                    let own = |text: &&str| {
+                        text.starts_with("held at")
+                            || text.starts_with('\u{2212}') && text.ends_with(" s")
+                    };
+                    let note = shown.into_iter().find(own).map(str::to_owned);
+                    note.and_then(|note| place(shapes, &note))
+                };
+                bench.pass(2, Vec::new());
+                let (shapes, _) = bench.pass(2, Vec::new());
+                let note = find(&shapes).unwrap();
+                let case = format!("{width}x{height} at {scale}");
+                // Wherever the pointer is, it stays, and the reading does not cover it.
+                for x in 1..20 {
+                    for y in 1..20 {
+                        let to = pos2(width * x as f32 / 20.0, height * y as f32 / 20.0);
+                        bench.pass(2, vec![Event::PointerMoved(to)]);
+                        let (shapes, _) = bench.pass(2, Vec::new());
+                        assert_eq!(find(&shapes), Some(note), "{case}: {to:?}");
+                        let reading = texts(&shapes)
+                            .into_iter()
+                            .find(|it| it.ends_with(" ms") && it.contains('.'));
+                        let reading = reading.and_then(|it| place(&shapes, it));
+                        let covered = reading.is_some_and(|it| it.intersects(note));
+                        assert!(
+                            !covered || height < 200.0,
+                            "{case}: {to:?} {reading:?} {note:?}"
+                        );
+                    }
+                }
+                // From the middle to the note, and a pause there.
+                let start = pos2(width * 0.4, height * 0.5);
+                for step in 0..=12 {
+                    let to = start + (note.center() - start) * (step as f32 / 12.0);
+                    bench.pass(2, vec![Event::PointerMoved(to)]);
+                }
+                let mut said = false;
+                for _ in 0..120 {
+                    let (shapes, _) = bench.pass(2, Vec::new());
+                    said |= texts(&shapes).contains(&crate::cursor::ONLY_NEWEST);
+                }
+                assert!(said, "{case}");
+            }
+        }
     }
 }

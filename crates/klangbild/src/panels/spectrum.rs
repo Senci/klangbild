@@ -1,35 +1,59 @@
-//! Spectrogram and Mel view.
+//! Spectrogram, Mel view and the slow, fine view of the bass.
 
 use std::sync::Arc;
 
-use eframe::egui::{Align2, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
-use klangbild_core::MEL_BANDS;
+use eframe::egui::{
+    Align, Align2, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, text::LayoutJob, vec2,
+};
+use klangbild_core::{BASS_TOP_HZ, MEL_BANDS, Series};
 
 use super::{
-    PanelCx, Readout, hint,
+    PanelCx, Readout, faint, hint,
     history::{
-        Age, TimeAxis, layout, longest, name_parts, navigate, ruler, span_setting, tell_forgotten,
+        Age, CLEARED, TimeAxis, layout, longest, name_parts, navigate, ruler, span_setting,
+        tell_cleared, tell_forgotten, tell_size,
     },
-    notice, pixel_at, pixels, tag,
+    label, notice, pixel_at, pixels, tag,
 };
 use crate::{
-    axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
+    axis::{
+        FREQUENCIES, FrequencyAxis, highest_start, hz_to_mel, lowest_end, mel_limits, mel_range,
+        round_values, shown_range, stft_bin,
+    },
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
-    live::{STORED_DB, Signal},
+    live::{Layer, STORED_DB, Signal},
     render::{HistoryPaint, HistoryView, mid_side_colour, palette_row, premultiplied},
-    settings::{ChannelMode, Choice as _, FFT_SIZES, Palette, Scale, Spectrum},
-    theme::{self, font},
-    time::{Moment, Part},
-    widgets::{
-        Look, choose, hertz, hertz_short, number, section, segmented, setting, slider, toggle,
+    settings::{
+        Bass, ChannelMode, Choice as _, FFT_SIZES, LEAST_DB, LEVELS, Palette, Scale, Spectrum,
     },
+    theme::{self, font},
+    time::{Column, Gap, Moment, Part},
+    widgets::{
+        Look, choose, hertz, hertz_apart, hertz_short, musical_note, number, section, segmented,
+        setting, slider, toggle,
+    },
+    window::text_width,
 };
 
 pub const MID_SIDE_HELP: &str = "Mid + Side: blue is Mid, neutral is equal power, amber is Side. \
 Brightness follows stereo-equivalent mean power (Mid power + Side power) / 2. \
 Each pair is from the same bin and time; compressed pixels keep the strongest combined pair. \
 Mono is neutral with its own level, not an equal Mid/Side measurement. Missing pairs are not filled in.";
+
+/// Mel and the bass have the same settings, but no blend.
+pub fn is_blended(view: &Spectrum, layer: Layer) -> bool {
+    view.mid_side && layer == Layer::Stft
+}
+
+/// What to call the channels of one source in a picture, if they are not the usual ones.
+pub fn name(view: &Spectrum, layer: Layer, mono: bool) -> Option<&'static str> {
+    match (is_blended(view, layer), mono) {
+        (true, true) => Some("Mono"),
+        (true, false) => Some("Mid + Side"),
+        _ => view.channel.name(mono),
+    }
+}
 
 /// A separate, non-overlapping legend. Tiny tiles retain the title and full hover/accessibility help.
 fn blend_legend(ui: &mut Ui, rect: Rect, cx: &PanelCx<'_>) -> Rect {
@@ -105,14 +129,11 @@ struct Projection {
 }
 
 impl Projection {
-    fn new(view: &Spectrum, mel: bool, signal: &Signal) -> Self {
+    fn new(view: &Spectrum, layer: Layer, signal: &Signal) -> Self {
         let rate = signal.sample_rate();
         Self {
-            axis: if mel {
-                let (low, high) = mel_range(rate);
-                let (low, high) = (crate::axis::mel_to_hz(low), crate::axis::mel_to_hz(high));
-                let max = view.max_hz.min(high);
-                let min = view.min_hz.max(low).min(max * 0.6);
+            axis: if layer == Layer::Mel {
+                let [min, max] = shown_range([view.min_hz, view.max_hz], mel_limits(rate));
                 FrequencyAxis::Mel { min, max }
             } else {
                 frequency_axis(view.scale, view.min_hz, view.max_hz, rate)
@@ -122,8 +143,8 @@ impl Projection {
     }
 
     /// What the shader needs to draw this, without its colours.
-    fn picture(&self, view: &Spectrum, size: [f32; 2], bins: usize, rate: u32) -> HistoryView {
-        let (axis, bin_scale, bin_offset) = mapping(self.axis, bins, rate);
+    fn picture(&self, view: &Spectrum, size: [f32; 2], fft: usize, rate: u32) -> HistoryView {
+        let (axis, bin_scale, bin_offset) = mapping(self.axis, fft, rate);
         let (stored_low, stored_high) = STORED_DB;
         let decibels = (stored_high - stored_low) / 65_535.0;
         let range = view.max_db - view.min_db;
@@ -152,8 +173,13 @@ impl Projection {
 
 /// The part of a range that a sample rate has.
 pub fn frequency_axis(scale: Scale, min: f32, max: f32, sample_rate: u32) -> FrequencyAxis {
-    let max = max.min(sample_rate as f32 / 2.0);
-    FrequencyAxis::new(scale, min.min(max * 0.6), max)
+    let [min, max] = shown_range([min, max], limits(sample_rate));
+    FrequencyAxis::new(scale, min, max)
+}
+
+/// What there is at a sample rate, except for the Mel view.
+pub fn limits(sample_rate: u32) -> [f32; 2] {
+    [FREQUENCIES[0], sample_rate as f32 / 2.0]
 }
 
 /// What an axis shows of the frequencies of the cursor. A range that is only partly on it is cut
@@ -166,13 +192,13 @@ pub fn mark_hz(axis: FrequencyAxis, hz: Option<[f32; 2]>) -> Option<[f32; 2]> {
 }
 
 /// The sources in the picture, oldest first.
-pub fn parts<'a>(view: &Spectrum, mel: bool, signal: &'a Signal) -> Vec<Part<'a>> {
-    let projection = Projection::new(view, mel, signal);
+pub fn parts<'a>(view: &Spectrum, layer: Layer, signal: &'a Signal) -> Vec<Part<'a>> {
+    let projection = Projection::new(view, layer, signal);
     signal.timeline.parts(&projection.time.strip(1.0))
 }
 
-pub fn mark(view: &Spectrum, mel: bool, signal: &Signal, cursor: &Cursor) -> Mark {
-    let projection = Projection::new(view, mel, signal);
+pub fn mark(view: &Spectrum, layer: Layer, signal: &Signal, cursor: &Cursor) -> Mark {
+    let projection = Projection::new(view, layer, signal);
     let when = |moment| projection.time.when(&signal.timeline, moment);
     let time = cursor.moment.map(when);
     Mark {
@@ -184,12 +210,12 @@ pub fn mark(view: &Spectrum, mel: bool, signal: &Signal, cursor: &Cursor) -> Mar
 /// One hundredth of the picture, but never less than one row. Time without rows is stepped over.
 pub fn step(
     view: &Spectrum,
-    mel: bool,
+    layer: Layer,
     signal: &Signal,
     from: Mark,
     side: Side,
 ) -> (Option<Moment>, Option<[f32; 2]>) {
-    let projection = Projection::new(view, mel, signal);
+    let projection = Projection::new(view, layer, signal);
     let timeline = &signal.timeline;
     let known = match from.time {
         When::At(position) => Some(position),
@@ -205,8 +231,10 @@ pub fn step(
     // The first step only brings the cursor to the middle.
     let (towards, up) = if is_set { (towards, up) } else { (0.0, 0.0) };
 
-    let rows = |position, forward| timeline.row_from(position, forward);
-    let moment = projection.time.step(timeline, rows, known, towards);
+    let series = layer.series();
+    let rows = |position, forward| timeline.row_from(series, position, forward);
+    let hop = timeline.hop(series);
+    let moment = projection.time.step(timeline, hop, rows, known, towards);
 
     let unit = from.hz.map_or(0.5, |[low, high]| {
         let axis = projection.axis;
@@ -221,11 +249,11 @@ pub fn show(
     rect: Rect,
     panel: PanelId,
     view: &mut Spectrum,
-    mel: bool,
+    layer: Layer,
     cx: &mut PanelCx<'_>,
 ) {
     let tokens = cx.look.tokens;
-    let blend = view.mid_side && !mel;
+    let blend = is_blended(view, layer);
     // Keep side margins unchanged, so linked time still occupies the same columns.
     let rect = if blend {
         blend_legend(ui, rect, cx)
@@ -236,7 +264,7 @@ pub fn show(
     let scale = ui.ctx().pixels_per_point();
 
     let rate = cx.live.seen(cx.link.linked).sample_rate();
-    let projection = Projection::new(view, mel, cx.live.seen(cx.link.linked));
+    let projection = Projection::new(view, layer, cx.live.seen(cx.link.linked));
     let axis = projection.axis;
     let palette = view.palette.unwrap_or(cx.settings.appearance.palette);
 
@@ -245,11 +273,12 @@ pub fn show(
     } else {
         view.channel.projection()
     };
-    let ring = cx.live.seen(cx.link.linked).ring(shown, mel);
-    let (bins, total, refused) = {
+    let ring = cx.live.seen(cx.link.linked).ring(shown, layer);
+    let (total, refused) = {
         let ring = ring.lock().expect("never poisoned");
-        (ring.bins(), ring.total(), ring.refused.contains(&panel))
+        (ring.total(), ring.refused.contains(&panel))
     };
+    let fft = cx.live.seen(cx.link.linked).fft_size(layer);
     let size = pixels(ui, plot);
     let range = view.max_db - view.min_db;
     let uniforms = HistoryView {
@@ -259,19 +288,19 @@ pub fn show(
             f32::from(cx.theme == eframe::egui::Theme::Light),
         ],
         gap: premultiplied(tokens.text_faint.gamma_multiply(0.35)),
-        ..projection.picture(view, size, bins, rate)
+        ..projection.picture(view, size, fft, rate)
     };
     let strip = projection.time.strip(size[0]);
     let signal = cx.live.seen(cx.link.linked);
     let (columns, missing) = if blend {
         signal.paired_columns(&strip)
     } else {
-        signal.columns(shown, &strip)
+        signal.columns(shown, layer, &strip)
     };
     let paint = HistoryPaint {
         panel,
         ring: Arc::clone(ring),
-        side: blend.then(|| Arc::clone(signal.ring(klangbild_core::Projection::Side, false))),
+        side: blend.then(|| Arc::clone(signal.ring(klangbild_core::Projection::Side, layer))),
         total,
         columns: columns.clone(),
         view: uniforms,
@@ -360,10 +389,14 @@ pub fn show(
         hint(ui, &cx.look, plot, text);
     } else if to - from > 80.0 {
         // The lines there could also be a loss, or a source that delivered nothing.
-        let name = match mono {
-            Some(true) => "Mono",
-            _ if blend => "Mid + Side",
-            _ => view.channel.label(),
+        let name = match (layer, mono, view.channel) {
+            (Layer::Bass, Some(true), _) | (Layer::Bass, _, ChannelMode::Stereo) => {
+                "Bass".to_owned()
+            }
+            (Layer::Bass, _, channel) => format!("Bass ({})", channel.label().to_lowercase()),
+            (_, Some(true), _) => "Mono".to_owned(),
+            _ if blend => "Mid + Side".to_owned(),
+            (_, _, channel) => channel.label().to_owned(),
         };
         let text = format!("{name} was not analysed");
         let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
@@ -373,23 +406,24 @@ pub fn show(
         ui,
         plot,
         &projection.time,
-        if blend {
-            ChannelMode::Stereo
-        } else {
-            view.channel
-        },
+        |mono| name(view, layer, mono),
         &parts,
         labels,
         cx,
     );
+    if layer == Layer::Bass {
+        tell_pending(ui, plot, &columns, cx);
+        if labels {
+            tell_price(ui, plot, cx);
+        }
+    } else {
+        tell_cleared(ui, plot, &projection.time, cx);
+        tell_size(ui, plot, cx);
+    }
 
+    let is_one_source = parts.iter().all(|it| it.is_newest);
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
-    let response = if blend {
-        response.on_hover_text(MID_SIDE_HELP)
-    } else {
-        response
-    };
     if stopped {
         return;
     }
@@ -442,6 +476,11 @@ pub fn show(
             }
         }
         cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_TOP);
+        // A small picture has room for this or for a reading. The names of earlier sources are at
+        // the same height.
+        if layer == Layer::Bass && !labels && is_one_source {
+            tell_price(ui, plot, cx);
+        }
         return;
     };
     if !view.readout && pointer.is_some() {
@@ -454,11 +493,14 @@ pub fn show(
     let timeline = &signal.timeline;
     // On a border the level is of neither source, so there is no time to go with it either.
     let position = position.filter(|_| !columns[pixel[0]].is_border());
-    let ring = signal.ring(shown, mel).lock().expect("never poisoned");
+    let ring = signal.ring(shown, layer).lock().expect("never poisoned");
+    // Above the middle of the last bin the picture goes on with that one.
+    let last = (ring.bins() - 1) as f32 * rate as f32 / fft as f32;
+    let is_beyond = layer != Layer::Mel && hz > last;
     let pair = if blend {
-        let side = signal.ring(klangbild_core::Projection::Side, false);
+        let side = signal.ring(klangbild_core::Projection::Side, layer);
         // Mono-only histories can be aliases. Never lock the same mutex twice.
-        Some(if Arc::ptr_eq(signal.ring(shown, false), side) {
+        Some(if Arc::ptr_eq(signal.ring(shown, layer), side) {
             uniforms.read_pair(&ring, &ring, &columns, pixel)
         } else {
             uniforms.read_pair(
@@ -479,17 +521,23 @@ pub fn show(
     // of none.
     let mono = position.and_then(|at| timeline.is_mono_at(at));
     let mut readout = Readout::default();
-    readout.channel(if blend {
-        Some(if mono == Some(true) {
-            "Mono"
-        } else {
-            "Mid + Side"
-        })
-    } else {
-        mono.and_then(|mono| view.channel.name(mono))
+    readout.channel(mono.and_then(|mono| name(view, layer, mono)));
+    readout.add(match layer {
+        _ if is_beyond => format!("nearest bin {}", hertz_apart(last, 0.1)),
+        Layer::Bass => hertz_apart(hz, 0.1),
+        _ => hertz(hz),
     });
-    readout.add(hertz(hz));
-    readout.add(peak.text(if mel { "dB in band" } else { "dBFS" }));
+    let unit = if layer == Layer::Mel {
+        "dB in band"
+    } else {
+        "dBFS"
+    };
+    let is_cleared = layer != Layer::Bass && position.is_some_and(|at| timeline.is_cleared(at));
+    readout.add(if is_cleared && peak.level.is_none() {
+        CLEARED.to_owned()
+    } else {
+        peak.text(unit)
+    });
     if let Some(pair) = pair {
         if mono == Some(true) {
             readout.detail("M/S unavailable: mono source");
@@ -520,8 +568,9 @@ pub fn show(
     if let Some(note) = peak.note() {
         readout.detail(note);
     }
-    if let Some(note) = crate::widgets::musical_note(hz) {
-        readout.note(note);
+    // Of the frequency that is named above.
+    if let Some(note) = musical_note(if is_beyond { last } else { hz }) {
+        readout.derived(note);
     }
     let age = position.and_then(|at| Age::new(cx.live, cx.link.linked, at));
     readout.age(age.as_ref());
@@ -537,15 +586,95 @@ pub fn show(
 }
 
 /// Range of an axis for the shader, and the factor and offset from its values to bins.
-fn mapping(axis: FrequencyAxis, bins: usize, rate: u32) -> ([f32; 2], f32, f32) {
+fn mapping(axis: FrequencyAxis, fft: usize, rate: u32) -> ([f32; 2], f32, f32) {
     match axis {
-        FrequencyAxis::Linear { min, max } => ([min, max], stft_bin(1.0, bins, rate), 0.0),
-        FrequencyAxis::Log { min, max } => ([min.ln(), max.ln()], stft_bin(1.0, bins, rate), 0.0),
+        FrequencyAxis::Linear { min, max } => ([min, max], stft_bin(1.0, fft, rate), 0.0),
+        FrequencyAxis::Log { min, max } => ([min.ln(), max.ln()], stft_bin(1.0, fft, rate), 0.0),
         FrequencyAxis::Mel { min, max } => {
             let (low, high) = mel_range(rate);
             let bands = (MEL_BANDS + 1) as f32 / (high - low);
             ([hz_to_mel(min), hz_to_mel(max)], bands, -low * bands - 1.0)
         }
+    }
+}
+
+/// What the detail of the bass costs in time, in seconds.
+pub struct Price {
+    late: f64,
+    blur: f64,
+    /// Between two bins, in Hz.
+    step: f32,
+}
+
+impl Price {
+    pub fn of(signal: &Signal) -> Self {
+        let late = signal.timeline.support(Series::Bass);
+        Self {
+            late,
+            blur: 2.0 * late,
+            step: signal.sample_rate() as f32 / signal.fft_size(Layer::Bass) as f32,
+        }
+    }
+
+    /// How far it is behind the input and how much sound is in each level.
+    fn times(&self) -> [String; 2] {
+        [self.late, self.blur].map(|time| format!("{} s", number(time as f32, 2)))
+    }
+
+    /// Both, then only the first one, and then as short as it gets.
+    pub fn texts(&self) -> [String; 3] {
+        let [late, blur] = self.times();
+        [
+            format!("{late} behind input, {blur} window"),
+            format!("{late} behind input"),
+            format!("{late} behind"),
+        ]
+    }
+
+    fn explain(&self) -> String {
+        let [late, blur] = self.times();
+        format!(
+            "One level every {} Hz, up to {BASS_TOP_HZ} Hz. For that, each one is taken from a window \
+             of {blur}. So the picture is {late} behind the input, and what starts or stops is \
+             blurred over the window.",
+            number(self.step, 1)
+        )
+    }
+}
+
+/// Says what the detail costs, with as much of it as there is room for.
+fn tell_price(ui: &Ui, plot: Rect, cx: &PanelCx<'_>) {
+    if plot.height() < 60.0 {
+        return;
+    }
+    let texts = Price::of(cx.live.seen(cx.link.linked)).texts();
+    let fits =
+        |text: &&String| text_width(ui, (*text).clone(), font::small()) < plot.width() - 22.0;
+    if let Some(text) = texts.iter().find(fits) {
+        label(ui, &cx.look, plot, Align2::LEFT_BOTTOM, text);
+    }
+}
+
+/// Says what the empty part at the right edge is, if there is room.
+fn tell_pending(ui: &Ui, plot: Rect, columns: &[Column], cx: &PanelCx<'_>) {
+    let linked = cx.link.linked;
+    let kind = if cx.live.holds(linked) {
+        Gap::Unfinished
+    } else {
+        Gap::Pending
+    };
+    let pending = |it: &Column| it.count == 0 && it.gap() == Some(kind);
+    let (from, to) = longest(&columns.iter().map(pending).collect::<Vec<_>>());
+    let scale = ui.ctx().pixels_per_point();
+    let [from, to] = [from, to].map(|x| plot.left() + x as f32 / scale);
+    // Enough for each of its words.
+    if to - from > 70.0 {
+        let (text, color) = (kind.text().to_owned(), cx.look.tokens.text_faint);
+        let mut job = LayoutJob::simple(text, font::small(), color, to - from - 12.0);
+        job.halign = Align::Center;
+        let galley = ui.painter().layout_job(job);
+        let at = pos2((from + to) / 2.0, plot.center().y - galley.size().y / 2.0);
+        ui.painter().galley(at, galley, color);
     }
 }
 
@@ -581,12 +710,15 @@ pub fn scale_setting(ui: &mut Ui, look: &Look, scale: &mut Scale, default: &Scal
     });
 }
 
-/// The lowest and the highest frequency.
+/// The lowest and the highest frequency. `limits` are those of the panel, and `there` those of what
+/// it shows at a sample rate.
 pub fn frequency_settings(
     ui: &mut Ui,
     look: &Look,
     [min, max]: [&mut f32; 2],
     [usual_min, usual_max]: [f32; 2],
+    [lowest, highest]: [f32; 2],
+    (rate, there): (u32, [f32; 2]),
 ) {
     let top = *max;
     setting(
@@ -596,7 +728,8 @@ pub fn frequency_settings(
         min,
         &usual_min,
         |ui, value| {
-            slider(ui, value, 10.0..=(top / 1.5).min(10_000.0), true, hertz);
+            let end = highest_start(top).max(*value);
+            slider(ui, value, lowest..=end, true, hertz);
         },
     );
     let bottom = *min;
@@ -607,9 +740,17 @@ pub fn frequency_settings(
         max,
         &usual_max,
         |ui, value| {
-            slider(ui, value, (bottom * 1.5).max(100.0)..=48_000.0, true, hertz);
+            let start = lowest_end(bottom).min(*value);
+            slider(ui, value, start..=highest, true, hertz);
         },
     );
+    let set = [*min, *max];
+    let shown = shown_range(set, there);
+    if shown != set {
+        let [from, to] = shown.map(hertz);
+        let rate = hertz(rate as f32);
+        faint(ui, look, &format!("At {rate} it shows {from} to {to}."));
+    }
 }
 
 /// The lowest and the highest level.
@@ -623,18 +764,32 @@ pub fn level_settings(
     let decibels = |value| format!("{} dB", number(value, 0));
     let top = *max;
     setting(ui, look, lowest, min, &usual_min, |ui, value| {
-        slider(ui, value, -110.0..=(top - 10.0), false, decibels);
+        slider(ui, value, LEVELS[0]..=(top - LEAST_DB), false, decibels);
     });
     let bottom = *min;
     setting(ui, look, highest, max, &usual_max, |ui, value| {
-        slider(ui, value, (bottom + 10.0)..=10.0, false, decibels);
+        slider(ui, value, (bottom + LEAST_DB)..=LEVELS[1], false, decibels);
     });
 }
 
-pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: &mut PanelCx<'_>) {
+pub fn options(
+    ui: &mut Ui,
+    panel: PanelId,
+    view: &mut Spectrum,
+    layer: Layer,
+    cx: &mut PanelCx<'_>,
+) {
     let look = cx.look;
-    let default = Spectrum::default();
-    if !mel {
+    let (default, own) = match layer {
+        Layer::Bass => (Bass::default().0, Bass::RANGE),
+        _ => (Spectrum::default(), FREQUENCIES),
+    };
+    let rate = cx.live.seen(cx.link.linked).sample_rate();
+    let there = match layer {
+        Layer::Mel => mel_limits(rate),
+        _ => limits(rate),
+    };
+    if layer == Layer::Stft {
         setting(
             ui,
             &look,
@@ -645,18 +800,21 @@ pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: 
                 toggle(ui, &look, value, "Mid + Side blend");
             },
         );
-        super::faint(ui, &look, MID_SIDE_HELP);
+        faint(ui, &look, MID_SIDE_HELP);
+    }
+    if layer != Layer::Mel {
         scale_setting(ui, &look, &mut view.scale, &default.scale);
     }
     let range = [&mut view.min_hz, &mut view.max_hz];
-    frequency_settings(ui, &look, range, [default.min_hz, default.max_hz]);
+    let usual = [default.min_hz, default.max_hz];
+    frequency_settings(ui, &look, range, usual, own, (rate, there));
     let names = ["Darkest level", "Brightest level"];
     let range = [&mut view.min_db, &mut view.max_db];
     level_settings(ui, &look, names, range, [default.min_db, default.max_db]);
     span_setting(ui, panel, view.seconds, default.seconds, cx);
     let theme = cx.theme;
     let general = cx.settings.appearance.palette;
-    if view.mid_side && !mel {
+    if is_blended(view, layer) {
         super::faint(
             ui,
             &look,
@@ -689,6 +847,12 @@ pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: 
             toggle(ui, &look, value, label);
         });
     }
+    if layer == Layer::Bass {
+        // It has a size of its own, so there is nothing to choose.
+        let price = Price::of(cx.live.seen(cx.link.linked));
+        section(ui, &look, "Analysis", &price.explain());
+        return;
+    }
     section(ui, &look, "Analysis", "Shared by all panels and windows.");
     fft_setting(ui, cx);
 }
@@ -698,10 +862,24 @@ pub fn fft_setting(ui: &mut Ui, cx: &mut PanelCx<'_>) {
     let default = crate::settings::Analysis::default().fft_size;
     let value = &mut cx.settings.analysis.fft_size;
     setting(ui, &look, "FFT size", value, &default, |ui, value| {
-        let names = ["1024", "2048", "4096", "8192"];
+        let names = FFT_SIZES.map(|size| size.to_string());
+        let names = names.iter().map(String::as_str);
         let options: Vec<_> = FFT_SIZES.into_iter().zip(names).collect();
         segmented(ui, &look, value, &options);
     });
+    let shown = cx.live.seen(cx.link.linked);
+    if let Some(size) = shown.other_size(cx.settings.analysis.fft_size) {
+        let picture = if cx.live.holds(cx.link.linked) {
+            "frozen"
+        } else {
+            "last"
+        };
+        faint(
+            ui,
+            &look,
+            &format!("The {picture} picture was made with {size}."),
+        );
+    }
 }
 
 /// A palette to pick.
@@ -811,7 +989,7 @@ mod tests {
             by_key: false,
         };
         let mut seen = 0;
-        for mel in [false, true] {
+        for layer in [Layer::Stft, Layer::Mel] {
             // Panels of different sizes and time spans, from many rows per pixel to many pixels
             // per row.
             for width in [97.0, 333.0, 1021.0] {
@@ -820,17 +998,17 @@ mod tests {
                         seconds,
                         ..Spectrum::default()
                     };
-                    let mark = mark(&view, mel, signal, &cursor);
+                    let mark = mark(&view, layer, signal, &cursor);
                     let When::At(position) = mark.time else {
                         panic!("{seconds} s: {mark:?}");
                     };
-                    let projection = Projection::new(&view, mel, signal);
+                    let projection = Projection::new(&view, layer, signal);
                     let plot = Rect::from_min_size(pos2(50.0, 20.0), vec2(width, 200.0));
-                    let ring = signal.ring(Default::default(), mel).lock().unwrap();
+                    let ring = signal.ring(Default::default(), layer).lock().unwrap();
                     let size = [width, 200.0];
-                    let picture = projection.picture(&view, size, ring.bins(), 48_000);
+                    let picture = projection.picture(&view, size, signal.fft_size(layer), 48_000);
                     let strip = projection.time.strip(width);
-                    let columns = signal.timeline.columns(&strip);
+                    let columns = signal.timeline.columns(layer.series(), &strip);
                     let column = strip.column(position).unwrap();
                     let level = picture.read(&ring, &columns, [column, 100]).level;
                     assert!(level.unwrap() > -11.0, "{width} px, {seconds} s: {level:?}");

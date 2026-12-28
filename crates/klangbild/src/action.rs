@@ -135,6 +135,7 @@ pub const ACTIONS: &[Entry] = &[
 
     entry(Action::Add(Kind::Spectrogram), "add-spectrogram", "Add spectrogram", "Panels", None),
     entry(Action::Add(Kind::Mel), "add-mel", "Add Mel spectrogram", "Panels", None),
+    entry(Action::Add(Kind::Bass), "add-bass", "Add bass", "Panels", None),
     entry(Action::Add(Kind::Spectrum), "add-spectrum", "Add spectrum", "Panels", None),
     entry(Action::Add(Kind::Waveform), "add-waveform", "Add waveform", "Panels", None),
     entry(Action::Add(Kind::Scope), "add-scope", "Add oscilloscope", "Panels", None),
@@ -237,6 +238,7 @@ impl Action {
             Self::Add(Kind::Spectrum) => {
                 "graph analyser analyzer fft frequency curve average peak eq"
             }
+            Self::Add(Kind::Bass) => "low end sub frequencies kick sidechain spectrogram",
             Self::Add(Kind::Waveform) => "wave form peaks rms amplitude history clipping",
             Self::FollowDefault => "system live real listen",
             Self::PlayDemo => "example test",
