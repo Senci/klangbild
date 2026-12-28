@@ -10,14 +10,20 @@ use crate::{
     render::mid_side_colour,
     settings::{CONTRAST_RANGE, LEVELS, Palette, Spectrum, TILT_RANGE},
     theme::{self, font},
-    widgets::{Look, hertz_short, number, setting, slider},
+    widgets::{Look, number, setting, slider},
 };
 
 /// Says that the brightness is not only the level, below the name of the channel if there is one.
-/// It gets shorter in a small picture, but never goes away.
-pub fn tell_tilt(ui: &Ui, plot: Rect, view: &Spectrum, named: Option<Rect>, cx: &PanelCx<'_>) {
+/// It gets shorter in a small picture, but never goes away. Returns where it is.
+pub fn tell_tilt(
+    ui: &Ui,
+    plot: Rect,
+    view: &Spectrum,
+    named: Option<Rect>,
+    cx: &PanelCx<'_>,
+) -> Option<Rect> {
     if view.tilt == 0.0 {
-        return;
+        return None;
     }
     let tilt = signed(view.tilt);
     let texts = [
@@ -25,8 +31,8 @@ pub fn tell_tilt(ui: &Ui, plot: Rect, view: &Spectrum, named: Option<Rect>, cx: 
         format!("Tilt {tilt}"),
         "Tilt".to_owned(),
     ];
-    // The right half belongs to what is said about the cursor.
-    let room = plot.width() * 0.5 - 18.0;
+    // The rest of the width belongs to what is said about the cursor.
+    let room = plot.width() * 0.4 - 18.0;
     let color = cx.look.tokens.text_muted;
     let mut galleys = texts
         .into_iter()
@@ -36,9 +42,7 @@ pub fn tell_tilt(ui: &Ui, plot: Rect, view: &Spectrum, named: Option<Rect>, cx: 
     // A header that comes up covers nothing of it.
     let top = named.map_or(plot.top().max(cx.link.clear), |it| it.bottom() - 2.0);
     let at = pos2(plot.left(), top) + vec2(6.0, 6.0);
-    if let Some(galley) = galley {
-        boxed(ui, &cx.look, at, Align2::LEFT_TOP, galley, plot);
-    }
+    galley.map(|galley| boxed(ui, &cx.look, at, Align2::LEFT_TOP, galley, plot))
 }
 
 /// How much louder or quieter than it is a level is coloured.
@@ -118,10 +122,22 @@ pub fn level_scale(
             .text(at, Align2::LEFT_CENTER, text, font::small(), color);
     }
     if view.tilt != 0.0 {
-        let at = pos2(plot.right() + 5.0, plot.bottom() + 11.0);
-        let text = format!("at {}", hertz_short(hz));
+        // Below the numbers that it belongs to, and with its unit, because the time is beside it.
+        let at = pos2(plot.right() + 46.0, plot.bottom() + 11.0);
         ui.painter()
-            .text(at, Align2::LEFT_CENTER, text, font::small(), color);
+            .text(at, Align2::RIGHT_CENTER, about(hz), font::small(), color);
+    }
+}
+
+/// A frequency in few letters. A tilt differs by less than 0.2 dB between two of them.
+fn about(hz: f32) -> String {
+    match hz {
+        ..999.5 => format!("{} Hz", number(hz, 0)),
+        ..9950.0 => {
+            let text = number(hz / 1000.0, 1);
+            format!("{} kHz", text.trim_end_matches(".0"))
+        }
+        _ => format!("{} kHz", number(hz / 1000.0, 0)),
     }
 }
 
@@ -411,7 +427,12 @@ mod tests {
                     bench.pass(MAIN, vec![event]);
                     let shapes = frame(&mut bench);
                     let what = format!("{kind} {tilt} {contrast} {place:?}");
-                    let about = texts(&shapes).into_iter().find(|it| it.starts_with("at "));
+                    let corner = Rect::from_min_size(area.right_bottom(), vec2(48.0, 20.0));
+                    let about = texts(&shapes).into_iter().find(|it| {
+                        placed(&shapes, it)
+                            .iter()
+                            .any(|it| corner.contains_rect(*it))
+                    });
                     assert_eq!(about.is_some(), tilt != 0.0, "{what}");
                     let about = about.map(str::to_owned);
                     // The frequency that is read there, as exactly as the panel knows it.
@@ -421,7 +442,9 @@ mod tests {
                     let hz = hz.filter(|hz| kind != "bass" || *hz <= 300.0);
                     let hz = hz.unwrap_or(if kind == "bass" { 300.0 } else { 1000.0 });
                     if let Some(about) = about {
-                        assert_eq!(about, format!("at {}", hertz_short(hz)), "{what}");
+                        assert_eq!(about, super::about(hz), "{what}");
+                        let [now, told] = ["now", &about].map(|it| placed(&shapes, it)[0]);
+                        assert!(told.left() > now.right() + 4.0, "{what}: {about}");
                         seen.insert(about);
                     }
                     let labels = scale(&shapes, area);
@@ -450,6 +473,40 @@ mod tests {
                     }
                 }
                 assert!(tilt == 0.0 || seen.len() >= 3, "{seen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reading_makes_way_for_what_is_said_about_the_tilt() {
+        for (kind, _) in KINDS {
+            for size in [
+                [180.0, 96.0],
+                [180.0, 124.0],
+                [260.0, 160.0],
+                [900.0, 700.0],
+            ] {
+                let mut bench = bench("way", panel_of(kind, 3.0, 1.0));
+                bench.app.document.settings.appearance.headers = Headers::Hidden;
+                bench.size = Some(size.into());
+                let area = plot(&frame(&mut bench), 0);
+                for x in [0.02, 0.2, 0.45, 0.55, 0.8, 0.98] {
+                    for y in [0.02, 0.3, 0.7, 0.98] {
+                        bench.pass(MAIN, vec![Event::PointerMoved(at(area, x, y))]);
+                        let shapes = frame(&mut bench);
+                        let what = format!("{kind} {size:?} {x} {y}: {:?}", texts(&shapes));
+                        let badge = texts(&shapes).into_iter().find(is_badge).expect(&what);
+                        let badge = placed(&shapes, badge)[0];
+                        let is_reading = |it: &&str| it.contains("Hz") && *it != "48 kHz stereo";
+                        let reading = texts(&shapes).into_iter().rfind(is_reading);
+                        let reading = placed(&shapes, reading.expect(&what))[0];
+                        // Both with their frames.
+                        let frame = vec2(7.0, 4.0);
+                        let is_covered = badge.intersects(reading.expand2(frame));
+                        assert!(!is_covered, "{what}: {badge:?} {reading:?}");
+                        assert!(area.contains_rect(reading), "{what}: {reading:?} {area:?}");
+                    }
+                }
             }
         }
     }

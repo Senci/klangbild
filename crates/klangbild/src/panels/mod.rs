@@ -777,6 +777,19 @@ fn tag(
     readout: &Readout,
     bounds: Rect,
 ) -> Rect {
+    tag_beside(ui, look, at, anchor, readout, bounds, None)
+}
+
+/// The same, but it makes way for something that has to stay in sight, if there is room for both.
+fn tag_beside(
+    ui: &Ui,
+    look: &Look,
+    at: egui::Pos2,
+    anchor: Align2,
+    readout: &Readout,
+    bounds: Rect,
+    other: Option<Rect>,
+) -> Rect {
     let room = bounds.size() - vec2(22.0, 16.0);
     let mut readout = readout.clone();
     let mut galley = wrapped(ui, look, &readout, room.x, usize::MAX);
@@ -788,7 +801,20 @@ fn tag(
         let lines = (room.y / line).max(1.0) as usize;
         galley = wrapped(ui, look, &readout, room.x, lines);
     }
-    boxed(ui, look, at, anchor, galley, bounds)
+    let covers = |bounds: Rect| {
+        let place = place_box(at, anchor, galley.size(), bounds);
+        other.is_some_and(|other| place.intersects(other)) || !bounds.contains_rect(place)
+    };
+    let mut free = bounds;
+    if let Some(other) = other.filter(|_| covers(bounds)) {
+        let beside = bounds.with_min_x(other.right() - 2.0);
+        let below = bounds.with_min_y(other.bottom() - 2.0);
+        free = [beside, below]
+            .into_iter()
+            .find(|it| !covers(*it))
+            .unwrap_or(bounds);
+    }
+    boxed(ui, look, at, anchor, galley, free)
 }
 
 fn wrapped(
@@ -849,21 +875,12 @@ fn label(ui: &Ui, look: &Look, area: Rect, corner: Align2, text: &str) {
     boxed(ui, look, at, corner, galley, area);
 }
 
-fn boxed(
-    ui: &Ui,
-    look: &Look,
-    at: egui::Pos2,
-    anchor: Align2,
-    galley: std::sync::Arc<egui::Galley>,
-    bounds: Rect,
-) -> Rect {
-    let tokens = look.tokens;
-    let size = galley.size() + vec2(14.0, 8.0);
-    let mut rect = anchor.anchor_size(at, size);
-    // Keep it inside the panel.
+/// Where a label with a text of this size goes. It stays inside of the bounds.
+fn place_box(at: egui::Pos2, anchor: Align2, text: egui::Vec2, bounds: Rect) -> Rect {
+    let rect = anchor.anchor_size(at, text + vec2(14.0, 8.0));
     let push =
         |low: f32, high: f32, min: f32, max: f32| (min - low).max(0.0) - (high - max).max(0.0);
-    rect = rect.translate(vec2(
+    rect.translate(vec2(
         push(
             rect.left(),
             rect.right(),
@@ -876,7 +893,19 @@ fn boxed(
             bounds.top() + 4.0,
             bounds.bottom() - 4.0,
         ),
-    ));
+    ))
+}
+
+fn boxed(
+    ui: &Ui,
+    look: &Look,
+    at: egui::Pos2,
+    anchor: Align2,
+    galley: std::sync::Arc<egui::Galley>,
+    bounds: Rect,
+) -> Rect {
+    let tokens = look.tokens;
+    let rect = place_box(at, anchor, galley.size(), bounds);
     ui.painter().rect(
         rect,
         5.0,

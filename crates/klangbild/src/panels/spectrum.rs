@@ -11,7 +11,7 @@ use super::{
         Age, CLEARED, TimeAxis, layout, longest, name_parts, navigate, ruler, span_setting,
         tell_cleared, tell_forgotten, tell_size,
     },
-    label, notice, pixel_at, pixels, tag,
+    label, notice, pixel_at, pixels, tag_beside,
 };
 use crate::{
     axis::{
@@ -375,7 +375,7 @@ pub fn show(
         tell_size(ui, plot, cx);
     }
 
-    colours::tell_tilt(ui, plot, view, named, cx);
+    let tilted = colours::tell_tilt(ui, plot, view, named, cx);
 
     let is_one_source = parts.iter().all(|it| it.is_newest);
     let stopped = notice(ui, plot, cx);
@@ -553,7 +553,7 @@ pub fn show(
         Align2::LEFT_BOTTOM
     };
     let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
-    tag(ui, &cx.look, at + offset, anchor, &readout, plot);
+    tag_beside(ui, &cx.look, at + offset, anchor, &readout, plot, tilted);
 }
 
 /// Range of an axis for the shader, and the factor and offset from its values to bins.
