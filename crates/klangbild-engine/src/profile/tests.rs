@@ -133,12 +133,15 @@ fn a_file_that_cannot_be_measured_says_why() {
 #[test]
 fn a_damaged_file_is_measured_up_to_the_damage() {
     let samples = programme(48_000, 6);
-    // Cut off: the header promises more.
+    // Cut off: the header promises more. Also where a packet ends, which reads like the end.
     let file = float_wav("cut", 2, &samples);
     let all = std::fs::read(&file.0).unwrap();
-    std::fs::write(&file.0, &all[..44 + 8 * 200_000]).unwrap();
+    for frames in (1150..1155).map(|size| 100 * size).chain([200_000]) {
+        std::fs::write(&file.0, &all[..44 + 8 * frames]).unwrap();
+        let cut = done(whole(&file, Projection::Stereo).unwrap());
+        assert_eq!(cut.end, ProfileEnd::Interrupted, "{frames}");
+    }
     let cut = done(whole(&file, Projection::Stereo).unwrap());
-    assert_eq!(cut.end, ProfileEnd::Interrupted);
     let expected = float_wav("cut-expected", 2, &samples[..400_000]);
     let expected = done(whole(&expected, Projection::Stereo).unwrap());
     assert_eq!((cut.rows, cut.mean), (expected.rows, expected.mean));

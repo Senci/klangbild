@@ -85,6 +85,40 @@ impl BandSum {
         let count = f64::from(self.active_rows);
         (self.active_rows >= PROFILE_MIN_ROWS).then(|| [self.sum.map(|sum| sum / count), self.max])
     }
+
+    /// The result of a job whose rows followed each other without a gap, or why there is none.
+    pub fn finish(
+        &self,
+        projection: Projection,
+        sample_rate: u32,
+        end: ProfileEnd,
+    ) -> ProfileState {
+        let Self {
+            rows, active_rows, ..
+        } = *self;
+        let Some([mean, max]) = self.levels() else {
+            let why = match end {
+                ProfileEnd::Complete if rows >= PROFILE_MIN_ROWS => "too little signal",
+                ProfileEnd::Complete => "too short",
+                ProfileEnd::Stopped => "stopped too early",
+                ProfileEnd::Interrupted => "interrupted too early",
+            };
+            return ProfileState::Failed(format!(
+                "{why}: {active_rows} of at least {PROFILE_MIN_ROWS} steps with signal"
+            ));
+        };
+        ProfileState::Done(Box::new(Profile {
+            method: PROFILE_METHOD,
+            projection,
+            sample_rate,
+            frames: PROFILE_FFT_SIZE as u64 + u64::from(rows - 1) * PROFILE_HOP as u64,
+            rows,
+            active_rows,
+            end,
+            mean,
+            max,
+        }))
+    }
 }
 
 /// Names one job. The caller chooses a fresh one for every

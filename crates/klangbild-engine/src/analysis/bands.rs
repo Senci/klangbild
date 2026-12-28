@@ -6,8 +6,8 @@
 use std::ops::Range;
 
 use klangbild_core::{
-    BandPowers, BandRow, BandSum, PROFILE_BANDS, PROFILE_FFT_SIZE, PROFILE_HOP, PROFILE_METHOD,
-    PROFILE_MIN_ROWS, Profile, ProfileEnd, ProfileState, Projection, band_bins,
+    BandPowers, BandRow, BandSum, PROFILE_BANDS, PROFILE_FFT_SIZE, PROFILE_HOP, ProfileEnd,
+    ProfileState, Projection, band_bins,
 };
 
 use super::spectrum::Stft;
@@ -113,31 +113,7 @@ impl Capture {
     }
 
     pub fn finish(&self, end: ProfileEnd) -> ProfileState {
-        let BandSum {
-            rows, active_rows, ..
-        } = self.sum;
-        let Some([mean, max]) = self.sum.levels() else {
-            let why = match end {
-                ProfileEnd::Complete if rows >= PROFILE_MIN_ROWS => "too little signal",
-                ProfileEnd::Complete => "too short",
-                ProfileEnd::Stopped => "stopped too early",
-                ProfileEnd::Interrupted => "interrupted too early",
-            };
-            return ProfileState::Failed(format!(
-                "{why}: {active_rows} of at least {PROFILE_MIN_ROWS} steps with signal"
-            ));
-        };
-        ProfileState::Done(Box::new(Profile {
-            method: PROFILE_METHOD,
-            projection: self.projection,
-            sample_rate: self.bands.rate,
-            frames: PROFILE_FFT_SIZE as u64 + u64::from(rows - 1) * PROFILE_HOP as u64,
-            rows,
-            active_rows,
-            end,
-            mean,
-            max,
-        }))
+        self.sum.finish(self.projection, self.bands.rate, end)
     }
 }
 
@@ -145,7 +121,7 @@ impl Capture {
 mod tests {
     use std::f64::consts::TAU;
 
-    use klangbild_core::{AnalysisConfig, Demand, Event, ProfileId, band_edges};
+    use klangbild_core::{AnalysisConfig, Demand, Event, Profile, ProfileId, band_edges};
 
     use super::*;
     use crate::analysis::Analyzer;

@@ -714,6 +714,9 @@ mod tests {
             running(events, 1);
             // Another one is not meant.
             jobs.post(|pending| pending.profiles.end(ProfileId(7), true));
+            running(events, 1);
+            std::thread::sleep(Duration::from_millis(50));
+            running(events, 1);
             jobs.post(|pending| pending.profiles.end(ProfileId(1), true));
             std::thread::sleep(Duration::from_millis(30));
             jobs.post(|pending| pending.profiles.end(ProfileId(1), true));
