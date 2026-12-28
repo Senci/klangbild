@@ -4,8 +4,8 @@
 use std::{rc::Rc, sync::Arc};
 
 use eframe::egui::{
-    Align2, Color32, CursorIcon, Pos2, Rect, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui,
-    WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CursorIcon, Pos2, Rect, RichText, Role, Sense, Shape, Stroke,
+    StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
 use klangbild_core::{
     PROFILE_BANDS, PROFILE_MIN_ROWS, PROFILE_SECONDS, Profile, ProfileEnd, band_bins, band_edges,
@@ -182,15 +182,20 @@ impl Compared {
 
     /// Over which time the input is, in words, and what that ends with if it is not now.
     fn time(&self, end: Option<&str>) -> String {
+        let length = self.length();
+        match end {
+            None => format!("last {length}"),
+            Some(end) => format!("{length} before {end}"),
+        }
+    }
+
+    fn length(&self) -> String {
         let seconds = match &self.input {
             Ok(past) => past.seconds,
             Err(_) => f64::from(PROFILE_SECONDS),
         };
         let seconds = number(seconds as f32, usize::from(seconds < 9.95));
-        match end {
-            None => format!("last {seconds} s"),
-            Some(end) => format!("{seconds} s before {end}"),
-        }
+        format!("{seconds} s")
     }
 
     /// What is compared with what, for screen readers.
@@ -353,6 +358,23 @@ pub fn show(
             }
         }
         draw(Line::Input, &levels);
+        // What goes on beyond the axis must not look as if it ended there.
+        for band in 0..PROFILE_BANDS {
+            let Some(up) = levels(band).and_then(|it| beyond(it, view.difference_db)) else {
+                continue;
+            };
+            let [left, right] = band_edges(band).map(x);
+            let size = ((right - left) / 2.0 - 1.0).clamp(2.0, 5.0);
+            let (end, inwards) = if up {
+                (plot.top(), size)
+            } else {
+                (plot.bottom(), -size)
+            };
+            let tip = pos2((left + right) / 2.0, end + inwards * 0.4);
+            let base = tip.y + inwards;
+            let points = vec![tip, pos2(tip.x - size, base), pos2(tip.x + size, base)];
+            painter.add(Shape::convex_polygon(points, tokens.accent, Stroke::NONE));
+        }
     } else {
         if view.reference_max {
             draw(Line::Max, &|band| compared.pair(band).max);
@@ -365,12 +387,24 @@ pub fn show(
     let is_now = shown.is_now();
     let told =
         legend.is_some_and(|line| show_legend(ui, line, view, compared, shown.end_name(), cx));
-    let brief = (!told).then(|| brief(compared, difference));
-    let names = scene
-        .channel
-        .iter()
-        .filter(|_| !cx.titled || brief.is_some());
-    corner(ui, plot, names.cloned().collect(), brief, cx);
+    let named = if told {
+        if let Some(name) = scene.channel.as_ref().filter(|_| !cx.titled) {
+            super::label(ui, &cx.look, plot.shrink(4.0), Align2::LEFT_TOP, name);
+        }
+        None
+    } else {
+        let channel = scene.channel.as_deref();
+        brief(
+            ui,
+            plot,
+            id,
+            compared,
+            difference,
+            channel,
+            shown.end_name(),
+            cx,
+        )
+    };
 
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
@@ -430,9 +464,15 @@ pub fn show(
     }
     let mut readout = Readout::default();
     readout.channel(scene.channel.as_deref());
-    readout
-        .0
-        .extend(reading(compared, band, view.reference_max).0);
+    readout.0.extend(
+        reading(
+            compared,
+            band,
+            view.reference_max,
+            difference.then_some(range[1]),
+        )
+        .0,
+    );
     let is_end = |age: &&Age| matches!(age, Age::Seconds(seconds) if *seconds < 0.005);
     readout.age(shown.age().filter(|age| !is_now && !is_end(age)));
     // On screen its line is enough.
@@ -447,7 +487,10 @@ pub fn show(
     let at = pos2(middle(pixel) + offset, height - 8.0);
     // In a low picture it would lie on what can be done there.
     if !busy || plot.height() > LOW {
-        tag(ui, &cx.look, at, anchor, &readout, plot);
+        // It leaves the name free as long as there is room for both.
+        let below = named.map(|it| plot.with_min_y(it.bottom()));
+        let free = below.filter(|it| it.height() > 50.0).unwrap_or(plot);
+        tag(ui, &cx.look, at, anchor, &readout, free);
     }
 }
 
@@ -464,7 +507,14 @@ fn range_text(band: usize) -> String {
 }
 
 /// What is known about a band.
-fn reading(compared: &Compared, band: Option<usize>, with_max: bool) -> Readout {
+///
+/// `range` is how far an axis of the difference reaches, if there is one.
+fn reading(
+    compared: &Compared,
+    band: Option<usize>,
+    with_max: bool,
+    range: Option<f32>,
+) -> Readout {
     let mut readout = Readout::default();
     let Some(band) = band else {
         readout.add("outside of the bands");
@@ -514,6 +564,10 @@ fn reading(compared: &Compared, band: Option<usize>, with_max: bool) -> Readout 
             Some(difference) => format!("difference {} dB", signed(difference)),
             None => "difference unavailable".to_owned(),
         });
+        let is_beyond = |it| range.is_some_and(|range| beyond(it, range).is_some());
+        if pair.difference().is_some_and(is_beyond) {
+            readout.detail("beyond the axis".to_owned());
+        }
     }
     let is_reached = |rate: u32| (1..=REACHED).contains(&bins(rate));
     if input.into_iter().chain(reference).any(is_reached) {
@@ -522,27 +576,109 @@ fn reading(compared: &Compared, band: Option<usize>, with_max: bool) -> Readout 
     readout
 }
 
-/// What is compared with what, where there is no room for the legend.
-fn brief(compared: &Compared, difference: bool) -> String {
-    match compared
-        .reference_name()
-        .filter(|_| compared.profile().is_some())
-    {
-        Some(name) if difference => format!("Input \u{2212} {name}"),
-        Some(name) => format!("Input and {name}"),
-        None => "Input, no reference".to_owned(),
-    }
+/// Whether a difference is beyond an axis that reaches so far, by more than can be read: above it, or
+/// else below.
+fn beyond(difference: f64, range: f32) -> Option<bool> {
+    (difference.abs() >= f64::from(range) + 0.05).then_some(difference > 0.0)
 }
 
-/// Names the channel and what is compared.
-fn corner(ui: &Ui, plot: Rect, names: Vec<String>, brief: Option<String>, cx: &PanelCx<'_>) {
-    let all: Vec<_> = names.into_iter().chain(brief).collect();
-    if all.is_empty() {
-        return;
+/// Says what is compared with what where there is no room for the legend, and opens the options, which
+/// have everything else. Returns where it is.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "all of them are parts of one line of text"
+)]
+fn brief(
+    ui: &Ui,
+    plot: Rect,
+    id: PanelId,
+    compared: &Compared,
+    difference: bool,
+    channel: Option<&str>,
+    end: Option<&str>,
+    cx: &mut PanelCx<'_>,
+) -> Option<Rect> {
+    // Space for the dots, and around everything.
+    const DOTS: f32 = 16.0;
+    const AROUND: egui::Vec2 = vec2(7.0, 4.0);
+    let tokens = cx.look.tokens;
+    let area = plot.shrink(4.0);
+    let room = area.width() - 2.0 * AROUND.x - DOTS;
+    if room < 24.0 || area.height() < 26.0 {
+        return None;
     }
-    let text = all.join(" \u{b7} ");
-    // Also below a header, which only names the channel.
-    super::label(ui, &cx.look, plot.shrink(4.0), Align2::LEFT_TOP, &text);
+    let name = compared
+        .reference_name()
+        .filter(|_| compared.profile().is_some());
+    let name = match name {
+        Some(name) if difference => format!("\u{2212} {name}"),
+        Some(name) => format!("and {name}"),
+        None => "no reference".to_owned(),
+    };
+    let channel = channel.map_or(String::new(), |it| format!("{it} \u{b7} "));
+    let input = format!("{channel}Input, {}", compared.time(end));
+    // How long is worth more than up to when, which a frozen picture says anyway.
+    let short = format!("{channel}Input, {}", compared.length());
+    let is_low = area.height() < 50.0;
+    let ways = [
+        format!("{input} {name}"),
+        format!("{input}\n{name}"),
+        format!("{short}\n{name}"),
+        format!("Input {} {name}", compared.length()),
+    ];
+    let layout = |text: &String| {
+        let (text, color) = (text.clone(), Color32::PLACEHOLDER);
+        ui.painter().layout_no_wrap(text, font::small(), color)
+    };
+    let fits = |text: &&String| layout(text).size().x <= room && !(is_low && text.contains('\n'));
+    let galley = match ways.iter().find(fits) {
+        Some(text) => layout(text),
+        // The end of a long name is what can be missed most.
+        None => {
+            let text = ways[if is_low { 3 } else { 2 }].clone();
+            let color = Color32::PLACEHOLDER;
+            let mut job = egui::text::LayoutJob::simple(text, font::small(), color, room);
+            job.wrap = egui::text::TextWrapping {
+                max_width: room,
+                max_rows: if is_low { 1 } else { 2 },
+                break_anywhere: true,
+                ..Default::default()
+            };
+            ui.painter().layout_job(job)
+        }
+    };
+    let size = galley.size() + 2.0 * AROUND + vec2(DOTS, 0.0);
+    let place = Rect::from_min_size(area.min, size);
+    let button = ui.interact(place, ui.scope_id().with("brief"), Sense::click());
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Options of the comparison"));
+    let is_marked = button.hovered() || button.has_focus();
+    let color = if is_marked {
+        tokens.text
+    } else {
+        tokens.text_muted
+    };
+    let edge = if is_marked {
+        tokens.accent
+    } else {
+        tokens.hairline
+    };
+    let fill = tokens.raised.gamma_multiply(0.94);
+    let edge = Stroke::new(1.0, edge);
+    ui.painter()
+        .rect(place, 5.0, fill, edge, StrokeKind::Inside);
+    ui.painter()
+        .galley_with_override_text_color(place.min + AROUND, galley, color);
+    for dot in 0..3 {
+        let at = pos2(place.right() - 6.0 - 4.0 * dot as f32, place.center().y);
+        ui.painter().circle_filled(at, 1.1, color);
+    }
+    if button.clicked() {
+        cx.commands.push(Command::On(id, Action::PanelOptions));
+    }
+    button
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Options of the comparison");
+    Some(place)
 }
 
 fn grid(ui: &Ui, plot: Rect, axis: FrequencyAxis, view: &Graph, labels: bool, cx: &PanelCx<'_>) {
@@ -2207,5 +2343,125 @@ pub mod tests {
         let shown = all_text(&mut bench, MAIN).join("|");
         assert!(shown.contains("The reference is not here"), "{shown}");
         assert!(!shown.contains("had no name"), "{shown}");
+    }
+
+    #[test]
+    fn a_small_panel_keeps_name_time_and_a_way_to_the_actions() {
+        // The picture itself, without a header.
+        for size in [
+            [112.0, 70.0],
+            [150.0, 90.0],
+            [200.0, 118.0],
+            [272.0, 144.0],
+            [340.0, 130.0],
+        ] {
+            for (difference, frozen) in [(false, false), (true, false), (true, true)] {
+                let (mut bench, id) = with_reference(json!({ "difference": difference }));
+                bench.app.document.settings.appearance.headers = Headers::Hidden;
+                bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+                bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+                    input(band)
+                }));
+                measured(&mut bench, id, profile(F, Projection::Stereo, other));
+                name_by_notice(&mut bench, "Mix");
+                bench.app.notice = None;
+                if frozen {
+                    bench.act(Action::Freeze);
+                }
+                bench.size = Some(vec2(size[0], size[1] + 74.0));
+                bench.pass(MAIN, Vec::new());
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                let told = format!("{size:?} {difference} {frozen}: {:?}", texts(&shapes));
+                // Not only in the text, but with all of its letters on screen.
+                let whole: String = shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        Shape::Text(it) if !it.galley.elided => Some(it.galley.text()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|");
+                assert!(whole.contains("\u{201c}Mix\u{201d}"), "{told}");
+                assert!(whole.contains("30 s"), "{told}");
+                // What is under the pointer does not lie on it.
+                put(&mut bench, id, None, Some(centre(12)));
+                bench.pass(MAIN, Vec::new());
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                let place = |part: &str| {
+                    shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Text(it) if it.galley.text().contains(part) => {
+                            Some(Rect::from_min_size(it.pos, it.galley.size()))
+                        }
+                        _ => None,
+                    })
+                };
+                if size[1] > 110.0 {
+                    let (name, read) =
+                        (place("\u{201c}Mix").unwrap(), place("difference").unwrap());
+                    assert!(!name.intersects(read), "{name:?} {read:?} {told}");
+                }
+                bench.app.cursor = None;
+                if whole.contains("Its maximum") || whole.contains("Levels") {
+                    // There is room for the legend with its switches.
+                    assert!(size[0] > 300.0, "{told}");
+                    continue;
+                }
+                // The options have everything that there is no room for.
+                let options = bench
+                    .spoken
+                    .iter()
+                    .find(|it| it.0.contains("Options of the comparison"));
+                assert!(options.is_some(), "{told}: {:?}", bench.spoken);
+                let text = place("\u{201c}Mix").unwrap().center();
+                for event in crate::cursor::tests::click(text) {
+                    bench.pass(MAIN, vec![event]);
+                }
+                bench.settle();
+                bench.size = Some(vec2(900.0, 1200.0));
+                let shown = all_text(&mut bench, MAIN).join("|");
+                assert!(shown.contains("Offset of the reference"), "{told}: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_difference_beyond_the_axis_does_not_look_like_its_end() {
+        let look = crate::widgets::tests::look();
+        // Bands beyond it upwards, downwards, and exactly at both ends.
+        let far = [(3, 24.8), (9, -30.0), (10, -12.1), (14, 12.0), (17, -12.0)];
+        let apart = |band: usize| far.iter().find(|it| it.0 == band).map_or(1.0, |it| it.1);
+        let (mut bench, id) = with_reference(json!({ "difference": true }));
+        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+        let level = |_, band: usize| -40.0 + apart(band);
+        bench.feed(powers(1, 0, 747, &[Projection::Stereo], level));
+        measured(&mut bench, id, profile(F, Projection::Stereo, |_| -40.0));
+        bench.pass(MAIN, Vec::new());
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let marks: Vec<_> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Path(path) if path.points.len() == 3 && path.fill == look.tokens.accent => {
+                    Some(path.points.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        // The point of each is where the band goes on.
+        let is_up: Vec<_> = marks.iter().map(|it| it[0].y < it[1].y).collect();
+        assert_eq!(is_up, [true, false, false], "{marks:?}");
+        for band in 0..PROFILE_BANDS {
+            put(&mut bench, id, None, Some(centre(band)));
+            let shown = all_text(&mut bench, MAIN).join("|");
+            let is_beyond = apart(band).abs() > 12.05;
+            assert_eq!(
+                shown.contains("beyond the axis"),
+                is_beyond,
+                "{band}: {shown}"
+            );
+        }
+        // Both levels have an axis of their own.
+        bench.app.edit_graph(id, |view| view.difference = false);
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(!shown.contains("beyond the axis"), "{shown}");
     }
 }
