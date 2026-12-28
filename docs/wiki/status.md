@@ -12,11 +12,14 @@ sources:
 
 ## Now
 
-- [ ] Independent review of the references, the last bass fixes and their merge with the notes and the Mid + Side blend
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
+- [ ] Second reading of the fixes after the references review, together with the next feature
+- [ ] The spectrum graph's "500 ms before" includes up to half an FFT window after the cursor
+- [ ] Against a silent band the comparison shows "−∞" beside a finite difference
+- [ ] An MP3 with a length header may lack up to 4096 samples unnoticed
 - [ ] A meter reset also empties the stereo field for about 0.1 s
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia

@@ -254,3 +254,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - The lead analysed a generated WAV file and compared it with known tones through the real engine: +6.0 and -6.0 dB, as calculated. The saved levels were within 0.001 dB.
 - One test run of the lead used the user's session bus and may have opened a file dialog on the real desktop; tests are cut off from it now.
 - Not verified: real audio devices, a real Hyprland desktop, real file drop, compressed files as references.
+
+## 2026-12-28 | release | References
+
+- Astra 6.3 confirmed the band levels within 0.0014 dB and passed the bass fixes, the notes, the Mid + Side blend and the meter reset. It found four blockers in the references: averages across a break, audio after the cursor, a notice that named another reference, and long names that could not be read back.
+- Opus 5.6 fixed them and eight smaller points. It also fixed released faults: MP3s without a length header were measured only in part, an intact piped WAV was called damaged, and some file commands could act on another layout or window than the one that asked.
+- The lead ran 10 of Astra's cases on the final code, compared known tones again (+6.0 dB as calculated), and clicked "Name…" in the real app with another reference in focus.
+- These last fixes have not been read by a second model.
