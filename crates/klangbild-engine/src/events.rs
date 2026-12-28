@@ -9,11 +9,13 @@ use std::{
     },
 };
 
-use klangbild_core::{Event, Series, Status, Waker};
+use klangbild_core::{Event, ProfileState, Series, Status, Waker};
 
 pub(crate) const MAX_ROWS: usize = 256;
 /// Rows of the bass, which last as long as the others at the usual hop.
 const MAX_BASS: usize = 64;
+/// Rows of band powers, which have the same hop as the bass.
+const MAX_BANDS: usize = 64;
 /// Batches of wave blocks. They last at least as long as the rows.
 const MAX_WAVES: usize = 256;
 const MAX_STATUSES: usize = 64;
@@ -113,6 +115,31 @@ impl Events {
                     }
                 }
             }
+            Event::Bands(row) => {
+                let is_bands = |e: &Event| matches!(e, Event::Bands(_));
+                if queue.iter().filter(|e| is_bands(e)).count() == MAX_BANDS
+                    && let Some(at) = queue.iter().position(is_bands)
+                    && let Some(Event::Bands(old)) = queue.remove(at)
+                    && old.gap_before
+                {
+                    // As for the rows.
+                    let next = queue.iter_mut().find_map(|e| match e {
+                        Event::Bands(next) => Some(next),
+                        _ => None,
+                    });
+                    let next = next.unwrap_or(row);
+                    next.gap_before |= next.centre.epoch == old.centre.epoch;
+                }
+            }
+            // Progress is only worth its newest state. How a job ended is never dropped, and
+            // there are no more of those than somebody has started.
+            Event::Profile { .. } => queue.retain(|e| {
+                let state = match e {
+                    Event::Profile { state, .. } => Some(state),
+                    _ => None,
+                };
+                !matches!(state, Some(ProfileState::Running { .. }))
+            }),
             // Only the newest of these matters.
             Event::Scope(_)
             | Event::Stereo(_)

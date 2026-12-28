@@ -8,7 +8,34 @@ use std::{
     time::Duration,
 };
 
-use klangbild_core::{AnalysisConfig, Demand};
+use klangbild_core::{AnalysisConfig, Demand, ProfileId, ProfileSource, Projection};
+
+/// Requests about profile jobs. A job that is ended before anybody has begun it still
+/// has to say so, so its start and its end wait together.
+#[derive(Default)]
+pub(crate) struct Profiles {
+    pub start: Option<(ProfileId, ProfileSource, Projection)>,
+    /// Comes after the start.
+    pub end: Option<(ProfileId, bool)>,
+}
+
+impl Profiles {
+    /// The newest job replaces all others, and whatever was still to be done with them.
+    pub fn start(&mut self, id: ProfileId, from: ProfileSource, projection: Projection) {
+        self.start = Some((id, from, projection));
+        self.end = None;
+    }
+
+    pub fn end(&mut self, id: ProfileId, keep: bool) {
+        if self.start.as_ref().is_none_or(|start| start.0 == id) {
+            self.end = Some((id, keep));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.start.is_none() && self.end.is_none()
+    }
+}
 
 pub(crate) struct Pending<T> {
     /// The newest request that changes what is being measured.
@@ -16,6 +43,7 @@ pub(crate) struct Pending<T> {
     pub configure: Option<AnalysisConfig>,
     pub observe: Option<Demand>,
     pub reset_meters: bool,
+    pub profiles: Profiles,
     pub shutdown: bool,
 }
 
@@ -26,6 +54,7 @@ impl<T> Default for Pending<T> {
             configure: None,
             observe: None,
             reset_meters: false,
+            profiles: Profiles::default(),
             shutdown: false,
         }
     }
@@ -37,6 +66,7 @@ impl<T> Pending<T> {
             && self.configure.is_none()
             && self.observe.is_none()
             && !self.reset_meters
+            && self.profiles.is_empty()
             && !self.shutdown
     }
 }

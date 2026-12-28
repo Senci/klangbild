@@ -510,6 +510,7 @@ fn live_capture_in_an_isolated_graph() {
     ui.engine.send(Command::Observe(Demand {
         spectra: asked,
         bass: vec![Projection::Mid],
+        bands: Vec::new(),
         wave: true,
     }));
     let (_, rows) = ui.capture(Command::FollowDefaultOutput, "kb_a");

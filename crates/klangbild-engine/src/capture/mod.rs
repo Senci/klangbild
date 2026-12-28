@@ -24,7 +24,8 @@ use std::{
 };
 
 use klangbild_core::{
-    AuditId, Channels, Command, Event, Format, SourceId, SourceInfo, SourceKind, Status,
+    AuditId, Channels, Command, Event, Format, ProfileId, ProfileSource, SourceId, SourceInfo,
+    SourceKind, Status,
 };
 use pipewire::{
     self as pw,
@@ -59,6 +60,7 @@ use crate::{
     analysis::check_rate,
     events::Events,
     mailbox::{Mailbox, Pending},
+    profile::FileJobs,
     worker::Job,
 };
 use graph::{Graph, Identity, Intent, Linked, Node, OWN_PREFIX, Resolution, classify};
@@ -94,6 +96,12 @@ impl Inbox {
             Command::Configure(config) => pending.configure = Some(config),
             Command::Observe(demand) => pending.observe = Some(demand),
             Command::ResetMeters => pending.reset_meters = true,
+            Command::CaptureProfile {
+                id,
+                from,
+                projection,
+            } => pending.profiles.start(id, from, projection),
+            Command::EndProfile { id, keep } => pending.profiles.end(id, keep),
             source => pending.source = Some(source),
         });
     }
@@ -628,6 +636,9 @@ struct Control {
     /// The last command asked for a file audit, whose statuses are the worker's.
     auditing: bool,
     sources: Vec<SourceInfo>,
+    files: FileJobs,
+    /// The newest live job that no file job has replaced.
+    live_profile: Option<ProfileId>,
 }
 
 /// However the control thread ends, the analysis thread must end too.
@@ -704,6 +715,17 @@ impl Control {
         if pending.reset_meters {
             self.command(Command::ResetMeters, connection);
         }
+        if let Some((id, from, projection)) = pending.profiles.start {
+            let start = Command::CaptureProfile {
+                id,
+                from,
+                projection,
+            };
+            self.command(start, connection);
+        }
+        if let Some((id, keep)) = pending.profiles.end {
+            self.command(Command::EndProfile { id, keep }, connection);
+        }
         true
     }
 
@@ -727,6 +749,31 @@ impl Control {
             }
             Command::Observe(demand) => {
                 self.jobs.post(|pending| pending.observe = Some(demand));
+            }
+            Command::CaptureProfile {
+                id,
+                from: ProfileSource::File(path),
+                projection,
+            } => {
+                // There is one job at a time. The other thread only listens to its ID.
+                if let Some(live) = self.live_profile.take() {
+                    self.jobs.post(|pending| pending.profiles.end(live, false));
+                }
+                self.files.start(id, path, projection, &self.events);
+            }
+            Command::CaptureProfile {
+                id,
+                from,
+                projection,
+            } => {
+                self.files.cancel();
+                self.live_profile = Some(id);
+                self.jobs
+                    .post(|pending| pending.profiles.start(id, from, projection));
+            }
+            Command::EndProfile { id, keep } => {
+                self.files.end(id, keep);
+                self.jobs.post(|pending| pending.profiles.end(id, keep));
             }
         }
     }
@@ -991,6 +1038,8 @@ pub(crate) fn run(
         problem: None,
         auditing: false,
         sources: Vec::new(),
+        files: FileJobs::default(),
+        live_profile: None,
     };
     let Some((context, mainloop)) = set_up(&mut control, &inbox) else {
         return;

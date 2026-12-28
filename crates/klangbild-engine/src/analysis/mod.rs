@@ -1,6 +1,7 @@
 //! Worker-side analysis. Everything here is deterministic in the sample stream:
 //! how the input is split into blocks never changes the results.
 
+pub(crate) mod bands;
 pub(crate) mod bandwidth;
 pub(crate) mod bass;
 pub(crate) mod levels;
@@ -13,9 +14,11 @@ pub(crate) mod wave;
 use std::ops::RangeInclusive;
 
 use klangbild_core::{
-    AnalysisConfig, Demand, Event, Meters, Projection, Reading, Stamp, StereoFrame,
+    AnalysisConfig, Demand, Event, Meters, PROFILE_SECONDS, ProfileEnd, ProfileId, Projection,
+    Reading, Stamp, StereoFrame,
 };
 
+use bands::{Bands, Capture};
 use bass::Bass;
 use levels::{Meter, Span};
 use scope::Scope;
@@ -155,6 +158,11 @@ pub(crate) struct Analyzer {
     /// Only while somebody needs it, with the spectra to compute.
     bass: Option<(Bass, Vec<Projection>)>,
     bass_loss: Loss,
+    /// The same for the band powers.
+    bands: Option<(Bands, Vec<Projection>)>,
+    bands_loss: Loss,
+    /// The live profile job, and whether samples are missing after what it has.
+    capture: Option<(ProfileId, Capture, bool)>,
     scope: Scope,
     /// Only while somebody needs it.
     wave: Option<Wave>,
@@ -184,6 +192,9 @@ impl Analyzer {
             wanted: vec![Projection::Stereo],
             bass: None,
             bass_loss: Loss::default(),
+            bands: None,
+            bands_loss: Loss::default(),
+            capture: None,
             scope: Scope::new(rate, &config, tick),
             wave: None,
             wave_loss: Loss::default(),
@@ -208,9 +219,16 @@ impl Analyzer {
         self.scope.gap();
         self.spectrum_loss.note(true);
         self.bass_loss.note(self.bass.is_some());
+        self.bands_loss.note(self.bands.is_some());
         self.wave_loss.note(self.wave.is_some());
         if let Some((bass, _)) = &mut self.bass {
             bass.gap();
+        }
+        if let Some((bands, _)) = &mut self.bands {
+            bands.gap();
+        }
+        if let Some((_, capture, is_broken)) = &mut self.capture {
+            *is_broken = capture.frames() > 0;
         }
         if let Some(wave) = &mut self.wave {
             wave.gap();
@@ -272,12 +290,40 @@ impl Analyzer {
         }
     }
 
-    /// Changes which spectra the next rows have, and whether there is a bass and a
-    /// waveform. Everything else goes on.
+    /// Starts a profile of the next [`PROFILE_SECONDS`] instead of a running one.
+    pub fn capture(&mut self, id: ProfileId, projection: Projection) {
+        let total = u64::from(PROFILE_SECONDS) * u64::from(self.rate);
+        let capture = Capture::new(self.rate, self.channels, projection, Some(total));
+        self.capture = Some((id, capture, false));
+    }
+
+    /// Ends the profile job, if there is one, and returns what it has.
+    pub fn end_capture(&mut self, end: ProfileEnd) -> Option<Event> {
+        let (id, capture, _) = self.capture.take()?;
+        let state = capture.finish(end);
+        Some(Event::Profile { id, state })
+    }
+
+    pub fn captures(&self) -> Option<ProfileId> {
+        self.capture.as_ref().map(|(id, ..)| *id)
+    }
+
+    /// Ends a profile job before samples that do not follow those it has.
+    fn end_broken_capture(&mut self, out: &mut dyn FnMut(Event)) {
+        if self.capture.as_ref().is_some_and(|it| it.2) {
+            self.end_capture(ProfileEnd::Interrupted)
+                .into_iter()
+                .for_each(out);
+        }
+    }
+
+    /// Changes which spectra the next rows have, and whether there are a bass, band powers
+    /// and a waveform. Everything else goes on.
     pub fn observe(&mut self, demand: &Demand) {
         let Demand {
             spectra,
             bass,
+            bands,
             wave,
         } = demand;
         if !wave {
@@ -295,6 +341,12 @@ impl Analyzer {
             let bass = running.unwrap_or_else(|| Bass::new(self.rate, self.channels));
             (bass, asked)
         });
+        let asked = self.asked(bands);
+        self.bands = (!asked.is_empty()).then(|| {
+            let running = self.bands.take().map(|(bands, _)| bands);
+            let bands = running.unwrap_or_else(|| Bands::new(self.rate, self.channels));
+            (bands, asked)
+        });
     }
 
     pub fn reset_meters(&mut self) {
@@ -305,6 +357,7 @@ impl Analyzer {
     /// Takes interleaved frames.
     pub fn ingest(&mut self, mut samples: &[f32], out: &mut dyn FnMut(Event)) {
         let ch = self.channels;
+        self.end_broken_capture(out);
         while samples.len() >= ch {
             let limit = (samples.len() / ch).min(self.until_tick);
             let n = samples[..limit * ch]
@@ -314,6 +367,7 @@ impl Analyzer {
             if n == 0 {
                 // A non-finite frame is missing data, not signal.
                 self.gap(1);
+                self.end_broken_capture(out);
                 self.unpublished_loss = true;
                 samples = &samples[ch..];
                 continue;
@@ -335,6 +389,19 @@ impl Analyzer {
                 {
                     row.gap_before = self.bass_loss.take();
                     out(Event::Spectrum(row));
+                }
+                if let Some((bands, wanted)) = &mut self.bands
+                    && let Some(mut row) = bands.push(frame, self.epoch, self.frame, wanted)
+                {
+                    row.gap_before = self.bands_loss.take();
+                    out(Event::Bands(row));
+                }
+                if let Some((_, capture, _)) = &mut self.capture {
+                    capture.push(frame);
+                    if capture.is_full() {
+                        let end = self.end_capture(ProfileEnd::Complete);
+                        end.into_iter().for_each(&mut *out);
+                    }
                 }
                 self.scope.push(self.frame, lr);
                 let at = self.end();
@@ -360,6 +427,10 @@ impl Analyzer {
     fn publish(&mut self, out: &mut dyn FnMut(Event)) {
         self.unpublished_loss = false;
         let end = self.end();
+        if let Some((id, capture, _)) = &self.capture {
+            let state = capture.progress();
+            out(Event::Profile { id: *id, state });
+        }
         if let Some(scope) = self.scope.publish(self.epoch) {
             out(Event::Scope(scope));
         }

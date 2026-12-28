@@ -14,9 +14,9 @@ use klangbild_core::{
 };
 use symphonia::core::{
     audio::GenericAudioBufferRef,
-    codecs::audio::{AudioDecoderOptions, well_known::CODEC_ID_ALAC},
+    codecs::audio::{AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_ALAC},
     errors::Error,
-    formats::{FormatOptions, TrackType, probe::Hint},
+    formats::{FormatOptions, FormatReader, TrackType, probe::Hint},
     io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
 };
@@ -264,6 +264,79 @@ impl<F: Fn() -> bool + Send + Sync> MediaSource for Cancellable<F> {
     }
 }
 
+/// An open file and what it declares about its default track.
+pub(crate) struct Track<'s> {
+    pub reader: Box<dyn FormatReader + 's>,
+    pub decoder: Box<dyn AudioDecoder>,
+    pub id: u32,
+    /// Frames, if the file says how many.
+    pub expected: Option<u64>,
+    /// Integer precision, if the file says so.
+    bits: Option<u32>,
+}
+
+impl<'s> Track<'s> {
+    /// Reads of the file fail once `cancelled` says so.
+    pub fn open(
+        path: &Path,
+        cancelled: impl Fn() -> bool + Send + Sync + 's,
+    ) -> Result<Self, String> {
+        let source = Cancellable {
+            file: open(path)?,
+            cancelled,
+        };
+        let mut hint = Hint::new();
+        if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(extension);
+        }
+        let reader = symphonia::default::get_probe()
+            .probe(
+                &hint,
+                MediaSourceStream::new(Box::new(source), Default::default()),
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .map_err(|e| format!("unsupported file: {e}"))?;
+        let track = reader
+            .default_track(TrackType::Audio)
+            .ok_or("no audio track")?;
+        let (id, expected) = (track.id, track.num_frames);
+        let params = track
+            .codec_params
+            .as_ref()
+            .and_then(|p| p.audio())
+            .ok_or("no audio codec parameters")?;
+        // Refuse what the header declares before a decoder sizes anything by it.
+        if let Some(rate) = params.sample_rate {
+            check_rate(rate)?;
+        }
+        // ALAC in MP4 declares its precision only in the codec's own cookie.
+        let bits = params
+            .bits_per_coded_sample
+            .or(params.bits_per_sample)
+            .or_else(|| {
+                let cookie = params.extra_data.as_deref()?;
+                (params.codec == CODEC_ID_ALAC).then(|| cookie.get(5).map(|&b| b.into()))?
+            });
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .map_err(|e| format!("unsupported codec: {e}"))?;
+        Ok(Self {
+            reader,
+            decoder,
+            id,
+            expected,
+            bits,
+        })
+    }
+}
+
+/// Frames that a file may have less than it declares: lossy decoders may
+/// legitimately differ from the container by a block.
+pub(crate) fn tolerance(lossless: bool) -> u64 {
+    if lossless { 0 } else { 4096 }
+}
+
 /// `progress` receives the fraction done. Once `cancelled` says so the result
 /// is `Ok(None)`, or an error that the ended session no longer delivers.
 pub(crate) fn audit(
@@ -276,46 +349,13 @@ pub(crate) fn audit(
     if cancelled() {
         return Ok(None);
     }
-    let source = Cancellable {
-        file: open(path)?,
-        cancelled: &cancelled,
-    };
-    let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(extension);
-    }
-    let mut reader = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            MediaSourceStream::new(Box::new(source), Default::default()),
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|e| format!("unsupported file: {e}"))?;
-    let track = reader
-        .default_track(TrackType::Audio)
-        .ok_or("no audio track")?;
-    let (track_id, expected) = (track.id, track.num_frames);
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or("no audio codec parameters")?;
-    // Refuse what the header declares before a decoder sizes anything by it.
-    if let Some(rate) = params.sample_rate {
-        check_rate(rate)?;
-    }
-    // ALAC in MP4 declares its precision only in the codec's own cookie.
-    let bits = params
-        .bits_per_coded_sample
-        .or(params.bits_per_sample)
-        .or_else(|| {
-            let cookie = params.extra_data.as_deref()?;
-            (params.codec == CODEC_ID_ALAC).then(|| cookie.get(5).map(|&b| b.into()))?
-        });
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(params, &AudioDecoderOptions::default())
-        .map_err(|e| format!("unsupported codec: {e}"))?;
+    let Track {
+        mut reader,
+        mut decoder,
+        id: track_id,
+        expected,
+        bits,
+    } = Track::open(path, &cancelled)?;
 
     let mut pcm = Pcm::default();
     let mut analysis: Option<Analysis> = None;
@@ -382,9 +422,7 @@ pub(crate) fn audit(
         return Ok(None);
     }
     let mut analysis = analysis.ok_or("no decodable audio")?;
-    // Lossy decoders may legitimately differ from the container by a block.
-    let tolerance = if lossless { 0 } else { 4096 };
-    let truncated = expected.is_some_and(|n| analysis.frames + tolerance < n);
+    let truncated = expected.is_some_and(|n| analysis.frames + tolerance(lossless) < n);
     analysis.incomplete |= failed || truncated;
     // Stricter than `truncated`: any missing frame could be the last one.
     let clean_end = !failed && expected.is_none_or(|n| decoded >= n);

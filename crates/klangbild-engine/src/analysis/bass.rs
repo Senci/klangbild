@@ -100,6 +100,7 @@ mod tests {
         Demand {
             spectra: spectra.to_vec(),
             bass: bass.to_vec(),
+            bands: Vec::new(),
             wave: false,
         }
     }
