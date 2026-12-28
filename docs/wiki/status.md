@@ -16,7 +16,9 @@ sources:
 
 ## Next
 
-- [ ] Second reading of the fixes after the references review, together with the next feature
+- [ ] Second reading of the split share fix, together with the task layouts
+- [ ] With a second window visible, one drag of a divider becomes many undo steps
+- [ ] A small window moves floating groups for good
 - [ ] The spectrum graph's "500 ms before" includes up to half an FFT window after the cursor
 - [ ] Against a silent band the comparison shows "−∞" beside a finite difference
 - [ ] An MP3 with a length header may lack up to 4096 samples unnoticed
