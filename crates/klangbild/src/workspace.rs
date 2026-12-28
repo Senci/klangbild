@@ -7,8 +7,8 @@ use egui_dock::DockState;
 
 use crate::{
     layout::{
-        Axis, Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Places, Side, Space,
-        View, WindowLayout, free_number, window_size,
+        Axis, Layout, MAIN, MAX_PANELS, MAX_WINDOWS, Node, Panel, PanelId, Places, Renewed, Side,
+        Space, View, WindowLayout, free_number, window_size,
     },
     settings::{OnClose, SPAN_RANGE},
     shares::Fits,
@@ -201,6 +201,17 @@ impl Workspace {
         // A panel that is on screen again is no longer closed.
         let shown: Vec<PanelId> = self.panels().map(|panel| panel.id).collect();
         self.closed.retain(|(_, panel)| !shown.contains(&panel.id));
+    }
+
+    /// Makes the panels on screen those of a copy, which looks just the same.
+    pub fn renew(&mut self, ids: &Renewed) {
+        for window in &mut self.windows {
+            for (_, panel) in window.dock.iter_all_tabs_mut() {
+                panel.id = ids.get(&panel.id).copied().unwrap_or(panel.id);
+            }
+            let maximized = &mut window.maximized;
+            *maximized = maximized.map(|id| ids.get(&id).copied().unwrap_or(id));
+        }
     }
 
     pub fn window(&self, number: u32) -> Option<&Window> {

@@ -22,7 +22,7 @@ use crate::{
     action::{Action, Keymap},
     command::Command,
     cursor::{Cursor, Link, Mark, When},
-    layout::{Panel, PanelId, Side, View},
+    layout::{LayoutId, Panel, PanelId, Side, View},
     live::{Layer, Live, Parts, Signal},
     settings::{ChannelMode, Choice as _, Scale, Settings, Trigger},
     theme::font,
@@ -51,6 +51,10 @@ pub struct PanelCx<'a> {
     pub audit_path: &'a mut String,
     /// The panel that a dropped file is for. Without one it is audited.
     pub takes_files: Option<PanelId>,
+    /// The layout on screen.
+    pub layout: LayoutId,
+    /// The name of the layout that a reference is being measured for, if that is another one.
+    pub job_for: Option<String>,
     pub link: Link,
 }
 
@@ -1032,6 +1036,8 @@ pub mod tests {
                 clock: 0.0,
                 audit_path: &mut String::new(),
                 takes_files: None,
+                layout: Default::default(),
+                job_for: None,
                 link: Link {
                     linked: panel.linked,
                     ..Link::default()
@@ -1067,6 +1073,8 @@ pub mod tests {
                         clock: 0.0,
                         audit_path: &mut String::new(),
                         takes_files: None,
+                        layout: Default::default(),
+                        job_for: None,
                         link: Link::default(),
                     };
                     options(ui, &mut panel, &mut cx);

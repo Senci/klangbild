@@ -15,7 +15,7 @@ use crate::{
     appearance::parse_path,
     chrome::kind_label,
     command::Command,
-    layout::{PanelId, purpose},
+    layout::{LayoutId, PanelId, purpose},
     live::{Live, source_name},
     settings::Choice as _,
     theme::font,
@@ -388,7 +388,7 @@ pub struct Prompt {
     text: String,
     note: String,
     /// The layout that it is about, if it is about one.
-    pub layout: Option<String>,
+    pub layout: Option<LayoutId>,
     fresh: bool,
 }
 
@@ -411,7 +411,7 @@ impl Prompt {
         }
     }
 
-    pub fn about_layout(self, layout: Option<String>) -> Self {
+    pub fn about_layout(self, layout: Option<LayoutId>) -> Self {
         Self { layout, ..self }
     }
 

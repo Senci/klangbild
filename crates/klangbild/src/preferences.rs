@@ -514,6 +514,8 @@ fn analysis(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App, live: &
         clock,
         audit_path: &mut String::new(),
         takes_files: None,
+        layout: Default::default(),
+        job_for: None,
         link: Default::default(),
     };
     ui.add_space(8.0);

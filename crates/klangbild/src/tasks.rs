@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{Key, Rect, Shape, epaint::ClippedShape, vec2};
 use klangbild_core::{
-    AnalysisConfig, Channels, Command as EngineCommand, Engine, Event, ProfileState, Projection,
+    AnalysisConfig, Channels, Command as EngineCommand, Engine, Event, ProfileId, ProfileState,
+    Projection,
 };
 use serde_json::{Value, json};
 
@@ -15,8 +16,8 @@ use crate::{
     command::Command,
     cursor::tests::{click, named, panel, press, texts},
     demo::{Analyzer, BLOCK},
-    document::Document,
-    layout::{BUILTIN, Kind, LATER, MAIN, TASKS, View, builtin, purpose},
+    document::{Document, NamedLayout},
+    layout::{BUILTIN, Kind, LATER, MAIN, PanelId, TASKS, View, builtin, purpose},
     panels::compare::tests::{measured, profile},
     settings::{Headers, MeterItem, OnClose},
 };
@@ -202,7 +203,8 @@ fn a_capture_goes_on_while_another_layout_is_shown() {
             bench.app.edit_graph(id, |view| view.offset_db = 3.0);
             bench.settle();
         }
-        let job = bench.feed_lock().live.references.start(id, None);
+        let owner = bench.app.owner(id);
+        let job = bench.feed_lock().live.references.start(owner, None);
         let master = bench.app.document.current().clone();
         assert_eq!(master.working() == builtin("Master").unwrap(), !is_modified);
         bench.run(layout("Overview"));
@@ -509,4 +511,247 @@ fn a_reference_that_was_measured_for_a_closed_panel_changes_no_layout() {
     measured(&mut bench, id, profile(F, Projection::Stereo, |_| -40.0));
     assert_eq!(bench.app.workspace.capture(), before);
     assert!(bench.notice().contains("The reference is ready"));
+}
+
+/// Has a reference measured for a panel, as its button does.
+fn start(bench: &mut Bench, id: PanelId) -> ProfileId {
+    bench.run(Command::On(id, Action::CaptureReference));
+    let feed = bench.feed_lock();
+    feed.live.references.running.as_ref().unwrap().id
+}
+
+fn end(bench: &mut Bench, job: ProfileId, is_good: bool) {
+    let state = if is_good {
+        ProfileState::Done(Box::new(profile(F, Projection::Stereo, |_| -22.0)))
+    } else {
+        ProfileState::Failed("too short".to_owned())
+    };
+    bench.feed(vec![Event::Profile { id: job, state }]);
+    bench.settle();
+}
+
+/// The layouts whose first panel has a reference.
+fn owners(bench: &Bench) -> Vec<String> {
+    let has = |layout: &&NamedLayout| {
+        let working = layout.working();
+        let mut panels = working.panels().into_iter();
+        panels.any(|it| matches!(&it.view, View::Spectrum(view) if view.reference.is_some()))
+    };
+    let layouts = bench.app.document.layouts.iter().filter(has);
+    layouts.map(|layout| layout.name.clone()).collect()
+}
+
+fn on_master(name: &str) -> Bench {
+    let mut bench = Bench::new(&format!("owner-{name}"));
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    bench.run(layout("Master"));
+    bench
+}
+
+#[test]
+fn a_copy_of_a_layout_has_panels_of_its_own() {
+    let mut bench = on_master("copy");
+    let first = panel(&bench, MAIN, 0);
+    bench.app.workspace.focus(MAIN, first);
+    bench.run(Command::On(first, Action::Maximize));
+    let ids = |bench: &Bench| {
+        let layouts = bench.app.document.layouts.iter();
+        let layouts = layouts.filter(|it| it.name.starts_with("Master"));
+        let ids = layouts.map(|it| it.working().panels().iter().map(|it| it.id).collect());
+        ids.collect::<Vec<Vec<PanelId>>>()
+    };
+    bench.act(Action::DuplicateLayout);
+    let [copy, original] = &ids(&bench)[..] else {
+        panic!("two of them")
+    };
+    assert_eq!(original[0], first);
+    assert!(copy.iter().all(|id| !original.contains(id)), "{copy:?}");
+    // What is on screen are the panels of the copy, and it looks as before.
+    let window = bench.app.workspace.window(MAIN).unwrap();
+    assert_eq!(panel(&bench, MAIN, 0), copy[0]);
+    assert_eq!(
+        (window.maximized, window.focused()),
+        (Some(copy[0]), Some(copy[0]))
+    );
+    assert!(!bench.app.document.current().is_modified());
+}
+
+#[test]
+fn a_reference_reaches_the_layout_that_asked_and_no_other() {
+    // Which one asks, which one is on screen at the end, and whether the copy is renamed.
+    for asks_copy in [false, true] {
+        for at_the_end in ["Master", "copy", "Overview"] {
+            for renamed in [false, true] {
+                let case = format!("{asks_copy} {at_the_end} {renamed}");
+                let mut bench = on_master("route");
+                let first = panel(&bench, MAIN, 0);
+                let mut job = (!asks_copy).then(|| start(&mut bench, first));
+                bench.act(Action::DuplicateLayout);
+                if asks_copy {
+                    let first = panel(&bench, MAIN, 0);
+                    job = Some(start(&mut bench, first));
+                }
+                let mut copy = "Master 2".to_owned();
+                if renamed {
+                    copy = "Mine".to_owned();
+                    bench.run(Command::Rename(copy.clone()));
+                }
+                bench.run(layout(if at_the_end == "copy" {
+                    &copy
+                } else {
+                    at_the_end
+                }));
+                end(&mut bench, job.unwrap(), true);
+                let owner = if asks_copy { &*copy } else { "Master" };
+                assert_eq!(owners(&bench), [owner], "{case}");
+                let is_here = bench.app.document.current().name == owner;
+                let names = bench.notice().contains(&format!("\u{201c}{owner}\u{201d}"));
+                assert_eq!(names, !is_here, "{case}: {}", bench.notice());
+                // One step takes it back, and one brings it again.
+                bench.act(Action::Undo);
+                assert_eq!(owners(&bench), [""; 0], "{case}");
+                bench.act(Action::Redo);
+                assert_eq!(owners(&bench), [owner], "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn progress_and_failure_belong_to_the_panel_that_asked() {
+    let mut bench = on_master("failure");
+    bench.size = Some(vec2(1000.0, 760.0));
+    let first = panel(&bench, MAIN, 0);
+    let job = start(&mut bench, first);
+    let says = |bench: &mut Bench| texts(&shown(bench, MAIN)).join("|");
+    assert!(says(&mut bench).contains("Capturing the reference"));
+    bench.act(Action::DuplicateLayout);
+    let other = says(&mut bench);
+    assert!(
+        other.contains("Capturing for \u{201c}Master\u{201d}"),
+        "{other}"
+    );
+    end(&mut bench, job, false);
+    // Told where nobody sees the panel, which keeps it.
+    let notice = bench.notice();
+    assert!(
+        notice.contains("No reference for \u{201c}Master\u{201d}: too short"),
+        "{notice}"
+    );
+    bench.app.notice = None;
+    let other = says(&mut bench);
+    assert!(!other.contains("too short"), "{other}");
+    bench.run(layout("Master"));
+    let own = says(&mut bench);
+    assert!(own.contains("No reference: too short"), "{own}");
+}
+
+#[test]
+fn save_as_goes_on_with_what_is_on_screen() {
+    for hidden in [false, true] {
+        for undone in [false, true] {
+            let mut bench = on_master("save-as");
+            let first = panel(&bench, MAIN, 0);
+            bench.app.edit_graph(first, |view| view.offset_db = 3.0);
+            bench.settle();
+            let job = start(&mut bench, first);
+            bench.run(Command::SaveAs("Mine".to_owned()));
+            assert_eq!(panel(&bench, MAIN, 0), first, "nothing on screen changes");
+            if undone {
+                bench.act(Action::Undo);
+                assert_eq!(bench.app.document.current().name, "Master");
+            }
+            if hidden {
+                bench.run(layout("Overview"));
+            }
+            end(&mut bench, job, true);
+            let owner = if undone { "Master" } else { "Mine" };
+            assert_eq!(owners(&bench), [owner], "{hidden} {undone}");
+        }
+    }
+}
+
+#[test]
+fn a_reference_for_something_that_is_gone_stays_and_goes_nowhere_else() {
+    for how in ["deleted", "undone", "closed", "reopened elsewhere"] {
+        let mut bench = on_master("gone");
+        if how != "closed" && how != "reopened elsewhere" {
+            bench.act(Action::DuplicateLayout);
+        }
+        let first = panel(&bench, MAIN, 0);
+        let job = start(&mut bench, first);
+        match how {
+            "deleted" => bench.act(Action::DeleteLayout),
+            "undone" => {
+                bench.act(Action::Undo);
+                assert_eq!(bench.app.document.current().name, "Master");
+            }
+            _ => bench.run(Command::On(first, Action::ClosePanel)),
+        }
+        if how == "reopened elsewhere" {
+            bench.run(layout("Mix"));
+            bench.act(Action::ReopenPanel);
+        }
+        end(&mut bench, job, true);
+        assert_eq!(owners(&bench), [""; 0], "{how}");
+        let notice = bench.notice();
+        assert!(
+            notice.contains("ready") && notice.contains("is gone"),
+            "{how}: {notice}"
+        );
+        let id = bench.feed_lock().live.references.all()[0].id.clone();
+        let offer = bench.app.notice.as_ref().unwrap().offer.clone();
+        assert_eq!(offer, Some(crate::chrome::Offer::Name(id.clone())), "{how}");
+        bench.app.commands.push(Command::AskName(id));
+        bench.frame();
+        bench.app.overlay = None;
+        bench.run(Command::NameReference("Kept".to_owned()));
+        assert!(crate::live::wait_until(
+            std::time::Duration::from_secs(5),
+            || {
+                bench.frame();
+                bench.app.is_at_rest()
+            }
+        ));
+        bench.settle();
+        let feed = bench.feed_lock();
+        let entry = &feed.live.references.all()[0];
+        assert!(entry.name == "Kept" && entry.is_saved(), "{how}");
+        drop(feed);
+        assert_eq!(owners(&bench), [""; 0], "{how}");
+    }
+}
+
+#[test]
+fn a_layout_that_comes_back_in_time_gets_its_reference() {
+    let mut bench = on_master("back");
+    bench.act(Action::DuplicateLayout);
+    let first = panel(&bench, MAIN, 0);
+    let job = start(&mut bench, first);
+    bench.act(Action::DeleteLayout);
+    assert_eq!(bench.app.document.current().name, "Overview");
+    bench.act(Action::Undo);
+    bench.run(layout("Mix"));
+    end(&mut bench, job, true);
+    assert_eq!(owners(&bench), ["Master 2"]);
+}
+
+#[test]
+fn a_panel_that_replaced_an_equal_one_is_still_there_after_a_switch() {
+    let mut bench = Bench::new("owner-equal");
+    // As large as it was built, so that the layout is the same again in everything but its panel.
+    bench.size = Some(vec2(1000.0, 760.0));
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    bench.run(layout("Master"));
+    let first = panel(&bench, MAIN, 0);
+    bench.run(Command::On(first, Action::DuplicatePanel));
+    bench.run(Command::On(first, Action::ClosePanel));
+    let second = panel(&bench, MAIN, 0);
+    assert!(second != first && !bench.app.document.current().is_modified());
+    let job = start(&mut bench, second);
+    bench.run(layout("Overview"));
+    bench.run(layout("Master"));
+    assert_eq!(panel(&bench, MAIN, 0), second);
+    end(&mut bench, job, true);
+    assert_eq!(owners(&bench), ["Master"]);
 }

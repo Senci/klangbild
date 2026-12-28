@@ -192,6 +192,28 @@ impl View {
 
 pub type PanelId = u64;
 
+/// Which layout it is while the app runs, whatever it is called. It is not saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutId(u64);
+
+impl LayoutId {
+    pub fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The panel that something is for. Another layout can have the same one, for example after it was
+/// closed here and reopened there, so its own layout is a part of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub layout: LayoutId,
+    pub panel: PanelId,
+}
+
+/// The new IDs of panels by their old ones.
+pub type Renewed = HashMap<PanelId, PanelId>;
+
 /// One panel instance. The ID identifies it while the app runs and is not saved.
 #[derive(Clone, Debug, Serialize)]
 pub struct Panel {
@@ -220,10 +242,14 @@ impl PartialEq for Panel {
 }
 
 impl Panel {
-    pub fn new(view: View) -> Self {
+    fn next_id() -> PanelId {
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn new(view: View) -> Self {
         Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            id: Self::next_id(),
             linked: true,
             view,
         }
@@ -963,6 +989,19 @@ impl Layout {
             .iter()
             .flat_map(|window| window.space.panels())
             .collect()
+    }
+
+    /// The same with panels of its own, for a copy.
+    pub fn renewed(&self) -> (Self, Renewed) {
+        let mut copy = self.clone();
+        let ids = self.panels().into_iter().map(|panel| panel.id);
+        let ids: Renewed = ids.map(|id| (id, Panel::next_id())).collect();
+        for (old, new) in &ids {
+            if let Some(panel) = copy.panel_mut(*old) {
+                panel.id = *new;
+            }
+        }
+        (copy, ids)
     }
 
     pub fn panel_mut(&mut self, id: PanelId) -> Option<&mut Panel> {

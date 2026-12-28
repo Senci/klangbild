@@ -20,7 +20,7 @@ use crate::{
     axis::{FrequencyAxis, round_values},
     command::Command,
     cursor::Cursor,
-    layout::{PanelId, Side},
+    layout::{Owner, PanelId, Side},
     live::{Live, NoPast, Past},
     reference::{self, Running, unequal},
     settings::{ChannelMode, Choice as _, Graph, OFFSET_RANGE},
@@ -846,10 +846,14 @@ fn show_legend(
 }
 
 /// How far a job is, in words.
-fn progress_text(running: &Running) -> String {
-    let what = match &running.file {
-        Some(name) => format!("Analysing {name}"),
-        None => "Capturing the reference".to_owned(),
+///
+/// `layout` is the name of the one that it is for, if that is not on screen.
+fn progress_text(running: &Running, layout: Option<&str>) -> String {
+    let what = match (&running.file, layout) {
+        (Some(name), None) => format!("Analysing {name}"),
+        (None, None) => "Capturing the reference".to_owned(),
+        (Some(name), Some(layout)) => format!("Analysing {name} for \u{201c}{layout}\u{201d}"),
+        (None, Some(layout)) => format!("Capturing for \u{201c}{layout}\u{201d}"),
     };
     let seconds = |it: f64| number(it as f32, 1);
     match running.state {
@@ -876,7 +880,11 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
     let act = |action| Command::On(id, action);
     let references = &cx.live.references;
     let failed = references.failed.as_ref();
-    let failed = failed.filter(|(panel, _)| *panel == id).map(|(_, why)| why);
+    let owner = Owner {
+        layout: cx.layout,
+        panel: id,
+    };
+    let failed = failed.filter(|(of, _)| *of == owner).map(|(_, why)| why);
     let next = (
         format!("Use the next {PROFILE_SECONDS} s"),
         act(Action::CaptureReference),
@@ -888,7 +896,7 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
     let mut detail = None;
     // A panel that has its own reference goes on showing it.
     let running = references.running.as_ref();
-    let running = running.filter(|it| it.panel == id || compared.profile().is_none());
+    let running = running.filter(|it| it.owner == owner || compared.profile().is_none());
     let (title, links) = if let Some(running) = running {
         share = running
             .state
@@ -898,7 +906,7 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
         if references.keep_obstacle().is_none() {
             links.insert(0, ("Stop and keep".to_owned(), act(Action::KeepReference)));
         }
-        (progress_text(running), links)
+        (progress_text(running, cx.job_for.as_deref()), links)
     } else if let Some(why) = failed {
         (format!("No reference: {why}"), vec![next, file])
     } else {
@@ -1151,7 +1159,8 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
         });
     }
     ui.add_space(6.0);
-    let running = cx.live.references.running.as_ref().map(progress_text);
+    let running = cx.live.references.running.as_ref();
+    let running = running.map(|it| progress_text(it, cx.job_for.as_deref()));
     if let Some(text) = running {
         faint(ui, &look, &text);
         ui.horizontal_wrapped(|ui| {
@@ -1338,10 +1347,8 @@ pub mod tests {
 
     /// Gives a panel a reference, as if it had just been measured.
     pub fn measured(bench: &mut Bench, panel: PanelId, profile: Profile) {
-        let id = {
-            let mut feed = bench.feed_lock();
-            feed.live.references.start(panel, None)
-        };
+        let owner = bench.app.owner(panel);
+        let id = bench.feed_lock().live.references.start(owner, None);
         let state = ProfileState::Done(Box::new(profile));
         bench.feed(vec![EngineEvent::Profile { id, state }]);
         bench.settle();
@@ -2192,7 +2199,8 @@ pub mod tests {
             }
             bench.app.notice = None;
             // Started for the right one and finished while the left one is in use.
-            let job = bench.feed_lock().live.references.start(right, None);
+            let owner = bench.app.owner(right);
+            let job = bench.feed_lock().live.references.start(owner, None);
             bench.app.workspace.focus(MAIN, left);
             if what == "closed" {
                 bench.app.workspace.close_panel(MAIN, right);
@@ -2527,7 +2535,8 @@ pub mod tests {
                     // There is one to choose, which needs a line more.
                     bench.app.edit_graph(id, |view| view.reference = None);
                 } else {
-                    let job = bench.feed_lock().live.references.start(id, None);
+                    let owner = bench.app.owner(id);
+                    let job = bench.feed_lock().live.references.start(owner, None);
                     if what == "failed" {
                         let state = ProfileState::Failed("too short".into());
                         bench.feed(vec![EngineEvent::Profile { id: job, state }]);

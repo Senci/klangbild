@@ -22,7 +22,7 @@ use klangbild_core::{
 };
 
 use crate::{
-    layout::PanelId,
+    layout::{Owner, PanelId},
     reference::{References, Running},
     slice::Slice,
     time::{Column, Era, Gap, Moment, Strip, Timeline},
@@ -1584,13 +1584,13 @@ impl Feed {
     /// on.
     pub fn capture(
         &mut self,
-        panel: PanelId,
+        owner: Owner,
         file: Option<PathBuf>,
         projection: Projection,
         start: impl FnOnce() -> Box<dyn Engine>,
     ) {
         self.end_capture(false);
-        let id = self.live.references.start(panel, file.as_deref());
+        let id = self.live.references.start(owner, file.as_deref());
         match file {
             Some(path) => {
                 let files = self.files.get_or_insert_with(start);
@@ -3078,7 +3078,11 @@ pub mod tests {
             let mut feed = Feed::new(Box::new(old.clone()));
             let path = file.then(|| PathBuf::from("/music/a.wav"));
             let start = || Box::new(files.clone()) as Box<dyn Engine>;
-            feed.capture(7, path, Projection::Side, start);
+            let owner = Owner {
+                layout: crate::layout::LayoutId::fresh(),
+                panel: 7,
+            };
+            feed.capture(owner, path, Projection::Side, start);
             let id = feed.live.references.running.as_ref().unwrap().id;
             let asked = if file { &files } else { &old };
             let sent = asked.sent.lock().unwrap().last().cloned();

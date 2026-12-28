@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    layout::{BUILTIN, LATER, Layout, NESTED_TOO_DEEPLY, Panel, PanelId, builtin},
+    layout::{BUILTIN, LATER, Layout, LayoutId, NESTED_TOO_DEEPLY, Owner, Panel, builtin},
     lenient,
     live::Viewpoint,
     settings::Settings,
@@ -43,14 +43,30 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 /// A named layout. Changes collect in `draft` until they are saved or reset, so switching away
 /// never loses them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct NamedLayout {
+    /// Stays the same under another name, and also over undo.
+    pub id: LayoutId,
     pub name: String,
     pub builtin: bool,
     /// For a built-in one, what it was built as. It is made once, so that its panels stay the same ones
     /// while another layout is shown.
     saved: Layout,
     draft: Option<Layout>,
+}
+
+impl PartialEq for NamedLayout {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            id: _,
+            name,
+            builtin,
+            saved,
+            draft,
+        } = self;
+        (name, builtin) == (&other.name, &other.builtin)
+            && (saved, draft) == (&other.saved, &other.draft)
+    }
 }
 
 /// What a built-in layout was built as is not written, because a later version may build it better.
@@ -71,6 +87,7 @@ impl Serialize for NamedLayout {
 impl NamedLayout {
     fn factory(name: &str) -> Self {
         Self {
+            id: LayoutId::fresh(),
             name: name.to_owned(),
             builtin: true,
             saved: builtin(name).expect("the name of a built-in layout"),
@@ -84,6 +101,16 @@ impl NamedLayout {
 
     pub fn working(&self) -> Layout {
         self.draft.clone().unwrap_or_else(|| self.saved())
+    }
+
+    /// Notes how it is now. What is as it was saved is no draft, but its panels can be other ones.
+    fn note(&mut self, layout: Layout) {
+        if layout == self.saved {
+            self.saved = layout;
+            self.draft = None;
+        } else {
+            self.draft = Some(layout);
+        }
     }
 
     /// Whether it is a built-in one that comes after those of the user.
@@ -176,21 +203,17 @@ impl Document {
 
     /// Records the arrangement on screen as the draft of the current layout.
     pub fn record(&mut self, layout: Layout) {
-        let current = self.current_mut();
-        current.draft = (layout != current.saved).then_some(layout);
+        self.current_mut().note(layout);
     }
 
     /// Changes a panel of a layout that is not on screen, and returns the name of that layout.
-    pub fn edit_panel(&mut self, id: PanelId, change: impl FnOnce(&mut Panel)) -> Option<String> {
-        for layout in &mut self.layouts {
-            let mut draft = layout.working();
-            if let Some(panel) = draft.panel_mut(id) {
-                change(panel);
-                layout.draft = Some(draft);
-                return Some(layout.name.clone());
-            }
-        }
-        None
+    pub fn edit_panel(&mut self, owner: Owner, change: impl FnOnce(&mut Panel)) -> Option<String> {
+        let mut layouts = self.layouts.iter_mut();
+        let layout = layouts.find(|layout| layout.id == owner.layout)?;
+        let mut draft = layout.working();
+        change(draft.panel_mut(owner.panel)?);
+        layout.note(draft);
+        Some(layout.name.clone())
     }
 
     /// Makes another layout current and returns what to show.
@@ -236,10 +259,29 @@ impl Document {
         Ok(name)
     }
 
+    /// Goes on with the current layout under another name, as what it was: with the same identity and
+    /// the same panels, so that whatever is under way for it still finds it. The one that it was
+    /// goes back to its saved state and is another one from then on.
+    pub fn save_as(&mut self, name: &str, layout: Layout) -> Result<String, Refused> {
+        let before = self.clone();
+        let current = self.current_mut();
+        let id = std::mem::replace(&mut current.id, LayoutId::fresh());
+        current.draft = None;
+        current.saved = current.saved.renewed().0;
+        let added = self.try_add(name, layout);
+        if added.is_ok() {
+            self.current_mut().id = id;
+        } else {
+            *self = before;
+        }
+        added
+    }
+
     /// Adds a layout under a free name and makes it current.
     pub fn add(&mut self, name: &str, layout: Layout) -> String {
         let name = self.free_name(name, None);
         self.insert(NamedLayout {
+            id: LayoutId::fresh(),
             name: name.clone(),
             builtin: false,
             saved: layout,
@@ -342,6 +384,7 @@ impl Document {
                     name.to_owned()
                 };
                 document.insert(NamedLayout {
+                    id: LayoutId::fresh(),
                     name,
                     builtin: false,
                     saved,
