@@ -3,7 +3,7 @@
 mod audit;
 #[cfg(test)]
 pub mod bass;
-mod compare;
+pub mod compare;
 mod graph;
 mod history;
 mod meters;

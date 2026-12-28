@@ -576,3 +576,382 @@ pub fn unequal(profile: &Profile, shown: Projection) -> Option<String> {
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::symlink};
+
+    use super::*;
+    use crate::{
+        action::Action,
+        app::tests::Bench,
+        command::Command,
+        layout::View,
+        panels::compare::tests::{measured, profile},
+    };
+
+    const F: u32 = 48_000;
+
+    fn level(band: usize) -> f64 {
+        -17.3 - 0.83 * band as f64
+    }
+
+    #[test]
+    fn a_file_keeps_everything_that_is_compared_and_nothing_else() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            for mode in ChannelMode::ALL {
+                let profile = profile(rate, mode.projection(), level);
+                let text = to_text("My mix \u{e4}", &profile);
+                let (name, back) = from_bytes(text.as_bytes()).unwrap().unwrap();
+                assert_eq!(name, "My mix \u{e4}");
+                for (a, b) in [(back.mean, profile.mean), (back.max, profile.max)] {
+                    for (a, b) in a.iter().zip(b) {
+                        assert!((a - b).abs() <= b * 1e-7, "{a} {b}");
+                    }
+                }
+                // Written again it is the same, so a file can be recognised.
+                assert_eq!(to_text(&name, &back), text);
+                let same = Profile {
+                    mean: profile.mean,
+                    max: profile.max,
+                    ..back
+                };
+                assert_eq!(same, profile);
+                let keys: Vec<_> = serde_json::from_str::<Value>(&text)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect();
+                let mut expected = [
+                    MARK,
+                    "name",
+                    "method",
+                    "channel",
+                    "sample_rate",
+                    "window",
+                    "hop",
+                    "frames",
+                    "rows",
+                    "active_rows",
+                    "stopped",
+                    "mean",
+                    "max",
+                ];
+                expected.sort_unstable();
+                let mut keys: Vec<_> = keys.iter().map(String::as_str).collect();
+                keys.sort_unstable();
+                assert_eq!(keys, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_makes_no_sense_is_refused_with_a_reason() {
+        let text = to_text("Mix", &profile(192_000, Projection::Stereo, level));
+        let usual: Value = serde_json::from_str(&text).unwrap();
+        assert!(from_bytes(text.as_bytes()).unwrap().is_ok());
+        for (path, value, why) in [
+            ("/klangbild_reference", serde_json::json!(2), "format 2"),
+            ("/klangbild_reference", serde_json::json!("1"), "no format"),
+            ("/method", serde_json::json!(2), "another method"),
+            (
+                "/method",
+                serde_json::json!(4_294_967_297u64),
+                "another method",
+            ),
+            ("/name", serde_json::json!(""), "name"),
+            ("/name", serde_json::json!("a\nb"), "name"),
+            ("/name", serde_json::json!("x".repeat(41)), "name"),
+            ("/channel", serde_json::json!("middle"), "middle"),
+            ("/window", serde_json::json!(4096), "impossible"),
+            ("/sample_rate", serde_json::json!(0), "impossible"),
+            ("/sample_rate", serde_json::json!(44_100), "levels"),
+            ("/active_rows", serde_json::json!(19), "impossible"),
+            ("/active_rows", serde_json::json!(701), "impossible"),
+            ("/rows", serde_json::json!(0), "impossible"),
+            ("/frames", serde_json::json!(5), "impossible"),
+            ("/mean/7", serde_json::json!(null), "levels"),
+            ("/mean/0", serde_json::json!(0.1), "levels"),
+            ("/mean/7", serde_json::json!(-0.1), "levels"),
+            ("/mean/7", serde_json::json!(1e300), "levels"),
+            ("/mean/7", serde_json::json!(0.9), "above its maximum"),
+            ("/max", serde_json::json!([]), "levels"),
+        ] {
+            let mut broken = usual.clone();
+            *broken.pointer_mut(path).unwrap() = value.clone();
+            let found = from_bytes(broken.to_string().as_bytes()).unwrap();
+            let error = found.expect_err(&format!("{path} {value}"));
+            assert!(error.contains(why), "{path} {value}: {error}");
+        }
+        for other in ["", "no json", "[]", "{\"version\": 2}", "null"] {
+            assert!(from_bytes(other.as_bytes()).is_none(), "{other}");
+        }
+    }
+
+    /// The references that are in files.
+    fn files(bench: &Bench) -> Vec<PathBuf> {
+        let folder = References::folder(&bench.file());
+        let files = fs::read_dir(folder).into_iter().flatten();
+        let files = files.map(|it| it.unwrap().path());
+        files
+            .filter(|it| it.extension().is_some_and(|it| it == "json"))
+            .collect()
+    }
+
+    fn work(bench: &mut Bench, command: Command) {
+        bench.run(command);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !bench.app.is_at_rest() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            bench.settle();
+        }
+        bench.settle();
+    }
+
+    fn save(bench: &Bench) {
+        bench.app.saver.flush();
+        let is_done = || bench.app.saver.is_settled();
+        assert!(crate::live::wait_until(
+            std::time::Duration::from_secs(5),
+            is_done
+        ));
+    }
+
+    fn name_it(bench: &mut Bench, name: &str) {
+        bench
+            .app
+            .commands
+            .push(Command::Action(Action::NameReference));
+        bench.frame();
+        // As Enter does.
+        bench.app.overlay = None;
+        work(bench, Command::NameReference(name.to_owned()));
+    }
+
+    fn chosen(bench: &Bench, panel: PanelId) -> Option<Reference> {
+        let mut panels = bench.app.workspace.panels();
+        match &panels.find(|it| it.id == panel)?.view {
+            View::Spectrum(view) => view.reference.clone(),
+            _ => None,
+        }
+    }
+
+    fn with_capture(name: &str) -> (Bench, PanelId) {
+        let mut bench = Bench::new(name);
+        let spectrum = serde_json::json!({ "tabs": [{ "kind": "spectrum" }], "active": 0 });
+        let window = serde_json::json!({ "number": 1, "root": spectrum });
+        bench.arrange(serde_json::json!({ "windows": [window] }));
+        let id = bench.app.workspace.panels().next().unwrap().id;
+        measured(&mut bench, id, profile(F, Projection::Stereo, level));
+        (bench, id)
+    }
+
+    #[test]
+    fn a_capture_is_only_kept_with_a_name_and_until_it_is_deleted() {
+        let (mut bench, panel) = with_capture("reference-life");
+        let id = chosen(&bench, panel).unwrap().id;
+        assert!(files(&bench).is_empty());
+        // Leaving would lose it, so that is said once.
+        assert!(!bench.quits());
+        assert!(
+            bench.notice().contains("A reference has no name yet"),
+            "{}",
+            bench.notice()
+        );
+        assert!(bench.quits());
+        bench.app.question = None;
+
+        name_it(&mut bench, "  Loud\u{7}  mix ");
+        let [file] = &files(&bench)[..] else {
+            panic!("one file");
+        };
+        assert_eq!(file.file_stem().unwrap(), &*id);
+        assert_eq!(chosen(&bench, panel).unwrap().name, "Loud  mix");
+        assert!(bench.quits(), "{}", bench.notice());
+        let text = fs::read_to_string(file).unwrap();
+        assert!(!text.contains(bench.folder.to_str().unwrap()));
+        // Its levels are nowhere else.
+        save(&bench);
+        let settings = fs::read_to_string(bench.file()).unwrap();
+        assert!(
+            settings.contains(&id) && settings.contains("Loud  mix"),
+            "{settings}"
+        );
+        assert!(!settings.contains("mean\": [") && settings.len() < 20_000);
+
+        name_it(&mut bench, "Quiet mix");
+        assert_eq!(files(&bench).len(), 1);
+        let (again, problem) = References::load(&bench.file());
+        assert_eq!(problem, None);
+        let [entry] = again.all() else {
+            panic!("one entry");
+        };
+        assert_eq!((&*entry.id, &*entry.name), (&*id, "Quiet mix"));
+        assert_eq!(chosen(&bench, panel).unwrap().name, "Quiet mix");
+        save(&bench);
+        assert!(
+            fs::read_to_string(bench.file())
+                .unwrap()
+                .contains("Quiet mix")
+        );
+
+        // A second one with the same name gets a number.
+        measured(&mut bench, panel, profile(F, Projection::Stereo, |_| -30.0));
+        name_it(&mut bench, "Quiet mix");
+        assert_eq!(chosen(&bench, panel).unwrap().name, "Quiet mix 2");
+        assert_eq!(files(&bench).len(), 2);
+
+        work(&mut bench, Command::DeleteReference(id));
+        assert_eq!(files(&bench).len(), 1);
+        assert_eq!(bench.feed_lock().live.references.all().len(), 1);
+        let left = fs::read_dir(References::folder(&bench.file())).unwrap();
+        let left: Vec<_> = left.map(|it| it.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_as_it_was_written_stays() {
+        type Change = fn(&Path, &Path);
+        let changes: [(&str, Change); 5] = [
+            ("edited", |file, _| {
+                let text = fs::read_to_string(file).unwrap();
+                fs::write(file, text.replace("Mix", "Mine")).unwrap();
+            }),
+            ("another", |file, _| {
+                fs::write(file, "something else").unwrap()
+            }),
+            ("link", |file, folder| {
+                let target = folder.join("target.txt");
+                fs::rename(file, &target).unwrap();
+                symlink(&target, file).unwrap();
+            }),
+            ("folder", |file, _| {
+                fs::remove_file(file).unwrap();
+                fs::create_dir(file).unwrap();
+            }),
+            ("gone", |file, _| fs::remove_file(file).unwrap()),
+        ];
+        for (what, change) in changes {
+            for delete in [false, true] {
+                let (mut bench, panel) = with_capture(&format!("reference-{what}-{delete}"));
+                name_it(&mut bench, "Mix");
+                let id = chosen(&bench, panel).unwrap().id;
+                let [file] = &files(&bench)[..] else {
+                    panic!("one file");
+                };
+                change(file, &bench.folder);
+                let state = |file: &Path| {
+                    let kind = fs::symlink_metadata(file).ok().map(|it| it.file_type());
+                    (kind, fs::read(file).ok())
+                };
+                let before = state(file);
+                bench.app.notice = None;
+                if delete {
+                    work(&mut bench, Command::DeleteReference(id));
+                } else {
+                    name_it(&mut bench, "New");
+                }
+                assert_eq!(state(file), before, "{what} {delete}");
+                let expected = if delete {
+                    "was not deleted"
+                } else {
+                    "was not saved"
+                };
+                assert!(
+                    bench.notice().contains(expected),
+                    "{what}: {}",
+                    bench.notice()
+                );
+                // It is still there to be compared with, under its old name.
+                let references = bench.feed_lock().live.references.all().to_vec();
+                assert_eq!(references[0].name, "Mix", "{what} {delete}");
+                assert_eq!(chosen(&bench, panel).unwrap().name, "Mix");
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_with_other_files_is_read_as_far_as_possible() {
+        let bench = Bench::new("reference-folder");
+        let folder = References::folder(&bench.file());
+        fs::create_dir_all(&folder).unwrap();
+        let text = |name: &str| to_text(name, &profile(F, Projection::Mid, level));
+        fs::write(folder.join("b.json"), text("beta")).unwrap();
+        fs::write(folder.join("a.json"), text("Alpha")).unwrap();
+        fs::write(
+            folder.join("bad.json"),
+            text("Bad").replace("\"rows\": 700", "\"rows\": 1"),
+        )
+        .unwrap();
+        fs::write(folder.join("other.json"), "{}").unwrap();
+        fs::write(folder.join("notes.txt"), "mine").unwrap();
+        fs::write(folder.join("half.json.tmp"), "").unwrap();
+        fs::create_dir(folder.join("folder.json")).unwrap();
+        let before = fs::read_dir(&folder).unwrap().count();
+        let (references, problem) = References::load(&bench.file());
+        let names: Vec<_> = references.all().iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(names, ["Alpha", "beta"]);
+        let problem = problem.unwrap();
+        assert!(
+            problem.contains("bad.json") && problem.contains("folder.json"),
+            "{problem}"
+        );
+        assert!(!problem.contains("other.json"), "{problem}");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), before);
+    }
+
+    #[test]
+    fn an_interrupted_capture_can_be_seen_but_not_kept() {
+        let (mut bench, panel) = with_capture("reference-interrupted");
+        let first = chosen(&bench, panel).unwrap().id;
+        work(&mut bench, Command::DeleteReference(first));
+        let partial = Profile {
+            end: ProfileEnd::Interrupted,
+            ..profile(F, Projection::Stereo, level)
+        };
+        measured(&mut bench, panel, partial);
+        assert!(bench.notice().contains("interrupted"), "{}", bench.notice());
+        name_it(&mut bench, "Anyway");
+        assert!(files(&bench).is_empty());
+        assert!(bench.notice().contains("not kept"), "{}", bench.notice());
+        assert!(bench.quits(), "{}", bench.notice());
+    }
+
+    #[test]
+    fn an_exported_layout_names_its_reference_and_old_settings_still_load() {
+        let (mut bench, panel) = with_capture("reference-export");
+        name_it(&mut bench, "Mix");
+        let layout = serde_json::to_value(bench.app.workspace.capture()).unwrap();
+        let settings = &layout["windows"][0]["root"]["tabs"][0]["settings"];
+        let id = chosen(&bench, panel).unwrap().id;
+        let expected = serde_json::json!({
+            "compare": true, "reference": { "id": id, "name": "Mix" }
+        });
+        assert_eq!(settings, &expected);
+        // Elsewhere it is missing, and that is all.
+        let mut other = Bench::new("reference-import");
+        other.arrange(layout);
+        let reference = other.app.workspace.panels().next().unwrap().id;
+        assert_eq!(chosen(&other, reference).unwrap().name, "Mix");
+        assert!(other.feed_lock().live.references.find(&id).is_none());
+
+        let mut issues = Vec::new();
+        for (broken, count) in [
+            (serde_json::json!({ "mean": true }), 0),
+            (serde_json::json!({ "compare": true, "offset_db": 25.0 }), 1),
+            (
+                serde_json::json!({ "compare": true, "difference_db": 7.0 }),
+                1,
+            ),
+            (serde_json::json!({ "compare": true, "reference": 5 }), 1),
+        ] {
+            issues.clear();
+            let view: crate::settings::Graph = crate::lenient::read(&broken, &mut issues);
+            assert_eq!(issues.len(), count, "{broken} {issues:?}");
+            assert_eq!((view.offset_db, view.difference_db), (0.0, 12.0));
+            assert_eq!(view.compare, broken["compare"] == true);
+        }
+    }
+}

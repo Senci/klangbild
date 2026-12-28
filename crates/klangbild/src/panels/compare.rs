@@ -738,6 +738,7 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
                 if !references.all().is_empty() {
                     links.push(saved);
                 }
+                detail = compared.input.as_ref().err().cloned();
                 ("Compare with a reference".to_owned(), links)
             }
             Against::Missing(why)
@@ -747,7 +748,8 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
             Against::Known { .. } => return false,
         }
     };
-    if cx.link.reading.is_none() {
+    // A frequency that is marked from outside is told instead.
+    if cx.link.reading.is_none() && cx.link.mark.hz.is_none() {
         cx.link.reading = Some(match &detail {
             Some(detail) => format!("{title}. {detail}"),
             None => title.clone(),
@@ -1078,4 +1080,757 @@ fn details(profile: &Profile) -> String {
         profile.active_rows,
         profile.rows
     )
+}
+
+#[cfg(test)]
+pub mod tests {
+    use eframe::egui::{Event, Modifiers, PointerButton};
+    use klangbild_core::{
+        BandRow, Channels, Event as EngineEvent, PROFILE_FFT_SIZE, PROFILE_HOP, PROFILE_METHOD,
+        ProfileState, Projection, Stamp,
+    };
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        app::tests::Bench,
+        cursor::tests::{named, panel, rows, split, tabs, texts},
+        layout::{MAIN, View},
+        settings::Headers,
+        time::{Era, Moment},
+    };
+
+    const F: u32 = 48_000;
+
+    fn compare(settings: Value) -> Value {
+        let mut all = json!({ "compare": true, "min_hz": 20.0, "max_hz": 22_000.0 });
+        for (key, value) in settings.as_object().unwrap() {
+            all[key] = value.clone();
+        }
+        json!({ "tabs": [{ "kind": "spectrum", "settings": all }], "active": 0 })
+    }
+
+    fn alone(root: Value) -> Value {
+        json!({ "windows": [{ "number": 1, "root": root }] })
+    }
+
+    /// Rows of band powers that follow each other from a frame on, with levels in dB.
+    fn powers(
+        epoch: u64,
+        from: u64,
+        count: u64,
+        channels: &[Projection],
+        level: impl Fn(u64, usize) -> f64,
+    ) -> Vec<EngineEvent> {
+        let row = |index: u64| {
+            let bands = std::array::from_fn(|band| {
+                let is_known = !band_bins(F, band).is_empty();
+                let power = 10f64.powf(level(index, band) / 10.0) as f32;
+                if is_known { power } else { 0.0 }
+            });
+            EngineEvent::Bands(BandRow {
+                centre: Stamp {
+                    epoch,
+                    frame: from + PROFILE_FFT_SIZE as u64 / 2 + index * PROFILE_HOP as u64,
+                },
+                sample_rate: F,
+                gap_before: false,
+                bands: channels.iter().map(|it| (*it, bands)).collect(),
+            })
+        };
+        (0..count).map(row).collect()
+    }
+
+    /// Main rows for so many seconds.
+    fn main_rows(epoch: u64, seconds: u64, channels: &[Projection]) -> Vec<EngineEvent> {
+        let levels: Vec<_> = channels.iter().map(|it| (*it, -20.0)).collect();
+        rows(epoch, 0..seconds * u64::from(F) / 512, &levels)
+    }
+
+    pub fn profile(rate: u32, projection: Projection, level: impl Fn(usize) -> f64) -> Profile {
+        let power = |over: f64| {
+            std::array::from_fn(|band| {
+                let is_known = !band_bins(rate, band).is_empty();
+                let power = 10f64.powf((level(band) + over) / 10.0);
+                if is_known { power } else { 0.0 }
+            })
+        };
+        Profile {
+            method: PROFILE_METHOD,
+            projection,
+            sample_rate: rate,
+            frames: (PROFILE_FFT_SIZE + 699 * PROFILE_HOP) as u64,
+            rows: 700,
+            active_rows: 690,
+            end: ProfileEnd::Complete,
+            mean: power(0.0),
+            max: power(3.0),
+        }
+    }
+
+    /// Gives a panel a reference, as if it had just been measured.
+    pub fn measured(bench: &mut Bench, panel: PanelId, profile: Profile) {
+        let id = {
+            let mut feed = bench.feed_lock();
+            feed.live.references.start(panel, None)
+        };
+        let state = ProfileState::Done(Box::new(profile));
+        bench.feed(vec![EngineEvent::Profile { id, state }]);
+        bench.settle();
+    }
+
+    fn graph(bench: &Bench, id: PanelId) -> Graph {
+        let mut panels = bench.app.workspace.panels();
+        let panel = panels.find(|it| it.id == id).unwrap();
+        let View::Spectrum(view) = &panel.view else {
+            panic!("a spectrum");
+        };
+        view.clone()
+    }
+
+    fn all_text(bench: &mut Bench, window: u32) -> Vec<String> {
+        bench.pass(window, Vec::new());
+        let (shapes, _) = bench.pass(window, Vec::new());
+        let texts = texts(&shapes).into_iter();
+        texts.map(|it| it.replace('\u{a0}', " ")).collect()
+    }
+
+    fn put(bench: &mut Bench, panel: PanelId, frame: Option<u64>, hz: Option<f32>) {
+        let engine = 0;
+        bench.app.cursor = Some(Cursor {
+            panel,
+            window: MAIN,
+            linked: true,
+            moment: frame.map(|frame| Moment {
+                era: Era { engine, epoch: 1 },
+                frame,
+            }),
+            hz: hz.map(|hz| [hz; 2]),
+            by_key: true,
+        });
+    }
+
+    fn click_on(bench: &mut Bench, text: &str) {
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let found = shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(it) if it.galley.text() == text => Some(it.pos + it.galley.size() / 2.0),
+            _ => None,
+        });
+        let at = found.unwrap_or_else(|| panic!("{text} is not in {:?}", texts(&shapes)));
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        bench.pass(MAIN, vec![Event::PointerMoved(at)]);
+        bench.pass(MAIN, vec![button(true)]);
+        bench.pass(MAIN, vec![button(false)]);
+        bench.settle();
+    }
+
+    /// The number after the last place of a word.
+    fn number_after(text: &str, word: &str) -> f64 {
+        let mut parts = text.rsplit(word);
+        let rest = parts.next().filter(|_| parts.next().is_some());
+        let rest = rest.unwrap_or_else(|| panic!("{word}: {text}"));
+        let rest = rest.trim_start().replace('\u{2212}', "-");
+        let end = rest.find(|it: char| !"+-.0123456789".contains(it));
+        rest[..end.unwrap_or(rest.len())].parse().unwrap()
+    }
+
+    fn with_reference(settings: Value) -> (Bench, PanelId) {
+        let mut bench = Bench::new("compare");
+        bench.ctx.enable_accesskit();
+        bench.arrange(alone(compare(settings)));
+        let id = panel(&bench, MAIN, 0);
+        bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+        (bench, id)
+    }
+
+    fn input(band: usize) -> f64 {
+        -20.0 - 0.7 * band as f64
+    }
+
+    fn other(band: usize) -> f64 {
+        -31.0 + 0.4 * band as f64 - if band.is_multiple_of(2) { 0.0 } else { 3.3 }
+    }
+
+    #[test]
+    fn every_band_reads_both_levels_and_their_difference() {
+        for (offset, rate) in [(0.0, F), (2.0, F), (-24.0, F), (13.5, 192_000)] {
+            for difference in [false, true] {
+                let settings = json!({ "offset_db": offset, "difference": difference });
+                let (mut bench, id) = with_reference(settings);
+                bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+                bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+                    input(band)
+                }));
+                measured(&mut bench, id, profile(rate, Projection::Stereo, other));
+                for band in 0..PROFILE_BANDS {
+                    put(&mut bench, id, None, Some(centre(band)));
+                    let shown = all_text(&mut bench, MAIN);
+                    let read = shown.iter().find(|it| it.contains("input ")).unwrap();
+                    let is_known = !band_bins(rate, band).is_empty();
+                    assert!(
+                        (number_after(read, "input") - input(band)).abs() < 0.051,
+                        "{read}"
+                    );
+                    if is_known {
+                        let reference = other(band) + offset;
+                        let apart = input(band) - reference;
+                        let read_it = [
+                            number_after(read, "reference"),
+                            number_after(read, "difference"),
+                            number_after(read, "its maximum"),
+                        ];
+                        for (read_it, expected) in
+                            read_it.into_iter().zip([reference, apart, reference + 3.0])
+                        {
+                            assert!((read_it - expected).abs() < 0.051, "{expected} {read}");
+                        }
+                    } else {
+                        assert!(read.contains("reference no data"), "{read}");
+                        assert!(read.contains("no difference"), "{read}");
+                    }
+                    assert_eq!(read.contains("moved by"), offset != 0.0, "{read}");
+                    let spoken = bench
+                        .spoken
+                        .iter()
+                        .find(|it| it.0.starts_with("Spectrum (compare): "));
+                    let (name, value) = spoken.unwrap();
+                    assert!(
+                        name.contains("mean of the last 30 s, compared with"),
+                        "{name}"
+                    );
+                    assert!(
+                        value.contains("input") && value.contains("difference"),
+                        "{value}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_steps_are_where_their_levels_are() {
+        for difference in [false, true] {
+            let settings = json!({ "offset_db": 4.0, "difference": difference });
+            let (mut bench, id) = with_reference(settings);
+            bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+            bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+                input(band)
+            }));
+            measured(&mut bench, id, profile(F, Projection::Stereo, other));
+            bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let look = crate::widgets::tests::look();
+            let path = |line: Line| {
+                let stroke = line.stroke(&look);
+                shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Path(path)
+                        if path.stroke.width == stroke.width && path.points.len() > 20 =>
+                    {
+                        Some(path.points.clone())
+                    }
+                    _ => None,
+                })
+            };
+            let points = path(Line::Input).unwrap();
+            assert_eq!(points.len(), 2 * PROFILE_BANDS);
+            let level = |band: usize| {
+                let apart = input(band) - other(band) - 4.0;
+                if difference { apart } else { input(band) }
+            };
+            // All of them are on one straight scale, whose ends are the range that is set.
+            let view = Graph::default();
+            let (low, high) = if difference {
+                (-12.0, 12.0)
+            } else {
+                (view.min_db.into(), view.max_db.into())
+            };
+            let shown = |band: usize| level(band).clamp(low, high);
+            let [a, b] = [0, PROFILE_BANDS - 1];
+            let scale = f64::from(points[2 * b].y - points[2 * a].y) / (shown(b) - shown(a));
+            for band in 0..PROFILE_BANDS {
+                let y = f64::from(points[2 * a].y) + (shown(band) - shown(a)) * scale;
+                for point in &points[2 * band..2 * band + 2] {
+                    assert!(
+                        (f64::from(point.y) - y).abs() < 0.05,
+                        "{band} {point:?} {y}"
+                    );
+                }
+            }
+            // The maximum is above the mean, and in the way of nothing in the difference.
+            assert_eq!(path(Line::Max).is_some(), !difference);
+        }
+    }
+
+    #[test]
+    fn bands_without_a_bin_interrupt_the_line_and_are_not_silence() {
+        let (mut bench, id) = with_reference(json!({ "difference": false }));
+        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+        // One band is silent, which is no level either.
+        let level = |_, band| {
+            if band == 9 {
+                f64::NEG_INFINITY
+            } else {
+                input(band)
+            }
+        };
+        bench.feed(powers(1, 0, 747, &[Projection::Stereo], level));
+        measured(&mut bench, id, profile(192_000, Projection::Stereo, other));
+        let count = |line: &dyn Fn(usize) -> Option<f64>| {
+            steps(line, |hz| hz as f32, |level| level as f32).len()
+        };
+        let compared = {
+            let mut panels = bench.app.workspace.panels();
+            let panel = panels.find(|it| it.id == id).unwrap();
+            let feed = bench.feed_lock();
+            let scene = super::super::Scene::new(panel, &feed.live, None);
+            scene.compared.unwrap()
+        };
+        assert_eq!(count(&|band| compared.pair(band).input), 2);
+        // From the third on, without 50 to 63 Hz.
+        assert_eq!(count(&|band| compared.pair(band).reference), 2);
+        assert_eq!(compared.pair(0).reference, None);
+        assert_eq!(compared.pair(9).difference(), None);
+        for (band, expected) in [(0, "reference no data"), (9, "input silent")] {
+            put(&mut bench, id, None, Some(centre(band)));
+            let shown = all_text(&mut bench, MAIN).join("|");
+            assert!(
+                shown.contains(expected) && shown.contains("no difference"),
+                "{shown}"
+            );
+        }
+        // How well it is known: one bin for the lowest at 48 kHz.
+        put(&mut bench, id, None, Some(centre(1)));
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(shown.contains("reference no data"), "{shown}");
+    }
+
+    #[test]
+    fn the_input_is_the_mean_of_half_a_minute_before_the_moment_that_is_shown() {
+        let (mut bench, id) = with_reference(json!({}));
+        bench.feed(main_rows(1, 80, &[Projection::Stereo]));
+        // Its power rises, so that every window has another mean.
+        let level = |index: u64, band: usize| input(band) - 20.0 + 0.01 * index as f64;
+        bench.feed(powers(1, 0, 1871, &[Projection::Stereo], level));
+        bench.act(Action::Freeze);
+        let expected = |frame: Option<u64>| {
+            let half = PROFILE_FFT_SIZE as u64 / 2;
+            let (window, hop) = (30 * u64::from(F), PROFILE_HOP as u64);
+            let centres = (0..1871).map(|it| (it, half + it * hop));
+            let last = centres
+                .clone()
+                .rfind(|it| frame.is_none_or(|frame| it.1 <= frame))
+                .unwrap()
+                .1;
+            let inside = centres.filter(|it| it.1 <= last && it.1 - half + window >= last + half);
+            let powers: Vec<_> = inside
+                .map(|it| 10f64.powf(level(it.0, 12) / 10.0))
+                .collect();
+            assert!(powers.len() <= 700);
+            10.0 * (powers.iter().sum::<f64>() / powers.len() as f64).log10()
+        };
+        for frame in [
+            None,
+            Some(3_700_000),
+            Some(3_000_000),
+            Some(2_500_000),
+            Some(1_900_000),
+        ] {
+            put(&mut bench, id, frame, Some(centre(12)));
+            let shown = all_text(&mut bench, MAIN);
+            let read = shown.iter().find(|it| it.contains("input "));
+            let read = read.unwrap_or_else(|| panic!("{frame:?}: {shown:?}"));
+            let level = number_after(read, "input");
+            assert!(
+                (level - expected(frame)).abs() < 0.051,
+                "{frame:?} {read} {}",
+                expected(frame)
+            );
+            // The time is told as in every other panel that looks back.
+            let name = &bench
+                .spoken
+                .iter()
+                .find(|it| it.0.starts_with("Spectrum (compare): "))
+                .unwrap()
+                .0;
+            assert!(name.contains("30 s"), "{name}");
+            assert!(frame.is_none() || name.contains("30 s before it"), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_mean_never_reaches_over_a_loss_or_into_another_source() {
+        for what in ["loss", "source"] {
+            let (mut bench, id) = with_reference(json!({}));
+            bench.feed(main_rows(1, 20, &[Projection::Stereo]));
+            bench.feed(powers(1, 0, 460, &[Projection::Stereo], |_, _| -10.0));
+            let border = 20 * u64::from(F);
+            let (epoch, from) = if what == "loss" {
+                (1, border + 7000)
+            } else {
+                (2, 0)
+            };
+            if what == "source" {
+                bench.feed(vec![named("Other", 2, Channels::Stereo)]);
+            }
+            let later = |bench: &mut Bench, rows_from: u64, count: u64| {
+                let mut main = rows(epoch, 0..count * 4 + 12, &[(Projection::Stereo, -20.0)]);
+                let mut bands = powers(epoch, from, count, &[Projection::Stereo], |_, _| -40.0);
+                for (index, event) in main.iter_mut().enumerate() {
+                    if let EngineEvent::Spectrum(row) = event {
+                        row.centre.frame += from;
+                        row.gap_before = index == 0 && what == "loss";
+                    }
+                }
+                if let EngineEvent::Bands(row) = &mut bands[0] {
+                    row.gap_before = what == "loss";
+                }
+                let from = if rows_from == 0 {
+                    0
+                } else {
+                    4 * rows_from as usize + 12
+                };
+                bench.feed(main.split_off(from));
+                bench.feed(bands.split_off(rows_from as usize));
+            };
+            // Too few yet: it says so and shows nothing of what was before.
+            later(&mut bench, 0, 12);
+            put(&mut bench, id, None, Some(centre(12)));
+            let shown = all_text(&mut bench, MAIN).join("|");
+            assert!(shown.contains("12 of 20 steps"), "{what}: {shown}");
+            assert!(!shown.contains("\u{2212}10.0 dB"), "{what}: {shown}");
+            later(&mut bench, 12, 60);
+            measured(&mut bench, id, profile(F, Projection::Stereo, other));
+            let shown = all_text(&mut bench, MAIN).join("|");
+            assert!(
+                (number_after(&shown, "input") + 40.0).abs() < 0.051,
+                "{what}: {shown}"
+            );
+            // It says how long that is, as it is not half a minute.
+            let seconds = (PROFILE_FFT_SIZE + 59 * PROFILE_HOP) as f64 / f64::from(F);
+            let name = &bench
+                .spoken
+                .iter()
+                .find(|it| it.0.starts_with("Spectrum (compare): "))
+                .unwrap()
+                .0;
+            let told = format!("last {} s", number(seconds as f32, 1));
+            assert!(name.contains(&told), "{what}: {told} {name}");
+        }
+    }
+
+    #[test]
+    fn only_equal_channels_are_compared() {
+        let (mut bench, id) = with_reference(json!({ "channel": "side" }));
+        bench.feed(main_rows(1, 32, &[Projection::Side]));
+        bench.feed(powers(1, 0, 747, &[Projection::Side], |_, band| {
+            input(band)
+        }));
+        measured(&mut bench, id, profile(F, Projection::Stereo, other));
+        put(&mut bench, id, None, Some(centre(12)));
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(
+            shown.contains("The reference is of Stereo, but this shows Side"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("input") && !shown.contains("difference "),
+            "{shown}"
+        );
+        // The other channel was not measured for the input at that time.
+        bench.act(Action::Channel(ChannelMode::Stereo));
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(
+            shown.contains("Stereo was not compared at this moment"),
+            "{shown}"
+        );
+
+        // A mono source has one channel, whatever is chosen, and its references too.
+        let (mut bench, id) = with_reference(json!({ "channel": "right" }));
+        bench.feed(vec![named("Mic", 2, Channels::Mono)]);
+        bench.feed(main_rows(2, 32, &[Projection::Stereo]));
+        bench.feed(powers(2, 0, 747, &[Projection::Stereo], |_, band| {
+            input(band)
+        }));
+        measured(&mut bench, id, profile(F, Projection::Stereo, other));
+        put(&mut bench, id, None, Some(centre(12)));
+        let shown = all_text(&mut bench, MAIN).join("|");
+        let expected = input(12) - other(12);
+        assert!(
+            (number_after(&shown, "difference") - expected).abs() < 0.051,
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_reference_that_is_missing_is_named_and_another_one_offered() {
+        let reference = json!({ "id": "0123456789abcdef", "name": "Old mix" });
+        let (mut bench, id) = with_reference(json!({ "reference": reference }));
+        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+        bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+            input(band)
+        }));
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(
+            shown.contains("The reference \u{201c}Old mix\u{201d} is not here"),
+            "{shown}"
+        );
+        click_on(&mut bench, "Choose another");
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(shown.contains("Analyse a file\u{2026}"), "{shown}");
+        // Nothing else happened to the choice.
+        assert_eq!(graph(&bench, id).reference.unwrap().name, "Old mix");
+    }
+
+    #[test]
+    fn a_reference_is_started_stopped_and_cancelled_in_the_panel() {
+        let running = |bench: &mut Bench, active_rows: u32| {
+            let id = bench
+                .feed_lock()
+                .live
+                .references
+                .running
+                .as_ref()
+                .unwrap()
+                .id;
+            let state = ProfileState::Running {
+                frames: 12 * u64::from(F),
+                sample_rate: F,
+                total: Some(30 * u64::from(F)),
+                rows: 278,
+                active_rows,
+            };
+            bench.feed(vec![EngineEvent::Profile { id, state }]);
+            id
+        };
+        let (mut bench, id) = with_reference(json!({}));
+        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+        bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+            input(band)
+        }));
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(shown.contains("Compare with a reference"), "{shown}");
+        click_on(&mut bench, "Use the next 30 s");
+        assert!(bench.feed_lock().live.references.running.is_some());
+        let first = running(&mut bench, 19);
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(shown.contains("12.0 of 30 s"), "{shown}");
+        assert!(shown.contains("Signal in 19 of 278 steps"), "{shown}");
+        assert!(!shown.contains("Stop and keep"), "{shown}");
+        let obstacle = bench.app.obstacle(Action::KeepReference, MAIN);
+        assert!(
+            obstacle.is_some_and(|why| why.contains("signal")),
+            "{obstacle:?}"
+        );
+        running(&mut bench, 200);
+        click_on(&mut bench, "Stop and keep");
+        // It waits for the answer of the engine.
+        assert!(bench.feed_lock().live.references.running.is_some());
+        let state = ProfileState::Done(Box::new(Profile {
+            end: ProfileEnd::Stopped,
+            ..profile(F, Projection::Stereo, other)
+        }));
+        bench.feed(vec![EngineEvent::Profile {
+            id: first,
+            state: state.clone(),
+        }]);
+        bench.settle();
+        assert!(graph(&bench, id).reference.is_some());
+        assert!(
+            bench.notice().contains("kept once it has a name"),
+            "{}",
+            bench.notice()
+        );
+        // Back to no reference in one step, and forward again.
+        bench.act(Action::Undo);
+        assert_eq!(graph(&bench, id).reference, None);
+        assert!(graph(&bench, id).compare);
+
+        click_on(&mut bench, "Use the next 30 s");
+        let second = running(&mut bench, 100);
+        click_on(&mut bench, "Cancel");
+        assert!(bench.feed_lock().live.references.running.is_none());
+        // Whatever comes later from it is of no interest.
+        bench.feed(vec![EngineEvent::Profile { id: second, state }]);
+        bench.settle();
+        assert_eq!(graph(&bench, id).reference, None);
+        assert_eq!(bench.feed_lock().live.references.all().len(), 1);
+        // A failure is told where it was asked for.
+        click_on(&mut bench, "Use the next 30 s");
+        let id = bench
+            .feed_lock()
+            .live
+            .references
+            .running
+            .as_ref()
+            .unwrap()
+            .id;
+        let state = ProfileState::Failed("too little signal: 3 of at least 20".into());
+        bench.feed(vec![EngineEvent::Profile { id, state }]);
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(shown.contains("No reference: too little signal"), "{shown}");
+    }
+
+    #[test]
+    fn the_arrows_go_from_band_to_band() {
+        let (mut bench, id) = with_reference(json!({}));
+        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+        bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+            input(band)
+        }));
+        bench.app.workspace.focus(MAIN, id);
+        put(&mut bench, id, None, Some(1000.0));
+        let start = band_at(1000.0).unwrap();
+        for (side, expected) in [
+            (Side::Above, start + 1),
+            (Side::Above, start + 2),
+            (Side::Below, start + 1),
+            (Side::Below, start),
+        ] {
+            bench.act(Action::Cursor(side));
+            let hz = bench.app.cursor.unwrap().hz.unwrap();
+            assert_eq!(band_at(hz[0]), Some(expected), "{hz:?}");
+        }
+        (0..40).for_each(|_| bench.act(Action::Cursor(Side::Above)));
+        let hz = bench.app.cursor.unwrap().hz.unwrap()[0];
+        let view = graph(&bench, id);
+        let last = (0..PROFILE_BANDS)
+            .rev()
+            .find(|it| centre(*it) <= view.max_hz);
+        assert_eq!(band_at(hz), last);
+    }
+
+    #[test]
+    fn it_is_clear_what_is_compared_at_every_size() {
+        for headers in [Headers::Shown, Headers::Hover, Headers::Hidden] {
+            for theme in [
+                crate::settings::ThemeChoice::Dark,
+                crate::settings::ThemeChoice::Light,
+            ] {
+                for difference in [false, true] {
+                    for size in [
+                        [90.0, 60.0],
+                        [140.0, 90.0],
+                        [200.0, 120.0],
+                        [300.0, 170.0],
+                        [420.0, 260.0],
+                        [900.0, 500.0],
+                    ] {
+                        let (mut bench, id) = with_reference(json!({ "difference": difference }));
+                        let appearance = &mut bench.app.document.settings.appearance;
+                        (appearance.headers, appearance.theme) = (headers, theme);
+                        bench.scale = 1.25;
+                        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+                        bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, it| input(it)));
+                        measured(&mut bench, id, profile(F, Projection::Stereo, other));
+                        bench.app.notice = None;
+                        bench.size = Some(vec2(size[0], size[1] + 70.0));
+                        let shown = all_text(&mut bench, MAIN).join("|");
+                        let told = shown.contains("Unnamed") && shown.contains("Input");
+                        assert!(told, "{headers:?} {difference} {size:?}: {shown}");
+                        put(&mut bench, id, None, Some(centre(12)));
+                        let shown = all_text(&mut bench, MAIN).join("|");
+                        assert!(
+                            shown.contains("difference"),
+                            "{headers:?} {size:?}: {shown}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bands_are_measured_only_for_a_panel_that_compares() {
+        let mut bench = Bench::new("compare-demand");
+        bench.arrange(alone(tabs("spectrum")));
+        let id = panel(&bench, MAIN, 0);
+        let observed = |bench: &Bench| bench.feed_lock().observed().unwrap().clone();
+        assert!(observed(&bench).bands.is_empty());
+        let before = bench.app.workspace.capture();
+        bench.act(Action::Compare);
+        assert_eq!(observed(&bench).bands, [Projection::Stereo]);
+        assert_eq!(observed(&bench).spectra, [Projection::Stereo]);
+        bench.act(Action::Compare);
+        assert!(observed(&bench).bands.is_empty());
+        assert_eq!(bench.app.workspace.capture(), before);
+        bench.act(Action::Compare);
+        bench.act(Action::Undo);
+        assert!(!graph(&bench, id).compare);
+
+        // Behind another tab it goes on collecting, and asks for no drawing.
+        let mut root = compare(json!({}));
+        root["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "kind": "audit" }));
+        root["active"] = json!(1);
+        bench.arrange(alone(root));
+        assert_eq!(observed(&bench).bands, [Projection::Stereo]);
+        bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+        bench.feed(main_rows(1, 2, &[Projection::Stereo]));
+        bench.rest();
+        let changed = {
+            let mut feed = bench.feed_lock();
+            let mut events = crate::panels::tests::Script(
+                powers(1, 0, 30, &[Projection::Stereo], |_, _| -20.0).into(),
+            );
+            feed.live.drain(&mut events)
+        };
+        assert_eq!(changed, crate::live::Parts::BANDS);
+        assert!(!bench.is_asked(MAIN));
+        assert!(
+            bench
+                .feed_lock()
+                .live
+                .now()
+                .past(Projection::Stereo, 60_000.0)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_frequency_is_marked_in_both_directions() {
+        let mut bench = Bench::new("compare-linked");
+        bench.ctx.enable_accesskit();
+        bench.arrange(alone(split(
+            "column",
+            tabs("spectrogram"),
+            compare(json!({})),
+        )));
+        bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+        bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+            input(band)
+        }));
+        bench.act(Action::Freeze);
+        let ids = [0, 1].map(|index| panel(&bench, MAIN, index));
+        put(&mut bench, ids[0], Some(1_400_000), Some(1000.0));
+        all_text(&mut bench, MAIN);
+        let value = |bench: &Bench, name: &str| {
+            let own = bench.spoken.iter().find(|it| it.0.starts_with(name));
+            own.unwrap().1.clone()
+        };
+        assert!(
+            value(&bench, "Spectrum (compare): ").starts_with("Cursor 1 kHz"),
+            "{:?}",
+            bench.spoken
+        );
+        put(&mut bench, ids[1], None, Some(1000.0));
+        all_text(&mut bench, MAIN);
+        let own = value(&bench, "Spectrum (compare): ").replace('\u{a0}', " ");
+        assert!(
+            own.contains("input") && own.contains("Cursor 1 kHz"),
+            "{own}"
+        );
+        assert!(
+            value(&bench, "Spectrogram: ").starts_with("Cursor 1 kHz"),
+            "{:?}",
+            bench.spoken
+        );
+    }
 }

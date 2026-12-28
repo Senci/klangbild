@@ -1839,6 +1839,12 @@ impl App {
         }
     }
 
+    /// Whether no file is being written or read.
+    #[cfg(test)]
+    pub fn is_at_rest(&self) -> bool {
+        self.transfers.is_idle()
+    }
+
     /// The spectrum that an action about references is meant for: the panel in use, or else another
     /// one of the same window. A name is first of all for a reference that has none.
     pub fn compared_panel(&self, number: u32, action: Action) -> Option<(PanelId, &Graph)> {
