@@ -15,7 +15,7 @@ use super::{
     name_channel, notice, pixel_at, pixels, spectrum, tag,
 };
 use crate::{
-    axis::{FrequencyAxis, round_values, stft_bin},
+    axis::{FREQUENCIES, FrequencyAxis, round_values, stft_bin},
     cursor::{Cursor, Mark, When},
     layout::{Panel, PanelId, Side},
     live::{Layer, Live, Missing, Peak, Signal},
@@ -742,7 +742,9 @@ pub fn options(ui: &mut Ui, _: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>) 
     spectrum::scale_setting(ui, &look, &mut view.scale, &default.scale);
     let range = [&mut view.min_hz, &mut view.max_hz];
     let usual = [default.min_hz, default.max_hz];
-    spectrum::frequency_settings(ui, &look, range, usual, 48_000.0);
+    let rate = cx.live.seen(cx.link.linked).sample_rate();
+    let there = (rate, spectrum::limits(rate));
+    spectrum::frequency_settings(ui, &look, range, usual, FREQUENCIES, there);
     let names = ["Lowest level", "Highest level"];
     let range = [&mut view.min_db, &mut view.max_db];
     spectrum::level_settings(ui, &look, names, range, [default.min_db, default.max_db]);

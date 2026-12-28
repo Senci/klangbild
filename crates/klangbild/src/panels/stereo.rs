@@ -9,7 +9,7 @@ use crate::{
     layout::PanelId,
     live::Signal,
     render::{PhosphorPaint, Segment},
-    settings::Stereo,
+    settings::{LINE_RANGE, Stereo, ZOOM_RANGE},
     theme::font,
     widgets::{Look, hertz, number, setting, slider, toggle},
 };
@@ -421,7 +421,7 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Stereo) {
         &mut view.gain,
         &default.gain,
         |ui, value| {
-            slider(ui, value, 1.0..=64.0, true, |value| {
+            slider(ui, value, ZOOM_RANGE, true, |value| {
                 format!("{} \u{d7}", number(value, 1))
             });
         },
@@ -433,7 +433,7 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Stereo) {
         &mut view.afterglow,
         &default.afterglow,
         |ui, value| {
-            slider(ui, value, 0.02..=3.0, true, |value| {
+            slider(ui, value, Stereo::AFTERGLOW, true, |value| {
                 format!("{} s", number(value, 2))
             });
         },
@@ -445,7 +445,7 @@ pub fn options(ui: &mut Ui, look: &Look, view: &mut Stereo) {
         &mut view.width,
         &default.width,
         |ui, value| {
-            slider(ui, value, 0.5..=5.0, false, |value| number(value, 1));
+            slider(ui, value, LINE_RANGE, false, |value| number(value, 1));
         },
     );
     for (label, value, default) in [

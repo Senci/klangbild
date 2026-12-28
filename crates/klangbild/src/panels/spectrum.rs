@@ -6,19 +6,24 @@ use eframe::egui::{Align2, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use klangbild_core::{MEL_BANDS, Series};
 
 use super::{
-    PanelCx, Readout, hint,
+    PanelCx, Readout, faint, hint,
     history::{
         Age, TimeAxis, layout, longest, name_parts, navigate, ruler, span_setting, tell_forgotten,
     },
     label, notice, pixel_at, pixels, tag,
 };
 use crate::{
-    axis::{FrequencyAxis, hz_to_mel, mel_range, round_values, stft_bin},
+    axis::{
+        FREQUENCIES, FrequencyAxis, highest_start, hz_to_mel, lowest_end, mel_limits, mel_range,
+        round_values, shown_range, stft_bin,
+    },
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
     live::{Layer, STORED_DB, Signal},
     render::{HistoryPaint, HistoryView, palette_row, premultiplied},
-    settings::{Bass, ChannelMode, Choice as _, FFT_SIZES, Palette, Scale, Spectrum},
+    settings::{
+        Bass, ChannelMode, Choice as _, FFT_SIZES, LEAST_DB, LEVELS, Palette, Scale, Spectrum,
+    },
     theme::{self, font},
     time::{Column, Gap, Moment, Part},
     widgets::{
@@ -38,10 +43,7 @@ impl Projection {
         let rate = signal.sample_rate();
         Self {
             axis: if layer == Layer::Mel {
-                let (low, high) = mel_range(rate);
-                let (low, high) = (crate::axis::mel_to_hz(low), crate::axis::mel_to_hz(high));
-                let max = view.max_hz.min(high);
-                let min = view.min_hz.max(low).min(max * 0.6);
+                let [min, max] = shown_range([view.min_hz, view.max_hz], mel_limits(rate));
                 FrequencyAxis::Mel { min, max }
             } else {
                 frequency_axis(view.scale, view.min_hz, view.max_hz, rate)
@@ -81,8 +83,13 @@ impl Projection {
 
 /// The part of a range that a sample rate has.
 pub fn frequency_axis(scale: Scale, min: f32, max: f32, sample_rate: u32) -> FrequencyAxis {
-    let max = max.min(sample_rate as f32 / 2.0);
-    FrequencyAxis::new(scale, min.min(max * 0.6), max)
+    let [min, max] = shown_range([min, max], limits(sample_rate));
+    FrequencyAxis::new(scale, min, max)
+}
+
+/// What there is at a sample rate, except for the Mel view.
+pub fn limits(sample_rate: u32) -> [f32; 2] {
+    [FREQUENCIES[0], sample_rate as f32 / 2.0]
 }
 
 /// What an axis shows of the frequencies of the cursor. A range that is only partly on it is cut
@@ -465,13 +472,15 @@ pub fn scale_setting(ui: &mut Ui, look: &Look, scale: &mut Scale, default: &Scal
     });
 }
 
-/// The lowest and the highest frequency.
+/// The lowest and the highest frequency. `limits` are those of the panel, and `there` those of what
+/// it shows at a sample rate.
 pub fn frequency_settings(
     ui: &mut Ui,
     look: &Look,
     [min, max]: [&mut f32; 2],
     [usual_min, usual_max]: [f32; 2],
-    limit: f32,
+    [lowest, highest]: [f32; 2],
+    (rate, there): (u32, [f32; 2]),
 ) {
     let top = *max;
     setting(
@@ -481,7 +490,8 @@ pub fn frequency_settings(
         min,
         &usual_min,
         |ui, value| {
-            slider(ui, value, 10.0..=(top / 1.5).min(10_000.0), true, hertz);
+            let end = highest_start(top).max(*value);
+            slider(ui, value, lowest..=end, true, hertz);
         },
     );
     let bottom = *min;
@@ -492,15 +502,17 @@ pub fn frequency_settings(
         max,
         &usual_max,
         |ui, value| {
-            slider(
-                ui,
-                value,
-                (bottom * 1.5).max(limit.min(100.0))..=limit,
-                true,
-                hertz,
-            );
+            let start = lowest_end(bottom).min(*value);
+            slider(ui, value, start..=highest, true, hertz);
         },
     );
+    let set = [*min, *max];
+    let shown = shown_range(set, there);
+    if shown != set {
+        let [from, to] = shown.map(hertz);
+        let rate = hertz(rate as f32);
+        faint(ui, look, &format!("At {rate} it shows {from} to {to}."));
+    }
 }
 
 /// The lowest and the highest level.
@@ -514,11 +526,11 @@ pub fn level_settings(
     let decibels = |value| format!("{} dB", number(value, 0));
     let top = *max;
     setting(ui, look, lowest, min, &usual_min, |ui, value| {
-        slider(ui, value, -110.0..=(top - 10.0), false, decibels);
+        slider(ui, value, LEVELS[0]..=(top - LEAST_DB), false, decibels);
     });
     let bottom = *min;
     setting(ui, look, highest, max, &usual_max, |ui, value| {
-        slider(ui, value, (bottom + 10.0)..=10.0, false, decibels);
+        slider(ui, value, (bottom + LEAST_DB)..=LEVELS[1], false, decibels);
     });
 }
 
@@ -530,15 +542,21 @@ pub fn options(
     cx: &mut PanelCx<'_>,
 ) {
     let look = cx.look;
-    let (default, limit) = match layer {
-        Layer::Bass => (Bass::default().0, Bass::RANGE[1]),
-        _ => (Spectrum::default(), 48_000.0),
+    let (default, own) = match layer {
+        Layer::Bass => (Bass::default().0, Bass::RANGE),
+        _ => (Spectrum::default(), FREQUENCIES),
+    };
+    let rate = cx.live.seen(cx.link.linked).sample_rate();
+    let there = match layer {
+        Layer::Mel => mel_limits(rate),
+        _ => limits(rate),
     };
     if layer != Layer::Mel {
         scale_setting(ui, &look, &mut view.scale, &default.scale);
     }
     let range = [&mut view.min_hz, &mut view.max_hz];
-    frequency_settings(ui, &look, range, [default.min_hz, default.max_hz], limit);
+    let usual = [default.min_hz, default.max_hz];
+    frequency_settings(ui, &look, range, usual, own, (rate, there));
     let names = ["Darkest level", "Brightest level"];
     let range = [&mut view.min_db, &mut view.max_db];
     level_settings(ui, &look, names, range, [default.min_db, default.max_db]);

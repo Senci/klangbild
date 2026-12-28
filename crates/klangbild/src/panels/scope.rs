@@ -14,7 +14,10 @@ use crate::{
     layout::{PanelId, Side},
     live::Signal,
     render::{self, Segment, premultiplied},
-    settings::{Analysis, Channel, ChannelMode, Choice as _, Lanes, Scope, Trigger},
+    settings::{
+        Analysis, Channel, ChannelMode, Choice as _, LINE_RANGE, Lanes, SCOPE_MS_RANGE, Scope,
+        TRIGGER_RANGE, Trigger, ZOOM_RANGE,
+    },
     theme::font,
     time::Moment,
     widgets::{choose, number, section, setting, slider, toggle},
@@ -451,7 +454,7 @@ pub fn options(ui: &mut Ui, view: &mut Scope, cx: &mut PanelCx<'_>) {
         &mut view.gain,
         &default.gain,
         |ui, value| {
-            slider(ui, value, 1.0..=64.0, true, |value| {
+            slider(ui, value, ZOOM_RANGE, true, |value| {
                 format!("{} \u{d7}", number(value, 1))
             });
         },
@@ -463,7 +466,7 @@ pub fn options(ui: &mut Ui, view: &mut Scope, cx: &mut PanelCx<'_>) {
         &mut view.width,
         &default.width,
         |ui, value| {
-            slider(ui, value, 0.5..=5.0, false, |value| number(value, 1));
+            slider(ui, value, LINE_RANGE, false, |value| number(value, 1));
         },
     );
     for (label, value, default) in [
@@ -494,7 +497,7 @@ pub fn trigger_settings(ui: &mut Ui, cx: &mut PanelCx<'_>) {
         &mut value.scope_ms,
         &default.scope_ms,
         |ui, value| {
-            slider(ui, value, 1.0..=200.0, true, |value| {
+            slider(ui, value, SCOPE_MS_RANGE, true, |value| {
                 format!("{} ms", number(value, 1))
             });
         },
@@ -539,7 +542,7 @@ pub fn trigger_settings(ui: &mut Ui, cx: &mut PanelCx<'_>) {
         level,
         &default.trigger_level,
         |ui, value| {
-            slider(ui, value, -1.0..=1.0, false, |value| number(value, 2));
+            slider(ui, value, TRIGGER_RANGE, false, |value| number(value, 2));
         },
     );
 }

@@ -90,7 +90,7 @@ fn said(shapes: &[ClippedShape]) -> Vec<String> {
         .into_iter()
         .map(|it| it.replace('\u{a0}', " "));
     let mut texts = texts.map(|it| it.replace("   ", "\n"));
-    let found = texts.find(|it| it.contains(" Hz\n"));
+    let found = texts.find(|it| it.contains("Hz\n"));
     found.map_or_else(Vec::new, |it| it.split('\n').map(str::to_owned).collect())
 }
 
@@ -1165,4 +1165,230 @@ fn a_row_with_other_bins_than_its_size_has_is_not_taken() {
     assert_eq!((signal.fft_size(Layer::Stft), signal.bins()), (2048, 1025));
     assert_eq!(signal.timeline.end(), 2048.0 + 19.0 * 512.0);
     assert_eq!(signal.timeline.total(Series::Main), 20);
+}
+
+/// The main rows or the bass of a source with another rate, whose level rises with the frequency.
+fn rising(kind: &str, rate: u32, count: u64) -> Vec<EngineEvent> {
+    let mut start = named("Deck", 1, Channels::Stereo);
+    if let EngineEvent::Status(klangbild_core::Status::Running { format, .. }) = &mut start {
+        format.sample_rate = rate;
+    }
+    let row = |index: u64| {
+        let mut row = match kind {
+            "bass" => row(1, HALF + index * HOP, &[(Projection::Stereo, 0.0)]),
+            _ => crate::live::tests::row_of(1, 1024 + index * 512, &[(Projection::Stereo, 0.0)]),
+        };
+        row.sample_rate = rate;
+        let bins = if kind == "bass" {
+            bass_bins(rate)
+        } else {
+            1025
+        };
+        let step = rate as f32 / row.fft_size as f32;
+        let level = |bin| rises(kind, bin as f32 * step);
+        row.spectra[0].stft_db = (0..bins).map(level).collect();
+        EngineEvent::Spectrum(row)
+    };
+    std::iter::once(start).chain((0..count).map(row)).collect()
+}
+
+fn rises(kind: &str, hz: f32) -> f32 {
+    // The bass has so few bins at high rates that only a straight line is right between them.
+    match kind {
+        "bass" => -100.0 + 0.3 * hz,
+        _ => -100.0 + 90.0 * (hz / 96_000.0).sqrt(),
+    }
+}
+
+#[test]
+fn the_range_that_is_set_is_the_one_that_is_shown() {
+    use crate::axis::FrequencyAxis;
+    let mut checked = 0;
+    for kind in ["spectrogram", "bass", "mel", "graph"] {
+        let ranges: &[[f32; 2]] = match kind {
+            "bass" => &[
+                [20.0, 300.0],
+                [180.0, 300.0],
+                [190.0, 300.0],
+                [200.0, 300.0],
+                [10.0, 15.0],
+                [66.0, 99.0],
+                [133.3, 199.95],
+            ],
+            _ => &[
+                [30.0, 20_000.0],
+                [200.0, 300.0],
+                [2500.0, 4000.0],
+                [2666.0, 4000.0],
+                [13_333.0, 20_000.0],
+                [10_000.0, 48_000.0],
+                [30_000.0, 90_000.0],
+                [20.0, 30.0],
+            ],
+        };
+        for rate in [8_000, 11_025, 48_000, 192_000] {
+            let name = if kind == "graph" { "spectrum" } else { kind };
+            let mut bench = Bench::new("range");
+            bench.arrange(alone(tabs(name)));
+            bench.pass(MAIN, Vec::new());
+            let hop = if kind == "bass" { HOP } else { 512 };
+            bench.feed(rising(kind, rate, u64::from(rate) * 5 / hop));
+            bench.act(Action::Freeze);
+            let id = panel(&bench, MAIN, 0);
+            let point = |bench: &mut Bench, to: Pos2| {
+                bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                let hz = bench
+                    .app
+                    .cursor
+                    .filter(|it| !it.by_key)
+                    .and_then(|it| it.hz);
+                (hz.map(|it| it[0]), said(&shapes))
+            };
+            // Where the picture is does not depend on its range.
+            let across = kind == "graph";
+            let at = |along: f32| {
+                if across {
+                    pos2(along, 300.0)
+                } else {
+                    pos2(640.0, along)
+                }
+            };
+            let inside: Vec<_> = (0..1280)
+                .map(|step| step as f32 + 0.5)
+                .filter(|along| across || *along < 800.0)
+                .filter(|along| point(&mut bench, at(*along)).0.is_some())
+                .collect();
+            let pixels = inside.len() as f32;
+            assert!(pixels > 300.0, "{kind} {pixels}");
+            for scale in ["log", "linear"] {
+                for [min, max] in ranges {
+                    let mut settings = json!({ "scale": scale, "min_hz": min, "max_hz": max });
+                    if kind != "graph" {
+                        settings["seconds"] = json!(4.0);
+                    }
+                    // As it comes from a file.
+                    let mut issues = Vec::new();
+                    let value = json!({ "kind": name, "settings": settings });
+                    let view = View::parse(&value, &mut issues).unwrap();
+                    assert!(issues.is_empty(), "{kind} {settings}: {issues:?}");
+                    bench.app.workspace.panel_mut(id).unwrap().view = view;
+                    bench.pass(MAIN, Vec::new());
+
+                    let nyquist = rate as f32 / 2.0;
+                    let [lowest, highest] = match kind {
+                        "mel" => [20.0, nyquist.min(20_000.0)],
+                        _ => [10.0, nyquist],
+                    };
+                    let top = max.min(highest);
+                    let bottom = min.max(lowest);
+                    // Only what cannot be shown is replaced.
+                    let can_be = bottom * 1.5 <= top * 1.0001;
+                    let bottom = if can_be { bottom } else { top / 1.5 };
+                    let axis = match (kind, scale) {
+                        ("mel", _) => FrequencyAxis::Mel {
+                            min: bottom,
+                            max: top,
+                        },
+                        (_, "log") => FrequencyAxis::Log {
+                            min: bottom,
+                            max: top,
+                        },
+                        _ => FrequencyAxis::Linear {
+                            min: bottom,
+                            max: top,
+                        },
+                    };
+                    for (index, along) in inside.iter().enumerate() {
+                        if index % 97 != 0 && index + 1 != inside.len() {
+                            continue;
+                        }
+                        let (hz, read) = point(&mut bench, at(*along));
+                        let place = (index as f32 + 0.5) / pixels;
+                        let place = if across { place } else { 1.0 - place };
+                        let shown = axis.position(hz.unwrap());
+                        let case = format!("{kind} {scale} {min} to {max} at {rate}, {place}");
+                        assert!(
+                            (shown - place).abs() * pixels < 0.6,
+                            "{case}: {hz:?} {read:?}"
+                        );
+                        // The picture has the same range as the pointer.
+                        if kind == "spectrogram" || kind == "bass" {
+                            let ends = [-1.0, 1.0].map(|it| axis.hz(place + it / pixels));
+                            let last = (bass_bins(rate) - 1) as f32 * rate as f32 / 16_384.0;
+                            let limit = if kind == "bass" { last } else { nyquist };
+                            let [low, high] = ends.map(|hz| rises(kind, hz.clamp(0.0, limit)));
+                            let level = number_in(&read[1]) as f32;
+                            let bin = if kind == "bass" {
+                                0.0
+                            } else {
+                                rate as f32 / 2048.0
+                            };
+                            let next = rises(kind, ends[1].min(limit) + bin) - high;
+                            let slack = 0.12 + next;
+                            assert!(
+                                (low - slack..=high + slack).contains(&level),
+                                "{case}: {read:?} {low} {high}"
+                            );
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 1500, "{checked}");
+}
+
+#[test]
+fn looking_at_the_options_changes_nothing() {
+    for (kind, settings) in [
+        (
+            "spectrogram",
+            json!({ "min_hz": 30_000.0, "max_hz": 90_000.0, "max_db": 20.0 }),
+        ),
+        ("spectrogram", json!({ "min_hz": 20.0, "max_hz": 50.0 })),
+        ("mel", json!({ "min_hz": 12_000.0, "max_hz": 48_000.0 })),
+        ("bass", json!({ "min_hz": 30.0, "max_hz": 60.0 })),
+        ("bass", json!({ "min_hz": 133.375, "max_hz": 200.0625 })),
+        (
+            "spectrum",
+            json!({ "min_hz": 20.0, "max_hz": 60_000.0, "max_db": 20.0 }),
+        ),
+        (
+            "spectrum",
+            json!({ "min_hz": 15_000.0, "max_hz": 22_500.0 }),
+        ),
+    ] {
+        let mut bench = Bench::new("range-options");
+        let root = json!({ "tabs": [{ "kind": kind, "settings": settings }], "active": 0 });
+        bench.arrange(alone(root));
+        bench.pass(MAIN, Vec::new());
+        bench.feed(signal());
+        let id = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, id);
+        let view = |bench: &mut Bench| {
+            let view = &bench.app.workspace.panel_mut(id).unwrap().view;
+            serde_json::to_value(view).unwrap()["settings"].clone()
+        };
+        let before = view(&mut bench);
+        for (name, value) in settings.as_object().unwrap() {
+            assert_eq!(before[name], *value, "{kind}");
+        }
+        bench.act(Action::PanelOptions);
+        let mut shown = String::new();
+        for _ in 0..4 {
+            shown = texts(&bench.pass(MAIN, Vec::new()).0).join("|");
+        }
+        assert_eq!(view(&mut bench), before, "{kind}");
+        // What the source cannot have is told.
+        let is_whole = settings["max_hz"].as_f64().unwrap() <= 24_000.0;
+        let end = if kind == "mel" {
+            "to 20 kHz."
+        } else {
+            "to 24 kHz."
+        };
+        let note = shown.contains("At 48 kHz it shows ") && shown.contains(end);
+        assert_eq!(note, !is_whole, "{kind} {settings}: {shown}");
+    }
 }

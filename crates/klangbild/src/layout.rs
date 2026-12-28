@@ -169,7 +169,7 @@ impl View {
         }
     }
 
-    fn parse(value: &Value, issues: &mut Vec<String>) -> Option<Self> {
+    pub fn parse(value: &Value, issues: &mut Vec<String>) -> Option<Self> {
         let kind = Kind::ALL
             .iter()
             .find(|kind| serde_json::to_value(kind).ok().as_ref() == value.get("kind"))?;
