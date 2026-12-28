@@ -1869,4 +1869,40 @@ mod tests {
             close(played.past(None).0, before(&played, edge));
         }
     }
+
+    #[test]
+    fn mean_and_maximum_of_the_graph_never_reach_over_rows_that_are_missing() {
+        const S: usize = RATE;
+        for holes in [1, 3, 200] {
+            let mut played = Played::new("graph-hole");
+            played.switch();
+            let max = |view: &mut crate::settings::Graph| (view.mean, view.max) = (true, true);
+            played.bench.app.edit_graph(played.panel, max);
+            played.bench.settle();
+            played.play(3 * S, |_| 0.5);
+            let before = played.read(None);
+            assert!(before.contains("mean \u{2212}6.0 dB"), "{before}");
+            // A full queue drops rows without a loss of audio, so no row tells of one.
+            let mut left = holes;
+            let mut events = played.events(3 * S + 250 * 512, |_| 0.5);
+            events.retain(|event| {
+                let is_row = matches!(event, Event::Spectrum(_));
+                let is_dropped = is_row && left > 0;
+                left -= usize::from(is_dropped);
+                !is_dropped
+            });
+            let from = events.len().saturating_sub(1);
+            assert!(from > 0);
+            // Right after the hole there is too little for either.
+            let mut rows = 0;
+            events.retain(|event| {
+                rows += usize::from(matches!(event, Event::Spectrum(_)));
+                rows <= 20
+            });
+            played.bench.feed(events);
+            let shown = played.read(None);
+            assert!(shown.contains("mean not ready"), "{holes}: {shown}");
+            assert!(shown.contains("max not ready"), "{holes}: {shown}");
+        }
+    }
 }
