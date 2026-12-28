@@ -293,6 +293,12 @@ pub struct Outcome {
     result: Result<Option<Arc<[u8]>>, String>,
 }
 
+impl Outcome {
+    pub fn is_deletion(&self) -> bool {
+        matches!(self.work, Work::Delete { .. })
+    }
+}
+
 type Job = Box<dyn FnOnce() -> Outcome + Send>;
 
 #[derive(Default)]
@@ -1121,6 +1127,46 @@ mod tests {
                     Some(&*own.name)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_failure_to_save_goes_away_once_it_is_saved() {
+        for delete in [false, true] {
+            let (mut bench, panel) = with_capture(&format!("reference-retry-{delete}"));
+            if delete {
+                name_it(&mut bench, "Mix");
+            }
+            let id = chosen(&bench, panel).unwrap().id;
+            // Nothing can be written there.
+            let folder = References::folder(&bench.file());
+            let aside = folder.with_extension("aside");
+            let was_there = folder.exists();
+            if was_there {
+                fs::rename(&folder, &aside).unwrap();
+            }
+            fs::write(&folder, "in the way").unwrap();
+            name_it(&mut bench, "New");
+            assert!(
+                bench.notice().contains("was not saved"),
+                "{}",
+                bench.notice()
+            );
+            fs::remove_file(&folder).unwrap();
+            if was_there {
+                fs::rename(&aside, &folder).unwrap();
+            }
+            if delete {
+                work(&mut bench, Command::DeleteReference(id));
+            } else {
+                name_it(&mut bench, "New");
+                assert_eq!(files(&bench).len(), 1);
+            }
+            assert!(
+                !bench.notice().contains("was not saved"),
+                "{}",
+                bench.notice()
+            );
         }
     }
 }

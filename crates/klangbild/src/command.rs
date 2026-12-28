@@ -24,6 +24,8 @@ pub enum Command {
     /// Looks at another part of the frozen picture, so many samples later.
     Pan(f64),
     Audit(PathBuf),
+    /// Does something for this window instead of the one in use.
+    In(u32, Box<Command>),
     /// Measures a file as a reference for a panel.
     Reference(PanelId, PathBuf),
     /// Asks for a name of the reference with this ID.

@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -103,7 +103,7 @@ pub struct App {
     /// Panel whose tab is being dragged, and where the pointer was last seen.
     dragged: Option<(PanelId, Option<egui::Pos2>)>,
     audit_path: String,
-    dialog: Option<(Then, Receiver<Chosen>)>,
+    dialog: Option<Dialog>,
     transfers: Transfers,
     pub commands: Vec<Command>,
     configured: Option<AnalysisConfig>,
@@ -171,6 +171,17 @@ enum Stake {
     Capture(u64),
 }
 
+/// A question for a file, which the desktop or the window itself asks. Meanwhile everything else goes
+/// on, so it holds what it is about.
+struct Dialog {
+    then: Then,
+    /// The window that asked.
+    window: u32,
+    /// The layout that was in use.
+    layout: String,
+    answer: Receiver<Chosen>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum About {
     /// What was found in the settings file at the start.
@@ -180,7 +191,16 @@ enum About {
     /// References that cannot be read.
     References,
     Graphics,
-    File(u64, PathBuf),
+    File(u64, PathBuf, Doing),
+}
+
+/// What is done with a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Doing {
+    Import,
+    Export,
+    Save,
+    Delete,
 }
 
 pub struct Problem {
@@ -512,7 +532,7 @@ impl App {
         let onto = self.takes_files(number);
         self.commands.extend(dropped.map(|path| match onto {
             Some(panel) => Command::Reference(panel, path),
-            None => Command::Audit(path),
+            None => Command::In(number, Box::new(Command::Audit(path))),
         }));
         self.take_reference();
 
@@ -838,10 +858,19 @@ impl App {
         });
     }
 
-    fn report_file(&mut self, path: PathBuf, what: &str) {
+    /// Takes back what was reported about a file before the same worked. Whatever else failed with it
+    /// is still open, unless it is not there any more.
+    fn resolve(&mut self, path: &Path, doing: Doing) {
+        self.problems.retain(|problem| match &problem.about {
+            About::File(_, at, what) => at != path || (*what != doing && doing != Doing::Delete),
+            _ => true,
+        });
+    }
+
+    fn report_file(&mut self, path: PathBuf, doing: Doing, what: &str) {
         self.failures += 1;
         let text = format!("{} {what}", path.display());
-        self.report(About::File(self.failures, path), text, None);
+        self.report(About::File(self.failures, path, doing), text, None);
     }
 
     /// Reports success only for what the file holds, and failure until it is resolved.
@@ -907,7 +936,7 @@ impl App {
             .problems
             .iter()
             .filter_map(|problem| match problem.about {
-                About::File(number, _) => Some(Stake::Failure(number)),
+                About::File(number, ..) => Some(Stake::Failure(number)),
                 _ => None,
             });
         let feed = self.feed.lock().expect("never poisoned");
@@ -970,7 +999,7 @@ impl App {
             .problems
             .iter()
             .filter_map(|problem| match &problem.about {
-                About::File(_, path) => Some(name(path)),
+                About::File(_, path, _) => Some(name(path)),
                 _ => None,
             });
         let failed: Vec<_> = failed.collect();
@@ -1021,9 +1050,31 @@ impl App {
     }
 
     /// Reads or writes a file on another thread.
-    fn transfer(&mut self, path: PathBuf, job: impl FnOnce() -> Transfer + Send + 'static) {
+    /// Writes the layout with this name, as it is now.
+    fn export(&mut self, path: PathBuf, name: &str) {
+        self.record();
+        let mut layouts = self.document.layouts.iter();
+        let Some(layout) = layouts.find(|layout| layout.name == name) else {
+            let what = format!("was not exported: the layout \u{201c}{name}\u{201d} is gone");
+            self.report_file(path, Doing::Export, &what);
+            return;
+        };
+        let text = document::export(name, &layout.working());
+        let settings = self.settings_file.clone();
+        self.transfer(path.clone(), Doing::Export, move || {
+            let written = document::export_file(&path, &text, &settings);
+            Transfer::Exported(written.map_err(|error| error.to_string()))
+        });
+    }
+
+    fn transfer(
+        &mut self,
+        path: PathBuf,
+        doing: Doing,
+        job: impl FnOnce() -> Transfer + Send + 'static,
+    ) {
         if let Err(reason) = self.transfers.start(path.clone(), job) {
-            self.report_file(path, &format!("was not read or written: {reason}"));
+            self.report_file(path, doing, &format!("was not read or written: {reason}"));
         }
     }
 
@@ -1031,6 +1082,7 @@ impl App {
         while let Some((path, result)) = self.transfers.poll() {
             let notice = match result {
                 Transfer::Imported(Ok((name, layout, issues))) => {
+                    self.resolve(&path, Doing::Import);
                     self.record();
                     match self.document.try_add(&name, layout) {
                         Ok(name) => {
@@ -1043,15 +1095,22 @@ impl App {
                             Notice::undoable(text)
                         }
                         Err(refused) => {
-                            self.report_file(path, &format!("was not imported: {refused}"));
+                            let what = format!("was not imported: {refused}");
+                            self.report_file(path, Doing::Import, &what);
                             continue;
                         }
                     }
                 }
                 Transfer::Exported(Ok(())) => {
+                    self.resolve(&path, Doing::Export);
                     Notice::brief(format!("Exported to {}", path.display()))
                 }
                 Transfer::Reference(outcome) => {
+                    let doing = if outcome.is_deletion() {
+                        Doing::Delete
+                    } else {
+                        Doing::Save
+                    };
                     let mut feed = self.feed.lock().expect("never poisoned");
                     let settled = feed.live.references.settle(outcome);
                     self.references = feed.live.references.names();
@@ -1059,19 +1118,22 @@ impl App {
                     // The panels hold the name for the time when it is missing.
                     self.changed();
                     match settled {
-                        Ok(text) => Notice::brief(text),
+                        Ok(text) => {
+                            self.resolve(&path, doing);
+                            Notice::brief(text)
+                        }
                         Err(what) => {
-                            self.report_file(path, &what);
+                            self.report_file(path, doing, &what);
                             continue;
                         }
                     }
                 }
                 Transfer::Imported(Err(error)) => {
-                    self.report_file(path, &format!("was not imported: {error}"));
+                    self.report_file(path, Doing::Import, &format!("was not imported: {error}"));
                     continue;
                 }
                 Transfer::Exported(Err(error)) => {
-                    self.report_file(path, &format!("was not exported: {error}"));
+                    self.report_file(path, Doing::Export, &format!("was not exported: {error}"));
                     continue;
                 }
             };
@@ -1185,21 +1247,42 @@ impl App {
     }
 
     fn poll_dialog(&mut self) {
-        let Some((then, receiver)) = &self.dialog else {
+        let Some(dialog) = &self.dialog else {
             return;
         };
-        let then = *then;
-        match receiver.try_recv() {
+        let answer = match dialog.answer.try_recv() {
             Err(TryRecvError::Empty) => return,
-            Ok(Ok(Some(path))) => self.commands.extend(then.with_path(path)),
-            Ok(Ok(None)) | Err(TryRecvError::Disconnected) => {}
+            answer => answer,
+        };
+        let Some(Dialog {
+            then,
+            window,
+            layout,
+            ..
+        }) = self.dialog.take()
+        else {
+            return;
+        };
+        match answer {
+            Ok(Ok(Some(path))) if then == Then::Export => self.export(path, &layout),
+            Ok(Ok(Some(path))) => {
+                let command = then.with_path(path);
+                let command = command.map(|it| Command::In(window, Box::new(it)));
+                self.commands.extend(command);
+            }
+            Ok(Ok(None)) | Err(_) => {}
             // Without a portal, ask for the path in the window itself.
             Ok(Err(_)) => {
-                let prompt = Prompt::path(then, &self.document.current().name);
-                self.overlay = Some((MAIN, Overlay::Prompt(prompt)));
+                let is_there = self.workspace.window(window).is_some();
+                let window = if is_there { window } else { self.in_use };
+                let current = &self.document.current().name;
+                if then != Then::Export || *current == layout {
+                    let layout = (then == Then::Export).then_some(layout);
+                    let prompt = Prompt::path(then, current).about_layout(layout);
+                    self.overlay = Some((window, Overlay::Prompt(prompt)));
+                }
             }
         }
-        self.dialog = None;
     }
 
     fn run_commands(&mut self, ctx: &Context, number: u32) {
@@ -1210,6 +1293,10 @@ impl App {
                 self.changed();
             }
         }
+        // A question about a layout goes with it, or the answer would be for another one.
+        let current = &self.document.current().name;
+        let is_over = |(_, overlay): &mut (u32, Overlay)| matches!(overlay, Overlay::Prompt(it) if it.layout.as_ref().is_some_and(|it| it != current));
+        self.overlay.take_if(is_over);
     }
 
     fn run(&mut self, ctx: &Context, number: u32, command: Command) {
@@ -1220,6 +1307,10 @@ impl App {
                     self.workspace.focus(holder, id);
                     self.act(ctx, holder, action);
                 }
+            }
+            Command::In(window, command) => {
+                let is_there = self.workspace.window(window).is_some();
+                self.run(ctx, if is_there { window } else { number }, *command);
             }
             Command::Source(id) => {
                 self.following = false;
@@ -1265,7 +1356,7 @@ impl App {
                 let work = feed.live.references.name(&id, &name);
                 drop(feed);
                 if let Some((path, job)) = self.explain(work) {
-                    self.transfer(path, move || Transfer::Reference(job()));
+                    self.transfer(path, Doing::Save, move || Transfer::Reference(job()));
                 }
             }
             Command::DeleteReference(id) => {
@@ -1275,23 +1366,18 @@ impl App {
                 feed.live.references.discard(&id);
                 drop(feed);
                 if let Some((path, job)) = work {
-                    self.transfer(path, move || Transfer::Reference(job()));
+                    self.transfer(path, Doing::Delete, move || Transfer::Reference(job()));
                 }
                 self.repaint_all(ctx);
             }
             Command::Import(path) => {
-                self.transfer(path.clone(), move || {
+                self.transfer(path.clone(), Doing::Import, move || {
                     Transfer::Imported(document::import_file(&path))
                 });
             }
             Command::Export(path) => {
-                let name = &self.document.current().name;
-                let text = document::export(name, &self.workspace.capture());
-                let settings = self.settings_file.clone();
-                self.transfer(path.clone(), move || {
-                    let written = document::export_file(&path, &text, &settings);
-                    Transfer::Exported(written.map_err(|error| error.to_string()))
-                });
+                let name = self.document.current().name.clone();
+                self.export(path, &name);
             }
             Command::SaveAs(name) => {
                 self.record();
@@ -1546,7 +1632,7 @@ impl App {
                 };
                 match action {
                     Action::CaptureReference => self.capture(id, None),
-                    Action::ReferenceFile => self.choose(ctx, Then::Reference(id)),
+                    Action::ReferenceFile => self.choose(ctx, number, Then::Reference(id)),
                     _ => self.edit_graph(id, |view| view.compare = !view.compare),
                 }
             }
@@ -1567,7 +1653,7 @@ impl App {
                 self.ask_name(number, id);
             }
             Action::ResetMeters => self.send(EngineCommand::ResetMeters),
-            Action::OpenFile => self.choose(ctx, Then::Audit),
+            Action::OpenFile => self.choose(ctx, number, Then::Audit),
             Action::FollowDefault => {
                 self.following = true;
                 if self.demo {
@@ -1802,8 +1888,8 @@ impl App {
                     self.offer_undo("Layout reset");
                 }
             }
-            Action::ImportLayout => self.choose(ctx, Then::Import),
-            Action::ExportLayout => self.choose(ctx, Then::Export),
+            Action::ImportLayout => self.choose(ctx, number, Then::Import),
+            Action::ExportLayout => self.choose(ctx, number, Then::Export),
             Action::CycleTheme => {
                 let theme = &mut self.document.settings.appearance.theme;
                 *theme = match theme {
@@ -1956,14 +2042,21 @@ impl App {
     }
 
     fn prompt(&mut self, number: u32, then: Then, text: String) {
-        self.overlay = Some((number, Overlay::Prompt(Prompt::new(then, text))));
+        let layout = self.document.current().name.clone();
+        let prompt = Prompt::new(then, text).about_layout(Some(layout));
+        self.overlay = Some((number, Overlay::Prompt(prompt)));
     }
 
-    fn choose(&mut self, ctx: &Context, then: Then) {
+    fn choose(&mut self, ctx: &Context, number: u32, then: Then) {
         let name = format!("{}.json", self.document.current().name);
         let save_as = (then == Then::Export).then_some(name);
         let answer = self.portal.choose_file(ctx.clone(), then.title(), save_as);
-        self.dialog = Some((then, answer));
+        self.dialog = Some(Dialog {
+            then,
+            window: number,
+            layout: self.document.current().name.clone(),
+            answer,
+        });
     }
 
     /// Saves what is pending and stops all threads before the process ends.
@@ -3705,10 +3798,12 @@ pub mod tests {
     fn a_slow_export_postpones_the_end_until_the_user_insists() {
         let mut bench = Bench::new("slow");
         let (release, gate) = std::sync::mpsc::channel::<()>();
-        bench.app.transfer("/slow.json".into(), move || {
-            let _ = gate.recv_timeout(Duration::from_secs(5));
-            Transfer::Exported(Ok(()))
-        });
+        bench
+            .app
+            .transfer("/slow.json".into(), Doing::Export, move || {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                Transfer::Exported(Ok(()))
+            });
         assert!(!bench.quits());
         assert!(bench.notice().contains("Quit again"), "{}", bench.notice());
         let closes = |bench: &mut Bench| {
@@ -3729,7 +3824,7 @@ pub mod tests {
     fn held_export(bench: &mut Bench, name: &str) -> std::sync::mpsc::Sender<()> {
         let (release, gate) = std::sync::mpsc::channel::<()>();
         let path = bench.folder.join(name);
-        bench.app.transfer(path.clone(), move || {
+        bench.app.transfer(path.clone(), Doing::Export, move || {
             let _ = gate.recv_timeout(Duration::from_secs(5));
             document::write(&path, "written").unwrap();
             Transfer::Exported(Ok(()))
@@ -3798,10 +3893,12 @@ pub mod tests {
     fn a_failure_while_the_app_waits_to_end_keeps_it_open() {
         let mut bench = Bench::new("late-failure");
         let (release, gate) = std::sync::mpsc::channel::<()>();
-        bench.app.transfer("/late.json".into(), move || {
-            let _ = gate.recv_timeout(Duration::from_secs(5));
-            Transfer::Exported(Err("disk full".to_owned()))
-        });
+        bench
+            .app
+            .transfer("/late.json".into(), Doing::Export, move || {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                Transfer::Exported(Err("disk full".to_owned()))
+            });
         assert!(!bench.quits());
         assert!(!bench.notice().contains("Failed"), "{}", bench.notice());
         release.send(()).unwrap();
@@ -3923,7 +4020,12 @@ pub mod tests {
         let mut bench = Bench::new("chosen");
         let path = bench.folder.join("chosen.json");
         let (sender, receiver) = std::sync::mpsc::channel();
-        bench.app.dialog = Some((Then::Export, receiver));
+        bench.app.dialog = Some(Dialog {
+            then: Then::Export,
+            window: MAIN,
+            layout: bench.app.document.current().name.clone(),
+            answer: receiver,
+        });
         sender.send(Ok(Some(path.clone()))).unwrap();
         assert!(bench.quits());
         assert!(document::import_file(&path).is_ok());
@@ -4061,5 +4163,156 @@ pub mod tests {
         let other = bench.app.document.layouts[1].name.clone();
         bench.run(Command::Layout(other));
         assert_eq!(bench.notice(), "");
+    }
+
+    /// A question for a file from a window, as if the desktop had asked it.
+    fn asked(bench: &mut Bench, window: u32, then: Then) -> std::sync::mpsc::Sender<Chosen> {
+        let (sender, answer) = std::sync::mpsc::channel();
+        bench.app.dialog = Some(Dialog {
+            then,
+            window,
+            layout: bench.app.document.current().name.clone(),
+            answer,
+        });
+        sender
+    }
+
+    fn two_windows(name: &str) -> Bench {
+        use serde_json::json;
+        let mut bench = Bench::new(name);
+        let tab = || json!({ "tabs": [{ "kind": "spectrum" }], "active": 0 });
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tab() },
+            { "number": 2, "root": tab() },
+        ] }));
+        bench
+    }
+
+    #[test]
+    fn a_question_for_a_path_opens_in_the_window_that_asked() {
+        for (closed, expected) in [(false, 2), (true, MAIN)] {
+            let mut bench = two_windows("path-window");
+            let panel = bench.app.workspace.window(2).unwrap().target().unwrap();
+            let sender = asked(&mut bench, 2, Then::Reference(panel));
+            if closed {
+                bench.app.workspace.close_panel(2, panel);
+                bench.settle();
+                assert!(bench.app.workspace.window(2).is_none());
+            }
+            assert!(sender.send(Err("no portal".to_owned())).is_ok());
+            bench.frame();
+            let at = bench.app.overlay.as_ref().map(|it| it.0);
+            assert_eq!(at, Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_chosen_file_is_for_the_window_and_the_layout_that_asked() {
+        let mut bench = two_windows("chosen-window");
+        let sender = asked(&mut bench, 2, Then::Audit);
+        bench.app.in_use = MAIN;
+        assert!(sender.send(Ok(Some("/nonexistent/a.wav".into()))).is_ok());
+        bench.settle();
+        let holder = bench
+            .app
+            .workspace
+            .holder(|it| matches!(it.view, View::Audit));
+        assert_eq!(holder, Some(2));
+
+        // An export is of the layout that it was asked for.
+        bench.run(Command::SaveAs("Pair".to_owned()));
+        let sender = asked(&mut bench, MAIN, Then::Export);
+        bench.run(Command::Layout("Overview".to_owned()));
+        let path = bench.folder.join("two.json");
+        assert!(sender.send(Ok(Some(path.clone()))).is_ok());
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.app.transfers.is_idle()
+        }));
+        let (name, ..) = document::import_file(&path).unwrap();
+        assert_eq!(name, "Pair");
+        // Unless that one is gone.
+        bench.run(Command::Layout("Pair".to_owned()));
+        let sender = asked(&mut bench, MAIN, Then::Export);
+        bench.act(Action::DeleteLayout);
+        let path = bench.folder.join("gone.json");
+        assert!(sender.send(Ok(Some(path.clone()))).is_ok());
+        bench.settle();
+        assert!(!path.exists());
+        assert!(
+            bench.notice().contains("was not exported"),
+            "{}",
+            bench.notice()
+        );
+    }
+
+    #[test]
+    fn a_question_about_a_layout_goes_with_it() {
+        for action in [Action::RenameLayout, Action::SaveLayoutAs] {
+            let mut bench = two_windows("rename-other");
+            bench.run(Command::SaveAs("Mine".to_owned()));
+            // Nothing settles while a question has the keyboard.
+            bench.app.commands.push(Command::Action(action));
+            for _ in 0..5 {
+                bench.frame();
+            }
+            assert!(
+                bench.app.overlay.is_some(),
+                "it stays as long as the layout"
+            );
+            // From the other window, which goes on.
+            bench
+                .app
+                .commands
+                .push(Command::Layout("Overview".to_owned()));
+            bench.frame();
+            assert!(bench.app.overlay.is_none(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_goes_away_when_the_same_works_later() {
+        let mut bench = Bench::new("retry-export");
+        let done = |bench: &mut Bench| {
+            assert!(wait_until(Duration::from_secs(5), || {
+                bench.frame();
+                bench.app.transfers.is_idle()
+            }));
+        };
+        // A folder in place of the file.
+        let path = bench.folder.join("out.json");
+        std::fs::create_dir(&path).unwrap();
+        bench.run(Command::Export(path.clone()));
+        done(&mut bench);
+        bench.run(Command::Import(path.clone()));
+        done(&mut bench);
+        for said in ["was not exported", "was not imported"] {
+            assert!(bench.notice().contains(said), "{}", bench.notice());
+        }
+        // Another file is no answer to that.
+        bench.run(Command::Export(bench.folder.join("else.json")));
+        done(&mut bench);
+        assert!(
+            bench.notice().contains("was not exported"),
+            "{}",
+            bench.notice()
+        );
+        std::fs::remove_dir(&path).unwrap();
+        bench.run(Command::Export(path.clone()));
+        done(&mut bench);
+        assert!(
+            !bench.notice().contains("was not exported"),
+            "{}",
+            bench.notice()
+        );
+        assert!(
+            bench.notice().contains("was not imported"),
+            "{}",
+            bench.notice()
+        );
+        bench.run(Command::Import(path));
+        done(&mut bench);
+        assert!(!bench.notice().contains("was not"), "{}", bench.notice());
+        assert!(bench.quits(), "{}", bench.notice());
     }
 }

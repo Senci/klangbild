@@ -385,6 +385,8 @@ pub struct Prompt {
     then: Then,
     text: String,
     note: String,
+    /// The layout that it is about, if it is about one.
+    pub layout: Option<String>,
     fresh: bool,
 }
 
@@ -394,6 +396,7 @@ impl Prompt {
             then,
             text,
             note: String::new(),
+            layout: None,
             fresh: true,
         }
     }
@@ -404,6 +407,10 @@ impl Prompt {
             note,
             ..Self::new(then, text)
         }
+    }
+
+    pub fn about_layout(self, layout: Option<String>) -> Self {
+        Self { layout, ..self }
     }
 
     /// Asks for a path because the desktop offers no file dialog.
