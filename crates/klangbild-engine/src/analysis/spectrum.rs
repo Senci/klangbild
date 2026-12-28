@@ -369,12 +369,19 @@ mod capacity_tests {
     #[test]
     fn every_channel_history_is_preallocated() {
         for channels in [1, 2] {
-            let stft = Stft::new(channels, 256, 128);
-            assert!(
-                stft.history
-                    .iter()
-                    .all(|history| history.capacity() >= stft.n)
-            );
+            // The bass has the same buffers, and a loss only empties them.
+            for mut stft in [
+                Stft::new(channels, 256, 128),
+                Stft::lowest(channels, 256, 128, 10),
+            ] {
+                stft.clear();
+                assert_eq!(stft.history.len(), channels);
+                assert!(
+                    stft.history
+                        .iter()
+                        .all(|history| history.capacity() >= stft.n)
+                );
+            }
         }
     }
 }

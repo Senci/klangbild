@@ -1321,7 +1321,9 @@ mod tests {
             if off_before {
                 analyzer.observe(&none);
             }
+            analyzer.reset_meters();
             analyzer.gap(BLOCK);
+            analyzer.reset_meters();
             if off_after {
                 analyzer.observe(&none);
             }

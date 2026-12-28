@@ -450,4 +450,68 @@ mod tests {
             assert_eq!(frames, 16 * BLOCK / 512 * 512);
         }
     }
+
+    #[test]
+    fn a_meter_reset_neither_swallows_nor_invents_a_loss() {
+        let wishes = Wishes {
+            demand: Demand {
+                spectra: vec![Projection::Stereo],
+                bass: vec![Projection::Stereo],
+                wave: true,
+            },
+            ..Wishes::default()
+        };
+        for loses in [false, true] {
+            // Before the loss is in the ring, before the worker has seen it, and after that but
+            // before the bass can tell.
+            for reset in [None, Some(0), Some(1), Some(2)] {
+                let (mut writer, mut live, events) = setup();
+                let mut marks = [0; 3];
+                let mut rows = [0; 3];
+                let mut read = |live: &mut Live| {
+                    live.drain(&wishes, &events);
+                    for event in std::iter::from_fn(|| events.pop()) {
+                        match event {
+                            Event::Spectrum(row) => {
+                                let series = usize::from(row.series == Series::Bass);
+                                marks[series] += usize::from(row.gap_before);
+                                rows[series] += 1;
+                            }
+                            Event::Wave { blocks, .. } => {
+                                marks[2] += blocks.iter().filter(|it| it.gap_before).count();
+                                rows[2] += blocks.len();
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                let mut play = |live: &mut Live, writer: &mut RtWriter, blocks| {
+                    for _ in 0..blocks {
+                        feed(writer, 0.5, BLOCK);
+                        read(live);
+                    }
+                };
+                let several = 40_000 / BLOCK;
+                play(&mut live, &mut writer, several);
+                if reset == Some(0) {
+                    live.reset_meters();
+                }
+                if loses {
+                    for _ in 0..RING_BLOCKS + 2 {
+                        feed(&mut writer, 0.5, BLOCK);
+                    }
+                }
+                if reset == Some(1) {
+                    live.reset_meters();
+                }
+                play(&mut live, &mut writer, 2);
+                if reset == Some(2) {
+                    live.reset_meters();
+                }
+                play(&mut live, &mut writer, several);
+                assert_eq!(marks, [usize::from(loses); 3], "{loses} {reset:?}");
+                assert!(rows.iter().all(|count| *count > 10), "{rows:?}");
+            }
+        }
+    }
 }

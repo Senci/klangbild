@@ -638,4 +638,58 @@ mod tests {
         assert!(usual.len() > 20);
         assert_eq!(run(&[2048, 8192, 1024]), usual);
     }
+
+    #[test]
+    fn a_reset_of_the_meters_has_no_part_in_any_loss() {
+        let all = Demand {
+            wave: true,
+            ..demand(
+                &[Projection::Stereo, Projection::Side],
+                &[Projection::Stereo],
+            )
+        };
+        let samples = noise(11, 2 * 120_000);
+        // All that is not from the meters, with a reset at each of these frames.
+        let run = |lost: Option<u64>, resets: &[usize]| {
+            let mut analyzer = Analyzer::new(F, 2, 7, AnalysisConfig::default());
+            analyzer.observe(&all);
+            let mut events = Vec::new();
+            for (index, part) in samples.chunks(2 * 100).enumerate() {
+                let at = index * 100;
+                // Before and after the loss at the same place.
+                if resets.contains(&at) {
+                    analyzer.reset_meters();
+                }
+                if at == 60_000
+                    && let Some(lost) = lost
+                {
+                    analyzer.gap(lost);
+                }
+                if resets.contains(&(at + 1)) {
+                    analyzer.reset_meters();
+                }
+                analyzer.ingest(part, &mut |event| events.push(event));
+            }
+            // The stereo field takes its points from the samples that the meters hold.
+            events.retain(|event| !matches!(event, Event::Meters(_) | Event::Stereo(_)));
+            let told = marks(&events).map(|it| it.len());
+            let events: Vec<_> = events.iter().map(|it| format!("{it:?}")).collect();
+            (told, events)
+        };
+        for lost in [None, Some(0), Some(137)] {
+            let usual = run(lost, &[]);
+            assert_eq!(usual.0, [usize::from(lost.is_some()); 3]);
+            assert!(usual.1.len() > 300);
+            for resets in [
+                &[20_000][..],
+                &[60_000],
+                &[60_001],
+                // While the loss waits for the first row of the bass.
+                &[60_100, 61_000, 70_000],
+                &[59_900, 60_000, 60_001, 60_100],
+            ] {
+                assert!(run(lost, resets) == usual, "{lost:?} {resets:?}");
+            }
+        }
+    }
 }
