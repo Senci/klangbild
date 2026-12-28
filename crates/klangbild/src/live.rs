@@ -632,7 +632,8 @@ impl Signal {
         });
         if rate != self.sample_rate() {
             // Samples of another length cannot share an axis.
-            self.restart(self.bins(), self.timeline.hop(Series::Main) as usize, rate);
+            let hop = self.timeline.hop(Series::Main) as usize;
+            self.restart(self.fft_size(Layer::Stft), hop, rate);
         }
         let era = Era {
             engine: self.engine,
@@ -647,14 +648,14 @@ impl Signal {
 
     /// Starts an empty history with another format. The old rings stay as they are for a picture that
     /// is about to be drawn from them.
-    fn restart(&mut self, bins: usize, hop: usize, sample_rate: u32) {
+    fn restart(&mut self, fft_size: usize, hop: usize, sample_rate: u32) {
         let [main, bass] =
             [&mut self.main, &mut self.bass].map(|it| std::mem::take(&mut it.wanted));
-        self.main = Spectra::new(Series::Main, main, bins, 0);
+        self.main = Spectra::new(Series::Main, main, fft_size / 2 + 1, 0);
         self.bass = Spectra::new(Series::Bass, bass, bass_bins(sample_rate), 0);
         // It lies on the axis that ends here.
         self.wave = Waveform::default();
-        self.timeline = Timeline::new(hop, 2 * bins.saturating_sub(1), sample_rate);
+        self.timeline = Timeline::new(hop, fft_size, sample_rate);
         self.timeline.want_bass(!self.bass.wanted.is_empty());
         self.edge = 0.0;
     }
@@ -750,35 +751,41 @@ impl Signal {
             return false;
         }
         let series = row.series;
-        // A row without spectra goes with those of any FFT size.
-        let own = self.spectra(series).bins();
-        let bins = row.spectra.first().map_or(own, |it| it.stft_db.len());
-        let hop = self.timeline.hop(series) as usize;
-        if series == Series::Bass {
-            let stream = self.stream.as_ref();
-            let rate = stream.map_or(row.sample_rate, |it| it.format.sample_rate);
-            if (hop, rate, bass_bins(rate)) != (row.hop, row.sample_rate, bins) {
-                // Not what a bass row of this source looks like.
-                return false;
+        let stream = self.stream.as_ref();
+        let rate = stream.map_or(row.sample_rate, |it| it.format.sample_rate);
+        let [main_hop, bass_hop] =
+            [Series::Main, Series::Bass].map(|it| self.timeline.hop(it) as usize);
+        // What a row says about itself counts. It can be without spectra, and those of the bass end
+        // long before its FFT does.
+        let (bins, is_odd) = match series {
+            Series::Main => (row.fft_size / 2 + 1, false),
+            Series::Bass => {
+                let own = (self.fft_size(Layer::Bass), bass_hop);
+                (bass_bins(rate), own != (row.fft_size, row.hop))
             }
+        };
+        let fits = |it: &Spectrum| it.stft_db.len() == bins;
+        if is_odd || rate != row.sample_rate || !row.spectra.iter().all(fits) {
+            // Not what a row of this source looks like.
+            return false;
         }
-        if (hop, self.sample_rate()) != (row.hop, row.sample_rate) {
+        let (size, hop) = match series {
+            Series::Main => (row.fft_size, row.hop),
+            Series::Bass => (self.fft_size(Layer::Stft), main_hop),
+        };
+        if (main_hop, self.sample_rate()) != (hop, rate) {
             // Samples of another length cannot share an axis, so all time is forgotten.
-            let (bins, hop) = match series {
-                Series::Main => (bins, row.hop),
-                Series::Bass => (self.bins(), self.timeline.hop(Series::Main) as usize),
-            };
-            self.restart(bins, hop, row.sample_rate);
+            self.restart(size, hop, rate);
             if self.stream.is_some() {
                 self.end_source();
             }
-        } else if own != bins {
+        } else if self.fft_size(Layer::Stft) != size {
             // Rows of another size cannot be compared. The bass and the waveform have nothing to do
             // with that.
             let total = self.timeline.total(series);
             let wanted = std::mem::take(&mut self.main.wanted);
             self.main = Spectra::new(series, wanted, bins, total);
-            self.timeline.resize(2 * bins.saturating_sub(1));
+            self.timeline.resize(size);
         }
         let total = self.timeline.total(series);
         let moment = self.moment(row.centre);
@@ -2018,7 +2025,8 @@ pub mod tests {
 
         // Another FFT size within the same source keeps its times.
         let mut other = row(2, 200_000, -10.0);
-        (other.sample_rate, other.spectra[0].stft_db) = (96_000, vec![-10.0; 513].into());
+        (other.sample_rate, other.fft_size) = (96_000, 1024);
+        other.spectra[0].stft_db = vec![-10.0; 513].into();
         live.apply(Event::Spectrum(other));
         let now = live.now();
         // The one before counts, but nothing of it is there.
@@ -2310,7 +2318,7 @@ pub mod tests {
 
         // Another size of the FFT in the middle of a source.
         let mut row = row(2, 200 * 512, -20.0);
-        row.sample_rate = 44_100;
+        (row.sample_rate, row.fft_size) = (44_100, 4096);
         row.spectra[0].stft_db = vec![-20.0; 2049].into();
         live.apply(Event::Spectrum(row));
         feed(&mut live, &mut wave(2, 44_100, 200..400, 0.3));
@@ -2425,6 +2433,7 @@ pub mod tests {
                 // As the engine does it: only what it was asked for.
                 let wanted = live.now().main.wanted.iter().map(|it| (*it, -20.0));
                 let mut row = row_of(1, frame, &wanted.collect::<Vec<_>>());
+                row.fft_size = 8192;
                 for spectrum in &mut row.spectra {
                     spectrum.stft_db = vec![-20.0; 4097].into();
                 }

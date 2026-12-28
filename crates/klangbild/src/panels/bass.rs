@@ -16,7 +16,9 @@ use crate::{
     command::Command,
     cursor::{
         Cursor,
-        tests::{channel, lines, named, panel, press, rows, signal, split, tabs, texts},
+        tests::{
+            channel, levels, lines, named, panel, press, rows, signal, split, steady, tabs, texts,
+        },
     },
     layout::{Kind, MAIN, PanelId, View},
     live::{HISTORY, Layer, dequantize, tests::memory},
@@ -1017,4 +1019,150 @@ fn how_much_a_bass_view_costs() {
             );
         }
     }
+}
+
+/// What the engine sends for `frames` while its main size is `size`, which was set at the first of
+/// them: `main` for the spectra, and a waveform and a bass if they are asked for.
+fn engine(
+    frames: std::ops::Range<u64>,
+    size: usize,
+    main: &[(Projection, f32)],
+    [wave, low]: [bool; 2],
+) -> Vec<EngineEvent> {
+    let mut events = Vec::new();
+    let (first, size) = (frames.start, size as u64);
+    for end in (first + size..=frames.end).step_by(512) {
+        let mut row = crate::live::tests::row_of(1, end - size / 2, main);
+        row.fft_size = size as usize;
+        for spectrum in &mut row.spectra {
+            spectrum.stft_db = vec![main[0].1; size as usize / 2 + 1].into();
+        }
+        events.push((end, EngineEvent::Spectrum(row)));
+    }
+    if low {
+        for end in (2 * HALF..=frames.end)
+            .step_by(BASS_HOP)
+            .filter(|end| *end > first)
+        {
+            let row = row(1, end - HALF, &[(Projection::Stereo, -20.0)]);
+            events.push((end, EngineEvent::Spectrum(row)));
+        }
+    }
+    if wave {
+        let blocks = steady(1, frames.clone(), levels([0.5; 4], -9.0));
+        let ends = (first + 512..=frames.end).step_by(512);
+        events.extend(ends.zip(blocks));
+    }
+    events.sort_by_key(|(end, _)| *end);
+    events.into_iter().map(|(_, event)| event).collect()
+}
+
+#[test]
+fn nothing_is_ever_later_than_the_audio_that_arrived() {
+    const END: u64 = 102_400;
+    let stereo = [(Projection::Stereo, -30.0)];
+    for (name, wave, low) in [
+        ("wave", true, false),
+        ("bass", false, true),
+        ("both", true, true),
+    ] {
+        for (old, new) in [
+            (None, 1024),
+            (None, 2048),
+            (None, 8192),
+            (Some(8192), 1024),
+            (Some(8192), 2048),
+            (Some(1024), 8192),
+            (Some(2048), 4096),
+        ] {
+            let case = format!("{name}, {old:?} to {new}");
+            let mut bench = Bench::new("clock");
+            bench.arrange(alone(tabs("spectrogram")));
+            bench.pass(MAIN, Vec::new());
+            bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+            let start = old.map_or(0, |old| {
+                bench.feed(engine(0..51_200, old, &stereo, [wave, low]));
+                51_200
+            });
+            // Nobody asks for a spectrum any more, and the rows go on without any.
+            let only = |kind: &str| alone(tabs(kind));
+            bench.arrange(match (wave, low) {
+                (true, true) => alone(split("column", tabs("waveform"), tabs("bass"))),
+                (true, _) => only("waveform"),
+                _ => only("bass"),
+            });
+            bench.pass(MAIN, Vec::new());
+            assert_eq!(bench.feed_lock().observed().unwrap().spectra, []);
+            for from in (start..END).step_by(5120) {
+                bench.feed(engine(start..from + 5120, new, &[], [wave, low]));
+                let feed = bench.feed_lock();
+                let end = feed.live.now().timeline.end();
+                assert!(end <= (from + 5120) as f64, "{case}: {end}");
+            }
+            bench.act(Action::Freeze);
+            {
+                let feed = bench.feed_lock();
+                let signal = feed.live.view();
+                let timeline = &signal.timeline;
+                assert_eq!(
+                    (timeline.end(), signal.edge),
+                    (END as f64, END as f64),
+                    "{case}"
+                );
+                assert_eq!(signal.fft_size(Layer::Stft), new, "{case}");
+                let last = timeline.moment(timeline.end()).unwrap();
+                assert_eq!(last, moment(1, END), "{case}");
+                assert_eq!(timeline.moment(timeline.end() + 1.0), None, "{case}");
+                assert_eq!(timeline.find(moment(1, END + 1)), Place::Later, "{case}");
+                let age = super::history::Age::new(&feed.live, true, 43_008.0).unwrap();
+                assert_eq!(age.text(), "\u{2212}1.24 s", "{case}");
+            }
+            // It says so to the pointer as well.
+            let id = panel(&bench, MAIN, 0);
+            put(&mut bench, id, moment(1, 43_008), 100.0);
+            bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let shown = texts(&shapes).join("|").replace('\u{a0}', " ");
+            assert!(shown.contains("\u{2212}1.24 s"), "{case}: {shown}");
+            bench.act(Action::HideCursor);
+            bench.act(Action::Freeze);
+
+            // Views of the main series that are opened now have the size of the rows.
+            let graph = json!({ "tabs": [{ "kind": "spectrum" }], "active": 0 });
+            bench.arrange(alone(split("column", tabs("spectrogram"), graph)));
+            bench.pass(MAIN, Vec::new());
+            let all = engine(start..END + 20_480, new, &stereo, [false, false]);
+            let is_new = |event: &EngineEvent| {
+                matches!(event, EngineEvent::Spectrum(row)
+                    if row.centre.frame + new as u64 / 2 > END)
+            };
+            bench.feed(all.into_iter().filter(is_new).collect());
+            let feed = bench.feed_lock();
+            let signal = feed.live.now();
+            assert_eq!(signal.timeline.end(), (END + 20_480) as f64, "{case}");
+            assert_eq!(signal.bins(), new / 2 + 1, "{case}");
+            let slice = signal.slice(Projection::Stereo, signal.row_now().unwrap());
+            let levels = slice.ok().unwrap().levels(&(5..6));
+            assert!((levels[0] + 30.0).abs() < 0.01, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_row_with_other_bins_than_its_size_has_is_not_taken() {
+    let mut bench = Bench::new("clock-odd");
+    bench.arrange(alone(tabs("spectrogram")));
+    bench.pass(MAIN, Vec::new());
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    bench.feed(rows(1, 0..20, &[(Projection::Stereo, -30.0)]));
+    let mut events = rows(1, 20..21, &[(Projection::Stereo, -30.0)]);
+    if let EngineEvent::Spectrum(row) = &mut events[0] {
+        row.fft_size = 8192;
+    }
+    bench.feed(events);
+    let feed = bench.feed_lock();
+    let signal = feed.live.now();
+    assert_eq!((signal.fft_size(Layer::Stft), signal.bins()), (2048, 1025));
+    assert_eq!(signal.timeline.end(), 2048.0 + 19.0 * 512.0);
+    assert_eq!(signal.timeline.total(Series::Main), 20);
 }

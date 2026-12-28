@@ -2467,6 +2467,7 @@ pub mod tests {
                 let EngineEvent::Spectrum(mut row) = event else {
                     unreachable!()
                 };
+                row.fft_size = fft_size;
                 for spectrum in &mut row.spectra {
                     spectrum.stft_db = vec![-20.0; fft_size / 2 + 1].into();
                 }
@@ -2568,6 +2569,7 @@ pub mod tests {
                     let EngineEvent::Spectrum(row) = event else {
                         unreachable!()
                     };
+                    row.fft_size = size;
                     for spectrum in &mut row.spectra {
                         let level = spectrum.stft_db[0];
                         spectrum.stft_db = vec![level; size / 2 + 1].into();

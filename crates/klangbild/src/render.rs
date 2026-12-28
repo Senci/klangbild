@@ -1425,6 +1425,7 @@ mod tests {
                     levels = vec![(Projection::Stereo, -12.0)];
                 }
                 let mut row = row_of(epoch, frame, &levels);
+                row.fft_size = size;
                 for spectrum in &mut row.spectra {
                     let level = spectrum.stft_db[0];
                     spectrum.stft_db = vec![level; size / 2 + 1].into();
@@ -1572,6 +1573,7 @@ mod tests {
             let mut play = |live: &mut Live, rows: usize| {
                 let rows = (0..rows).map(|_| {
                     let mut row = row_of(1, frame, &Projection::ALL.map(|it| (it, -20.0)));
+                    row.fft_size = fft_size;
                     for spectrum in &mut row.spectra {
                         spectrum.stft_db = vec![-20.0; fft_size / 2 + 1].into();
                     }

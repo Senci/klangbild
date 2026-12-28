@@ -823,6 +823,7 @@ mod tests {
             mel_db: vec![-50.0; 80].into(),
         };
         SpectrumRow {
+            fft_size: 2 * (bins - 1),
             spectra: projections.iter().map(spectrum).collect(),
             ..row(epoch, frame, 0.0)
         }
