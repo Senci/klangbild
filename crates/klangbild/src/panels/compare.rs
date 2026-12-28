@@ -175,23 +175,22 @@ impl Compared {
         })
     }
 
-    /// Over which time the input is, in words. `is_now` says whether that ends now.
-    fn time(&self, is_now: bool) -> String {
+    /// Over which time the input is, in words, and what that ends with if it is not now.
+    fn time(&self, end: Option<&str>) -> String {
         let seconds = match &self.input {
             Ok(past) => past.seconds,
             Err(_) => f64::from(PROFILE_SECONDS),
         };
         let seconds = number(seconds as f32, usize::from(seconds < 9.95));
-        if is_now {
-            format!("last {seconds} s")
-        } else {
-            format!("{seconds} s before it")
+        match end {
+            None => format!("last {seconds} s"),
+            Some(end) => format!("{seconds} s before {end}"),
         }
     }
 
     /// What is compared with what, for screen readers.
-    pub fn describe(&self, is_now: bool) -> String {
-        let time = self.time(is_now);
+    pub fn describe(&self, end: Option<&str>) -> String {
+        let time = self.time(end);
         match &self.reference {
             Against::Nothing => format!("mean of the {time}, no reference chosen"),
             Against::Missing(why) => format!("mean of the {time}. {why}"),
@@ -359,7 +358,8 @@ pub fn show(
     }
 
     let is_now = shown.is_now();
-    let told = legend.is_some_and(|line| show_legend(ui, line, view, compared, is_now, cx));
+    let told =
+        legend.is_some_and(|line| show_legend(ui, line, view, compared, shown.end_name(), cx));
     let brief = (!told).then(|| brief(compared, difference));
     let names = scene
         .channel
@@ -428,9 +428,10 @@ pub fn show(
     readout
         .0
         .extend(reading(compared, band, view.reference_max).0);
-    readout.detail(format!("Cursor {}", crate::widgets::cursor_frequency(hz)));
     readout.age(shown.age().filter(|_| !is_now));
-    cx.link.reading = Some(readout.spoken());
+    // On screen its line is enough.
+    let cursor = crate::widgets::cursor_frequency(hz);
+    cx.link.reading = Some(format!("{}. Cursor {cursor}", readout.spoken()));
     let (anchor, offset) = if middle(pixel) > plot.center().x {
         (Align2::RIGHT_BOTTOM, -8.0)
     } else {
@@ -560,13 +561,21 @@ fn grid(ui: &Ui, plot: Rect, axis: FrequencyAxis, view: &Graph, labels: bool, cx
     }
 }
 
+/// A name with what it is the name of.
+fn titled(name: &str) -> String {
+    match name.strip_prefix("Unnamed") {
+        Some(offset) => format!("Unnamed reference{offset}"),
+        None => format!("Reference {name}"),
+    }
+}
+
 /// Names the lines with a piece of each. Returns whether there was room for it.
 fn show_legend(
     ui: &mut Ui,
     line: Rect,
     view: &mut Graph,
     compared: &Compared,
-    is_now: bool,
+    end: Option<&str>,
     cx: &PanelCx<'_>,
 ) -> bool {
     const SAMPLE: f32 = 16.0;
@@ -575,17 +584,20 @@ fn show_legend(
     let name = compared
         .reference_name()
         .filter(|_| compared.profile().is_some());
-    let time = compared.time(is_now);
+    let time = compared.time(end);
     let mut items = Vec::new();
     match &name {
         Some(name) if view.difference => {
-            items.push((Some(Line::Input), format!("Input, {time}, minus {name}")));
+            items.push((
+                Some(Line::Input),
+                format!("Input, {time}, minus {}", titled(name)),
+            ));
         }
         _ => items.push((Some(Line::Input), format!("Input, {time}"))),
     }
     if let Some(name) = name {
         if !view.difference {
-            items.push((Some(Line::Reference), name));
+            items.push((Some(Line::Reference), titled(&name)));
             items.push((Some(Line::Max), "Its maximum".to_owned()));
         }
         let other = if view.difference {
@@ -792,9 +804,9 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
         .max(title.size().x);
     let widest = widest.max(if has_links { across } else { 0.0 });
     let size = vec2((widest + 28.0).min(plot.width() - 4.0), height);
-    // It stays off the levels as far as it can if there are any to look at.
-    let place = if compared.profile().is_some() {
-        Align2::CENTER_TOP.align_size_within_rect(size, plot.shrink(4.0))
+    // Low, where the levels of most music leave room, if there are any to look at.
+    let place = if compared.profile().is_some() || compared.input.is_ok() {
+        Align2::CENTER_BOTTOM.align_size_within_rect(size, plot.shrink(4.0))
     } else {
         Align2::CENTER_CENTER.align_size_within_rect(size, plot)
     };
@@ -1458,7 +1470,14 @@ pub mod tests {
                 .unwrap()
                 .0;
             assert!(name.contains("30 s"), "{name}");
-            assert!(frame.is_none() || name.contains("30 s before it"), "{name}");
+            let end = if frame.is_some() {
+                "the cursor"
+            } else {
+                "the freeze"
+            };
+            let expected = format!("30 s before {end}");
+            assert!(name.contains(&expected), "{name}");
+            assert!(shown.iter().any(|it| it.contains(&expected)), "{shown:?}");
         }
     }
 

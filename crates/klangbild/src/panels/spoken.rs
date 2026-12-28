@@ -52,7 +52,7 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
         name += &format!(", {price}");
     }
     if let (Some(compared), Some(shown)) = (&link.scene.compared, &link.scene.spectrum) {
-        name += &format!(", {}", compared.describe(shown.is_now()));
+        name += &format!(", {}", compared.describe(shown.end_name()));
     }
     let is_main = link.scene.compared.is_none()
         && matches!(

@@ -224,6 +224,17 @@ impl Shown {
         }
     }
 
+    /// What a time that is counted back from this moment ends with, if that is not now.
+    pub fn end_name(&self) -> Option<&'static str> {
+        match self.state {
+            State::Waiting | State::Live => None,
+            State::Late => Some("the last spectrum"),
+            State::Held { back: false } => Some("the freeze"),
+            State::Held { back: true } => Some("this moment"),
+            State::Chosen | State::Gone(_) => Some("the cursor"),
+        }
+    }
+
     /// Whether it is of now, which needs no words.
     pub fn is_now(&self) -> bool {
         matches!(self.state, State::Waiting | State::Live)

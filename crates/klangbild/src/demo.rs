@@ -1518,4 +1518,77 @@ mod tests {
             assert_eq!(marks, [1; 3], "{off_before} {off_after}");
         }
     }
+
+    #[test]
+    fn the_input_on_screen_is_what_a_reference_of_the_same_samples_would_be() {
+        use crate::{
+            app::tests::Bench,
+            cursor::tests::{named, tabs},
+        };
+        for (projection, mono) in [
+            (Projection::Stereo, false),
+            (Projection::Side, false),
+            (Projection::Side, true),
+        ] {
+            let mut bench = Bench::new("same-profile");
+            bench.arrange(serde_json::json!({ "windows": [
+                { "number": 1, "root": tabs("spectrum") }
+            ] }));
+            let channels = if mono {
+                Channels::Mono
+            } else {
+                Channels::Stereo
+            };
+            bench.feed(vec![named("Deck", 1, channels)]);
+            let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), mono);
+            analyzer.observe(&Demand {
+                spectra: vec![projection],
+                bands: vec![projection],
+                ..Demand::default()
+            });
+            analyzer.capture(ProfileId(1), projection);
+            let mut result = None;
+            let mut phase = 0.0;
+            for block in 0..RATE * PROFILE_SECONDS as usize / BLOCK {
+                let frames = [(); BLOCK].map(|()| {
+                    // It rises in pitch, so that every row differs.
+                    phase += TAU * (100.0 + block as f32) / RATE as f32;
+                    let right = if mono {
+                        phase.sin()
+                    } else {
+                        (0.7 * phase).cos()
+                    };
+                    [0.4 * phase.sin(), 0.4 * right]
+                });
+                let mut events = analyzer.process(&frames, 0);
+                if let Some(at) = events.iter().position(|event| {
+                    matches!(
+                        event,
+                        Event::Profile {
+                            state: ProfileState::Done(_),
+                            ..
+                        }
+                    )
+                }) {
+                    result = Some(events.remove(at));
+                }
+                bench.feed(events);
+            }
+            let Some(Event::Profile {
+                state: ProfileState::Done(profile),
+                ..
+            }) = result
+            else {
+                panic!("{result:?}");
+            };
+            assert_eq!((profile.rows, profile.active_rows), (700, 700));
+            let feed = bench.feed_lock();
+            let signal = feed.live.now();
+            let past = signal.past(projection, signal.timeline.end()).unwrap();
+            for (a, b) in past.mean.iter().zip(profile.mean) {
+                assert!((a - b).abs() <= b * 1e-12, "{a} {b}");
+            }
+            assert_eq!((past.seconds * 48_000.0) as u64, profile.frames);
+        }
+    }
 }
