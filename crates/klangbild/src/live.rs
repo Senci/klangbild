@@ -1371,7 +1371,7 @@ impl Parts {
     /// For a window that was not drawn yet.
     pub const ALL: Self = Self(u16::MAX);
 
-    fn overlaps(self, other: Self) -> bool {
+    pub fn overlaps(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 }
@@ -3026,5 +3026,55 @@ pub mod tests {
             label: "Review".to_owned(),
         }));
         assert_eq!(live.now().source(), None);
+    }
+
+    #[test]
+    fn a_capture_ends_with_its_engine_but_a_file_goes_on() {
+        let running = |frames| ProfileState::Running {
+            frames,
+            sample_rate: 48_000,
+            total: None,
+            rows: 0,
+            active_rows: 0,
+        };
+        for (file, answers) in [(false, true), (false, false), (true, false)] {
+            let (old, files) = (Fake::default(), Fake::default());
+            let mut feed = Feed::new(Box::new(old.clone()));
+            let path = file.then(|| PathBuf::from("/music/a.wav"));
+            let start = || Box::new(files.clone()) as Box<dyn Engine>;
+            feed.capture(7, path, Projection::Side, start);
+            let id = feed.live.references.running.as_ref().unwrap().id;
+            let asked = if file { &files } else { &old };
+            let sent = asked.sent.lock().unwrap().last().cloned();
+            assert!(
+                matches!(sent, Some(Command::CaptureProfile { id: own, .. }) if own == id),
+                "{sent:?}"
+            );
+            asked.emit(Event::Profile {
+                id,
+                state: running(48_000),
+            });
+            assert!(feed.drain().overlaps(Parts::PROFILE));
+            if answers {
+                let state = ProfileState::Failed("interrupted too early".into());
+                old.emit(Event::Profile { id, state });
+            }
+            drop(feed.replace(Box::new(Fake::default())));
+            assert_eq!(feed.live.references.running.is_some(), file);
+            let failed = feed.live.references.failed.as_ref().map(|it| it.1.as_str());
+            let expected = match (file, answers) {
+                (true, _) => None,
+                (_, true) => Some("interrupted too early"),
+                _ => Some("the source has ended"),
+            };
+            assert_eq!(failed, expected);
+            // Ending it goes to the engine that has it.
+            feed.end_capture(false);
+            let sent = files.sent.lock().unwrap().last().cloned();
+            assert_eq!(
+                matches!(sent, Some(Command::EndProfile { keep: false, .. })),
+                file
+            );
+        }
     }
 }

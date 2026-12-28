@@ -1462,6 +1462,17 @@ pub mod tests {
                 "{frame:?} {read} {}",
                 expected(frame)
             );
+            let feed = bench.feed_lock();
+            let signal = feed.live.view();
+            let end = frame.map_or(signal.timeline.end(), |frame| frame as f64);
+            let past = signal.past(Projection::Stereo, end).unwrap();
+            drop(feed);
+            assert!((10.0 * past.mean[12].log10() - expected(frame)).abs() < 1e-5);
+            assert!(
+                past.seconds <= 30.0 && past.seconds > 29.9,
+                "{}",
+                past.seconds
+            );
             // The time is told as in every other panel that looks back.
             let name = &bench
                 .spoken
@@ -1678,8 +1689,15 @@ pub mod tests {
         bench.settle();
         assert_eq!(graph(&bench, id).reference, None);
         assert_eq!(bench.feed_lock().live.references.all().len(), 1);
-        // A failure is told where it was asked for.
+        // Also while another one runs.
         click_on(&mut bench, "Use the next 30 s");
+        let late = ProfileState::Failed("late".into());
+        bench.feed(vec![EngineEvent::Profile {
+            id: second,
+            state: late,
+        }]);
+        assert!(bench.feed_lock().live.references.running.is_some());
+        // A failure is told where it was asked for.
         let id = bench
             .feed_lock()
             .live
@@ -1781,6 +1799,18 @@ pub mod tests {
         bench.act(Action::Undo);
         assert!(!graph(&bench, id).compare);
 
+        // What it shows only changes with these.
+        let parts = |compare: bool| {
+            let view = View::Spectrum(Graph {
+                compare,
+                ..Graph::default()
+            });
+            crate::panels::parts(&view, crate::settings::Trigger::Auto)
+        };
+        use crate::live::Parts;
+        assert!(parts(true).overlaps(Parts::BANDS) && parts(true).overlaps(Parts::PROFILE));
+        assert!(!parts(true).overlaps(Parts::SPECTRA) && !parts(false).overlaps(Parts::BANDS));
+
         // Behind another tab it goes on collecting, and asks for no drawing.
         let mut root = compare(json!({}));
         root["tabs"]
@@ -1850,6 +1880,52 @@ pub mod tests {
             value(&bench, "Spectrogram: ").starts_with("Cursor 1 kHz"),
             "{:?}",
             bench.spoken
+        );
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_much_a_comparison_costs() {
+        for (name, count) in [("a usual graph", 0), ("one comparison", 1), ("four", 4)] {
+            let mut bench = Bench::new("compare-cost");
+            let one = || compare(json!({}));
+            bench.arrange(alone(match count {
+                0 => tabs("spectrum"),
+                1 => one(),
+                _ => split(
+                    "column",
+                    split("row", one(), one()),
+                    split("row", one(), one()),
+                ),
+            }));
+            bench.size = Some(vec2(1920.0, 1080.0));
+            bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+            bench.feed(main_rows(1, 80, &[Projection::Stereo]));
+            bench.feed(powers(1, 0, 1871, &[Projection::Stereo], |_, band| {
+                input(band)
+            }));
+            for index in 0..count {
+                let id = panel(&bench, MAIN, index);
+                measured(&mut bench, id, profile(F, Projection::Stereo, other));
+            }
+            bench.rest();
+            let mut times: Vec<_> = (0..300)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let (shapes, _) = bench.pass(MAIN, Vec::new());
+                    std::hint::black_box(bench.ctx.tessellate(shapes, 1.0));
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{name}: {:.2} ms, 99 % below {:.2} ms",
+                times[150], times[297]
+            );
+        }
+        println!(
+            "a row: {} bytes",
+            size_of::<BandRow>() + size_of::<(Projection, [f32; 29])>()
         );
     }
 }
