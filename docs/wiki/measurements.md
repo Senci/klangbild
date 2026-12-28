@@ -40,6 +40,7 @@ Formulas, defaults and tolerances live in the [signal research](../research/sign
 - Integrated loudness uses our own gate over `ebur128` blocks, so gaps do not join separate audio. It matched FFmpeg within 0.05 LU.
 - Clicking the live integrated loudness requests a meter reset. Loudness, peaks, clipping, DC, quiet-block RMS and the lost-sample count restart together; signal history and source do not. The request is asynchronous, so the previous reading can remain briefly; pending integrated loudness says "Warming up".
 - Resetting meters does not interrupt the goniometer, correlation or stereo width in live capture or demo. Their analysis starts over at a real input gap or source change rather than joining old and new samples.
+- Live and demo can estimate attacks on demand from the rise between complete 5 ms energy blocks. Call it an **estimated attack**, not a beat, an exact onset or a judgment of the sound. Meter reset does not interrupt this stream. No attack control is exposed in the app yet.
 - LUFS is a candidate for validation at 48 kHz only. Below that it is provisional; above it is withheld for now.
 
 Input: [capture](capture.md). Display: [rendering](rendering.md).

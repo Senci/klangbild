@@ -9,6 +9,9 @@
 //! that the live analysis goes on.
 
 mod analysis;
+pub mod attack;
+
+pub use events::Events as EventQueue;
 mod audit;
 mod capture;
 mod events;

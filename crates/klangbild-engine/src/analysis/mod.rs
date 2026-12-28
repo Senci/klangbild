@@ -14,8 +14,8 @@ pub(crate) mod wave;
 use std::ops::RangeInclusive;
 
 use klangbild_core::{
-    AnalysisConfig, Demand, Event, Meters, PROFILE_SECONDS, ProfileEnd, ProfileId, Projection,
-    Reading, Stamp, StereoFrame,
+    AnalysisConfig, AttackEvent, AttackKind, Demand, Event, Meters, PROFILE_SECONDS, ProfileEnd,
+    ProfileId, Projection, Reading, Stamp, StereoFrame,
 };
 
 use bands::{Bands, Capture};
@@ -144,6 +144,8 @@ impl Loss {
 
 /// Live analysis of one mono or FL/FR stream.
 pub(crate) struct Analyzer {
+    attacks: Option<crate::attack::Detector>,
+    attack_boundary: Option<AttackEvent>,
     rate: u32,
     channels: usize,
     epoch: u64,
@@ -187,6 +189,8 @@ impl Analyzer {
             channels,
             epoch,
             frame: 0,
+            attacks: None,
+            attack_boundary: None,
             config,
             meter: Meter::new(rate, channels, Span::Live),
             stereo_history: (channels == 2)
@@ -218,6 +222,11 @@ impl Analyzer {
     /// across the gap; cumulative readings become partial.
     pub fn gap(&mut self, lost: u64) {
         self.frame += lost;
+        let at = self.end();
+        if let Some(detector) = &mut self.attacks {
+            detector.clear();
+            self.attack_boundary = Some(AttackEvent::new(at, AttackKind::Gap));
+        }
         self.meter.gap();
         if let Some(history) = &mut self.stereo_history {
             history.iter_mut().for_each(Ring::clear);
@@ -248,6 +257,21 @@ impl Analyzer {
     pub fn lost(&mut self, out: &mut dyn FnMut(Event)) {
         self.meter.mark_incomplete();
         out(Event::Meters(self.meters()));
+    }
+
+    /// The clock position of a counter-only loss is not known yet.
+    pub fn pending_attack_loss(&self) -> Option<Event> {
+        self.attacks.as_ref()?;
+        Some(Event::Attack(AttackEvent::new(
+            self.end(),
+            AttackKind::LossPending,
+        )))
+    }
+
+    pub fn resume_attacks(&mut self) {
+        if let Some(boundary) = &mut self.attack_boundary {
+            boundary.kind = AttackKind::Resumed;
+        }
     }
 
     fn end(&self) -> Stamp {
@@ -327,6 +351,13 @@ impl Analyzer {
     /// Changes which spectra the next rows have, and whether there are a bass, band powers
     /// and a waveform. Everything else goes on.
     pub fn observe(&mut self, demand: &Demand) {
+        if demand.attacks {
+            self.attacks
+                .get_or_insert_with(|| crate::attack::Detector::new(self.rate));
+        } else {
+            self.attacks = None;
+            self.attack_boundary = None;
+        }
         let Demand {
             spectra,
             bass,
@@ -365,6 +396,11 @@ impl Analyzer {
     /// Takes interleaved frames.
     pub fn ingest(&mut self, mut samples: &[f32], out: &mut dyn FnMut(Event)) {
         let ch = self.channels;
+        self.attack_boundary
+            .take()
+            .map(Event::Attack)
+            .into_iter()
+            .for_each(&mut *out);
         self.end_broken_capture(out);
         while samples.len() >= ch {
             let limit = (samples.len() / ch).min(self.until_tick);
@@ -375,6 +411,11 @@ impl Analyzer {
             if n == 0 {
                 // A non-finite frame is missing data, not signal.
                 self.gap(1);
+                self.attack_boundary
+                    .take()
+                    .map(Event::Attack)
+                    .into_iter()
+                    .for_each(&mut *out);
                 self.end_broken_capture(out);
                 self.unpublished_loss = true;
                 samples = &samples[ch..];
@@ -417,6 +458,11 @@ impl Analyzer {
                 }
                 self.scope.push(self.frame, lr);
                 let at = self.end();
+                if let Some(detector) = &mut self.attacks
+                    && let Some(event) = detector.push(at, frame)
+                {
+                    out(Event::Attack(event));
+                }
                 if let Some(wave) = &mut self.wave
                     && let Some(event) = wave.push(at, lr, ch == 1, &mut self.wave_loss)
                 {
@@ -464,3 +510,5 @@ impl Analyzer {
 
 #[cfg(test)]
 mod acceptance;
+#[cfg(test)]
+mod attack_tests;
