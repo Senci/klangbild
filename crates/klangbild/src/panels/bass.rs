@@ -1610,6 +1610,9 @@ fn another_fft_size_says_where_older_rows_end_and_why() {
         (has(&second, "Cleared"), has(&pictures, "FFT 2048")),
         (0, 0)
     );
+    // Held, because a running source without any level counts as silent after a while, and that is
+    // said instead of a reading.
+    bench.act(Action::Freeze);
     let old = moment(1, 200_000);
     put(&mut bench, id, old, 100.0);
     let [pictures, second] = now(&mut bench);
@@ -1624,6 +1627,7 @@ fn another_fft_size_says_where_older_rows_end_and_why() {
     assert_eq!(has(&[pictures, second].concat(), "no longer kept"), 0);
 
     // While it runs, the next rows have the size that is set.
+    bench.act(Action::Freeze);
     bench.app.cursor = None;
     bench.app.document.settings.analysis.fft_size = 1024;
     let running = now(&mut bench).concat();
