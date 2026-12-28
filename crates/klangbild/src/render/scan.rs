@@ -77,7 +77,8 @@ impl Bins {
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct Line {
     /// The bins whose middle is in it: the first one, and how many. Each bin is in one line only.
-    /// What is exactly between two lines is in the upper one.
+    /// What is exactly between two lines is in the upper one, and what is exactly at an end of the
+    /// range is in the last line there.
     pub first: u16,
     pub count: u16,
     /// The bin below the middle of the line, and how far it is from there to the next one. If the
@@ -118,10 +119,20 @@ impl Scan {
             }
         };
         let edges: Vec<_> = (0..=height).map(edge).collect();
+        // Both limits belong to the range, however little the way along the axis is off, or what was
+        // lost when they were stored in single precision.
+        let limit = |line: usize, off: f64| {
+            let hz = bins.hz_at(line as f64, height as f64);
+            bins.place(hz * (1.0 + off))
+        };
+        let least = f64::from(f32::EPSILON);
+        let lowest = limit(0, -least).ceil();
+        let end = limit(height, least).floor() + 1.0;
         let line = |up: usize| {
             let (low, high) = (edges[up], edges[up + 1]);
-            let first = low.ceil().clamp(0.0, bins.count as f64) as usize;
-            let end = high.ceil().clamp(0.0, bins.count as f64) as usize;
+            let first = if up == 0 { lowest } else { low.ceil() };
+            let end = if up + 1 == height { end } else { high.ceil() };
+            let [first, end] = [first, end].map(|it| it.clamp(0.0, bins.count as f64) as usize);
             let count = end.saturating_sub(first);
             let middle = ((low + high) / 2.0).clamp(0.0, last as f64);
             let (base, part) = if count > 0 && high - low >= 1.0 {

@@ -1223,15 +1223,6 @@ mod tests {
             }
         }
 
-        fn is_end(&self, hz: f64) -> bool {
-            let (FrequencyAxis::Linear { min, max }
-            | FrequencyAxis::Log { min, max }
-            | FrequencyAxis::Mel { min, max }) = self.axis;
-            [min, max]
-                .iter()
-                .any(|end| (hz - f64::from(*end)).abs() <= hz * 1e-7)
-        }
-
         /// What the analysis has for one loud thing: a bin alone, or a sine of -10 dBFS.
         fn row(&self, tone: Tone) -> Vec<f32> {
             let bins = self.bins();
@@ -1402,7 +1393,10 @@ mod tests {
                 for kind in 0..2 {
                     let tone = |bin: usize| match kind {
                         0 => Tone::Bin(bin),
-                        _ => Tone::Sine(setup.hz(bin)),
+                        // Every other one lies between two bins.
+                        _ => Tone::Sine(
+                            setup.hz(bin) + (bin % 2) as f64 * 0.37 * 48_000.0 / setup.fft as f64,
+                        ),
                     };
                     for blend in [false, true] {
                         if blend && setup.layer != Layer::Stft {
@@ -1444,9 +1438,6 @@ mod tests {
                                     || x >= bins.len()
                                     || setup.pixel(setup.hz(bins[x]), height) != Some(y)
                                 {
-                                    continue;
-                                }
-                                if setup.is_end(setup.hz(bins[x])) {
                                     continue;
                                 }
                                 let loudest = rows[x].iter().copied().fold(f32::MIN, f32::max);
@@ -1550,5 +1541,46 @@ mod tests {
         assert_eq!(made(&mut bench), 3, "all of them have another height");
         bench.size = Some(vec2(500.0, 500.0));
         assert_eq!(made(&mut bench), 0, "only the width");
+    }
+
+    #[test]
+    fn both_ends_of_a_range_belong_to_it() {
+        let own = |axis, fft, count, height| {
+            let bins = Bins {
+                axis,
+                count,
+                fft,
+                rate: RATE,
+            };
+            let scan = Scan::new(bins, height);
+            let [top, bottom] = [0, height - 1].map(|y| scan.line(y).own());
+            // Every bin of the range is in one line, and in no second one.
+            let all: usize = scan.lines.iter().map(|line| line.own().len()).sum();
+            assert_eq!(all, top.end - bottom.start, "{axis:?} {height}");
+            [bottom.start, top.end - 1]
+        };
+        for height in [1, 2, 7, 40, 150, 300, 449, 450, 900, 2160] {
+            for (fft, factor) in [(1024, 1), (2048, 2), (8192, 8)] {
+                for [min, max] in [[32, 512], [64, 256], [1, 200], [101, 303], [219, 393]] {
+                    let hz = |bin: usize| (bin as f64 * 46.875) as f32;
+                    for scale in [Scale::Linear, Scale::Log] {
+                        let axis = FrequencyAxis::new(scale, hz(min), hz(max));
+                        let found = own(axis, fft, fft / 2 + 1, height);
+                        assert_eq!(found, [min * factor, max * factor], "{axis:?} {height}");
+                        // The next ones that can be set outside of a bin leave it out.
+                        let (min, max) = (hz(min) * 1.00001, hz(max) * 0.99999);
+                        let axis = FrequencyAxis::new(scale, min, max);
+                        let inside = own(axis, fft, fft / 2 + 1, height);
+                        assert_eq!(inside, [found[0] + 1, found[1] - 1], "{axis:?} {height}");
+                    }
+                }
+            }
+            for [low, high] in [[0, 79], [20, 60], [33, 41]] {
+                let mel = Setup::new(Layer::Mel, Scale::Log, 2048, [20.0, 20_000.0]);
+                let [min, max] = [low, high].map(|band| mel.hz(band) as f32);
+                let found = own(FrequencyAxis::Mel { min, max }, 2048, MEL_BANDS, height);
+                assert_eq!(found, [low, high], "Mel {height}");
+            }
+        }
     }
 }
