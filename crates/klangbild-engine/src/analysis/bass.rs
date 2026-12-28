@@ -10,7 +10,6 @@ use super::spectrum::Stft;
 pub(crate) struct Bass {
     rate: u32,
     stft: Stft,
-    gap_before: bool,
 }
 
 impl Bass {
@@ -18,17 +17,15 @@ impl Bass {
         Self {
             rate,
             stft: Stft::lowest(channels, BASS_FFT_SIZE, BASS_HOP, bass_bins(rate)),
-            gap_before: false,
         }
     }
 
     pub fn gap(&mut self) {
         self.stft.clear();
-        self.gap_before = true;
     }
 
     /// Adds the frame with index `index`; returns a row with the `wanted` spectra when
-    /// a window completes.
+    /// a window completes. Whether there was a loss before it is not known here.
     pub fn push(
         &mut self,
         frame: &[f32],
@@ -54,7 +51,7 @@ impl Bass {
             sample_rate: self.rate,
             fft_size: BASS_FFT_SIZE,
             hop: BASS_HOP,
-            gap_before: std::mem::take(&mut self.gap_before),
+            gap_before: false,
             mel_supported: [].into(),
         })
     }
@@ -472,5 +469,173 @@ mod tests {
                 println!("{round} {name}: {load:.3} % of a core, at most {slowest:.0} us");
             }
         }
+    }
+
+    /// First frame of every marked row and block, for main, bass and waveform.
+    fn marks(events: &[Event]) -> [Vec<u64>; 3] {
+        let mut marks = [const { Vec::new() }; 3];
+        for event in events {
+            match event {
+                Event::Spectrum(row) if row.gap_before => {
+                    let first = row.centre.frame - row.fft_size as u64 / 2;
+                    marks[usize::from(row.series == Series::Bass)].push(first);
+                }
+                Event::Wave { blocks, .. } => {
+                    let lost = blocks.iter().filter(|it| it.gap_before);
+                    marks[2].extend(lost.map(|it| it.start.frame));
+                }
+                _ => {}
+            }
+        }
+        marks
+    }
+
+    #[test]
+    fn a_loss_is_told_once_whatever_is_changed_before_that() {
+        type Change = (&'static str, fn(&mut Analyzer));
+        let all = || Demand {
+            wave: true,
+            ..demand(&[Projection::Stereo], &[Projection::Stereo])
+        };
+        let size = |analyzer: &mut Analyzer, fft_size| {
+            analyzer.configure(AnalysisConfig {
+                fft_size,
+                ..AnalysisConfig::default()
+            });
+        };
+        let changes: [Change; 7] = [
+            ("nothing", |_| {}),
+            ("smaller", |it| {
+                it.configure(AnalysisConfig {
+                    fft_size: 1024,
+                    ..AnalysisConfig::default()
+                });
+            }),
+            ("larger", |it| {
+                it.configure(AnalysisConfig {
+                    fft_size: 8192,
+                    ..AnalysisConfig::default()
+                });
+            }),
+            ("back and forth", |it| {
+                for fft_size in [8192, 1024, 4096] {
+                    it.configure(AnalysisConfig {
+                        fft_size,
+                        ..AnalysisConfig::default()
+                    });
+                }
+            }),
+            ("without spectra", |it| {
+                it.observe(&Demand {
+                    wave: true,
+                    ..demand(&[], &[Projection::Stereo])
+                });
+            }),
+            ("other channels", |it| {
+                it.observe(&Demand {
+                    wave: true,
+                    ..demand(&[Projection::Mid], &Projection::ALL)
+                });
+            }),
+            ("off and on", |it| it.observe(&demand(&[], &[]))),
+        ];
+        let samples = noise(8, 2 * 50_000);
+        for (name, change) in changes {
+            for lost in [None, Some(137)] {
+                // How much arrives between the loss and the change: nothing, a part of a block of
+                // the waveform, some of its blocks, and less than the first rows need.
+                for early in [0, 40, 700, 900] {
+                    let mut analyzer = Analyzer::new(F, 2, 7, AnalysisConfig::default());
+                    size(&mut analyzer, 4096);
+                    analyzer.observe(&all());
+                    let mut events = Vec::new();
+                    let mut play = |analyzer: &mut Analyzer, count: usize| {
+                        analyzer.ingest(&samples[..2 * count], &mut |event| events.push(event));
+                    };
+                    play(&mut analyzer, 40_000);
+                    if let Some(lost) = lost {
+                        analyzer.gap(lost);
+                    }
+                    let resume = analyzer.frame();
+                    play(&mut analyzer, early);
+                    change(&mut analyzer);
+                    if name == "off and on" {
+                        play(&mut analyzer, 5000);
+                        analyzer.observe(&all());
+                    }
+                    play(&mut analyzer, 50_000);
+                    play(&mut analyzer, 50_000);
+                    let case = format!("{name}, {lost:?}, {early}");
+                    for (series, marks) in marks(&events).into_iter().enumerate() {
+                        assert_eq!(marks.len(), usize::from(lost.is_some()), "{series} {case}");
+                        assert!(marks.iter().all(|it| *it >= resume), "{series} {case}");
+                    }
+
+                    // Another source has nothing to do with it.
+                    analyzer.gap(5);
+                    let mut next = Analyzer::new(F, 2, 8, AnalysisConfig::default());
+                    next.observe(&all());
+                    let mut events = Vec::new();
+                    next.ingest(&samples, &mut |event| events.push(event));
+                    assert!(marks(&events).iter().all(Vec::is_empty), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_loss_while_a_series_is_off_is_told_if_it_had_rows_before() {
+        let samples = noise(9, 2 * 40_000);
+        for before in [false, true] {
+            let mut analyzer = Analyzer::new(F, 2, 7, AnalysisConfig::default());
+            let on = Demand {
+                wave: true,
+                ..demand(&[], &[Projection::Stereo])
+            };
+            let mut events = Vec::new();
+            for step in 0..4 {
+                match step {
+                    0 if before => analyzer.observe(&on),
+                    1 => analyzer.observe(&demand(&[], &[])),
+                    2 => {
+                        analyzer.gap(100);
+                        analyzer.ingest(&samples[..2000], &mut |event| events.push(event));
+                    }
+                    3 => analyzer.observe(&on),
+                    _ => {}
+                }
+                analyzer.ingest(&samples, &mut |event| events.push(event));
+            }
+            let [main, bass, wave] = marks(&events).map(|it| it.len());
+            // The first rows ever have nothing before them that could be missing.
+            assert_eq!(
+                [main, bass, wave],
+                [1, usize::from(before), usize::from(before)]
+            );
+        }
+    }
+
+    #[test]
+    fn another_fft_size_leaves_the_oscilloscope_alone() {
+        let samples = noise(10, 2 * 48_000);
+        let run = |sizes: &[usize]| {
+            let mut analyzer = Analyzer::new(F, 2, 7, AnalysisConfig::default());
+            let mut frames = Vec::new();
+            for (index, part) in samples.chunks(2 * 1111).enumerate() {
+                analyzer.configure(AnalysisConfig {
+                    fft_size: sizes[index % sizes.len()],
+                    ..AnalysisConfig::default()
+                });
+                analyzer.ingest(part, &mut |event| {
+                    if let Event::Scope(frame) = event {
+                        frames.push(format!("{frame:?}"));
+                    }
+                });
+            }
+            frames
+        };
+        let usual = run(&[2048]);
+        assert!(usual.len() > 20);
+        assert_eq!(run(&[2048, 8192, 1024]), usual);
     }
 }

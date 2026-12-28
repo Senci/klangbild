@@ -4,6 +4,8 @@ use std::f64::consts::FRAC_1_SQRT_2;
 
 use klangbild_core::{Event, Reading, Stamp, WAVE_BLOCK, WaveBlock, WaveLevel};
 
+use super::Loss;
+
 /// Samples that are published together. A multiple of [`WAVE_BLOCK`].
 const BATCH: u64 = 512;
 
@@ -71,7 +73,6 @@ pub(crate) struct Wave {
     open: Option<WaveBlock>,
     /// Complete blocks of the current batch.
     blocks: Vec<WaveBlock>,
-    lost: bool,
 }
 
 impl Wave {
@@ -81,7 +82,6 @@ impl Wave {
             rolling: Rolling::new((rate as f64 * 0.3).round() as usize),
             open: None,
             blocks: Vec::new(),
-            lost: false,
         }
     }
 
@@ -89,11 +89,21 @@ impl Wave {
     pub fn gap(&mut self) {
         self.close();
         self.rolling.clear();
-        self.lost = true;
+    }
+
+    /// Whether a block that is not published yet tells of a loss.
+    pub fn holds_loss(&self) -> bool {
+        self.blocks.iter().chain(&self.open).any(|it| it.gap_before)
     }
 
     /// For a mono source both samples are the same one, and `mono` is set.
-    pub fn push(&mut self, at: Stamp, samples: [f32; 2], mono: bool) -> Option<Event> {
+    pub fn push(
+        &mut self,
+        at: Stamp,
+        samples: [f32; 2],
+        mono: bool,
+        loss: &mut Loss,
+    ) -> Option<Event> {
         // After a gap the batch before it may be left over.
         let first = self.blocks.first();
         let is_over = first.is_some_and(|it| it.start.frame / BATCH != at.frame / BATCH);
@@ -108,11 +118,10 @@ impl Wave {
         };
         self.rolling.push(values);
         let values = values.map(|value| value as f32);
-        let lost = std::mem::take(&mut self.lost);
         let block = self.open.get_or_insert_with(|| WaveBlock {
             start: at,
             frames: 0,
-            gap_before: lost,
+            gap_before: loss.take(),
             levels: values.map(|value| WaveLevel {
                 min: value,
                 max: value,

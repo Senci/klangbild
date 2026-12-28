@@ -298,7 +298,6 @@ pub(crate) struct Spectrum {
     stft: Stft,
     mel: MelBank,
     width: Width,
-    gap_before: bool,
 }
 
 impl Spectrum {
@@ -308,18 +307,16 @@ impl Spectrum {
             stft: Stft::new(channels, config.fft_size, config.hop),
             mel: MelBank::new(rate, config.fft_size),
             width: Width::new(rate, config.fft_size, config.hop),
-            gap_before: false,
         }
     }
 
     pub fn gap(&mut self) {
         self.stft.clear();
         self.width.rows.clear();
-        self.gap_before = true;
     }
 
     /// Adds the frame with index `index`; returns a row with the `wanted` spectra
-    /// when a window completes.
+    /// when a window completes. Whether there was a loss before it is not known here.
     pub fn push(
         &mut self,
         frame: &[f32],
@@ -341,7 +338,7 @@ impl Spectrum {
             sample_rate: self.rate,
             fft_size: self.stft.n,
             hop: self.stft.hop,
-            gap_before: std::mem::take(&mut self.gap_before),
+            gap_before: false,
             spectra,
             mel_supported: self.mel.supported.clone(),
         })

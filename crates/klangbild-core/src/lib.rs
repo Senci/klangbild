@@ -261,8 +261,8 @@ pub struct SpectrumRow {
     pub sample_rate: u32,
     pub fft_size: usize,
     pub hop: usize,
-    /// Samples were lost since the previous row of this series, or since the series
-    /// was asked for.
+    /// Samples were lost since the previous row of this series, whatever was asked for
+    /// in between. For its first row in a session: since it was asked for.
     pub gap_before: bool,
     /// All of the same samples: one for each projection asked for, in the order of
     /// [`Projection::ALL`]. A mono source has nothing but [`Projection::Stereo`]
@@ -298,9 +298,9 @@ pub struct WaveBlock {
     pub start: Stamp,
     /// How many samples it stands for, from `start` on. At least one.
     pub frames: u32,
-    /// Samples were lost right before `start`. Where a block does not begin at
-    /// the end of the one before it and this is not set, there was no
-    /// publication, and nothing is known about a loss.
+    /// Samples were lost since the block before it, whatever was asked for in
+    /// between. Where a block does not begin at the end of that one and this is not
+    /// set, there was only no publication.
     pub gap_before: bool,
     /// Left, right, mid and side. The last two are computed from the samples as
     /// in [`Projection`], never from the extremes of left and right. They can

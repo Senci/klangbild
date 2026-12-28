@@ -415,14 +415,30 @@ struct ChannelState {
     overs: u64,
 }
 
+/// Whether samples are missing that a series has not told about yet, by the rules of the engine.
+#[derive(Default)]
+struct Loss {
+    is_new: bool,
+    has_begun: bool,
+}
+
+impl Loss {
+    fn note(&mut self, is_running: bool) {
+        self.is_new |= is_running || self.has_begun;
+    }
+
+    fn take(&mut self) -> bool {
+        self.has_begun = true;
+        std::mem::take(&mut self.is_new)
+    }
+}
+
 /// What the waveform remembers since it was asked for, or since the last gap.
 #[derive(Clone, Copy, Default)]
 struct WaveState {
     /// Sums of squares behind the running RMS.
     powers: [i64; 4],
     samples: usize,
-    /// Samples are missing before the next block.
-    lost: bool,
 }
 
 /// The slow analysis of low frequencies.
@@ -430,7 +446,6 @@ struct Bass {
     wanted: Vec<Projection>,
     /// How many there are since it was asked for, or since the last gap.
     samples: usize,
-    gap_before: bool,
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
 }
@@ -440,7 +455,6 @@ impl Bass {
         Self {
             wanted: Vec::new(),
             samples: 0,
-            gap_before: false,
             fft: RealFftPlanner::new().plan_fft_forward(BASS_FFT_SIZE),
             window: hann(BASS_FFT_SIZE),
         }
@@ -485,8 +499,10 @@ struct Analyzer {
     wanted: Vec<Projection>,
     /// Only while somebody needs it.
     bass: Option<Bass>,
+    bass_loss: Loss,
     /// Only while somebody needs it.
     wave: Option<WaveState>,
+    wave_loss: Loss,
     mono: bool,
     frame: u64,
     /// Most recent samples; long enough for every window.
@@ -513,7 +529,9 @@ impl Analyzer {
             config,
             wanted: vec![Projection::Stereo],
             bass: None,
+            bass_loss: Loss::default(),
             wave: None,
+            wave_loss: Loss::default(),
             mono,
             frame: 0,
             recent: Vec::new(),
@@ -592,13 +610,12 @@ impl Analyzer {
         self.frame += frames as u64;
         self.recent.clear();
         self.gap_before = true;
+        self.bass_loss.note(self.bass.is_some());
+        self.wave_loss.note(self.wave.is_some());
         if let Some(bass) = &mut self.bass {
-            (bass.samples, bass.gap_before) = (0, true);
+            bass.samples = 0;
         }
-        self.wave = self.wave.map(|_| WaveState {
-            lost: true,
-            ..WaveState::default()
-        });
+        self.wave = self.wave.map(|_| WaveState::default());
         self.since_hop = 0;
     }
 
@@ -677,7 +694,7 @@ impl Analyzer {
             blocks.push(WaveBlock {
                 start: self.stamp(self.recent.len() - from),
                 frames: (to - from) as u32,
-                gap_before: std::mem::take(&mut state.lost),
+                gap_before: self.wave_loss.take(),
                 levels,
             });
         }
@@ -839,7 +856,7 @@ impl Analyzer {
             fft_size: BASS_FFT_SIZE,
             hop: BASS_HOP,
             spectra: spectra.collect(),
-            gap_before: std::mem::take(&mut bass.gap_before),
+            gap_before: self.bass_loss.take(),
             mel_supported: [].into(),
         })
     }
@@ -1267,6 +1284,55 @@ mod tests {
                 .collect();
             let from = from as u64 + 8192;
             assert_eq!(found, [(from, true), (from + 2048, false)]);
+        }
+    }
+
+    #[test]
+    fn the_demo_tells_a_loss_once_whatever_is_asked_for_before_that() {
+        let all = Demand {
+            bass: vec![Projection::Stereo],
+            wave: true,
+            ..Demand::default()
+        };
+        let none = Demand {
+            spectra: Vec::new(),
+            ..Demand::default()
+        };
+        for (off_before, off_after) in [(false, true), (true, false), (true, true)] {
+            let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), false);
+            let mut marks = [0; 3];
+            let mut play = |analyzer: &mut Analyzer, blocks: usize| {
+                for _ in 0..blocks {
+                    for event in analyzer.process(&[[0.1; 2]; BLOCK], 0) {
+                        match event {
+                            Event::Spectrum(row) if row.gap_before => {
+                                marks[usize::from(row.series == Series::Bass)] += 1;
+                            }
+                            Event::Wave { blocks, .. } => {
+                                marks[2] += blocks.iter().filter(|it| it.gap_before).count();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            };
+            analyzer.observe(&all);
+            play(&mut analyzer, 100);
+            if off_before {
+                analyzer.observe(&none);
+            }
+            analyzer.gap(BLOCK);
+            if off_after {
+                analyzer.observe(&none);
+            }
+            analyzer.configure(AnalysisConfig {
+                fft_size: 8192,
+                ..AnalysisConfig::default()
+            });
+            play(&mut analyzer, 3);
+            analyzer.observe(&all);
+            play(&mut analyzer, 100);
+            assert_eq!(marks, [1; 3], "{off_before} {off_after}");
         }
     }
 }
