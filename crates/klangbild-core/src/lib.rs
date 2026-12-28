@@ -136,6 +136,8 @@ pub struct Demand {
     pub bands: Vec<Projection>,
     /// Whether to publish [`Event::Wave`].
     pub wave: bool,
+    /// Whether to estimate attacks from the next contiguous input. Off by default.
+    pub attacks: bool,
 }
 
 impl Default for Demand {
@@ -145,6 +147,7 @@ impl Default for Demand {
             bass: Vec::new(),
             bands: Vec::new(),
             wave: false,
+            attacks: false,
         }
     }
 }
@@ -408,6 +411,43 @@ pub struct AuditReport {
     pub bandwidth: Reading<Bandwidth>,
 }
 
+/// Sparse attack-stream publications. An estimate is neither a beat nor a sample-exact onset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttackKind {
+    /// Start of a completed energy block, not when it was published.
+    Estimate,
+    /// Audio was interrupted. The stamp is the analysis watermark, not a located gap.
+    LossPending,
+    /// First possible sample after a newly located audio discontinuity.
+    Gap,
+    /// First possible sample beyond a discontinuity already announced as `LossPending`.
+    Resumed,
+}
+
+/// In order within a source epoch. Status still owns source/format changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttackEvent {
+    pub at: Stamp,
+    pub kind: AttackKind,
+    /// The attack FIFO evicted one or more preceding publications, even if this is the
+    /// first report read for the epoch. This alone does not mean PCM was lost.
+    pub missed_before: bool,
+    /// An actual audio discontinuity notice was among those evicted; invalidate phase
+    /// conservatively. Any located gap or resume carried by this event still applies.
+    pub audio_loss_before: bool,
+}
+
+impl AttackEvent {
+    pub fn new(at: Stamp, kind: AttackKind) -> Self {
+        Self {
+            at,
+            kind,
+            missed_before: false,
+            audio_loss_before: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Sources(Vec<SourceInfo>),
@@ -423,6 +463,7 @@ pub enum Event {
     Meters(Meters),
     Audit(AuditReport),
     Bands(BandRow),
+    Attack(AttackEvent),
     Profile {
         id: ProfileId,
         state: ProfileState,

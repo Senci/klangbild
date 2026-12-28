@@ -15,6 +15,8 @@ Implemented in `klangbild-engine`. Open points are in [status](status.md).
 - **Overload:** when the ring is full the newest audio is dropped and counted. When the interface is slow only display events are dropped.
 - **Epoch:** changes with every source or format change, even when the same format returns. Each new epoch needs a newly verified connection. `Status::Running` names the captured source and its epoch. Analysis never spans a gap or an epoch.
 
+`Demand::attacks` opts into source-stamped `Event::Attack` publications. The contract separates an estimated attack, audio discontinuity or resume, and a missed publication; consumers must not treat a missed publication alone as lost audio.
+
 ## Sources
 
 - System output is captured from one sink's monitor, never from "all sinks".

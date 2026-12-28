@@ -149,6 +149,7 @@ impl Events {
                 let kind = std::mem::discriminant(&event);
                 queue.retain(|e| std::mem::discriminant(e) != kind);
             }
+            Event::Attack(_) => return, // Not published until the attack worker is wired.
             Event::Status(status) => {
                 if let Status::Auditing { .. } = status
                     && matches!(queue.back(), Some(Event::Status(Status::Auditing { .. })))

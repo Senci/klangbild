@@ -459,6 +459,7 @@ mod tests {
                 bass: vec![Projection::Side],
                 bands: Vec::new(),
                 wave: true,
+                attacks: false,
             },
             ..Wishes::default()
         };
@@ -519,6 +520,7 @@ mod tests {
                 bass: vec![Projection::Stereo],
                 bands: Vec::new(),
                 wave: true,
+                attacks: false,
             },
             ..Wishes::default()
         };

@@ -56,6 +56,7 @@ fn spectra(projections: &[Projection]) -> Demand {
         bass: Vec::new(),
         bands: Vec::new(),
         wave: false,
+        attacks: false,
     }
 }
 

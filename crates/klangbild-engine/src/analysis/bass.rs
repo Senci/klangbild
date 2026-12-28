@@ -102,6 +102,7 @@ mod tests {
             bass: bass.to_vec(),
             bands: Vec::new(),
             wave: false,
+            attacks: false,
         }
     }
 

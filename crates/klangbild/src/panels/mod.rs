@@ -419,6 +419,7 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
         bass: Vec::new(),
         bands: Vec::new(),
         wave: false,
+        attacks: false,
     };
     for panel in panels {
         match &panel.view {

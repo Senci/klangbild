@@ -332,6 +332,7 @@ impl Analyzer {
             bass,
             bands,
             wave,
+            attacks: _,
         } = demand;
         if !wave {
             let old = self.wave.take();

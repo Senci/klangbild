@@ -357,6 +357,7 @@ mod tests {
             bass: vec![Projection::Mid],
             bands: bands.to_vec(),
             wave: true,
+            attacks: false,
         }
     }
 

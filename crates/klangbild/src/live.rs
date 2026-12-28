@@ -1338,6 +1338,8 @@ impl Live {
             }
             // Only the file engine is asked for audits.
             Event::Audit(_) => return Parts::NONE,
+            // Local grid and hit comparison are not wired to the attack stream yet.
+            Event::Attack(_) => return Parts::NONE,
             Event::Profile { id, state } => {
                 return match self.references.apply(id, state) {
                     true => Parts::PROFILE,
@@ -2817,6 +2819,7 @@ pub mod tests {
             bass: Vec::new(),
             spectra: needed.to_vec(),
             wave,
+            attacks: false,
         };
         let asked = |feed: &mut Feed, needed: &[Projection], wave| {
             feed.observe(demand(needed, wave));

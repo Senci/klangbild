@@ -1303,6 +1303,7 @@ mod tests {
                     bass: Vec::new(),
                     bands: Vec::new(),
                     wave,
+                    attacks: false,
                 });
                 let mut blocks = Vec::new();
                 for start in (from..to).step_by(BLOCK) {
