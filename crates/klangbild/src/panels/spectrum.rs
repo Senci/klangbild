@@ -321,13 +321,13 @@ pub fn show(
     }
     if labels {
         for hz in &ticks {
-            let at = pos2(plot.left() - 7.0, y(*hz));
-            if at.y > plot.top() + 5.0 && at.y < plot.bottom() - 3.0 {
-                let text = hertz_short(*hz);
-                let color = tokens.text_faint;
-                ui.painter()
-                    .text(at, Align2::RIGHT_CENTER, text, font::small(), color);
-            }
+            // Beside its line, or as close to it as there is room at an edge.
+            let beside = y(*hz).clamp(plot.top() + 5.0, plot.bottom() - 3.0);
+            let at = pos2(plot.left() - 7.0, beside);
+            let text = hertz_short(*hz);
+            let color = tokens.text_faint;
+            ui.painter()
+                .text(at, Align2::RIGHT_CENTER, text, font::small(), color);
         }
         ruler(ui, plot, &projection.time, &parts, cx);
     }

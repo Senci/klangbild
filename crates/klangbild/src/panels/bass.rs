@@ -2158,3 +2158,36 @@ fn a_small_reading_drops_its_note_before_its_channel() {
     }
     assert!(seen.iter().all(|it| *it > 0), "{seen:?}");
 }
+
+#[test]
+fn a_low_or_narrow_picture_names_two_frequencies() {
+    for kind in ["bass", "spectrogram", "mel", "spectrum"] {
+        for scale in ["log", "linear"] {
+            for [min, max] in [[200.0, 300.0], [20.0, 30.0], [110.0, 170.0], [190.5, 290.0]] {
+                // The smallest sizes that have labels, and usual ones.
+                for size in [vec2(260.0, 150.0), vec2(460.0, 170.0), vec2(900.0, 400.0)] {
+                    let mut bench = Bench::new("narrow-labels");
+                    let settings = json!({ "scale": scale, "min_hz": min, "max_hz": max });
+                    bench.app.document.settings.appearance.headers = Headers::Hidden;
+                    bench.arrange(json!({ "windows": [
+                        { "number": 1, "root": tabs("audit") },
+                        { "number": 2, "root": tab(kind, settings) },
+                    ] }));
+                    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+                    bench.size = Some(size);
+                    bench.pass(2, Vec::new());
+                    let (shapes, _) = bench.pass(2, Vec::new());
+                    let all = texts(&shapes);
+                    let is_named =
+                        |it: &&&str| it.parse::<f32>().is_ok_and(|hz| (min..=max).contains(&hz));
+                    let mut named: Vec<_> = all.iter().filter(is_named).collect();
+                    let count = named.len();
+                    named.sort_unstable();
+                    named.dedup();
+                    let told = format!("{kind} {scale} {min}-{max} {size:?}: {all:?}");
+                    assert!(named.len() >= 2 && named.len() == count, "{told}");
+                }
+            }
+        }
+    }
+}
