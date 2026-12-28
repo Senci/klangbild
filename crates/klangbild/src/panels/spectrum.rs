@@ -17,14 +17,86 @@ use crate::{
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
     live::{STORED_DB, Signal},
-    render::{HistoryPaint, HistoryView, palette_row, premultiplied},
-    settings::{Choice as _, FFT_SIZES, Palette, Scale, Spectrum},
+    render::{HistoryPaint, HistoryView, mid_side_colour, palette_row, premultiplied},
+    settings::{ChannelMode, Choice as _, FFT_SIZES, Palette, Scale, Spectrum},
     theme::{self, font},
     time::{Moment, Part},
     widgets::{
         Look, choose, hertz, hertz_short, number, section, segmented, setting, slider, toggle,
     },
 };
+
+pub const MID_SIDE_HELP: &str = "Mid + Side: blue is Mid, neutral is equal power, amber is Side. \
+Brightness follows stereo-equivalent mean power (Mid power + Side power) / 2. \
+Each pair is from the same bin and time; compressed pixels keep the strongest combined pair. \
+Mono is neutral with its own level, not an equal Mid/Side measurement. Missing pairs are not filled in.";
+
+/// A separate, non-overlapping legend. Tiny tiles retain the title and full hover/accessibility help.
+fn blend_legend(ui: &mut Ui, rect: Rect, cx: &PanelCx<'_>) -> Rect {
+    if rect.width() < 150.0 || rect.height() < 72.0 {
+        return rect;
+    }
+    let legend = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 38.0), rect.max);
+    let mono = cx.link.scene.has_one_channel;
+    if mono {
+        ui.painter().text(
+            legend.center_top() + vec2(0.0, 9.0),
+            Align2::CENTER_CENTER,
+            "Mono · M/S unavailable",
+            font::small(),
+            cx.look.tokens.text,
+        );
+    } else {
+        for (index, (name, fraction)) in [("Mid", 0.0), ("Equal", 0.5), ("Side", 1.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let centre = pos2(
+                legend.left() + legend.width() * (index as f32 + 0.5) / 3.0,
+                legend.top() + 9.0,
+            );
+            let rgb = mid_side_colour(fraction, 1.0, cx.theme == eframe::egui::Theme::Light);
+            let colour = eframe::egui::Color32::from_rgb(
+                (rgb[0] * 255.0) as u8,
+                (rgb[1] * 255.0) as u8,
+                (rgb[2] * 255.0) as u8,
+            );
+            ui.painter().rect_filled(
+                Rect::from_center_size(centre - vec2(20.0, 0.0), vec2(6.0, 6.0)),
+                1.0,
+                colour,
+            );
+            ui.painter().text(
+                centre + vec2(3.0, 0.0),
+                Align2::CENTER_CENTER,
+                name,
+                font::small(),
+                cx.look.tokens.text,
+            );
+        }
+    }
+    let caption = if mono {
+        "Brightness: mono level"
+    } else if legend.width() >= 310.0 {
+        "Brightness: stereo mean · Mono: no M/S"
+    } else {
+        "Brightness: mean power"
+    };
+    ui.painter().text(
+        legend.center_bottom() - vec2(0.0, 10.0),
+        Align2::CENTER_CENTER,
+        caption,
+        font::small(),
+        cx.look.tokens.text_muted,
+    );
+    ui.interact(
+        legend,
+        ui.scope_id().with("mid-side-legend"),
+        Sense::hover(),
+    )
+    .on_hover_text(MID_SIDE_HELP);
+    Rect::from_min_max(rect.min, pos2(rect.right(), legend.top()))
+}
 
 /// Where time and frequency lie in a picture.
 struct Projection {
@@ -64,7 +136,7 @@ impl Projection {
             level_offset: (stored_low - view.min_db) / range,
             logarithmic: u32::from(matches!(self.axis, FrequencyAxis::Log { .. })),
             palette: 0,
-            _padding: [0.0; 2],
+            blend: [0.0; 2],
             gap: [0.0; 4],
         }
     }
@@ -153,6 +225,13 @@ pub fn show(
     cx: &mut PanelCx<'_>,
 ) {
     let tokens = cx.look.tokens;
+    let blend = view.mid_side && !mel;
+    // Keep side margins unchanged, so linked time still occupies the same columns.
+    let rect = if blend {
+        blend_legend(ui, rect, cx)
+    } else {
+        rect
+    };
     let (plot, labels, scale_bar) = layout(ui, rect, view.labels);
     let scale = ui.ctx().pixels_per_point();
 
@@ -161,7 +240,11 @@ pub fn show(
     let axis = projection.axis;
     let palette = view.palette.unwrap_or(cx.settings.appearance.palette);
 
-    let shown = view.channel.projection();
+    let shown = if blend {
+        klangbild_core::Projection::Mid
+    } else {
+        view.channel.projection()
+    };
     let ring = cx.live.seen(cx.link.linked).ring(shown, mel);
     let (bins, total, refused) = {
         let ring = ring.lock().expect("never poisoned");
@@ -171,14 +254,24 @@ pub fn show(
     let range = view.max_db - view.min_db;
     let uniforms = HistoryView {
         palette: palette_row(palette, cx.theme),
+        blend: [
+            f32::from(blend),
+            f32::from(cx.theme == eframe::egui::Theme::Light),
+        ],
         gap: premultiplied(tokens.text_faint.gamma_multiply(0.35)),
         ..projection.picture(view, size, bins, rate)
     };
     let strip = projection.time.strip(size[0]);
-    let (columns, missing) = cx.live.seen(cx.link.linked).columns(shown, &strip);
+    let signal = cx.live.seen(cx.link.linked);
+    let (columns, missing) = if blend {
+        signal.paired_columns(&strip)
+    } else {
+        signal.columns(shown, &strip)
+    };
     let paint = HistoryPaint {
         panel,
         ring: Arc::clone(ring),
+        side: blend.then(|| Arc::clone(signal.ring(klangbild_core::Projection::Side, false))),
         total,
         columns: columns.clone(),
         view: uniforms,
@@ -214,7 +307,31 @@ pub fn show(
             pos2(plot.right() + 9.0, plot.top()),
             pos2(plot.right() + 13.0, plot.bottom()),
         );
-        ui.painter().add(gradient(bar, palette, cx.theme, true));
+        if blend {
+            // Neutral hue: this scale describes brightness, not the Mid/Side balance.
+            for index in 0..32 {
+                let t = index as f32 / 31.0;
+                let colour = mid_side_colour(0.5, t, cx.theme == eframe::egui::Theme::Light);
+                let colour = eframe::egui::Color32::from_rgb(
+                    (colour[0] * 255.0) as u8,
+                    (colour[1] * 255.0) as u8,
+                    (colour[2] * 255.0) as u8,
+                );
+                let part = Rect::from_min_max(
+                    pos2(
+                        bar.left(),
+                        bar.bottom() - (index + 1) as f32 * bar.height() / 32.0,
+                    ),
+                    pos2(
+                        bar.right(),
+                        bar.bottom() - index as f32 * bar.height() / 32.0,
+                    ),
+                );
+                ui.painter().rect_filled(part, 0.0, colour);
+            }
+        } else {
+            ui.painter().add(gradient(bar, palette, cx.theme, true));
+        }
         let levels = round_values(view.min_db, view.max_db, plot.height(), 34.0);
         let decimals = levels.decimals();
         for level in levels.values {
@@ -245,16 +362,34 @@ pub fn show(
         // The lines there could also be a loss, or a source that delivered nothing.
         let name = match mono {
             Some(true) => "Mono",
+            _ if blend => "Mid + Side",
             _ => view.channel.label(),
         };
         let text = format!("{name} was not analysed");
         let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
         hint(ui, &cx.look, area, &text);
     }
-    name_parts(ui, plot, &projection.time, view.channel, &parts, labels, cx);
+    name_parts(
+        ui,
+        plot,
+        &projection.time,
+        if blend {
+            ChannelMode::Stereo
+        } else {
+            view.channel
+        },
+        &parts,
+        labels,
+        cx,
+    );
 
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
+    let response = if blend {
+        response.on_hover_text(MID_SIDE_HELP)
+    } else {
+        response
+    };
     if stopped {
         return;
     }
@@ -320,17 +455,73 @@ pub fn show(
     // On a border the level is of neither source, so there is no time to go with it either.
     let position = position.filter(|_| !columns[pixel[0]].is_border());
     let ring = signal.ring(shown, mel).lock().expect("never poisoned");
-    let peak = uniforms.read(&ring, &columns, pixel);
+    let pair = if blend {
+        let side = signal.ring(klangbild_core::Projection::Side, false);
+        // Mono-only histories can be aliases. Never lock the same mutex twice.
+        Some(if Arc::ptr_eq(signal.ring(shown, false), side) {
+            uniforms.read_pair(&ring, &ring, &columns, pixel)
+        } else {
+            uniforms.read_pair(
+                &ring,
+                &side.lock().expect("never poisoned"),
+                &columns,
+                pixel,
+            )
+        })
+    } else {
+        None
+    };
+    let peak = pair
+        .as_ref()
+        .map_or_else(|| uniforms.read(&ring, &columns, pixel), |pair| pair.peak);
     drop(ring);
     // The channel at that moment, which can be of another source than the newest one. A border is
     // of none.
     let mono = position.and_then(|at| timeline.is_mono_at(at));
     let mut readout = Readout::default();
-    readout.channel(mono.and_then(|mono| view.channel.name(mono)));
+    readout.channel(if blend {
+        Some(if mono == Some(true) {
+            "Mono"
+        } else {
+            "Mid + Side"
+        })
+    } else {
+        mono.and_then(|mono| view.channel.name(mono))
+    });
     readout.add(hertz(hz));
     readout.add(peak.text(if mel { "dB in band" } else { "dBFS" }));
+    if let Some(pair) = pair {
+        if mono == Some(true) {
+            readout.detail("M/S unavailable: mono source");
+        } else if let Some([mid, side]) = pair.components {
+            let component = |level| {
+                crate::live::Peak {
+                    level: Some(level),
+                    gap: None,
+                    unsupported: false,
+                }
+                .text("dBFS")
+            };
+            readout.detail(format!("Mid {}; Side {}", component(mid), component(side)));
+            readout.detail(pair.side_fraction.map_or_else(
+                || "Balance undefined at storage floor".to_owned(),
+                |fraction| {
+                    format!(
+                        "Side share \u{2248} {}% of paired power",
+                        number(fraction * 100.0, 0)
+                    )
+                },
+            ));
+            readout.detail("Brightness: stereo-equivalent mean power");
+        } else if position.is_some() && columns[pixel[0]].has(crate::time::Gap::Unanalysed) {
+            readout.detail("Mid + Side was not analysed together");
+        }
+    }
     if let Some(note) = peak.note() {
         readout.detail(note);
+    }
+    if let Some(note) = crate::widgets::musical_note(hz) {
+        readout.note(note);
     }
     let age = position.and_then(|at| Age::new(cx.live, cx.link.linked, at));
     readout.age(age.as_ref());
@@ -444,6 +635,17 @@ pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: 
     let look = cx.look;
     let default = Spectrum::default();
     if !mel {
+        setting(
+            ui,
+            &look,
+            "Mid + Side blend",
+            &mut view.mid_side,
+            &false,
+            |ui, value| {
+                toggle(ui, &look, value, "Mid + Side blend");
+            },
+        );
+        super::faint(ui, &look, MID_SIDE_HELP);
         scale_setting(ui, &look, &mut view.scale, &default.scale);
     }
     let range = [&mut view.min_hz, &mut view.max_hz];
@@ -454,22 +656,30 @@ pub fn options(ui: &mut Ui, panel: PanelId, view: &mut Spectrum, mel: bool, cx: 
     span_setting(ui, panel, view.seconds, default.seconds, cx);
     let theme = cx.theme;
     let general = cx.settings.appearance.palette;
-    setting(
-        ui,
-        &look,
-        "Palette",
-        &mut view.palette,
-        &None,
-        |ui, value| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            for palette in Palette::ALL.iter().rev() {
-                let on = value.unwrap_or(general) == *palette;
-                if swatch(ui, &look, *palette, theme, on, 30.0) {
-                    *value = Some(*palette);
+    if view.mid_side && !mel {
+        super::faint(
+            ui,
+            &look,
+            "Fixed Mid/Side colours; the palette returns when the blend is off.",
+        );
+    } else {
+        setting(
+            ui,
+            &look,
+            "Palette",
+            &mut view.palette,
+            &None,
+            |ui, value| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for palette in Palette::ALL.iter().rev() {
+                    let on = value.unwrap_or(general) == *palette;
+                    if swatch(ui, &look, *palette, theme, on, 30.0) {
+                        *value = Some(*palette);
+                    }
                 }
-            }
-        },
-    );
+            },
+        );
+    }
     for (label, value, default) in [
         ("Grid", &mut view.grid, default.grid),
         ("Axis labels", &mut view.labels, default.labels),
@@ -531,6 +741,56 @@ mod tests {
         live::{Live, tests::row},
         panels::tests::Script,
     };
+
+    #[test]
+    fn mid_side_setting_is_opt_in_persistent_and_lenient() {
+        use serde_json::json;
+        let usual = serde_json::to_value(Spectrum::default()).unwrap();
+        assert!(usual.get("mid_side").is_none());
+        let mut issues = Vec::new();
+        let saved: Spectrum = crate::lenient::read(&json!({"mid_side": true}), &mut issues);
+        assert!(issues.is_empty());
+        let saved = serde_json::to_value(saved).unwrap();
+        assert_eq!(saved["mid_side"], true);
+        let restored: Spectrum = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), saved);
+        let invalid: Spectrum = crate::lenient::read(
+            &json!({"mid_side": "invalid", "min_db": -75.0}),
+            &mut issues,
+        );
+        assert_eq!(invalid.min_db, -75.0);
+        assert!(
+            serde_json::to_value(invalid)
+                .unwrap()
+                .get("mid_side")
+                .is_none()
+        );
+        assert_eq!(issues, ["mid_side"]);
+    }
+
+    #[test]
+    fn mid_side_requests_both_projections_without_changing_other_panels() {
+        use crate::{
+            layout::{Panel, View},
+            settings::ChannelMode,
+        };
+        use klangbild_core::Projection;
+        let view = Spectrum {
+            mid_side: true,
+            channel: ChannelMode::Right,
+            ..Default::default()
+        };
+        let panels = [Panel::new(View::Spectrogram(view.clone()))];
+        assert_eq!(
+            super::super::demand(panels.iter()).spectra,
+            [Projection::Mid, Projection::Side]
+        );
+        let panels = [Panel::new(View::Mel(view))];
+        assert_eq!(
+            super::super::demand(panels.iter()).spectra,
+            [Projection::Right]
+        );
+    }
 
     #[test]
     fn the_cursor_lies_on_the_pixel_that_shows_its_moment() {

@@ -212,6 +212,54 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
     response
 }
 
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+    use crate::{
+        app::tests::Bench,
+        layout::{Kind, MAIN, Node, Panel, View},
+        settings::ChannelMode,
+    };
+
+    #[test]
+    fn palette_explains_blend_and_reenables_channel() {
+        let mut bench = Bench::new("palette-blend");
+        let mut panel = Panel::new(View::new(Kind::Spectrogram));
+        let id = panel.id;
+        if let View::Spectrogram(view) = &mut panel.view {
+            view.mid_side = true;
+        }
+        let mut layout = bench.app.workspace.capture();
+        layout.windows[0].space.root = Some(Node::tabs(vec![panel]));
+        bench.app.workspace.apply(&layout);
+        bench.settle();
+        let find = |bench: &Bench| {
+            let feed = bench.feed_lock();
+            search("channel right", &bench.app, MAIN, &feed.live)
+                .into_iter()
+                .find(|entry| {
+                    matches!(
+                        entry.command,
+                        Command::Action(Action::Channel(ChannelMode::Right))
+                    )
+                })
+                .map(|entry| (entry.ready, entry.detail))
+                .unwrap()
+        };
+        assert_eq!(
+            find(&bench),
+            (
+                false,
+                "Channel choice resumes when Mid + Side is off.".into()
+            )
+        );
+        if let View::Spectrogram(view) = &mut bench.app.workspace.panel_mut(id).unwrap().view {
+            view.mid_side = false;
+        }
+        assert!(find(&bench).0);
+    }
+}
+
 fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
     let window = app.workspace.window(number);
     let focused = window.and_then(Window::target);

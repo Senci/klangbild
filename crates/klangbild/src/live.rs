@@ -578,6 +578,40 @@ impl Signal {
         (columns, missing)
     }
 
+    /// Simultaneous Mid/Side coverage, plus mono rows (which have no stereo balance).
+    /// Intersect *row ranges*, not per-pixel component maxima or independently trimmed columns.
+    pub fn paired_columns(&self, strip: &Strip) -> (Vec<Column>, Vec<bool>) {
+        let all = self.timeline.columns(strip);
+        let mid = self.history(Projection::Mid).map(|h| &h.known);
+        let side = self.history(Projection::Side).map(|h| &h.known);
+        let mut known = Vec::new();
+        if let (Some(mid), Some(side)) = (mid, side) {
+            let (mut m, mut s) = (0, 0);
+            while m < mid.len() && s < side.len() {
+                let start = mid[m].start.max(side[s].start);
+                let end = mid[m].end.min(side[s].end);
+                if start < end {
+                    known.push(start..end);
+                }
+                if mid[m].end <= side[s].end {
+                    m += 1;
+                } else {
+                    s += 1;
+                }
+            }
+        }
+        known.extend(self.mono.iter().cloned());
+        known.sort_unstable_by_key(|range| range.start);
+        let mut columns = all.clone();
+        self.timeline.restrict(&mut columns, &known);
+        let missing = all
+            .iter()
+            .zip(&columns)
+            .map(|(all, pair)| all.count > 0 && pair.count == 0)
+            .collect();
+        (columns, missing)
+    }
+
     /// Whether a held picture ends before the newest input that it knows.
     pub fn looks_back(&self) -> bool {
         self.is_held && self.edge < self.timeline.end()
@@ -1983,6 +2017,51 @@ pub mod tests {
         let slots = (0..6).map(|row| (column.first + row) % HISTORY as u32);
         let loudest = slots.map(|slot| ring.stored(slot, 0)).max().unwrap();
         assert_eq!(dequantize(f32::from(loudest)).round(), -80.0);
+    }
+
+    #[test]
+    fn mid_side_coverage_requires_simultaneous_rows_and_preserves_mono() {
+        use Projection::{Mid, Side, Stereo};
+        let mut live = Live::new();
+        live.want(&[Mid, Side]);
+        live.apply(running("output:1.5", 1, Channels::Stereo));
+        let spectra = [
+            vec![(Mid, -3.0)],
+            vec![(Side, -4.0)],
+            vec![(Mid, -3.0), (Side, -4.0)],
+            vec![],
+            vec![(Mid, -3.0), (Side, -4.0)],
+        ];
+        for (index, spectra) in spectra.iter().enumerate() {
+            live.apply(Event::Spectrum(row_of(
+                1,
+                1024 + index as u64 * 512,
+                spectra,
+            )));
+        }
+        let signal = live.now();
+        for (index, missing) in [true, true, false, true, false].into_iter().enumerate() {
+            let centre = place(signal, 1, 1024 + index as u64 * 512);
+            let (columns, absent) = signal.paired_columns(&Strip::new(centre + 256.0, 512.0, 1));
+            assert_eq!(columns[0].count, u32::from(!missing), "row {index}");
+            assert_eq!(absent, [missing], "row {index}");
+        }
+        // Mid and Side exist in this pixel, but never together. That is NOT an equal-power pair.
+        let first = place(signal, 1, 1024);
+        let (columns, missing) = signal.paired_columns(&Strip::new(first + 768.0, 1024.0, 1));
+        assert_eq!(columns[0].count, 0);
+        assert_eq!(missing, [true]);
+        let end = place(signal, 1, 1024 + 4 * 512) + 256.0;
+        let (columns, _) = signal.paired_columns(&Strip::new(end, 5.0 * 512.0, 1));
+        assert!(columns[0].has(Gap::Unanalysed));
+        live.apply(running("input:1.5", 2, Channels::Mono));
+        live.apply(Event::Spectrum(row_of(2, 1024, &[(Stereo, -15.0)])));
+        let signal = live.now();
+        let centre = place(signal, 2, 1024);
+        let (columns, missing) = signal.paired_columns(&Strip::new(centre + 256.0, 512.0, 1));
+        assert_eq!(columns[0].count, 1);
+        assert_eq!(missing, [false]);
+        assert_eq!(signal.timeline.is_mono_at(centre), Some(true));
     }
 
     #[test]

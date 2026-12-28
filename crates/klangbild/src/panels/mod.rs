@@ -72,10 +72,21 @@ impl Scene {
             _ => None,
         };
         let kinds = Kinds::of(&sources(&panel.view, signal, spectrum.as_ref()), signal);
+        let channel = match &panel.view {
+            View::Spectrogram(view) if view.mid_side => Some(
+                match (kinds.stereo, kinds.mono) {
+                    (true, true) => "Mid + Side, Mono",
+                    (true, false) => "Mid + Side",
+                    _ => "Mono",
+                }
+                .to_owned(),
+            ),
+            _ => panel.view.channel().and_then(|it| kinds.name(it)),
+        };
         Self {
             mark,
             spectrum,
-            channel: panel.view.channel().and_then(|it| kinds.name(it)),
+            channel,
             has_one_channel: signal.is_mono() && !kinds.stereo,
         }
     }
@@ -293,8 +304,9 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let look = cx.look;
     let id = panel.id;
     let mono = cx.link.scene.has_one_channel;
+    let reason = channel_obstacle(&panel.view, mono);
     if let Some(channel) = panel.view.channel_mut() {
-        channel_setting(ui, &look, channel, mono);
+        channel_setting(ui, &look, channel, reason);
     }
     match &mut panel.view {
         View::Spectrogram(view) => spectrum::options(ui, id, view, false, cx),
@@ -378,6 +390,9 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
     };
     for panel in panels {
         match &panel.view {
+            View::Spectrogram(view) if view.mid_side => {
+                demand.spectra.extend([Projection::Mid, Projection::Side]);
+            }
             View::Spectrogram(view) | View::Mel(view) => {
                 demand.spectra.push(view.channel.projection());
             }
@@ -478,17 +493,29 @@ fn name_channel(ui: &Ui, plot: Rect, name: Option<&str>, cx: &PanelCx<'_>) {
     }
 }
 
-/// The choice of the channel, in the options and in the menu of a panel. `mono` says that there is
-/// none.
-pub fn channel_setting(ui: &mut Ui, look: &Look, channel: &mut ChannelMode, mono: bool) {
-    ui.add_enabled_ui(!mono, |ui| {
+/// Why channel selection is unavailable for this view.
+pub fn channel_obstacle(view: &View, mono: bool) -> Option<&'static str> {
+    if view.channel().is_none() {
+        Some("Focus a spectrogram or the oscilloscope first")
+    } else if matches!(view, View::Spectrogram(view) if view.mid_side) {
+        Some("Channel choice resumes when Mid + Side is off.")
+    } else if mono {
+        Some("This source has only one channel")
+    } else {
+        None
+    }
+}
+
+/// The choice of the channel, in the options and in the menu of a panel.
+pub fn channel_setting(ui: &mut Ui, look: &Look, channel: &mut ChannelMode, reason: Option<&str>) {
+    ui.add_enabled_ui(reason.is_none(), |ui| {
         let default = ChannelMode::Stereo;
         setting(ui, look, "Channel", channel, &default, |ui, value| {
             choose(ui, look, value);
         });
     });
-    if mono {
-        faint(ui, look, "This source has only one channel.");
+    if let Some(reason) = reason {
+        faint(ui, look, reason);
     }
 }
 
@@ -1160,6 +1187,9 @@ pub mod tests {
             ..Default::default()
         };
         views.push(View::Spectrogram(linear.clone()));
+        let mut blended = linear.clone();
+        blended.mid_side = true;
+        views.push(View::Spectrogram(blended));
         linear.seconds = 1.0;
         views.push(View::Mel(linear));
 
