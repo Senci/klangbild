@@ -512,12 +512,25 @@ impl App {
             // This window is about to close.
             return;
         }
-        if number != MAIN && ctx.input(|input| input.viewport().close_requested()) {
+        // One that is behind others may get no passes, so whichever is drawn looks after all of them.
+        let closing: Vec<u32> = ctx.input(|input| {
+            let is_asked = |number: &u32| {
+                let info = input.raw.viewports.get(&viewport_id(*number));
+                *number != MAIN && info.is_some_and(|info| info.close_requested())
+            };
+            let windows = self.workspace.windows.iter().map(|window| window.number);
+            windows.filter(is_asked).collect()
+        });
+        if !closing.is_empty() {
             let on_close = self.document.settings.windows.on_close;
-            self.workspace.close_window(number, on_close);
+            for number in &closing {
+                self.workspace.close_window(*number, on_close);
+            }
             self.changed();
-            self.finish(&ctx, number);
-            return;
+            if closing.contains(&number) {
+                self.finish(&ctx, number);
+                return;
+            }
         }
         if ctx.input(|input| input.viewport().focused) == Some(true) {
             self.in_use = number;
@@ -2361,6 +2374,8 @@ pub mod tests {
         pub scale: f32,
         /// Windows that something wants to have drawn soon. Timers for later do not count.
         asked: Arc<Mutex<HashSet<ViewportId>>>,
+        /// Windows that the user or the compositor wants to close.
+        pub closing: Vec<u32>,
         /// What the last pass told screen readers, if they are switched on: names and values.
         pub spoken: Vec<(String, String)>,
     }
@@ -2401,6 +2416,7 @@ pub mod tests {
                 scale: 1.0,
                 asked: Arc::default(),
                 spoken: Vec::new(),
+                closing: Vec::new(),
             };
             let asked = Arc::clone(&bench.asked);
             bench.ctx.set_request_repaint_callback(move |request| {
@@ -2447,7 +2463,10 @@ pub mod tests {
                 viewport_id: viewport_id(number),
                 viewports: numbers
                     .map(|number| {
+                        let is_closing = self.closing.contains(number);
+                        let close = is_closing.then_some(egui::ViewportEvent::Close);
                         let info = egui::ViewportInfo {
+                            events: close.into_iter().collect(),
                             native_pixels_per_point: Some(self.scale),
                             ..Default::default()
                         };
@@ -4385,5 +4404,26 @@ pub mod tests {
     fn a_window_can_be_as_small_as_a_tile() {
         let least = viewport(MAIN, vec2(260.0, 160.0)).min_inner_size.unwrap();
         assert!(least.x <= 180.0 && least.y <= 96.0, "{least}");
+    }
+
+    #[test]
+    fn a_window_that_is_not_drawn_closes_all_the_same() {
+        use crate::settings::OnClose;
+        for on_close in [OnClose::ReturnPanels, OnClose::ClosePanels] {
+            let mut bench = Bench::new(&format!("close-hidden-{on_close:?}"));
+            bench.app.document.settings.windows.on_close = on_close;
+            bench.run(Command::Layout("Master".to_owned()));
+            let count = bench.app.workspace.panels().count();
+            bench.app.shown = vec![MAIN, 2];
+            // It is behind another window, which is the only one that gets any passes.
+            bench.closing = vec![2];
+            bench.frame();
+            bench.closing.clear();
+            bench.settle();
+            assert!(bench.app.workspace.window(2).is_none());
+            let left = bench.app.workspace.panels().count();
+            let lost = usize::from(on_close == OnClose::ClosePanels);
+            assert_eq!(left, count - lost);
+        }
     }
 }
