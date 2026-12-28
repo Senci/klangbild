@@ -110,8 +110,17 @@ pub fn level_scale(
     }
     let raised = view.raised(hz);
     let (low, high) = (view.min_db - raised, view.max_db - raised);
-    let levels = round_values(low, high, plot.height(), 34.0);
+    // Whole numbers, because there is no room for others.
+    let spacing = (plot.height() / (high - low)).max(34.0);
+    let levels = round_values(low, high, plot.height(), spacing);
     let decimals = levels.decimals();
+    if high < LEVELS[0] {
+        // Even the lowest level that is measured has the brightest colour, which is beside this.
+        let at = pos2(bar.right() + 6.0, plot.top());
+        let text = format!("all\nfrom\n{}", number(LEVELS[0], 0));
+        ui.painter()
+            .text(at, Align2::LEFT_TOP, text, font::small(), color);
+    }
     // Lower ones are never measured.
     for level in levels.values.into_iter().filter(|it| *it >= LEVELS[0]) {
         let y = plot.bottom() - (level - low) / (high - low) * plot.height();
@@ -199,8 +208,9 @@ pub fn settings(ui: &mut Ui, look: &Look, view: &mut Spectrum, default: &Spectru
     faint(
         ui,
         look,
-        "Less contrast shows more of the quiet sound. Tilt lifts what is above 1 kHz and lowers \
-         what is below it. Only the colours change, never the levels you read.",
+        "Less contrast shows more of the quiet sound. Positive tilt lifts colours above 1 kHz and \
+         lowers those below, negative tilt does the reverse. Only the colours change, never the \
+         levels you read.",
     );
 }
 
@@ -658,5 +668,94 @@ mod tests {
         assert!(!lines(&shapes, area).1.is_empty());
         let reading = texts(&shapes).into_iter().find(|it| it.contains("dBFS"));
         assert!(reading.unwrap().contains("colour "));
+    }
+
+    #[test]
+    fn a_narrow_scale_has_whole_numbers_with_room_or_says_that_all_is_bright() {
+        let mut told = [0; 2];
+        for (kind, _) in KINDS {
+            for tilt in [0.0, 3.0, -3.0] {
+                for (scale, size) in [
+                    (1.25, [1000.0, 970.0]),
+                    (1.0, [800.0, 900.0]),
+                    (2.0, [700.0, 500.0]),
+                ] {
+                    for [min_db, max_db] in [[-110.0, -100.0], [-95.0, -80.0]] {
+                        let mut root = panel_of(kind, tilt, 0.5);
+                        root["tabs"][0]["settings"]["min_db"] = json!(min_db);
+                        root["tabs"][0]["settings"]["max_db"] = json!(max_db);
+                        let mut bench = bench("narrow", root);
+                        bench.scale = scale;
+                        bench.size = Some(size.into());
+                        let area = plot(&frame(&mut bench), 0);
+                        for y in [0.03, 0.2, 0.45, 0.7, 0.95] {
+                            bench.pass(MAIN, vec![Event::PointerMoved(at(area, 0.4, y))]);
+                            let shapes = frame(&mut bench);
+                            let hz = bench.app.cursor.unwrap().hz.unwrap()[0];
+                            let what = format!("{kind} {tilt} {scale} {min_db} {hz}");
+                            let labels: Vec<_> = shapes
+                                .iter()
+                                .filter_map(|shape| match &shape.shape {
+                                    Shape::Text(text) => {
+                                        let place = text.galley.rect.translate(text.pos.to_vec2());
+                                        let is_beside = place.left() > area.right() + 13.0
+                                            && place.top() < area.bottom();
+                                        let is_beside = is_beside && place.bottom() > area.top();
+                                        is_beside.then(|| {
+                                            (text.galley.text().to_owned(), place, shape.clip_rect)
+                                        })
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            for (text, place, clip) in &labels {
+                                assert!(
+                                    clip.contains_rect(*place),
+                                    "{what}: {text} {place:?} {clip:?}"
+                                );
+                            }
+                            let numbers: Vec<f32> = labels
+                                .iter()
+                                .filter_map(|it| it.0.replace('\u{2212}', "-").parse().ok())
+                                .collect();
+                            assert!(
+                                labels.iter().all(|it| !it.0.contains('.')),
+                                "{what}: {labels:?}"
+                            );
+                            assert!(
+                                numbers.windows(2).all(|it| it[0] != it[1]),
+                                "{what}: {numbers:?}"
+                            );
+                            let top = max_db - tilt * (hz.max(20.0) / 1000.0).log2();
+                            let is_all_bright = top < LEVELS[0];
+                            assert_eq!(numbers.is_empty(), is_all_bright, "{what}: {labels:?}");
+                            if is_all_bright {
+                                assert_eq!(labels.len(), 1, "{what}");
+                                assert_eq!(labels[0].0, "all\nfrom\n\u{2212}110", "{what}");
+                                // Beside the brightest colour, which is what it is about.
+                                assert!(labels[0].1.top() < area.top() + 10.0, "{what}");
+                            }
+                            told[usize::from(is_all_bright)] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(told.iter().all(|it| *it > 10), "{told:?}");
+    }
+
+    #[test]
+    fn the_help_is_right_for_both_signs_of_a_tilt() {
+        let mut bench = bench("help", panel_of("mel", -3.0, 1.0));
+        bench.size = Some([900.0, 2400.0].into());
+        let id = panel(&bench, MAIN, 0);
+        bench.app.workspace.focus(MAIN, id);
+        bench.act(Action::PanelOptions);
+        for _ in 0..4 {
+            bench.pass(MAIN, Vec::new());
+        }
+        let shapes = frame(&mut bench);
+        let shown = texts(&shapes).join(" ").replace('\n', " ");
+        assert!(shown.contains("Positive tilt lifts colours above 1 kHz and lowers those below, negative tilt does the reverse."), "{shown}");
     }
 }

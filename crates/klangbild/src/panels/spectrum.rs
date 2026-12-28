@@ -144,12 +144,21 @@ impl Projection {
     /// What the shader needs to draw this, without its palette.
     fn picture(view: &Spectrum, size: [f32; 2]) -> HistoryView {
         let (stored_low, stored_high) = STORED_DB;
-        let decibels = (stored_high - stored_low) / 65_535.0;
+        let whole = stored_high - stored_low;
         let range = view.max_db - view.min_db;
+        // A low contrast makes much of very little right above the darkest level, so there it has to
+        // be the level exactly as `dequantize` has it. Without contrast and tilt it is 0.002 dB off
+        // at most, which no colour shows, and every picture stays the same bit for bit.
+        let (decibels, first) = if view.contrast == 1.0 && view.tilt == 0.0 {
+            (whole / 65_535.0, stored_low)
+        } else {
+            let decibels = whole / 65_534.0;
+            (decibels, stored_low - decibels)
+        };
         HistoryView {
             size,
             level_scale: decibels / range,
-            level_offset: (stored_low - view.min_db) / range,
+            level_offset: (first - view.min_db) / range,
             tilt: view.tilt / range,
             contrast: view.contrast,
             ..HistoryView::zeroed()
@@ -1159,7 +1168,11 @@ mod tests {
                 rate: RATE,
             };
             for (contrast, tilt) in [(1.0, 0.0), (0.5, 3.0), (2.0, -3.0), (1.0, 3.0), (0.7, 0.0)] {
-                for blend in [false, true] {
+                let ranges = [[-100.0, 0.0], [-90.0, -80.0]];
+                for (blend, [min_db, max_db]) in [false, true]
+                    .into_iter()
+                    .flat_map(|it| ranges.map(|range| (it, range)))
+                {
                     if blend && layer != Layer::Stft {
                         continue;
                     }
@@ -1167,7 +1180,8 @@ mod tests {
                         contrast,
                         tilt,
                         scale,
-                        min_db: -100.0,
+                        min_db,
+                        max_db,
                         ..Spectrum::default()
                     };
                     let size = Picture::SIZE.map(|it| it as f32);
@@ -1181,7 +1195,14 @@ mod tests {
                                 ..picture
                             };
                             let levels = |bin: usize, row: usize| {
-                                -112.0 + ((bin * 7 + row * 11 + index) % 124) as f32
+                                let some = ((bin * 7 + row * 11 + index) % 124) as f32;
+                                // All levels, or those right at the darkest colour, where a low
+                                // contrast makes much of very little.
+                                if max_db == 0.0 {
+                                    -112.0 + some
+                                } else {
+                                    min_db + (some - 40.0) * 0.002
+                                }
                             };
                             let scan = Scan::new(kind, Picture::SIZE[1]);
                             let shown = screen.draw(uniforms, scan, bins, levels);
@@ -1206,7 +1227,7 @@ mod tests {
                                     let off = (f32::from(is) - expected).abs();
                                     if off > worst.0 {
                                         let what = format!(
-                                            "{layer:?} {contrast} {tilt} {blend} {palette:?} \
+                                            "{layer:?} {contrast} {tilt} {min_db} {blend} {palette:?} \
                                              {theme:?} at {at}: {pixel:?} for {expected}"
                                         );
                                         worst = (off, what);
@@ -2039,5 +2060,66 @@ mod tests {
             still.bench.pass(MAIN, Vec::new());
             assert_eq!(still.linked(), after);
         }
+    }
+
+    #[test]
+    fn a_broken_field_takes_no_valid_one_with_it() {
+        use crate::{lenient, settings::Graph};
+        for broken in [
+            json!(false),
+            json!(-1),
+            json!(1e100),
+            json!({}),
+            json!([]),
+            json!(null),
+        ] {
+            for key in ["contrast", "tilt"] {
+                // Limits that both have to change, as they do not go with the usual other one.
+                for [min_hz, max_hz, min_db, max_db] in
+                    [[10.0, 25.0, -110.0, -95.0], [150.0, 290.0, 5.0, 20.0]]
+                {
+                    let broken = if (key, &broken) == ("tilt", &json!(-1)) {
+                        json!(-9)
+                    } else {
+                        broken.clone()
+                    };
+                    let saved = json!({
+                        key: broken, "min_hz": min_hz, "max_hz": max_hz, "min_db": min_db, "max_db": max_db,
+                        "seconds": 3.0,
+                    });
+                    let mut issues = [Vec::new(), Vec::new()];
+                    let view: Spectrum = lenient::read(&saved, &mut issues[0]);
+                    let bass: Bass = lenient::read(&saved, &mut issues[1]);
+                    assert_eq!(issues, [[key], [key]], "{saved}");
+                    for view in [view, bass.0] {
+                        let is = [
+                            view.min_hz,
+                            view.max_hz,
+                            view.min_db,
+                            view.max_db,
+                            view.seconds,
+                        ];
+                        assert_eq!(is, [min_hz, max_hz, min_db, max_db, 3.0], "{saved}");
+                        assert_eq!((view.contrast, view.tilt), (1.0, 0.0));
+                    }
+                }
+            }
+        }
+        let saved = json!({ "min_hz": 10.0, "max_hz": 25.0, "min_db": -110.0, "max_db": -95.0, "columns": "x" });
+        let mut issues = Vec::new();
+        let graph: Graph = lenient::read(&saved, &mut issues);
+        assert_eq!(issues, ["columns"]);
+        assert_eq!(
+            [graph.min_hz, graph.max_hz, graph.min_db, graph.max_db],
+            [10.0, 25.0, -110.0, -95.0]
+        );
+        // Limits that do not go together are still told.
+        let mut issues = Vec::new();
+        let view: Spectrum =
+            lenient::read(&json!({ "min_hz": 500.0, "max_hz": 100.0 }), &mut issues);
+        assert_eq!(
+            (view.min_hz, view.max_hz, issues),
+            (30.0, 100.0, vec!["min_hz".to_owned()])
+        );
     }
 }
