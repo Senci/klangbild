@@ -470,11 +470,12 @@ impl Viewer<'_> {
     fn menu_items(&mut self, ui: &mut Ui, look: crate::widgets::Look, id: PanelId, panel: &Panel) {
         if let Some(old) = panel.view.channel() {
             let mono = self.scene(panel).has_one_channel;
+            let reason = panels::channel_obstacle(&panel.view, mono);
             let mut channel = old;
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(9, 0))
                 .show(ui, |ui| {
-                    panels::channel_setting(ui, &look, &mut channel, mono);
+                    panels::channel_setting(ui, &look, &mut channel, reason);
                 });
             if channel != old {
                 self.cx

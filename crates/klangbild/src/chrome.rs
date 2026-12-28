@@ -608,14 +608,9 @@ impl App {
                     let audit = view == Some(&View::Audit);
                     (!audit, "A file audit has no time to share")
                 } else if matches!(action, Action::Channel(_)) {
-                    if view.is_some_and(|view| view.channel().is_none()) {
-                        (false, "Focus a spectrogram or the oscilloscope first")
-                    } else {
-                        (
-                            !panel.is_some_and(|it| self.is_mono(it.id)),
-                            "This source has only one channel",
-                        )
-                    }
+                    let panel = panel.expect("panel exists when its view exists");
+                    let reason = panels::channel_obstacle(&panel.view, self.is_mono(panel.id));
+                    (reason.is_none(), reason.unwrap_or(""))
                 } else if matches!(
                     action,
                     Action::LessTime | Action::MoreTime | Action::DefaultTime

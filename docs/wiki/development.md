@@ -1,7 +1,7 @@
 ---
 title: Development
 type: guide
-updated: 2026-12-26
+updated: 2026-12-28
 sources:
   - docs/research/rendering.md
   - docs/research/signal.md
@@ -16,6 +16,8 @@ sources:
 ## Check
 
 `scripts/check.sh` is the single gate, locally and in CI. It needs `python3` for the wiki lint and nothing beyond its standard library.
+
+Clippy checks all targets, including tests, and treats warnings as errors. The workspace also checks for redundant clones, repeated vectors that lose reserved capacity, `dbg!` and `todo!`. Test buffer capacity directly when it matters: Clippy can miss a repeat count known only at runtime.
 
 Reproduce unbounded memory use only under a hard limit, for example `systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0`.
 

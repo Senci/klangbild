@@ -2189,7 +2189,7 @@ mod tests {
 
         // Setting aside finds a name too, and takes no existing one.
         fs::write(&path, "theirs").unwrap();
-        let mut saver = Saver::new(path.clone(), &Document::default(), true, || {});
+        let mut saver = Saver::new(path, &Document::default(), true, || {});
         saver.set_aside();
         assert!(saver.finish(), "{:?}", saver.take_error());
         let kept = fs::canonicalize(&second).unwrap();

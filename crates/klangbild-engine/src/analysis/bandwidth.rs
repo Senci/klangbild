@@ -32,7 +32,7 @@ impl BandwidthMeter {
             rate,
             channels,
             stft: Stft::new(1, SIZE, SIZE),
-            frames: vec![Vec::with_capacity(SIZE); channels],
+            frames: (0..channels).map(|_| Vec::with_capacity(SIZE)).collect(),
             frame: [0.0],
             total: vec![0.0; SIZE / 2 + 1],
             current: vec![0.0; SIZE / 2 + 1],
@@ -153,4 +153,17 @@ fn median(values: &[f64]) -> f64 {
     sorted.sort_by(f64::total_cmp);
     let n = sorted.len();
     (sorted[(n - 1) / 2] + sorted[n / 2]) / 2.0
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn every_channel_frame_is_preallocated() {
+        for channels in [1, 2] {
+            let meter = BandwidthMeter::new(48_000, channels);
+            assert!(meter.frames.iter().all(|frame| frame.capacity() >= SIZE));
+        }
+    }
 }

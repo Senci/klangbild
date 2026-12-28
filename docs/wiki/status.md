@@ -1,7 +1,7 @@
 ---
 title: Status
 type: status
-updated: 2026-12-27
+updated: 2026-12-28
 sources:
   - docs/architecture.md
 ---
@@ -40,6 +40,10 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Musical note, octave and cents for the crosshair frequency
+- [x] Optional Mid + Side spectrogram blend with stereo level and component readings
+- [x] Per-channel analysis buffers reserve their full window; solid spectrum curves reuse their points
+- [x] Live integrated LUFS reading requests a reset of all live meters, with scope explained
 - [x] Spectrum graph with 500 ms mean and 1 s maximum, linked to moment and frequency
 - [x] Waveform panel with running RMS on the shared time axis; texts for screen readers on every plot
 - [x] Only files that Klangbild wrote are read and replaced as settings; a copy is kept if saving would drop anything

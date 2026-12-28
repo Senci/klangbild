@@ -37,12 +37,26 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
             (time, link.reading.as_ref())
         }
     };
-    let name = format!("{}: {time}", title(panel, &link.scene));
+    // A linked crosshair may mark a frequency without a local tooltip.
+    let linked_frequency = match (reading, link.mark.hz, &panel.view) {
+        (None, Some([low, high]), View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_))
+            if low == high =>
+        {
+            Some(format!("Cursor {}", crate::widgets::cursor_frequency(low)))
+        }
+        _ => None,
+    };
+    let reading = reading.map(String::as_str).or(linked_frequency.as_deref());
+    let mut name = format!("{}: {time}", title(panel, &link.scene));
+    if matches!(&panel.view, View::Spectrogram(view) if view.mid_side) {
+        name.push_str(". ");
+        name.push_str(super::spectrum::MID_SIDE_HELP);
+    }
     ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
         node.set_role(Role::Figure);
         node.set_label(name);
         if let Some(reading) = reading {
-            node.set_value(reading.as_str());
+            node.set_value(reading);
         }
     });
 }

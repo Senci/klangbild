@@ -2194,6 +2194,60 @@ pub mod tests {
     }
 
     #[test]
+    fn blend_blocks_channel_actions_until_turned_off() {
+        use crate::settings::ChannelMode;
+        let mut bench = Bench::new("blend-channel-guard");
+        let mut panel = Panel::new(View::new(Kind::Spectrogram));
+        let id = panel.id;
+        if let View::Spectrogram(view) = &mut panel.view {
+            view.channel = ChannelMode::Left;
+            view.mid_side = true;
+        }
+        let mut layout = bench.app.workspace.capture();
+        layout.windows[0].space.root = Some(Node::tabs(vec![panel]));
+        bench.app.workspace.apply(&layout);
+        bench.settle();
+        let action = Action::Channel(ChannelMode::Right);
+        let reason = "Channel choice resumes when Mid + Side is off.";
+        assert_eq!(bench.app.obstacle(action, MAIN), Some(reason));
+        bench
+            .app
+            .document
+            .settings
+            .shortcuts
+            .insert("channel-right".into(), Some("Ctrl+J".into()));
+        bench.app.keymap = Keymap::new(&bench.app.document.settings.shortcuts);
+        let key = Event::Key {
+            key: Key::J,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        bench.pass(MAIN, vec![key.clone()]);
+        assert_eq!(bench.notice(), reason);
+        bench.run(Command::On(id, action));
+        assert_eq!(
+            bench.app.workspace.panel_mut(id).unwrap().view.channel(),
+            Some(ChannelMode::Left)
+        );
+        if let View::Spectrogram(view) = &mut bench.app.workspace.panel_mut(id).unwrap().view {
+            view.mid_side = false;
+        }
+        assert_eq!(bench.app.obstacle(action, MAIN), None);
+        let mut release = key.clone();
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        bench.pass(MAIN, vec![release]);
+        bench.pass(MAIN, vec![key]);
+        assert_eq!(
+            bench.app.workspace.panel_mut(id).unwrap().view.channel(),
+            Some(ChannelMode::Right)
+        );
+    }
+
+    #[test]
     fn actions_say_that_they_need_a_panel() {
         let mut bench = Bench::new("empty");
         // Only a frozen picture can be moved.

@@ -220,6 +220,9 @@ impl Checked for Settings {
 /// Display settings of a spectrogram or Mel panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spectrum {
+    /// Simultaneous Mid + Side colour blend. Spectrogram only; never changes the channel choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mid_side: bool,
     #[serde(
         default = "ChannelMode::usual",
         skip_serializing_if = "ChannelMode::is_usual"
@@ -242,6 +245,7 @@ pub struct Spectrum {
 impl Default for Spectrum {
     fn default() -> Self {
         Self {
+            mid_side: false,
             channel: ChannelMode::Stereo,
             scale: Scale::Log,
             min_hz: 30.0,

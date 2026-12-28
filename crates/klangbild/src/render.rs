@@ -29,6 +29,9 @@ use crate::{
 
 const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
+mod mid_side;
+pub use mid_side::colour as mid_side_colour;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct HistoryView {
@@ -40,7 +43,8 @@ pub struct HistoryView {
     pub level_offset: f32,
     pub logarithmic: u32,
     pub palette: u32,
-    pub _padding: [f32; 2],
+    /// Mid + Side blend enabled, light theme enabled.
+    pub blend: [f32; 2],
     pub gap: [f32; 4],
 }
 
@@ -179,6 +183,7 @@ enum PanelResources {
         bind_group: wgpu::BindGroup,
         /// Which of the textures it is bound to.
         ring: Weak<Mutex<Ring>>,
+        side: Weak<Mutex<Ring>>,
     },
     Lines(Lines),
     Phosphor(Box<Phosphor>),
@@ -252,7 +257,7 @@ impl Gpu {
         let is_held = |ring: &Weak<_>| ring.strong_count() > 0;
         self.histories.retain(|history| is_held(&history.ring));
         self.panels.retain(|_, panel| match panel {
-            PanelResources::History { ring, .. } => is_held(ring),
+            PanelResources::History { ring, side, .. } => is_held(ring) && is_held(side),
             _ => true,
         });
     }
@@ -265,7 +270,7 @@ impl Gpu {
 
         let uint = Some(wgpu::TextureSampleType::Uint);
         let float = Some(wgpu::TextureSampleType::Float { filterable: false });
-        let history_layout = bindings(device, &[None, uint, float, uint]);
+        let history_layout = bindings(device, &[None, uint, float, uint, uint]);
         let trace_layout = bindings(device, &[None]);
         let phosphor_layout = bindings(device, &[None, float]);
 
@@ -485,6 +490,29 @@ fn bind(
         layout,
         entries: &entries,
     })
+}
+
+impl Gpu {
+    /// Upload each projection only once, shared by ordinary and blended panels alike.
+    fn fetch_history(
+        &mut self,
+        source: &Arc<Mutex<Ring>>,
+        total: u64,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<()> {
+        let own = Arc::downgrade(source);
+        let ring = source.lock().expect("never poisoned");
+        let known = self.histories.iter().position(|it| it.ring.ptr_eq(&own));
+        let mut history = match known {
+            Some(at) => self.histories.swap_remove(at),
+            None => HistoryTexture::new(source, ring.bins(), device)?,
+        };
+        let original = self.histories.iter().find(|it| ring.is_copy_of(&it.ring));
+        let ready = history.sync(&ring, total, original, device, queue);
+        self.histories.push(history);
+        ready.then_some(())
+    }
 }
 
 impl HistoryTexture {
@@ -735,6 +763,8 @@ impl Phosphor {
 pub struct HistoryPaint {
     pub panel: PanelId,
     pub ring: Arc<Mutex<Ring>>,
+    /// Reuses the existing Side history; no combined CPU/GPU history is built.
+    pub side: Option<Arc<Mutex<Ring>>>,
     /// Rows in the ring at that time.
     pub total: u64,
     pub columns: Vec<Column>,
@@ -800,30 +830,37 @@ impl HistoryPaint {
     /// Brings everything to the card that the picture needs, or returns `false` if it does not fit.
     fn fetch(&self, gpu: &mut Gpu, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let own = Arc::downgrade(&self.ring);
-        let ring = self.ring.lock().expect("never poisoned");
-        let known = gpu.histories.iter().position(|it| it.ring.ptr_eq(&own));
-        let history = match known {
-            Some(at) => Some(gpu.histories.swap_remove(at)),
-            None => HistoryTexture::new(&self.ring, ring.bins(), device),
-        };
-        let Some(mut history) = history else {
+        let side_ring = self.side.as_ref().unwrap_or(&self.ring);
+        let side_own = Arc::downgrade(side_ring);
+        let Some(()) = gpu.fetch_history(&self.ring, self.total, device, queue) else {
             return false;
         };
-        let mut others = gpu.histories.iter();
-        let original = others.find(|it| ring.is_copy_of(&it.ring));
-        let ready = history.sync(&ring, self.total, original, device, queue);
-        drop(ring);
-        gpu.histories.push(history);
-        let Some(history) = gpu.histories.last().filter(|_| ready) else {
+        // Fetching the second history may reorder the vector. Find both again afterwards.
+        if !Arc::ptr_eq(&self.ring, side_ring)
+            && gpu
+                .fetch_history(side_ring, self.total, device, queue)
+                .is_none()
+        {
             return false;
-        };
+        }
+        let history = gpu
+            .histories
+            .iter()
+            .find(|it| it.ring.ptr_eq(&own))
+            .unwrap();
+        let side = gpu
+            .histories
+            .iter()
+            .find(|it| it.ring.ptr_eq(&side_own))
+            .unwrap();
         let checked = history.check(&self.columns, self.total);
+        let checked = side.check(&checked, self.total);
 
         let width = self.columns.len().max(1) as u32;
         let current = matches!(
             gpu.panels.get(&self.panel),
-            Some(PanelResources::History { ring, columns, .. })
-                if ring.ptr_eq(&own) && columns.width() == width
+            Some(PanelResources::History { ring, side, columns, .. })
+                if ring.ptr_eq(&own) && side.ptr_eq(&side_own) && columns.width() == width
         );
         if !current {
             let resources = attempt(device, || {
@@ -839,6 +876,7 @@ impl HistoryPaint {
                         wgpu::BindingResource::TextureView(
                             &columns.create_view(&Default::default()),
                         ),
+                        wgpu::BindingResource::TextureView(&side.view),
                     ],
                 );
                 PanelResources::History {
@@ -846,6 +884,7 @@ impl HistoryPaint {
                     columns,
                     bind_group,
                     ring: own,
+                    side: side_own,
                 }
             });
             let Some(resources) = resources else {
@@ -1079,6 +1118,13 @@ mod tests {
 
         /// Draws with the real shader and returns the brightness of every pixel, row by row.
         fn draw(&mut self, paint: &HistoryPaint) -> Vec<u32> {
+            self.draw_rgb(paint)
+                .iter()
+                .map(|rgb| rgb.iter().map(|v| u32::from(*v)).sum())
+                .collect()
+        }
+
+        fn draw_rgb(&mut self, paint: &HistoryPaint) -> Vec<[u8; 3]> {
             let size = [WIDTH as u32, HEIGHT as u32];
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 size: extent(size[0], size[1]),
@@ -1141,9 +1187,7 @@ mod tests {
             let bytes = buffer.get_mapped_range(..).unwrap();
             let line = |y: usize| &bytes[256 * y..][..4 * WIDTH];
             let pixels = (0..HEIGHT).flat_map(|y| line(y).as_chunks::<4>().0);
-            pixels
-                .map(|pixel| pixel[..3].iter().map(|part| u32::from(*part)).sum())
-                .collect()
+            pixels.map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect()
         }
     }
 
@@ -1159,7 +1203,7 @@ mod tests {
             level_offset: (low + 100.0) / range,
             logarithmic: 0,
             palette: palette_row(Palette::ALL[0], Theme::Dark),
-            _padding: [0.0; 2],
+            blend: [0.0; 2],
             gap: [0.3, 0.3, 0.3, 0.35],
         }
     }
@@ -1220,6 +1264,7 @@ mod tests {
             HistoryPaint {
                 panel: 1,
                 ring: Arc::clone(&self.ring),
+                side: None,
                 total: self.ring.lock().unwrap().total(),
                 columns: self
                     .timeline
@@ -1253,6 +1298,128 @@ mod tests {
             history.push(&levels);
         }
         history
+    }
+
+    #[test]
+    fn mid_side_gpu_uses_mean_power_and_a_neutral_equal_hue() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let luma = |rgb: [u8; 3]| {
+            0.2126 * f32::from(rgb[0]) + 0.7152 * f32::from(rgb[1]) + 0.0722 * f32::from(rgb[2])
+        };
+        for light in [false, true] {
+            let mut colours = Vec::new();
+            // Same stereo-equivalent mean level: pure Mid, equal, pure Side.
+            for (mid, side) in [(-3.0103, -110.0), (-6.0206, -6.0206), (-110.0, -3.0103)] {
+                let mut m = History::new(BINS);
+                let mut s = History::new(BINS);
+                for _ in 0..WIDTH {
+                    m.push(&[mid; BINS]);
+                    s.push(&[side; BINS]);
+                }
+                let mut paint = m.picture(1.0, 0.0, view());
+                paint.side = Some(Arc::clone(&s.ring));
+                paint.view.blend = [1.0, f32::from(light)];
+                colours.push(screen.draw_rgb(&paint)[WIDTH * HEIGHT / 2]);
+            }
+            let [mid, equal, side] = colours.as_slice() else {
+                unreachable!()
+            };
+            assert!(mid[2] > mid[0], "Mid is blue: {colours:?}");
+            assert!(side[0] > side[2], "Side is amber: {colours:?}");
+            assert!(
+                equal[0].abs_diff(equal[2]) <= 1,
+                "equal is neutral: {colours:?}"
+            );
+            assert!((luma(*mid) - luma(*equal)).abs() < 1.5, "{colours:?}");
+            assert!((luma(*side) - luma(*equal)).abs() < 1.5, "{colours:?}");
+        }
+    }
+
+    #[test]
+    fn mid_side_gpu_matches_hover_for_compression_interpolation_wrap_and_freeze() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let (mut m, mut s) = (History::new(BINS), History::new(BINS));
+        // Wrap the GPU ring. Distinct Mid/Side ridges at different times AND frequencies.
+        for row in 0..HISTORY + 160 {
+            let mid: Vec<_> = (0..BINS)
+                .map(|bin| {
+                    if bin == row % BINS {
+                        -3.0
+                    } else {
+                        -55.0 - (bin % 7) as f32
+                    }
+                })
+                .collect();
+            let side: Vec<_> = (0..BINS)
+                .map(|bin| {
+                    if bin == (row + 1) % BINS {
+                        -4.0
+                    } else {
+                        -65.0 - (bin % 5) as f32
+                    }
+                })
+                .collect();
+            m.push(&mid);
+            s.push(&side);
+        }
+        for light in [false, true] {
+            for per_px in [0.35, 1.0, 7.0] {
+                for axis in [[0.0, BINS as f32], [20.1, 20.8]] {
+                    let mut view = view();
+                    view.axis = axis;
+                    view.blend = [1.0, f32::from(light)];
+                    let mut paint = m.picture(per_px, 3.2, view);
+                    paint.side = Some(Arc::clone(&s.ring));
+                    let pixels = screen.draw_rgb(&paint);
+                    let mid = m.ring.lock().unwrap();
+                    let side = s.ring.lock().unwrap();
+                    for y in 0..HEIGHT {
+                        for x in 0..WIDTH {
+                            let read = view.read_pair(&mid, &side, &paint.columns, [x, y]);
+                            let db = read.peak.level.unwrap();
+                            let stored = 1.0 + (db + 110.0) * (65534.0 / 130.0);
+                            let unit =
+                                (stored * view.level_scale + view.level_offset).clamp(0.0, 1.0);
+                            let expected =
+                                mid_side_colour(read.side_fraction.unwrap_or(0.5), unit, light);
+                            for (actual, expected) in pixels[y * WIDTH + x].iter().zip(expected) {
+                                assert!(
+                                    (f32::from(*actual) - expected * 255.0).abs() < 1.5,
+                                    "{light} {per_px} {axis:?} {x},{y}: {:?} {expected}",
+                                    pixels[y * WIDTH + x]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (held_m, held_s) = (m.hold(), s.hold());
+        let mut held = held_m.picture(2.0, 1.0, view());
+        held.view.blend = [1.0, 0.0];
+        held.side = Some(Arc::clone(&held_s.ring));
+        let before = screen.draw_rgb(&held);
+        for _ in 0..HISTORY + 1 {
+            m.push(&[-90.0; BINS]);
+            s.push(&[-2.0; BINS]);
+        }
+        assert_eq!(
+            screen.draw_rgb(&held),
+            before,
+            "both held histories stay fixed"
+        );
+        let mut fresh = Screen::new().unwrap();
+        assert_eq!(
+            fresh.draw_rgb(&held),
+            before,
+            "held copy uploads both histories correctly"
+        );
     }
 
     #[test]
@@ -1438,6 +1605,7 @@ mod tests {
                 let paint = HistoryPaint {
                     panel: panel as PanelId + 1,
                     ring,
+                    side: None,
                     total,
                     columns: signal.columns(projection, &strip).0,
                     view: view(),
@@ -1601,6 +1769,7 @@ mod tests {
                         panel,
                         total,
                         ring,
+                        side: None,
                         columns: signal.columns(projection, &strip).0,
                         view: view(),
                         refused: false,

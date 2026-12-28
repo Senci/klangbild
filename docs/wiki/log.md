@@ -1,7 +1,7 @@
 ---
 title: Log
 type: log
-updated: 2026-12-27
+updated: 2026-12-28
 sources: []
 ---
 
@@ -215,3 +215,22 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Astra 6.3 confirmed the levels in 31,000 comparisons with its own calculation (worst error 0.001 dB) and passed the last waveform fixes. It found six blockers in how the graph chose column, moment and channel, and in the legend under a hover header.
 - Opus 5.6 fixed them with one decision per frame, and the small points. The lead ran 12 of Astra's cases on the result: all give the right result. In one, the check of the printed frequency was replaced by the position of the dot, because names have more digits now.
 - The last fixes have not been read by a second model.
+
+## 2026-12-28 | build | Live loudness reset
+
+- The live integrated reading requests the existing meter reset, with hover scope, keyboard focus and brief request feedback. The worker starts fresh measurements without restarting the stream.
+- Tested with synthetic input and a headless UI; real audio, a desktop and a screen reader were not tested.
+
+## 2026-12-28 | build | Analysis buffers and spectrum drawing
+
+- Reserve each channel separately for the FFT and bandwidth meter. Tests check the capacity for mono and stereo.
+- Draw the mean first without sorting a temporary list. Solid curves hand their points to the painter without copying; a test checks allocation reuse.
+- Added [workspace Clippy checks](development.md#check). No claim about overall frame time or live CPU load.
+
+## 2026-12-28 | build | Mid + Side spectrogram
+
+- Added a per-panel blend with paired Mid and Side readings, a balance legend and stereo-mean brightness. Mono is labelled separately. See [rendering](rendering.md).
+
+## 2026-12-28 | build | Musical crosshair
+
+- Spectrogram, Mel and spectrum graph readings now relate cursor frequency to the nearest note. This is a conversion, not pitch detection.
