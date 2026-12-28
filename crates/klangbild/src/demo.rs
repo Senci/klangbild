@@ -1905,4 +1905,79 @@ mod tests {
             assert!(shown.contains("max not ready"), "{holes}: {shown}");
         }
     }
+
+    #[test]
+    fn mean_and_maximum_of_the_graph_hold_nothing_after_the_cursor() {
+        const S: usize = RATE;
+        let attack = 98_401 + S;
+        let mut played = Played::new("graph-attack");
+        played.switch();
+        let max = |view: &mut crate::settings::Graph| (view.mean, view.max) = (true, true);
+        played.bench.app.edit_graph(played.panel, max);
+        played.bench.settle();
+        played.play(
+            attack + 2 * S,
+            move |at| if at < attack { 0.005 } else { 0.5 },
+        );
+        let size = played.bench.feed_lock().live.now().bins() * 2 - 2;
+        // The level of the tone in one window, from nothing but the samples.
+        let level = |played: &Played, from: usize| {
+            let turn = std::f64::consts::TAU / size as f64;
+            let (mut sum, mut weight) = ((0.0, 0.0), 0.0);
+            for (n, sample) in played.samples[from..from + size].iter().enumerate() {
+                let window = 0.5 - 0.5 * (turn * n as f64).cos();
+                let (sin, cos) = (std::f64::consts::TAU * n as f64 / 32.0).sin_cos();
+                sum.0 += f64::from(*sample) * window * cos;
+                sum.1 += f64::from(*sample) * window * sin;
+                weight += window;
+            }
+            4.0 * (sum.0 * sum.0 + sum.1 * sum.1) / (weight * weight)
+        };
+        // All windows of a time whose last sample is before a moment.
+        let expected = |played: &Played, moment: usize, seconds: f64| {
+            let last = (moment - size) / 512;
+            let count = (seconds * S as f64 / 512.0).ceil() as usize;
+            let powers = (last + 1 - count..=last).map(|row| level(played, row * 512));
+            powers.collect::<Vec<_>>()
+        };
+        let db = |power: f64| crate::widgets::number(10.0 * power.log10() as f32, 1);
+        for frozen in [false, true] {
+            if frozen {
+                played.bench.act(crate::action::Action::Freeze);
+            }
+            for moment in [
+                attack - 700,
+                attack - 1,
+                attack,
+                attack + 700,
+                attack + 9000,
+            ] {
+                let shown = played.read(Some(moment));
+                let mean = expected(&played, moment, 0.5);
+                let mean = db(mean.iter().sum::<f64>() / mean.len() as f64);
+                let max = db(expected(&played, moment, 1.0)
+                    .into_iter()
+                    .fold(0.0, f64::max));
+                assert!(
+                    shown.contains(&format!("mean {mean} dB")),
+                    "{moment} {mean}: {shown}"
+                );
+                assert!(
+                    shown.contains(&format!("max {max} dB")),
+                    "{moment} {max}: {shown}"
+                );
+                if moment <= attack {
+                    assert_eq!((&*mean, &*max), ("\u{2212}46.0", "\u{2212}46.0"));
+                }
+            }
+        }
+        // A picture that is held at an earlier edge ends there in the same way.
+        played
+            .bench
+            .feed_lock()
+            .live
+            .look_at(attack as f64 - 1.0, 1000.0);
+        let shown = played.read(None);
+        assert!(shown.contains("max \u{2212}46.0 dB"), "{shown}");
+    }
 }

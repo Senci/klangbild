@@ -222,6 +222,17 @@ impl Shown {
         self.at
     }
 
+    /// Up to where the audio goes that may be in what is before this spectrum. With the cursor that
+    /// is its moment, and otherwise the end of what is behind the last spectrum on screen.
+    fn until(&self, signal: &Signal) -> Option<f64> {
+        let at = self.at?;
+        if self.state == State::Chosen {
+            return Some(at);
+        }
+        let end = at + signal.timeline.window(Series::Main) as f64 / 2.0;
+        Some(signal.heard_until().map_or(end, |heard| heard.min(end)))
+    }
+
     pub fn mono(&self) -> Option<bool> {
         self.mono
     }
@@ -415,14 +426,17 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let partition = Partition::new(axis, columns, bins, signal.sample_rate());
     let needed = partition.needed();
     let traces = shown.at.map(|at| {
-        let slice = signal.slice(view.channel.projection(), at)?;
+        let projection = view.channel.projection();
+        // Each one holds the rows, so there is never more than one at a time.
+        let mut levels = Some(signal.slice(projection, at)?.levels(&needed));
+        let before = signal.slice_before(projection, shown.until(signal).unwrap_or(at));
         let curves = Curve::ALL.into_iter().filter(|curve| curve.is_on(view));
         let traces = curves.map(|curve| Trace {
             curve,
             levels: match curve {
-                Curve::Live => Some(slice.levels(&needed)),
-                Curve::Mean => slice.mean(MEAN, &needed),
-                Curve::Highest => slice.highest(HIGHEST, &needed),
+                Curve::Live => levels.take(),
+                Curve::Mean => before.as_ref().and_then(|it| it.mean(MEAN, &needed)),
+                Curve::Highest => before.as_ref().and_then(|it| it.highest(HIGHEST, &needed)),
             },
         });
         Ok(traces.collect::<Vec<_>>())
@@ -1563,14 +1577,15 @@ mod tests {
         let (text, all, _) = look(394);
         assert_eq!(text, "");
         assert!(all.contains(&"Not analysed".to_owned()), "{all:?}");
-        // The first one after each gap, and when each window is full.
+        // The first one after each gap, and when each window is full. Half of a spectrum, which is two
+        // rows, is after its moment and does not count yet.
         for start in [240, 400] {
             for (rows, mean, highest) in [
                 (1, false, false),
-                (46, false, false),
-                (47, true, false),
-                (93, true, false),
-                (94, true, true),
+                (48, false, false),
+                (49, true, false),
+                (95, true, false),
+                (96, true, true),
             ] {
                 let (text, all, curves) = look(start + rows - 1);
                 assert!(text.contains("\u{2212}40.0 dBFS") && curves > 0, "{text}");

@@ -818,6 +818,26 @@ impl Signal {
         })
     }
 
+    /// The last spectrum that has nothing after a position in it. `None` if the one that should end
+    /// there is missing, or if it is of another source.
+    pub fn slice_before(&self, projection: Projection, position: f64) -> Option<Slice<'_>> {
+        let main = Series::Main;
+        let hop = self.timeline.hop(main);
+        // Rows stand at the middle of their samples.
+        let latest = position - self.timeline.window(main) as f64 / 2.0;
+        let near = self.timeline.row_from(main, latest, false)?;
+        let centre = if near <= latest {
+            near
+        } else {
+            self.timeline.row_from(main, near - hop, false)?
+        };
+        let era = |at| self.timeline.moment(at).map(|it| it.era);
+        if latest - centre >= hop || era(centre) != era(position) {
+            return None;
+        }
+        self.slice(projection, centre).ok()
+    }
+
     /// The mean of what was up to a position, at most as long as a reference takes. It is one unbroken
     /// run and has the rows that a reference would have of these samples. Rows can be missing for more
     /// reasons than a loss, and nobody tells all of them, so only their places decide.
