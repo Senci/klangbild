@@ -8,7 +8,7 @@ use klangbild_core::{AnalysisConfig, Demand, PROFILE_BANDS, Profile};
 use super::*;
 use crate::{
     analysis::Analyzer,
-    audit::tests::{Wav, float_wav, wav, wav_at},
+    audit::tests::{Wav, flac, float_wav, raw, wav, wav_at},
 };
 
 fn done(state: ProfileState) -> Profile {
@@ -192,4 +192,16 @@ fn a_file_job_ends_at_every_read() {
             }
         }
     }
+}
+
+#[test]
+fn a_reference_from_a_file_with_an_open_end_says_so() {
+    for (length, end) in [(0, ProfileEnd::OpenEnd), (96_000, ProfileEnd::Complete)] {
+        let file = raw(&format!("open-{length}.flac"), &flac(500, length));
+        let profile = done(whole(&file, Projection::Stereo).unwrap());
+        assert_eq!((profile.end, profile.rows), (end, 43));
+    }
+    let file = raw("cut-open.flac", &flac(300, 96_000));
+    let profile = done(whole(&file, Projection::Stereo).unwrap());
+    assert_eq!(profile.end, ProfileEnd::Interrupted);
 }

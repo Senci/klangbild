@@ -982,6 +982,7 @@ pub mod tests {
             format,
             frames: 480_000,
             incomplete: true,
+            open_end: false,
             meters,
             bandwidth: Default::default(),
         });
@@ -1272,6 +1273,25 @@ pub mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_audit_says_that_an_end_is_not_confirmed_without_calling_it_a_fault() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(Default::default(), vec2(500.0, 900.0));
+        for (incomplete, open_end) in [(false, false), (false, true), (true, false)] {
+            let mut live = live(2);
+            let report = live.audit.report.as_mut().unwrap();
+            (report.incomplete, report.open_end) = (incomplete, open_end);
+            let shown = painted(&ctx, rect, &View::Audit, &mut live, look()).join("|");
+            let says = shown.contains("does not say how long it should be");
+            assert_eq!(says, open_end, "{shown}");
+            assert_eq!(
+                shown.contains("could not be decoded"),
+                incomplete,
+                "{shown}"
+            );
         }
     }
 }

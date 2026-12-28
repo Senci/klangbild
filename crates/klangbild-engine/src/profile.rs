@@ -118,13 +118,9 @@ pub(crate) fn measure(
 ) -> Result<ProfileState, String> {
     let is_ended = || ask() != RUN;
     let stopped = || "stopped before anything was read".to_owned();
-    let Track {
-        mut reader,
-        mut decoder,
-        id: track,
-        expected,
-        ..
-    } = Track::open(path, is_ended).map_err(|error| if is_ended() { stopped() } else { error })?;
+    let mut track =
+        Track::open(path, is_ended).map_err(|error| if is_ended() { stopped() } else { error })?;
+    let expected = track.expected;
 
     let mut capture: Option<(Capture, u32, usize)> = None;
     let mut samples: Vec<f32> = Vec::new();
@@ -134,15 +130,12 @@ pub(crate) fn measure(
         if is_ended() {
             break false;
         }
-        let packet = match reader.next_packet() {
+        let packet = match track.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break true,
             Err(_) => break false,
         };
-        if packet.track_id != track {
-            continue;
-        }
-        let buffer = match decoder.decode(&packet) {
+        let buffer = match track.decoder.decode(&packet) {
             Ok(buffer) => buffer,
             // Before the first sample there is nothing that others could be joined to.
             Err(Error::DecodeError(_) | Error::IoError(_)) if capture.is_none() => continue,
@@ -188,6 +181,7 @@ pub(crate) fn measure(
     };
     let is_short = expected.is_some_and(|n| capture.frames() + tolerance(lossless) < n);
     let end = match is_whole && !is_short {
+        true if expected.is_none() => ProfileEnd::OpenEnd,
         true => ProfileEnd::Complete,
         // A read that failed because of it must not pass for a damaged file.
         false if is_ended() => ProfileEnd::Stopped,

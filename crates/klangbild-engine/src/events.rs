@@ -205,6 +205,7 @@ mod tests {
             },
             frames,
             incomplete: false,
+            open_end: false,
             meters: Meters::default(),
             bandwidth: Reading::Unavailable,
         })

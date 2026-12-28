@@ -228,6 +228,9 @@ fn report_view(ui: &mut Ui, report: &AuditReport, cx: &mut PanelCx<'_>) {
     if report.incomplete {
         let text = "Parts of the file could not be decoded. Readings marked * cover the rest.";
         note(ui, text, tokens.warning);
+    } else if report.open_end {
+        let text = "The file does not say how long it should be, so a missing end would not show.";
+        note(ui, text, tokens.text_faint);
     }
 
     ui.add_space(6.0);

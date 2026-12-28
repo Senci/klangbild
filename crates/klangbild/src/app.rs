@@ -20,7 +20,9 @@ use eframe::{
     egui_wgpu::RenderState,
 };
 use egui_dock::DockArea;
-use klangbild_core::{AnalysisConfig, Command as EngineCommand, Engine, SourceId, Waker};
+use klangbild_core::{
+    AnalysisConfig, Command as EngineCommand, Engine, ProfileEnd, SourceId, Waker,
+};
 
 use crate::{
     action::{Action, Chord, Keymap},
@@ -1995,9 +1997,9 @@ impl App {
         };
         let entry = references
             .find(&id)
-            .map(|it| (it.reference(), it.obstacle()));
+            .map(|it| (it.reference(), it.obstacle(), it.profile.end));
         drop(feed);
-        let Some((reference, obstacle)) = entry else {
+        let Some((reference, obstacle, end)) = entry else {
             return;
         };
         // One step to undo, which brings back the one before it.
@@ -2009,7 +2011,12 @@ impl App {
         self.notice = Some(match obstacle {
             Some(why) => Notice::brief(why),
             None => {
-                let text = "The reference is ready. It is kept once it has a name";
+                let text = if end == ProfileEnd::OpenEnd {
+                    "The reference is ready, but its file does not say how long it should be. It is \
+                     kept once it has a name"
+                } else {
+                    "The reference is ready. It is kept once it has a name"
+                };
                 Notice::offering(text, Offer::Name(id))
             }
         });

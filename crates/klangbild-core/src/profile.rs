@@ -98,8 +98,10 @@ impl BandSum {
         } = *self;
         let Some([mean, max]) = self.levels() else {
             let why = match end {
-                ProfileEnd::Complete if rows >= PROFILE_MIN_ROWS => "too little signal",
-                ProfileEnd::Complete => "too short",
+                ProfileEnd::Complete | ProfileEnd::OpenEnd if rows >= PROFILE_MIN_ROWS => {
+                    "too little signal"
+                }
+                ProfileEnd::Complete | ProfileEnd::OpenEnd => "too short",
                 ProfileEnd::Stopped => "stopped too early",
                 ProfileEnd::Interrupted => "interrupted too early",
             };
@@ -142,6 +144,9 @@ pub enum ProfileEnd {
     Complete,
     /// Ended early by [`EndProfile`](crate::Command::EndProfile).
     Stopped,
+    /// All that the file has, but nothing in it says how long it should be. Its end could be
+    /// missing without a trace, which is no fault that anybody has seen.
+    OpenEnd,
     /// Samples were lost, the source or its format changed, or the rest of the file cannot
     /// be read. It covers what came before.
     Interrupted,

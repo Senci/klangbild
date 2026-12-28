@@ -401,6 +401,9 @@ pub struct AuditReport {
     pub frames: u64,
     /// Decoding errors or gaps occurred; whole-file readings are partial.
     pub incomplete: bool,
+    /// Nothing in the file says how long it should be, so nobody can tell whether its end is
+    /// missing. That is usual for some formats and no fault.
+    pub open_end: bool,
     pub meters: Meters,
     pub bandwidth: Reading<Bandwidth>,
 }

@@ -66,6 +66,9 @@ struct Stored {
     active_rows: u32,
     /// Whether the user ended it before all was measured.
     stopped: bool,
+    /// Whether the file that it was measured from did not say how long it should be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    open_end: bool,
     /// Linear power per band, or nothing where the rate leaves none.
     mean: Vec<Option<f32>>,
     max: Vec<Option<f32>>,
@@ -94,6 +97,7 @@ fn to_text(name: &str, profile: &Profile) -> String {
         rows: profile.rows,
         active_rows: profile.active_rows,
         stopped: profile.end == ProfileEnd::Stopped,
+        open_end: profile.end == ProfileEnd::OpenEnd,
         mean: powers(&profile.mean),
         max: powers(&profile.max),
     };
@@ -160,10 +164,10 @@ fn check(value: &Value) -> Result<(String, Profile), String> {
         frames: stored.frames,
         rows: stored.rows,
         active_rows: stored.active_rows,
-        end: if stored.stopped {
-            ProfileEnd::Stopped
-        } else {
-            ProfileEnd::Complete
+        end: match (stored.stopped, stored.open_end) {
+            (true, _) => ProfileEnd::Stopped,
+            (_, true) => ProfileEnd::OpenEnd,
+            _ => ProfileEnd::Complete,
         },
         mean,
         max,
@@ -1167,6 +1171,40 @@ mod tests {
                 "{}",
                 bench.notice()
             );
+        }
+    }
+
+    #[test]
+    fn a_file_without_a_length_is_told_and_remembered() {
+        let mut bench = Bench::new("reference-open-end");
+        let spectrum = serde_json::json!({ "tabs": [{ "kind": "spectrum" }], "active": 0 });
+        let window = serde_json::json!({ "number": 1, "root": spectrum });
+        bench.arrange(serde_json::json!({ "windows": [window] }));
+        let panel = bench.app.workspace.panels().next().unwrap().id;
+        for end in [
+            ProfileEnd::OpenEnd,
+            ProfileEnd::Complete,
+            ProfileEnd::Stopped,
+        ] {
+            let profile = Profile {
+                end,
+                ..profile(F, Projection::Stereo, level)
+            };
+            measured(&mut bench, panel, profile);
+            let says = |text: &str| text.contains("does not say how long it should be");
+            assert_eq!(
+                says(&bench.notice()),
+                end == ProfileEnd::OpenEnd,
+                "{}",
+                bench.notice()
+            );
+            name_it(&mut bench, "Mix");
+            let id = chosen(&bench, panel).unwrap().id;
+            let (again, problem) = References::load(&bench.file());
+            assert_eq!(problem, None);
+            assert_eq!(again.find(&id).unwrap().profile.end, end);
+            let text = fs::read_to_string(again.path(&id)).unwrap();
+            assert_eq!(text.contains("open_end"), end == ProfileEnd::OpenEnd);
         }
     }
 }

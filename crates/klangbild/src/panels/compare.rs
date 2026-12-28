@@ -1220,6 +1220,10 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
 fn details(profile: &Profile) -> String {
     let end = match profile.end {
         ProfileEnd::Complete => "",
+        ProfileEnd::OpenEnd => {
+            ". Its file does not say how long it should be, so a missing end would \
+                                not show"
+        }
         ProfileEnd::Stopped => ", stopped early",
         ProfileEnd::Interrupted => ", interrupted",
     };
