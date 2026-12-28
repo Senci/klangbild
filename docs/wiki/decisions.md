@@ -61,5 +61,6 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 46 | 2026-12-28 | File references are measured on their own thread, by the same reducer as live ones | Live analysis goes on, and both give the same numbers | A second file decoder can run beside an audit |
 | 47 | 2026-12-28 | Averages over time use only rows exactly one hop apart, whose windows end by the chosen moment | Rows can be missing without a reported loss, and a window's centre lies before its last sample | The time shown can be shorter than 30 s |
 | 48 | 2026-12-28 | A compressed file without a declared length is reported as having an open end, neither whole nor broken | An estimated length hid missing audio and cut good files short | Such files carry a remark in the audit and as references |
+| 49 | 2026-12-28 | `shares.rs` gives the dock fitting shares only while it draws, and its own minimum distance is 0 | egui_dock clamps shares without a drag, and the clamp was saved as an edit | Code that reads shares gets what the user asked for, not what is on screen |
 
 Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).

@@ -261,3 +261,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 fixed them and eight smaller points. It also fixed released faults: MP3s without a length header were measured only in part, an intact piped WAV was called damaged, and some file commands could act on another layout or window than the one that asked.
 - The lead ran 10 of Astra's cases on the final code, compared known tones again (+6.0 dB as calculated), and clicked "Name…" in the real app with another reference in focus.
 - These last fixes have not been read by a second model.
+
+## 2026-12-28 | release | Small windows keep the split shares
+
+- Astra 6.3 found in the review of the task layouts that a very small window changed the user's split shares for good. The lead reproduced it in the released version at 320x240 and 260x160.
+- Opus 5.6 fixed it. The lead repeated the test with a copy of real settings at five sizes: nothing changes, and a divider moved on purpose is still saved.
+- Astra passed the fixes after the references review.
+- This fix has not been read by a second model.
