@@ -33,6 +33,9 @@ use crate::{
 /// With fewer bins than this the level of a band depends on where exactly they lie in it.
 const FEW: usize = 3;
 
+/// A picture that is not higher has no room for a reading beside a card.
+const LOW: f32 = 180.0;
+
 /// What a panel compares in one frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Compared {
@@ -439,7 +442,10 @@ pub fn show(
     };
     let height = pointer.map_or(plot.center().y, |(at, _)| at.y);
     let at = pos2(middle(pixel) + offset, height - 8.0);
-    tag(ui, &cx.look, at, anchor, &readout, plot);
+    // In a low picture it would lie on what can be done there.
+    if !busy || plot.height() > LOW {
+        tag(ui, &cx.look, at, anchor, &readout, plot);
+    }
 }
 
 /// "1.27 to 1.6 kHz"
@@ -731,7 +737,10 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
     let saved = ("Choose a saved one".to_owned(), act(Action::PanelOptions));
     let mut share = None;
     let mut detail = None;
-    let (title, links) = if let Some(running) = &references.running {
+    // A panel that has its own reference goes on showing it.
+    let running = references.running.as_ref();
+    let running = running.filter(|it| it.panel == id || compared.profile().is_none());
+    let (title, links) = if let Some(running) = running {
         share = running
             .state
             .and_then(|it| Some((it.seconds / it.total?) as f32));
@@ -1927,5 +1936,49 @@ pub mod tests {
             "a row: {} bytes",
             size_of::<BandRow>() + size_of::<(Projection, [f32; 29])>()
         );
+    }
+
+    #[test]
+    fn a_job_covers_neither_other_comparisons_nor_a_reading() {
+        let mut bench = Bench::new("compare-cards");
+        bench.arrange(alone(split("row", compare(json!({})), compare(json!({})))));
+        bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+        bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+            input(band)
+        }));
+        let ids = [0, 1].map(|index| panel(&bench, MAIN, index));
+        let cards = |bench: &mut Bench| {
+            let shown = all_text(bench, MAIN);
+            shown
+                .iter()
+                .filter(|it| it.contains("Capturing the reference"))
+                .count()
+        };
+        bench.run(Command::On(ids[1], Action::CaptureReference));
+        assert_eq!(cards(&mut bench), 2);
+        // The first one has something to show meanwhile.
+        bench.act(Action::CancelReference);
+        measured(&mut bench, ids[0], profile(F, Projection::Stereo, other));
+        bench.run(Command::On(ids[1], Action::CaptureReference));
+        assert_eq!(cards(&mut bench), 1);
+
+        for (height, is_read) in [(190.0, false), (700.0, true)] {
+            let (mut bench, id) = with_reference(json!({}));
+            bench.app.document.settings.appearance.headers = Headers::Hidden;
+            bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+            bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+                input(band)
+            }));
+            bench.size = Some(vec2(300.0, height));
+            put(&mut bench, id, None, Some(centre(12)));
+            let shown = all_text(&mut bench, MAIN).join("|");
+            assert_eq!(shown.contains("input \u{2212}"), is_read, "{shown}");
+            let own = bench
+                .spoken
+                .iter()
+                .find(|it| it.0.starts_with("Spectrum (compare): "));
+            assert!(own.unwrap().1.contains("input"), "{own:?}");
+        }
     }
 }
