@@ -59,7 +59,7 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 
 ## Linked time
 
-- The spectrogram, Mel and spectrum graph crosshair keeps Hz and adds the nearest equal-tempered note, octave and signed cents (A4 = 440 Hz, middle C = C4). This describes the cursor frequency, not a detected pitch or the strongest bin. Zero frequency has no note.
+- Readings name the bin and the row that the level comes from, with frequency, nearest equal-tempered note, octave and signed cents (A4 = 440 Hz, middle C = C4), and time. This is the middle of an analysis bin, not a detected pitch. Between two bins they say "between 94 and 117 Hz" and give the note of the cursor, named as such. Zero frequency has no note. The crosshair stays at the pointer; linked views go to what was found there.
 - Pointing at a moment or frequency marks it in every linked panel and window. The value shown always belongs to the pixel and the moment pointed at.
 - Freeze and time zoom are shared. The wheel or `+`, `-` and `0` zoom, Shift with the wheel or the left and right arrows moves a frozen picture, Escape hides the cursor until the pointer moves.
 - `L` or the link button in the header gives a panel its own time. Without room for the button, the panel menu and the key remain; titles come first.
@@ -90,6 +90,11 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 Pictures with a time axis and the same width have the same left and right edge, whatever their height or labels, so a moment is in the same column of all of them.
 
 Every plot has a text for screen readers: what is shown, from when, and the reading at the cursor. It uses the words and times of the panel itself and leaves out what is hidden there. An old reading gives its age and is never called live; there is no duration across two sources.
+
+## Contrast and tilt
+
+- In the options of spectrogram, Mel and bass, beside the level range. They change colours only: levels in readings stay, and with tilt the reading adds the level that the colour stands for.
+- A panel with tilt says so, also in the smallest size. The colour scale is that of the frequency at the pointer, or of 1 kHz (bass: 300 Hz) without one.
 
 ## Spectrum graph
 
