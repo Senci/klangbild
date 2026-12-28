@@ -618,7 +618,7 @@ fn it_shares_the_cursor_with_all_others_in_both_directions() {
         bench.pass(MAIN, Vec::new());
         let (shapes, _) = bench.pass(MAIN, Vec::new());
         let read = said(&shapes);
-        levels.push((read[1].clone(), read[2].clone()));
+        levels.push((read[1].clone(), read.last().unwrap().clone()));
     }
     assert_eq!(levels[0], levels[1]);
 }
@@ -1349,6 +1349,13 @@ fn looking_at_the_options_changes_nothing() {
             json!({ "min_hz": 30_000.0, "max_hz": 90_000.0, "max_db": 20.0 }),
         ),
         ("spectrogram", json!({ "min_hz": 20.0, "max_hz": 50.0 })),
+        (
+            "spectrogram",
+            json!({
+                "mid_side": true, "channel": "right", "palette": "ember", "min_hz": 30_000.0,
+                "max_hz": 90_000.0, "min_db": -110.0, "max_db": 20.0
+            }),
+        ),
         ("mel", json!({ "min_hz": 12_000.0, "max_hz": 48_000.0 })),
         ("bass", json!({ "min_hz": 30.0, "max_hz": 60.0 })),
         ("bass", json!({ "min_hz": 133.375, "max_hz": 200.0625 })),
@@ -1700,6 +1707,344 @@ fn the_edge_of_a_frozen_picture_is_named_in_a_strip_that_is_not_wide() {
             assert!(
                 label.left() >= from && label.right() <= area.right(),
                 "{width} {label:?}"
+            );
+        }
+    }
+}
+
+fn tab(kind: &str, settings: Value) -> Value {
+    json!({ "tabs": [{ "kind": kind, "settings": settings }], "active": 0 })
+}
+
+fn pair(mid: f32, side: f32) -> [(Projection, f32); 2] {
+    [(Projection::Mid, mid), (Projection::Side, side)]
+}
+
+/// All that is written in a window or told by it.
+fn told(bench: &mut Bench, window: u32) -> Vec<String> {
+    bench.pass(window, Vec::new());
+    let (shapes, _) = bench.pass(window, Vec::new());
+    let mut all: Vec<_> = texts(&shapes).into_iter().map(str::to_owned).collect();
+    all.extend(
+        bench
+            .spoken
+            .iter()
+            .flat_map(|it| [it.0.clone(), it.1.clone()]),
+    );
+    all.iter().map(|it| it.replace('\u{a0}', " ")).collect()
+}
+
+#[test]
+fn the_blend_of_mid_and_side_stays_in_the_spectrogram() {
+    use crate::settings::ChannelMode;
+    for (kind, name) in [("bass", "Bass"), ("mel", "Mel")] {
+        // From a file, and if anything should ever set it in between.
+        for forced in [false, true] {
+            let mut bench = Bench::new("no-blend");
+            bench.ctx.enable_accesskit();
+            bench.arrange(alone(tab(
+                kind,
+                json!({ "mid_side": true, "channel": "side" }),
+            )));
+            bench.pass(MAIN, Vec::new());
+            let id = panel(&bench, MAIN, 0);
+            bench.app.workspace.focus(MAIN, id);
+            if forced {
+                match &mut bench.app.workspace.panel_mut(id).unwrap().view {
+                    View::Bass(view) => view.0.mid_side = true,
+                    View::Mel(view) => view.mid_side = true,
+                    _ => unreachable!(),
+                }
+                bench.pass(MAIN, Vec::new());
+            }
+            let demand = bench.feed_lock().observed().unwrap().clone();
+            let side = vec![Projection::Side];
+            let expected = if kind == "bass" {
+                (vec![], side)
+            } else {
+                (side, vec![])
+            };
+            assert_eq!((demand.spectra, demand.bass), expected, "{kind}");
+
+            bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+            bench.feed(rows(1, 0..940, &pair(-9.0, -40.0)));
+            bench.feed(bass(1, 0..228, &pair(-9.0, -40.0)));
+            bench.act(Action::Freeze);
+            put(&mut bench, id, moment(1, 300_000), 100.0);
+            let shown = told(&mut bench, MAIN);
+            assert!(shown.contains(&format!("Side \u{b7} {name}")), "{shown:?}");
+            assert!(
+                shown.iter().any(|it| it.contains("\u{2212}40.0 dB")),
+                "{shown:?}"
+            );
+            let options = |bench: &mut Bench| {
+                bench.act(Action::PanelOptions);
+                let all = [told(bench, MAIN), told(bench, MAIN), told(bench, MAIN)].concat();
+                bench.act(Action::PanelOptions);
+                all
+            };
+            for text in [shown, options(&mut bench)].concat() {
+                for word in ["Mid", "Equal", "Side share", "blend", "Brightness"] {
+                    // The channel choice has the names of all channels.
+                    let is_choice = text == "Mid";
+                    assert!(is_choice || !text.contains(word), "{kind} {forced}: {text}");
+                }
+            }
+            // The channel is free.
+            let right = Action::Channel(ChannelMode::Right);
+            assert_eq!(bench.app.obstacle(right, MAIN), None);
+            bench.act(right);
+            let view = &bench.app.workspace.panel_mut(id).unwrap().view;
+            assert_eq!(view.channel(), Some(ChannelMode::Right));
+        }
+    }
+    // The field costs a bass panel nothing else, whatever is in it, and is not kept.
+    for value in [json!(true), json!(false), json!("odd"), json!(null)] {
+        let mut issues = Vec::new();
+        let settings = json!({ "mid_side": value, "grid": true, "max_hz": 150.0 });
+        let read: Bass = crate::lenient::read(&settings, &mut issues);
+        assert_eq!(issues, [] as [String; 0]);
+        let expected = json!({ "grid": true, "max_hz": 150.0 });
+        assert_eq!(serde_json::to_value(&read).unwrap(), expected);
+        assert!(!read.0.mid_side);
+    }
+}
+
+/// Written anew here: the number of the nearest key and how far it is off.
+fn key(hz: f64) -> (i32, i32) {
+    let cents = (1200.0 * (hz / 440.0).log2()).round() as i32 + 6900;
+    let number = (cents + 50).div_euclid(100);
+    (number, cents - 100 * number)
+}
+
+/// The same from words such as "D#2 -16 cents".
+fn key_in(text: &str) -> (i32, i32) {
+    let words: Vec<_> = text.trim_matches(['(', ')']).split(' ').collect();
+    let [name, cents, "cents"] = words[..] else {
+        panic!("{text}");
+    };
+    let split = name
+        .find(|it: char| it.is_ascii_digit() || it == '-')
+        .unwrap();
+    let names = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let within = names.iter().position(|it| *it == &name[..split]).unwrap() as i32;
+    let octave: i32 = name[split..].parse().unwrap();
+    (12 * (octave + 1) + within, cents.parse().unwrap())
+}
+
+#[test]
+fn a_bass_reading_has_the_note_of_the_frequency_that_it_names() {
+    for rate in [44_100, 48_000, 176_400, 192_000] {
+        for scale in ["log", "linear"] {
+            let mut bench = Bench::new("bass-note");
+            bench.ctx.enable_accesskit();
+            bench.arrange(alone(tab(
+                "bass",
+                json!({ "seconds": 4.0, "scale": scale }),
+            )));
+            bench.pass(MAIN, Vec::new());
+            bench.feed(rising("bass", rate, u64::from(rate) * 5 / HOP));
+            bench.act(Action::Freeze);
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let plot = picture(&shapes, 0);
+            let last = f64::from(rate) * (bass_bins(rate) - 1) as f64 / BASS_FFT_SIZE as f64;
+            let mut seen = [0; 2];
+            for y in (0..plot.height() as usize).step_by(5) {
+                // Beside the tip at the bottom of a new window.
+                let to = pos2(plot.left() + 200.0, plot.top() + y as f32 + 0.5);
+                bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                let read = said(&shapes);
+                let [name, _, note, _] = &read[..] else {
+                    panic!(
+                        "{rate} {scale} {y} of {plot:?}: {read:?} {:?}",
+                        texts(&shapes)
+                    );
+                };
+                let hz = f64::from(bench.app.cursor.unwrap().hz.unwrap()[0]);
+                let is_beyond = hz > last;
+                assert_eq!(name.starts_with("nearest bin"), is_beyond, "{read:?}");
+                let named = if is_beyond { last } else { hz };
+                let (found, expected) = (key_in(note), key(named));
+                let apart = (100 * (found.0 - expected.0) + found.1 - expected.1).abs();
+                assert!(apart <= 1, "{rate} {named}: {read:?} {expected:?}");
+                // And it is the one of the number that everybody can read there.
+                let number = number_in(&name.replace("nearest bin ", ""));
+                let read_off = 1200.0 * (number / named).log2();
+                assert!(read_off.abs() < 0.06 / named * 1800.0, "{read:?}");
+                let spoken = bench.spoken.iter().any(|it| it.1.contains(note.as_str()));
+                assert!(spoken, "{read:?} {:?}", bench.spoken);
+                seen[usize::from(is_beyond)] += 1;
+            }
+            assert!(seen[0] > 100 && (seen[1] > 0 || rate < 100_000), "{seen:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cursor_from_elsewhere_is_told_with_its_note_in_a_bass_view() {
+    let mut bench = Bench::new("bass-linked-note");
+    bench.ctx.enable_accesskit();
+    bench.arrange(alone(split("column", tabs("spectrogram"), tabs("bass"))));
+    bench.pass(MAIN, Vec::new());
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    bench.feed(both(1, 10, -23.0, -23.0));
+    bench.act(Action::Freeze);
+    let ids = [0, 1].map(|index| panel(&bench, MAIN, index));
+    let value = |bench: &Bench, name: &str| {
+        let own = bench.spoken.iter().find(|it| it.0.starts_with(name));
+        own.unwrap().1.clone()
+    };
+    for (hz, expected) in [
+        (55.0, "Cursor 55 Hz (A1 +0 cents)"),
+        (61.735, "Cursor 61.7 Hz (B1 +0 cents)"),
+        (100.4, "Cursor 100.4 Hz (G2 +42 cents)"),
+        (299.9, "Cursor 299.9 Hz (D4 +36 cents)"),
+        // Not in this view.
+        (1500.0, ""),
+    ] {
+        put(&mut bench, ids[0], moment(1, 240_000), hz);
+        told(&mut bench, MAIN);
+        assert_eq!(value(&bench, "Bass: "), expected);
+    }
+    // The other way round, with the digits that a spectrogram has.
+    put(&mut bench, ids[1], moment(1, 240_000), 100.4);
+    told(&mut bench, MAIN);
+    assert_eq!(
+        value(&bench, "Spectrogram: "),
+        "Cursor 100 Hz (G2 +42 cents)"
+    );
+    let own = value(&bench, "Bass: ");
+    assert!(
+        own.starts_with("100.4 Hz, \u{2212}23.0 dBFS, G2 +42 cents"),
+        "{own}"
+    );
+}
+
+#[test]
+fn a_blend_follows_the_size_the_range_and_the_end_of_the_main_rows() {
+    let spectra = pair(-20.0, -20.0);
+    let mut bench = Bench::new("blend-size");
+    bench.ctx.enable_accesskit();
+    bench.arrange(alone(tab("spectrogram", json!({ "mid_side": true }))));
+    bench.pass(MAIN, Vec::new());
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    bench.feed(engine(0..245_760, 2048, &spectra, [false; 2]));
+    bench.act(Action::Freeze);
+    let id = panel(&bench, MAIN, 0);
+    let has = |all: &[String], word: &str| all.iter().any(|it| it.contains(word));
+
+    // The held pair stays as it is and names its size.
+    bench.app.document.settings.analysis.fft_size = 8192;
+    bench.feed(engine(245_760..368_640, 8192, &spectra, [false; 2]));
+    put(&mut bench, id, moment(1, 200_000), 1000.0);
+    let shown = told(&mut bench, MAIN);
+    assert!(shown.contains(&"FFT 2048".to_owned()), "{shown:?}");
+    assert!(has(&shown, ", FFT size 2048"), "{shown:?}");
+    assert!(has(&shown, "\u{2212}20.0 dBFS"), "{shown:?}");
+    assert!(has(&shown, "Side share \u{2248} 50%"), "{shown:?}");
+
+    // The next one says why the older pairs are gone, and that is no missing channel.
+    bench.act(Action::Freeze);
+    bench.act(Action::HideCursor);
+    bench.act(Action::Freeze);
+    let shown = told(&mut bench, MAIN);
+    assert!(
+        has(&shown, "Cleared when the FFT size changed to 8192"),
+        "{shown:?}"
+    );
+    assert!(
+        !has(&shown, "FFT 2048") && !has(&shown, "not analysed"),
+        "{shown:?}"
+    );
+    put(&mut bench, id, moment(1, 200_000), 1000.0);
+    let shown = told(&mut bench, MAIN);
+    assert!(has(&shown, "cleared by another FFT size"), "{shown:?}");
+    assert!(
+        !has(&shown, "Side share") && !has(&shown, "together"),
+        "{shown:?}"
+    );
+    put(&mut bench, id, moment(1, 320_000), 1000.0);
+    let shown = told(&mut bench, MAIN);
+    assert!(has(&shown, "Side share \u{2248} 50%"), "{shown:?}");
+    let ends = |bench: &Bench| {
+        let feed = bench.feed_lock();
+        let signal = feed.live.view();
+        let bins = [Projection::Mid, Projection::Side]
+            .map(|it| signal.ring(it, Layer::Stft).lock().unwrap().bins());
+        (signal.timeline.end(), bins)
+    };
+    assert_eq!(ends(&bench), (368_640.0, [4097; 2]));
+
+    // Opened after a time without any spectra, during which the size became smaller.
+    for (old, new) in [(8192, 1024), (1024, 8192)] {
+        let mut bench = Bench::new("blend-late");
+        bench.arrange(alone(tabs("waveform")));
+        bench.pass(MAIN, Vec::new());
+        bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+        bench.feed(engine(0..51_200, old, &[], [true, false]));
+        bench.feed(engine(51_200..102_400, new, &[], [true, false]));
+        bench.arrange(alone(tab("spectrogram", json!({ "mid_side": true }))));
+        bench.pass(MAIN, Vec::new());
+        assert_eq!(
+            bench.feed_lock().observed().unwrap().spectra,
+            [Projection::Mid, Projection::Side]
+        );
+        assert_eq!(bench.feed_lock().live.now().timeline.end(), 102_400.0);
+        let next = engine(51_200..204_800, new, &spectra, [false; 2]);
+        let is_new = |event: &EngineEvent| {
+            matches!(event, EngineEvent::Spectrum(row)
+                if row.centre.frame + new as u64 / 2 > 102_400)
+        };
+        bench.feed(next.into_iter().filter(is_new).collect());
+        bench.act(Action::Freeze);
+        assert_eq!(ends(&bench), (204_800.0, [new / 2 + 1; 2]));
+        let shown = told(&mut bench, MAIN);
+        assert!(has(&shown, "Mid + Side was not analysed"), "{shown:?}");
+        assert!(!has(&shown, "Cleared"), "{shown:?}");
+    }
+}
+
+#[test]
+fn a_blend_reads_pairs_of_the_same_rows_after_another_size() {
+    // Mid and Side are never there together before the size changes, and always after it.
+    let mut bench = Bench::new("blend-pairs");
+    bench.arrange(alone(tab("spectrogram", json!({ "mid_side": true }))));
+    bench.pass(MAIN, Vec::new());
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    bench.feed(engine(
+        0..51_200,
+        2048,
+        &pair(-20.0, -20.0)[..1],
+        [false; 2],
+    ));
+    bench.feed(engine(
+        51_200..102_400,
+        2048,
+        &pair(-20.0, -20.0)[1..],
+        [false; 2],
+    ));
+    bench.feed(engine(
+        102_400..204_800,
+        1024,
+        &pair(-20.0, -20.0),
+        [false; 2],
+    ));
+    let feed = bench.feed_lock();
+    let signal = feed.live.now();
+    let strip = Strip::new(204_800.0, 204_800.0, 200);
+    let (columns, missing) = signal.paired_columns(&strip);
+    for (x, column) in columns.iter().enumerate() {
+        let samples = strip.samples(x);
+        if samples.start >= 103_936 && samples.end < 203_776 {
+            assert!(column.count > 0 && !missing[x], "{x} {column:?}");
+        } else if samples.end < 101_000 {
+            assert_eq!(
+                (column.count, column.gap()),
+                (0, Some(Gap::Forgotten)),
+                "{x}"
             );
         }
     }
