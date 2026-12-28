@@ -141,6 +141,14 @@ impl Link {
         self.cursor = self.hovered;
     }
 
+    /// Before a panel is drawn: what was found there for a cursor of the keyboard is only known until
+    /// now, and only stays if it is found again.
+    pub fn look_again(&mut self, panel: PanelId) {
+        if self.is_steered(panel) {
+            self.found(Found::default());
+        }
+    }
+
     /// Notes what is read at the cursor, which the pointer or the keyboard has set in the panel that
     /// is being drawn.
     pub fn found(&mut self, found: Found) {
