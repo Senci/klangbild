@@ -9,6 +9,7 @@ use crate::{
     action::Chord,
     axis::{FREQUENCIES, is_allowed},
     lenient::Checked,
+    local_time,
     reference::Reference,
 };
 
@@ -163,6 +164,36 @@ pub struct Analysis {
     pub trigger_channel: Channel,
     pub trigger_slope: Slope,
     pub trigger_level: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_grid: bool,
+    #[serde(default = "local_bpm", skip_serializing_if = "default_local_bpm")]
+    pub local_bpm: f64,
+    #[serde(default = "local_beats", skip_serializing_if = "default_local_beats")]
+    pub local_beats: f64,
+    #[serde(
+        default = "local_accent",
+        skip_serializing_if = "local_accent_is_default"
+    )]
+    pub local_accent: bool,
+}
+
+fn local_bpm() -> f64 {
+    local_time::Preferences::default().bpm
+}
+fn local_beats() -> f64 {
+    local_time::Preferences::default().beats
+}
+fn local_accent() -> bool {
+    local_time::Preferences::default().accent
+}
+fn default_local_bpm(value: &f64) -> bool {
+    *value == local_bpm()
+}
+fn default_local_beats(value: &f64) -> bool {
+    *value == local_beats()
+}
+fn local_accent_is_default(value: &bool) -> bool {
+    *value == local_accent()
 }
 
 impl Default for Appearance {
@@ -196,11 +227,24 @@ impl Default for Analysis {
             trigger_channel: Channel::Left,
             trigger_slope: Slope::Rising,
             trigger_level: core.trigger_level,
+            local_grid: false,
+            local_bpm: local_bpm(),
+            local_beats: local_beats(),
+            local_accent: local_accent(),
         }
     }
 }
 
 impl Analysis {
+    pub fn local_time(&self) -> local_time::Preferences {
+        local_time::Preferences {
+            enabled: self.local_grid,
+            bpm: self.local_bpm,
+            beats: self.local_beats,
+            accent: self.local_accent,
+        }
+    }
+
     pub fn config(&self) -> AnalysisConfig {
         AnalysisConfig {
             fft_size: self.fft_size,
@@ -226,6 +270,7 @@ impl Checked for Settings {
             && FFT_SIZES.contains(&self.analysis.fft_size)
             && SCOPE_MS_RANGE.contains(&self.analysis.scope_ms)
             && TRIGGER_RANGE.contains(&self.analysis.trigger_level)
+            && self.analysis.local_time().valid()
             && self
                 .shortcuts
                 .values()
@@ -720,6 +765,42 @@ mod tests {
         assert!(Meters::default().check());
         let settings: Settings = read(&json!([1, 2, 3]), &mut Vec::new());
         assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn local_settings_round_trip_and_reject_bad_fields_independently() {
+        let defaults = serde_json::to_value(Settings::default()).unwrap();
+        assert!(defaults["analysis"].get("local_bpm").is_none());
+        assert!(defaults["analysis"].get("local_grid").is_none());
+        let mut issues = Vec::new();
+        let settings: Settings = read(
+            &json!({"analysis": {
+                "fft_size": 4096, "local_bpm": 123.0, "local_beats": 3.25,
+                "local_grid": true, "local_accent": false,
+            }}),
+            &mut issues,
+        );
+        assert!(issues.is_empty());
+        assert_eq!(
+            settings.analysis.local_time(),
+            local_time::Preferences {
+                enabled: true,
+                bpm: 123.0,
+                beats: 3.25,
+                accent: false
+            }
+        );
+        let saved = serde_json::to_value(&settings).unwrap();
+        let loaded: Settings = read(&saved, &mut issues);
+        assert_eq!(loaded, settings);
+        let invalid: Settings = read(
+            &json!({"analysis": {"local_bpm": -1, "local_beats": 2.5, "local_grid": true}}),
+            &mut issues,
+        );
+        assert_eq!(invalid.analysis.local_bpm, 120.0);
+        assert_eq!(invalid.analysis.local_beats, 2.5);
+        assert!(invalid.analysis.local_grid);
+        assert_eq!(issues, ["analysis.local_bpm"]);
     }
 
     #[test]

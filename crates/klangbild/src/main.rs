@@ -13,6 +13,7 @@ mod launcher;
 mod layout;
 mod lenient;
 mod live;
+mod local_time;
 mod panels;
 #[cfg(test)]
 mod popups;

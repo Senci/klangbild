@@ -35,7 +35,7 @@ If PipeWire is missing or broken, the status says capture is unavailable and the
 - Sample rates from 8 to 768 kHz are accepted; others are refused before any memory is reserved.
 - Waiting commands and results are bounded: the newest source command, setting and audit result win.
 - A loss is shown at once, even when no more audio follows. This includes samples that are not finite numbers.
-- Live and demo use a 64-event attack FIFO independent of display rows. The next retained event carries a missed-publication flag if older events were evicted, and separately remembers any evicted audio-loss notice. Treat a pending-loss stamp as a watermark, not a physical boundary. A resume locates an already reported interruption without announcing it twice. Source/format changes retire the old epoch.
+- Live and demo use a 64-event attack FIFO independent of display rows. The next retained event carries a missed-publication flag if older events were evicted, and separately remembers any evicted audio-loss notice. The app uses the current native input watermark to arm prospectively. Treat a pending-loss stamp as a watermark, not a physical boundary; it immediately invalidates live comparison and phase. A resume locates an already reported interruption without announcing it twice. Source/format changes retire the old epoch.
 - Every audit carries an `AuditId` chosen by the app and returned with each of its events. Match results by ID, never by path. An audit replaced by a newer command has no result.
 - A decoder that crashes on a malformed file fails only that audit. This needs unwinding, so never set `panic = "abort"`.
 - A failed file audit reports `AuditFailed` with its path; `Error` is only for capture.

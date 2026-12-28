@@ -128,7 +128,7 @@ struct Projection {
 }
 
 impl Projection {
-    fn new(view: &Spectrum, layer: Layer, signal: &Signal) -> Self {
+    fn new(view: &Spectrum, layer: Layer, signal: &Signal, linked: bool) -> Self {
         let rate = signal.sample_rate();
         Self {
             axis: if layer == Layer::Mel {
@@ -137,7 +137,7 @@ impl Projection {
             } else {
                 frequency_axis(view.scale, view.min_hz, view.max_hz, rate)
             },
-            time: TimeAxis::new(view.seconds, signal),
+            time: TimeAxis::for_panel(view.seconds, signal, linked),
         }
     }
 
@@ -195,13 +195,13 @@ pub fn mark_hz(axis: FrequencyAxis, hz: Option<[f32; 2]>) -> Option<[f32; 2]> {
 }
 
 /// The sources in the picture, oldest first.
-pub fn parts<'a>(view: &Spectrum, layer: Layer, signal: &'a Signal) -> Vec<Part<'a>> {
-    let projection = Projection::new(view, layer, signal);
+pub fn parts<'a>(view: &Spectrum, layer: Layer, signal: &'a Signal, linked: bool) -> Vec<Part<'a>> {
+    let projection = Projection::new(view, layer, signal, linked);
     signal.timeline.parts(&projection.time.strip(1.0))
 }
 
-pub fn mark(view: &Spectrum, layer: Layer, signal: &Signal, cursor: &Cursor) -> Mark {
-    let projection = Projection::new(view, layer, signal);
+pub fn mark(view: &Spectrum, layer: Layer, signal: &Signal, linked: bool, cursor: &Cursor) -> Mark {
+    let projection = Projection::new(view, layer, signal, linked);
     let when = |moment| projection.time.when(&signal.timeline, moment);
     let time = cursor.moment.map(when);
     Mark {
@@ -215,10 +215,11 @@ pub fn step(
     view: &Spectrum,
     layer: Layer,
     signal: &Signal,
+    linked: bool,
     from: Mark,
     side: Side,
 ) -> (Option<Moment>, Option<[f32; 2]>) {
-    let projection = Projection::new(view, layer, signal);
+    let projection = Projection::new(view, layer, signal, linked);
     let timeline = &signal.timeline;
     let known = match from.time {
         When::At(position) => Some(position),
@@ -267,7 +268,7 @@ pub fn show(
     let scale = ui.ctx().pixels_per_point();
 
     let rate = cx.live.seen(cx.link.linked).sample_rate();
-    let projection = Projection::new(view, layer, cx.live.seen(cx.link.linked));
+    let projection = Projection::new(view, layer, cx.live.seen(cx.link.linked), cx.link.linked);
     let axis = projection.axis;
     let palette = view.palette.unwrap_or(cx.settings.appearance.palette);
 
@@ -280,7 +281,7 @@ pub fn show(
     let ring = cx.live.seen(cx.link.linked).ring(shown, layer);
     let (total, refused) = {
         let ring = ring.lock().expect("never poisoned");
-        (ring.total(), ring.refused.contains(&panel))
+        (ring.total(), ring.refused.contains(&(panel, 0)))
     };
     let fft = cx.live.seen(cx.link.linked).fft_size(layer);
     let size = pixels(ui, plot);
@@ -309,6 +310,7 @@ pub fn show(
     };
     let paint = HistoryPaint {
         panel,
+        strip: 0,
         ring: Arc::clone(ring),
         side: side.map(|side| Arc::clone(signal.ring(side, layer))),
         total,
@@ -342,6 +344,7 @@ pub fn show(
         }
         ruler(ui, plot, &projection.time, &parts, cx);
     }
+    super::history::local_grid(ui, plot, &projection.time, cx);
     tell_forgotten(ui, plot, &projection.time, cx);
     let timeline = &cx.live.seen(cx.link.linked).timeline;
 
@@ -655,7 +658,7 @@ impl Reading {
 }
 
 /// Which bins the lines of a picture show. It is kept until the range or the height changes.
-fn scan(ui: &Ui, bins: Bins, height: usize) -> Arc<Scan> {
+pub(super) fn scan(ui: &Ui, bins: Bins, height: usize) -> Arc<Scan> {
     let id = ui.scope_id().with("scan");
     let known = ui.data(|data| data.get_temp::<Arc<Scan>>(id));
     let known = known.filter(|scan| scan.is_for(&bins, height));
@@ -1042,11 +1045,11 @@ mod tests {
                         seconds,
                         ..Spectrum::default()
                     };
-                    let mark = mark(&view, layer, signal, &cursor);
+                    let mark = mark(&view, layer, signal, false, &cursor);
                     let When::At(position) = mark.time else {
                         panic!("{seconds} s: {mark:?}");
                     };
-                    let projection = Projection::new(&view, layer, signal);
+                    let projection = Projection::new(&view, layer, signal, false);
                     let plot = Rect::from_min_size(pos2(50.0, 20.0), vec2(width, 200.0));
                     let ring = signal.ring(Default::default(), layer).lock().unwrap();
                     let bins = Bins {

@@ -259,6 +259,7 @@ pub struct Strip {
     start: i64,
     span: i64,
     width: i64,
+    end: i64,
 }
 
 impl Strip {
@@ -269,14 +270,25 @@ impl Strip {
             start: edge.round() as i64 - span,
             span,
             width: width.max(1) as i64,
+            end: edge.round() as i64,
         }
+    }
+
+    /// Clip a shorter pass without stretching its samples to match the longer pass.
+    pub fn limited(mut self, end: i64) -> Self {
+        self.end = self.end.min(end);
+        self
+    }
+
+    pub fn end(&self) -> i64 {
+        self.end
     }
 
     /// The samples in a column: those whose distance from the start, times the width, is at least
     /// `x` spans and less than `x + 1`. There may be none if it is magnified that much.
     pub fn samples(&self, x: usize) -> Range<i64> {
         let first = |x: i64| self.start + (x * self.span + self.width - 1) / self.width;
-        first(x as i64)..first(x as i64 + 1)
+        first(x as i64).min(self.end)..first(x as i64 + 1).min(self.end)
     }
 
     /// The middle of a column, which can lie between two samples.
@@ -288,7 +300,7 @@ impl Strip {
     /// would show something else.
     pub fn column(&self, position: f64) -> Option<usize> {
         let sample = position.floor() as i64 - self.start;
-        let inside = (0..self.span).contains(&sample);
+        let inside = (0..self.span).contains(&sample) && position < self.end as f64;
         inside.then(|| (sample * self.width / self.span) as usize)
     }
 }
@@ -539,6 +551,16 @@ impl Timeline {
         piece.offset.map(|_| piece.era)
     }
 
+    /// The exclusive native input watermark, independent of scrolling and paint cadence.
+    pub fn watermark(&self) -> Option<Moment> {
+        let last = self.pieces.back()?;
+        let frame = u64::try_from(last.to.checked_sub(last.offset?)?).ok()?;
+        Some(Moment {
+            era: last.era,
+            frame,
+        })
+    }
+
     /// Position of sample 0 of a source, if that is the newest one and anything of it has arrived.
     pub fn offset(&self, era: Era) -> Option<i64> {
         let newest = self.pieces.back().filter(|piece| piece.era == era);
@@ -588,6 +610,18 @@ impl Timeline {
     /// The same for the rows of one series.
     fn oldest_of(&self, track: &Track) -> i64 {
         track.from.unwrap_or(i64::MIN).max(self.oldest())
+    }
+
+    /// A loss reported with a retained Main row, as a conservative fallback without Wave.
+    pub fn last_loss(&self) -> Option<i64> {
+        let from = self.era_start() as i64;
+        self.main
+            .runs
+            .iter()
+            .rev()
+            .take_while(|run| run.start >= from)
+            .find(|run| run.lost)
+            .map(|run| run.start)
     }
 
     /// Where the newest source starts. Time is not known to reach further back.

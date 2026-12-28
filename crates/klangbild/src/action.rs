@@ -6,6 +6,7 @@ use eframe::egui::{Key, Modifiers};
 
 use crate::{
     layout::{Kind, Side},
+    local_time::Mode,
     settings::ChannelMode,
 };
 
@@ -13,6 +14,12 @@ use crate::{
 pub enum Action {
     Freeze,
     ResetMeters,
+    LocalSettings,
+    LocalBeats(bool),
+    TapTempo,
+    BeatAtCursor,
+    BeatAtAttack,
+    CompareTime(Mode),
     /// Left and right in time, above and below in frequency.
     Cursor(Side),
     HideCursor,
@@ -181,6 +188,17 @@ pub const ACTIONS: &[Entry] = &[
     entry(Action::ReturnWindow, "return-window", "Return this window's panels to the main window", "Windows", Some("Ctrl+Shift+M")),
     entry(Action::BareMode, "bare", "Bare mode: show only the signal", "Windows", Some("B")),
     entry(Action::CycleHeaders, "headers", "Panel headers: shown, on hover, hidden", "Windows", Some("H")),
+
+    entry(Action::LocalSettings, "local-time", "Local time and comparison settings", "Time", None),
+    entry(Action::LocalBeats(true), "local-beats", "Show local beats", "Time", None),
+    entry(Action::LocalBeats(false), "local-seconds", "Return to seconds", "Time", None),
+    entry(Action::TapTempo, "tap-tempo", "Tap local tempo", "Time", Some("T")),
+    entry(Action::BeatAtCursor, "beat-at-cursor", "Set beat one at the cursor", "Time", Some("Shift+T")),
+    entry(Action::BeatAtAttack, "beat-at-attack", "Set beat one at the next estimated attack", "Time", None),
+    entry(Action::CompareTime(Mode::HitOnce), "hit-once", "Compare hits: arm one shot", "Time", None),
+    entry(Action::CompareTime(Mode::HitRepeat), "hit-repeat", "Compare hits: arm repeat", "Time", None),
+    entry(Action::CompareTime(Mode::Beats), "compare-beats", "Compare consecutive beat spans", "Time", None),
+    entry(Action::CompareTime(Mode::Off), "stop-time-comparison", "Close time comparison", "Time", None),
 
     entry(Action::Equalize, "equalize", "Equal panel sizes", "Layout", Some("E")),
     entry(Action::LockLayout, "lock", "Lock or unlock layout", "Layout", Some("Ctrl+Shift+L")),

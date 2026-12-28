@@ -215,8 +215,14 @@ impl Viewer<'_> {
         let id = panel.id;
         self.animated |= panels::is_animated(panel, self.cx.live);
         let trigger = self.cx.settings.analysis.trigger;
-        self.shown
-            .add(panels::parts(&panel.view, trigger), panel.linked);
+        let mut parts = panels::parts(&panel.view, trigger);
+        if panel.linked && panel.view.span().is_some() {
+            parts |= crate::live::Parts::LOCAL;
+            if matches!(panel.view, View::Waveform(_)) {
+                parts |= crate::live::Parts::SPECTRA;
+            }
+        }
+        self.shown.add(parts, panel.linked);
         self.cx.clock = self.cx.live.clock(panel.linked);
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let on_top = |at: egui::Pos2| ui.ctx().layer_id_at(at) == Some(ui.layer_id());

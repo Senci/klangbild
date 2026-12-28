@@ -1244,6 +1244,184 @@ mod tests {
         assert!((correlation + 1.0).abs() < 1e-3);
     }
 
+    #[test]
+    fn local_hit_comparison_draws_two_real_synthetic_passes_and_rolls_back() {
+        use crate::{
+            action::Action,
+            app::tests::Bench,
+            cursor::tests::{named, tabs},
+            local_time::Mode,
+            time::Strip,
+        };
+        use eframe::egui::{self, Shape};
+        use serde_json::json;
+
+        let mut bench = Bench::new("two-hits");
+        bench.ctx.enable_accesskit();
+        bench.arrange(json!({"windows": [{"number": 1, "root": tabs("meters")}]}));
+        bench.feed(vec![named("Fixture", 1, Channels::Stereo)]);
+        let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), false);
+        let default = bench.feed_lock().observed().unwrap().clone();
+        assert!(!default.attacks && !default.wave);
+        analyzer.observe(&default);
+        let mut elapsed = 0;
+        let mut dry = Analyzer::new(1, AnalysisConfig::default(), false);
+        let mut feed = |bench: &mut Bench, analyzer: &mut Analyzer, end: usize| {
+            while elapsed < end {
+                let to = (elapsed + 512).min(end);
+                let pcm: Vec<_> = (elapsed..to)
+                    .map(|frame| {
+                        let hit = match frame {
+                            4800..5040 => Some((4800, 0.5, 1500.0)),
+                            16_800..17_040 => Some((16_800, 0.75, 6000.0)),
+                            _ => None,
+                        };
+                        let v = hit.map_or(0.0, |(start, gain, hz)| {
+                            gain * (TAU * hz * (frame - start) as f32 / RATE as f32).cos()
+                        });
+                        [v, -v]
+                    })
+                    .collect();
+                let events = analyzer.process(&pcm, 0);
+                let baseline = dry.process(&pcm, 0);
+                let meters = |events: Vec<Event>| -> Vec<_> {
+                    events
+                        .into_iter()
+                        .filter_map(|ev| match ev {
+                            Event::Meters(meters) => Some(format!("{meters:?}")),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                assert_eq!(
+                    meters(events.clone()),
+                    meters(baseline),
+                    "meters at {elapsed}"
+                );
+                bench.feed(events);
+                elapsed = to;
+            }
+        };
+        feed(&mut bench, &mut analyzer, 2400);
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        let demand = bench.feed_lock().observed().unwrap().clone();
+        assert!(demand.attacks && demand.wave && demand.spectra.contains(&Projection::Stereo));
+        analyzer.observe(&demand);
+        feed(&mut bench, &mut analyzer, 16_000);
+        assert_eq!(
+            bench
+                .feed_lock()
+                .live
+                .now()
+                .local
+                .passes()
+                .map(|p| p.map(|p| p.trigger)),
+            [None, Some(4800)]
+        );
+        feed(&mut bench, &mut analyzer, 30_000);
+        let expected = [(3360, 15_360, 4800), (15_360, 27_360, 16_800)];
+        let verify = |bench: &Bench| {
+            let feed = bench.feed_lock();
+            let signal = feed.live.view();
+            for (p, expected) in signal.local.passes().into_iter().zip(expected) {
+                let p = p.expect("both passes are real");
+                assert_eq!((p.start.frame, p.end, p.trigger), expected);
+                let [from, to] = signal.pass_positions(p).unwrap();
+                let strip = Strip::new(to as f64, (to - from) as f64, 250);
+                let waveform = signal.wave.columns(&signal.timeline, &strip);
+                let peak = waveform
+                    .iter()
+                    .position(|col| {
+                        col.levels.is_some_and(|levels| {
+                            levels[0].max >= if p.trigger == 4800 { 0.5 } else { 0.75 }
+                        })
+                    })
+                    .unwrap();
+                assert!((29..=31).contains(&peak), "trigger pixel {peak}");
+            }
+        };
+        verify(&bench);
+        // Two separate viewports and an unrelated unlinked view; compare at fractional scale.
+        bench.arrange(json!({"windows": [
+            {"number": 1, "root": tabs("waveform")},
+            {"number": 2, "root": tabs("waveform")},
+            {"number": 3, "root": {"tabs": [{"kind": "waveform", "linked": false}], "active":0}}
+        ]}));
+        bench.scale = 1.25;
+        for (window, width) in [(1, 770.0), (2, 188.0)] {
+            bench.size = Some(egui::vec2(width, 360.0));
+            let (shapes, _) = bench.pass(window, Vec::new());
+            let strips: Vec<_> = shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Callback(callback) => Some(callback.rect),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(strips.len(), 2, "window {window}");
+            assert_eq!(strips[0].x_range(), strips[1].x_range());
+            assert!(strips[0].bottom() <= strips[1].top());
+            assert!(shapes.iter().any(|it| matches!(it.shape, Shape::Path(_))));
+            assert!(
+                bench
+                    .spoken
+                    .iter()
+                    .any(|(name, _)| name.contains("previous 0.070 to 0.320 seconds")
+                        && name.contains("current 0.320 to 0.570 seconds")),
+                "window {window}: {:?}",
+                bench.spoken
+            );
+            let at = egui::pos2(
+                strips[0].left() + strips[0].width() * 0.18,
+                strips[0].center().y,
+            );
+            bench.pass(window, vec![egui::Event::PointerMoved(at)]);
+            assert!(
+                bench
+                    .spoken
+                    .iter()
+                    .any(|(_, value)| value.contains("Previous")
+                        && value.contains("s from source start")),
+                "window {window}: {:?}",
+                bench.spoken
+            );
+        }
+        let (unlinked, _) = bench.pass(3, Vec::new());
+        assert!(
+            !unlinked
+                .iter()
+                .any(|it| matches!(it.shape, Shape::Callback(_)))
+        );
+        bench.act(Action::Freeze);
+        bench.feed(analyzer.gap(512).into_iter().collect());
+        assert_eq!(bench.feed_lock().live.now().local.passes(), [None; 2]);
+        verify(&bench); // early loss without resumed PCM cannot alter either held pass
+        let mut next = named("Fixture", 2, Channels::Mono);
+        if let Event::Status(Status::Running { format, .. }) = &mut next {
+            format.sample_rate = 44_100;
+        }
+        bench.feed(vec![next]);
+        bench.feed(vec![Event::Attack(AttackEvent::new(
+            Stamp {
+                epoch: 1,
+                frame: 33_600,
+            },
+            AttackKind::Estimate,
+        ))]);
+        assert_eq!(bench.feed_lock().live.now().sample_rate(), 44_100);
+        assert_eq!(bench.feed_lock().live.now().local.passes(), [None; 2]);
+        verify(&bench); // a new format and a late estimate cannot change either held pass
+        bench.act(Action::LocalBeats(false));
+        assert_eq!(bench.feed_lock().live.view().local.mode(), Mode::Off);
+        assert!(!bench.feed_lock().observed().unwrap().attacks);
+        let (normal, _) = bench.pass(2, Vec::new());
+        assert!(
+            !normal
+                .iter()
+                .any(|it| matches!(it.shape, Shape::Callback(_)))
+        );
+    }
+
     fn only_attacks(events: Vec<Event>) -> Vec<(klangbild_core::AttackKind, u64)> {
         events
             .into_iter()

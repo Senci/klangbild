@@ -148,7 +148,7 @@ pub struct Gpu {
     /// See [`POWERS`].
     powers: wgpu::TextureView,
     histories: Vec<HistoryTexture>,
-    panels: HashMap<PanelId, PanelResources>,
+    panels: HashMap<(PanelId, u8), PanelResources>,
     /// Set when something failed that no picture tells about.
     failed: Arc<AtomicBool>,
 }
@@ -194,7 +194,7 @@ impl Gpu {
     pub fn retain(state: &RenderState, panels: &HashSet<PanelId>) {
         let mut renderer = state.renderer.write();
         if let Some(gpu) = renderer.callback_resources.get_mut::<Self>() {
-            gpu.panels.retain(|id, _| panels.contains(id));
+            gpu.panels.retain(|(id, _), _| panels.contains(id));
             gpu.forget();
         }
     }
@@ -735,6 +735,8 @@ impl Phosphor {
 /// it do not change it.
 pub struct HistoryPaint {
     pub panel: PanelId,
+    /// A comparison draws two independent strips in one panel (normal history uses slot 0).
+    pub strip: u8,
     pub ring: Arc<Mutex<Ring>>,
     /// Reuses the existing Side history; no combined CPU/GPU history is built.
     pub side: Option<Arc<Mutex<Ring>>>,
@@ -769,13 +771,13 @@ impl CallbackTrait for HistoryPaint {
         let ready = self.fetch(gpu, device, queue);
         if !ready {
             // Otherwise it would go on showing what it did before.
-            gpu.panels.remove(&self.panel);
+            gpu.panels.remove(&(self.panel, self.strip));
         }
         let mut ring = self.ring.lock().expect("never poisoned");
         if ready {
-            ring.refused.remove(&self.panel);
+            ring.refused.remove(&(self.panel, self.strip));
         } else {
-            ring.refused.insert(self.panel);
+            ring.refused.insert((self.panel, self.strip));
         }
         drop(ring);
         if ready == self.refused {
@@ -792,7 +794,9 @@ impl CallbackTrait for HistoryPaint {
         resources: &CallbackResources,
     ) {
         let gpu: &Gpu = resources.get().expect("installed at start");
-        if let Some(PanelResources::History { bind_group, .. }) = gpu.panels.get(&self.panel) {
+        if let Some(PanelResources::History { bind_group, .. }) =
+            gpu.panels.get(&(self.panel, self.strip))
+        {
             pass.set_pipeline(&gpu.history_pipeline);
             pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
@@ -833,7 +837,7 @@ impl HistoryPaint {
         let width = self.columns.len().max(1) as u32;
         let height = self.scan.lines.len() as u32;
         let current = matches!(
-            gpu.panels.get(&self.panel),
+            gpu.panels.get(&(self.panel, self.strip)),
             Some(PanelResources::History { ring, side, columns, lines, .. })
                 if ring.ptr_eq(&own)
                     && side.ptr_eq(&side_own)
@@ -871,7 +875,7 @@ impl HistoryPaint {
             let Some(resources) = resources else {
                 return false;
             };
-            gpu.panels.insert(self.panel, resources);
+            gpu.panels.insert((self.panel, self.strip), resources);
         }
         if let Some(PanelResources::History {
             uniform,
@@ -879,7 +883,7 @@ impl HistoryPaint {
             lines,
             scan,
             ..
-        }) = gpu.panels.get_mut(&self.panel)
+        }) = gpu.panels.get_mut(&(self.panel, self.strip))
         {
             queue.write_buffer(uniform, 0, bytes_of(&self.view));
             write_list(queue, columns, &checked);
@@ -929,14 +933,18 @@ impl CallbackTrait for TracePaint {
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let gpu: &mut Gpu = resources.get_mut().expect("installed at start");
-        if !matches!(gpu.panels.get(&self.panel), Some(PanelResources::Lines(_))) {
+        if !matches!(
+            gpu.panels.get(&(self.panel, 0)),
+            Some(PanelResources::Lines(_))
+        ) {
             let Some(lines) = attempt(device, || Lines::new(device, &gpu.trace_layout)) else {
                 gpu.failed.store(true, Relaxed);
                 return Vec::new();
             };
-            gpu.panels.insert(self.panel, PanelResources::Lines(lines));
+            gpu.panels
+                .insert((self.panel, 0), PanelResources::Lines(lines));
         }
-        if let Some(PanelResources::Lines(lines)) = gpu.panels.get_mut(&self.panel) {
+        if let Some(PanelResources::Lines(lines)) = gpu.panels.get_mut(&(self.panel, 0)) {
             lines.update(device, queue, self.size, self.width, &self.segments);
         }
         Vec::new()
@@ -949,7 +957,7 @@ impl CallbackTrait for TracePaint {
         resources: &CallbackResources,
     ) {
         let gpu: &Gpu = resources.get().expect("installed at start");
-        if let Some(PanelResources::Lines(lines)) = gpu.panels.get(&self.panel) {
+        if let Some(PanelResources::Lines(lines)) = gpu.panels.get(&(self.panel, 0)) {
             lines.draw(pass, &gpu.trace_pipeline);
         }
     }
@@ -985,20 +993,22 @@ impl CallbackTrait for PhosphorPaint {
     ) -> Vec<wgpu::CommandBuffer> {
         let gpu: &mut Gpu = resources.get_mut().expect("installed at start");
         let current = matches!(
-            gpu.panels.get(&self.panel),
+            gpu.panels.get(&(self.panel, 0)),
             Some(PanelResources::Phosphor(phosphor)) if phosphor.size == self.size
         );
         if !current {
             let phosphor = attempt(device, || Phosphor::new(gpu, device, self.size));
             let Some(phosphor) = phosphor else {
-                gpu.panels.remove(&self.panel);
+                gpu.panels.remove(&(self.panel, 0));
                 gpu.failed.store(true, Relaxed);
                 return Vec::new();
             };
-            gpu.panels
-                .insert(self.panel, PanelResources::Phosphor(Box::new(phosphor)));
+            gpu.panels.insert(
+                (self.panel, 0),
+                PanelResources::Phosphor(Box::new(phosphor)),
+            );
         }
-        let Some(PanelResources::Phosphor(phosphor)) = gpu.panels.get_mut(&self.panel) else {
+        let Some(PanelResources::Phosphor(phosphor)) = gpu.panels.get_mut(&(self.panel, 0)) else {
             return Vec::new();
         };
         let view = PhosphorView {
@@ -1047,7 +1057,7 @@ impl CallbackTrait for PhosphorPaint {
         resources: &CallbackResources,
     ) {
         let gpu: &Gpu = resources.get().expect("installed at start");
-        if let Some(PanelResources::Phosphor(phosphor)) = gpu.panels.get(&self.panel) {
+        if let Some(PanelResources::Phosphor(phosphor)) = gpu.panels.get(&(self.panel, 0)) {
             pass.set_pipeline(&gpu.present_pipeline);
             pass.set_bind_group(0, &phosphor.targets[phosphor.current].1, &[]);
             pass.draw(0..3, 0..1);
@@ -1161,6 +1171,10 @@ pub mod tests {
         }
 
         fn draw_rgb(&mut self, paint: &HistoryPaint) -> Vec<[u8; 3]> {
+            self.draw_rgb_after(paint, &[])
+        }
+
+        fn draw_rgb_after(&mut self, paint: &HistoryPaint, also: &[&HistoryPaint]) -> Vec<[u8; 3]> {
             let height = paint.view.size[1] as usize;
             let size = [WIDTH as u32, height as u32];
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1177,6 +1191,9 @@ pub mod tests {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let resources = &mut self.resources;
             paint.prepare(&self.device, &self.queue, &screen, &mut encoder, resources);
+            for next in also {
+                next.prepare(&self.device, &self.queue, &screen, &mut encoder, resources);
+            }
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1312,6 +1329,7 @@ pub mod tests {
             let bins = self.ring.lock().unwrap().bins();
             HistoryPaint {
                 panel: 1,
+                strip: 0,
                 scan: scan([0.0, bins as f32], bins),
                 ring: Arc::clone(&self.ring),
                 side: None,
@@ -1550,7 +1568,7 @@ pub mod tests {
             let history = history(WIDTH, 3, Some(9));
             let refused = |panel: PanelId| {
                 let ring = history.ring.lock().unwrap();
-                ring.refused.contains(&panel)
+                ring.refused.contains(&(panel, 0))
             };
             // The second panel gets too wide, and narrow again.
             for (pass, wide) in [true, true, true, false, false, true, true]
@@ -1658,6 +1676,7 @@ pub mod tests {
                 };
                 let paint = HistoryPaint {
                     panel: panel as PanelId + 1,
+                    strip: 0,
                     ring,
                     side: None,
                     total,
@@ -1826,6 +1845,7 @@ pub mod tests {
                     };
                     let paint = HistoryPaint {
                         panel,
+                        strip: 0,
                         total,
                         ring,
                         side: None,
@@ -2467,6 +2487,39 @@ pub mod tests {
             };
             pixels.into_iter().enumerate().map(read).collect()
         }
+    }
+
+    #[test]
+    fn local_stacked_history_strips_keep_distinct_pixels_on_one_gpu_ring() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let mut history = History::new(BINS);
+        for row in 0..2 * WIDTH {
+            let mut power = [-90.0; BINS];
+            if row == 3 {
+                power[9] = -12.0;
+            }
+            if row == WIDTH + 11 {
+                power[43] = -3.0;
+            }
+            history.push(&power);
+        }
+        let mut previous = history.picture(1.0, WIDTH as f64, view());
+        let mut current = history.picture(1.0, 0.0, view());
+        previous.strip = 1;
+        current.strip = 2;
+        let before = screen.draw_rgb(&previous);
+        let now = screen.draw_rgb(&current);
+        assert_ne!(before, now);
+        assert_eq!(screen.draw_rgb_after(&previous, &[&current]), before);
+        assert_eq!(screen.draw_rgb_after(&current, &[&previous]), now);
+        assert_eq!(screen.resources.get::<Gpu>().unwrap().histories.len(), 1);
+        // Negative control: if both callbacks used the same slot, the later prepare would replace
+        // the earlier callback's column lookup even though both still use the same history ring.
+        current.strip = previous.strip;
+        assert_eq!(screen.draw_rgb_after(&previous, &[&current]), now);
     }
 
     #[test]
