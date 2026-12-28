@@ -647,8 +647,17 @@ struct Item {
     text: String,
     /// What says more about it, and goes first if there is too little room.
     details: Vec<String>,
-    /// Goes next.
-    is_note: bool,
+    room: Room,
+}
+
+/// What an item is worth where there is too little room, the first to go last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Room {
+    /// Always has some.
+    Kept,
+    Note,
+    /// Follows from something else in the reading.
+    Derived,
 }
 
 impl Readout {
@@ -660,16 +669,23 @@ impl Readout {
 
     /// Something that always stays, such as a level, a time or a source.
     fn add(&mut self, text: impl Into<String>) {
-        self.0.push(Item {
-            text: text.into(),
-            details: Vec::new(),
-            is_note: false,
-        });
+        self.push(text, Room::Kept);
     }
 
     fn note(&mut self, text: impl Into<String>) {
-        self.add(text);
-        self.0.last_mut().expect("just added").is_note = true;
+        self.push(text, Room::Note);
+    }
+
+    fn derived(&mut self, text: impl Into<String>) {
+        self.push(text, Room::Derived);
+    }
+
+    fn push(&mut self, text: impl Into<String>, room: Room) {
+        self.0.push(Item {
+            text: text.into(),
+            details: Vec::new(),
+            room,
+        });
     }
 
     /// Says more about what was added last.
@@ -711,8 +727,10 @@ impl Readout {
             self.0.iter_mut().for_each(|item| item.details.clear());
             return true;
         }
-        let note = self.0.iter().position(|item| item.is_note);
-        note.map(|note| self.0.remove(note)).is_some()
+        let least = self.0.iter().map(|item| item.room).max();
+        let least = least.filter(|room| *room != Room::Kept);
+        let at = least.and_then(|room| self.0.iter().position(|item| item.room == room));
+        at.map(|at| self.0.remove(at)).is_some()
     }
 }
 

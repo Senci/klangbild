@@ -575,7 +575,7 @@ pub fn show(
     }
     // Of the frequency that is named above.
     if let Some(note) = musical_note(if is_beyond { last } else { hz }) {
-        readout.note(note);
+        readout.derived(note);
     }
     let age = position.and_then(|at| Age::new(cx.live, cx.link.linked, at));
     readout.age(age.as_ref());

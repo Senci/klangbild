@@ -2093,3 +2093,52 @@ fn a_blend_names_every_part_and_nothing_on_a_border() {
         assert!((1..30).contains(&borders), "{borders}");
     }
 }
+
+#[test]
+fn a_small_reading_drops_its_note_before_its_channel() {
+    let mut seen = [0; 3];
+    for (kind, settings) in [
+        ("bass", json!({ "channel": "side" })),
+        ("spectrogram", json!({ "channel": "side" })),
+        ("mel", json!({ "channel": "side" })),
+        ("spectrogram", json!({ "mid_side": true })),
+    ] {
+        let channel = if settings["mid_side"] == true {
+            "Mid + Side"
+        } else {
+            "Side"
+        };
+        for width in (70..400).step_by(15) {
+            for height in (50..200).step_by(15) {
+                let mut bench = Bench::new("small-note");
+                bench.app.document.settings.appearance.headers = Headers::Hidden;
+                bench.arrange(json!({ "windows": [
+                    { "number": 1, "root": tabs("audit") },
+                    { "number": 2, "root": tab(kind, settings.clone()) },
+                ] }));
+                bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+                bench.feed(rows(1, 0..560, &pair(-9.0, -40.0)));
+                bench.feed(bass(1, 0..140, &pair(-9.0, -40.0)));
+                bench.act(Action::Freeze);
+                bench.size = Some(vec2(width as f32, height as f32));
+                bench.pass(2, Vec::new());
+                let id = panel(&bench, 2, 0);
+                put(&mut bench, id, moment(1, 200_000), 100.0);
+                bench.app.cursor.as_mut().unwrap().window = 2;
+                bench.pass(2, Vec::new());
+                let (shapes, _) = bench.pass(2, Vec::new());
+                let all = texts(&shapes);
+                let Some(read) = all.iter().find(|it| it.contains("Hz") && it.contains("dB"))
+                else {
+                    continue;
+                };
+                let read = read.replace(['\u{a0}', '\n'], " ");
+                let (note, name) = (read.contains("cents"), read.contains(channel));
+                assert!(name || !note, "{kind} {width}x{height}: {read}");
+                assert!(read.contains(" dB"), "{read}");
+                seen[usize::from(note) + usize::from(name)] += 1;
+            }
+        }
+    }
+    assert!(seen.iter().all(|it| *it > 0), "{seen:?}");
+}
