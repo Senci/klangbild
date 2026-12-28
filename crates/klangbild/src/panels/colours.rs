@@ -280,7 +280,7 @@ mod tests {
                         [640.0, 480.0],
                         [1440.0, 900.0],
                         [96.0, 300.0],
-                        [70.0, 300.0],
+                        [60.0, 300.0],
                     ] {
                         bench.size = Some(size.into());
                         let shapes = frame(&mut bench);
