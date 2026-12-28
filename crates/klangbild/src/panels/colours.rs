@@ -280,6 +280,7 @@ mod tests {
                         [640.0, 480.0],
                         [1440.0, 900.0],
                         [96.0, 300.0],
+                        [70.0, 300.0],
                     ] {
                         bench.size = Some(size.into());
                         let shapes = frame(&mut bench);
@@ -449,6 +450,34 @@ mod tests {
                     }
                 }
                 assert!(tilt == 0.0 || seen.len() >= 3, "{seen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_strip_of_the_blend_follows_the_contrast() {
+        let shades = |contrast: f32| {
+            let mut bench = bench("blend-strip", panel_of("blend", 0.0, contrast));
+            let shapes = frame(&mut bench);
+            let area = plot(&shapes, 0);
+            let parts = shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Rect(it) if it.rect.left() > area.right() && it.rect.width() < 5.0 => {
+                    Some(it.fill.g())
+                }
+                _ => None,
+            });
+            parts.collect::<Vec<_>>()
+        };
+        for contrast in [0.5, 1.0, 2.0] {
+            let shades = shades(contrast);
+            assert_eq!(shades.len(), 32);
+            for (index, shade) in shades.into_iter().enumerate() {
+                let unit = (index as f32 / 31.0).powf(contrast);
+                let expected = mid_side_colour(0.5, unit, false)[1] * 255.0;
+                assert!(
+                    (f32::from(shade) - expected).abs() <= 1.0,
+                    "{contrast} {index}"
+                );
             }
         }
     }

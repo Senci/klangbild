@@ -2336,8 +2336,10 @@ pub mod tests {
                 ([1440, 900], 40.0),
                 ([180, 96], 12.0),
             ] {
-                for blend in [0.0, 1.0] {
+                for (blend, tilt) in [(0.0, 0.0), (0.0, 0.03), (1.0, 0.0), (1.0, 0.03)] {
                     let view = HistoryView {
+                        tilt,
+                        contrast: if tilt == 0.0 { 1.0 } else { 0.5 },
                         size: size.map(|it| it as f32),
                         axis: [30_f32.ln(), 20_000_f32.ln()],
                         bin_scale: (bins - 1) as f32 / 24_000.0,
@@ -2353,7 +2355,14 @@ pub mod tests {
                         ..mid.picture(1.0, 0.0, view)
                     };
                     let took = screen.time(&paint, size, TIMES);
-                    println!("{bins} bins, {size:?}, {seconds} s, blend {blend}: {took:.3} ms");
+                    let mapped = if tilt == 0.0 {
+                        ""
+                    } else {
+                        ", tilt and contrast"
+                    };
+                    println!(
+                        "{bins} bins, {size:?}, {seconds} s, blend {blend}{mapped}: {took:.3} ms"
+                    );
                 }
             }
         }
