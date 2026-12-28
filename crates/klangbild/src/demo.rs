@@ -595,7 +595,7 @@ pub struct Analyzer {
     window: Vec<f32>,
     /// First bin and weights of each Mel band.
     mel: Vec<(usize, Vec<f32>)>,
-    width: [[f32; 2]; WIDTH_BAND_EDGES.len()],
+    width: Option<[[f32; 2]; WIDTH_BAND_EDGES.len()]>,
     ebu: EbuR128,
     channels: [ChannelState; 2],
     /// RMS of finished 50 ms blocks.
@@ -623,7 +623,7 @@ impl Analyzer {
             fft: RealFftPlanner::new().plan_fft_forward(config.fft_size),
             window: Vec::new(),
             mel: Vec::new(),
-            width: Default::default(),
+            width: None,
             ebu: Self::loudness_meter(mono),
             channels: Default::default(),
             quiet: Default::default(),
@@ -696,6 +696,7 @@ impl Analyzer {
     fn gap(&mut self, frames: usize) {
         self.frame += frames as u64;
         self.recent.clear();
+        self.width = None;
         self.gap_before = true;
         self.bass_loss.note(self.bass.is_some());
         self.wave_loss.note(self.wave.is_some());
@@ -972,7 +973,8 @@ impl Analyzer {
         let measured = self.wanted.iter().map(measure).collect();
 
         // Smoothed mid and side power per band.
-        for (band, [mid, side]) in self.width.iter_mut().enumerate() {
+        let width = self.width.get_or_insert_with(Default::default);
+        for (band, [mid, side]) in width.iter_mut().enumerate() {
             let bin = |hz: f32| (hz * size as f32 / RATE as f32).ceil() as usize;
             let from = bin(WIDTH_BAND_EDGES[band]);
             let to = WIDTH_BAND_EDGES
@@ -1112,7 +1114,9 @@ impl Analyzer {
             lr += l * r;
         }
         let defined = !self.mono && ll / count > 1e-10 && rr / count > 1e-10;
-        let correlation = if defined {
+        let correlation = if !self.mono && window.len() < RATE / 10 {
+            Reading::Pending
+        } else if defined {
             Reading::Valid((lr / (ll * rr).sqrt()).clamp(-1.0, 1.0) as f32)
         } else {
             Reading::Unavailable
@@ -1121,13 +1125,17 @@ impl Analyzer {
             end: self.stamp(0),
             points,
             correlation,
-            width: self.width.map(|[mid, side]| {
-                if self.mono || mid + side < 1e-8 {
-                    Reading::Unavailable
-                } else {
-                    Reading::Valid(side / (mid + side))
-                }
-            }),
+            width: self
+                .width
+                .map_or([Reading::Pending; WIDTH_BAND_EDGES.len()], |width| {
+                    width.map(|[mid, side]| {
+                        if self.mono || mid + side < 1e-8 {
+                            Reading::Unavailable
+                        } else {
+                            Reading::Valid(side / (mid + side))
+                        }
+                    })
+                }),
         }
     }
 
@@ -1209,6 +1217,44 @@ mod tests {
             panic!("a tone has a correlation");
         };
         assert!((correlation + 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn meter_reset_preserves_demo_stereo_history() {
+        let mut analyzer = analyzed(0.1, |t| {
+            let tone = 0.9 * (TAU * 1500.0 * t).sin();
+            [tone, -tone]
+        });
+        analyzer.spectrum();
+        let before = analyzer.stereo();
+        assert!(!before.points.is_empty());
+        assert_eq!(before.correlation, Reading::Valid(-1.0));
+        assert!(before.width.contains(&Reading::Valid(1.0)));
+        analyzer.reset_meters();
+        let after = analyzer.stereo();
+        assert_eq!(after.end, before.end);
+        assert_eq!(after.points, before.points);
+        assert_eq!(after.correlation, before.correlation);
+        assert_eq!(after.width, before.width);
+        assert_eq!(
+            analyzer.meters(0).channels[0].max_peak_dbfs,
+            f32::NEG_INFINITY
+        );
+    }
+
+    #[test]
+    fn demo_gap_clears_the_stereo_field() {
+        let mut analyzer = analyzed(0.1, |t| {
+            let tone = 0.9 * (TAU * 1500.0 * t).sin();
+            [tone, -tone]
+        });
+        analyzer.spectrum();
+        assert!(analyzer.stereo().width.contains(&Reading::Valid(1.0)));
+        analyzer.gap(BLOCK);
+        let after = analyzer.stereo();
+        assert!(after.points.is_empty());
+        assert_eq!(after.correlation, Reading::Pending);
+        assert_eq!(after.width, [Reading::Pending; WIDTH_BAND_EDGES.len()]);
     }
 
     #[test]

@@ -343,11 +343,6 @@ impl Meter {
         }
     }
 
-    /// Histories of the first two channels.
-    pub fn stereo_history(&self) -> (&Ring, &Ring) {
-        (&self.per_channel[0].history, &self.per_channel[1].history)
-    }
-
     pub fn channels(&mut self) -> Vec<ChannelMeter> {
         let (span, rate, frames, gapped) = (self.span, self.rate, self.frames, self.gapped);
         let true_peak = &self.true_peak;

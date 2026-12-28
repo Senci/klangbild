@@ -151,6 +151,8 @@ pub(crate) struct Analyzer {
     frame: u64,
     config: AnalysisConfig,
     meter: Meter,
+    /// Contiguous stereo samples, independent of the meter reset boundary.
+    stereo_history: Option<[Ring; 2]>,
     spectrum: Spectrum,
     spectrum_loss: Loss,
     /// The spectra to compute, without repetition and in a fixed order.
@@ -187,6 +189,8 @@ impl Analyzer {
             frame: 0,
             config,
             meter: Meter::new(rate, channels, Span::Live),
+            stereo_history: (channels == 2)
+                .then(|| std::array::from_fn(|_| Ring::new((rate as usize).div_ceil(10)))),
             spectrum: Spectrum::new(rate, channels, &config),
             spectrum_loss: Loss::default(),
             wanted: vec![Projection::Stereo],
@@ -215,6 +219,9 @@ impl Analyzer {
     pub fn gap(&mut self, lost: u64) {
         self.frame += lost;
         self.meter.gap();
+        if let Some(history) = &mut self.stereo_history {
+            history.iter_mut().for_each(Ring::clear);
+        }
         self.spectrum.gap();
         self.scope.gap();
         self.spectrum_loss.note(true);
@@ -377,6 +384,10 @@ impl Analyzer {
             self.meter.push(run, None);
             for frame in run.chunks_exact(ch) {
                 let lr = [frame[0], frame[ch - 1]];
+                if let Some([left, right]) = &mut self.stereo_history {
+                    left.push(lr[0]);
+                    right.push(lr[1]);
+                }
                 let row = self
                     .spectrum
                     .push(frame, self.epoch, self.frame, &self.wanted);
@@ -434,8 +445,7 @@ impl Analyzer {
         if let Some(scope) = self.scope.publish(self.epoch) {
             out(Event::Scope(scope));
         }
-        if self.channels == 2 {
-            let (left, right) = self.meter.stereo_history();
+        if let Some([left, right]) = &self.stereo_history {
             out(Event::Stereo(StereoFrame {
                 end,
                 points: stereo::goniometer(left, right, self.rate as usize / 20),
