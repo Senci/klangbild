@@ -67,6 +67,14 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 - Undo restores the span and the place, and ends a gliding wheel.
 - A key the user chose always wins over a new default.
 
+### Local beats and hit comparison
+
+Open **Local time and comparison** from the command palette (`Ctrl+K`), the linked panel options, or **Settings → Local time**. Turn on **Local beats** to add a quarter-note ruler without losing seconds. Enter 30–240 BPM or tap `T` four or more times; the accepted tempo anchors at the displayed moment. Point at the linked signal and use `Shift+T` to set beat one there, or choose **Set beat one at the next estimated attack**. Use 1, 2, 4, 8 beats or enter a custom span. The shortcuts can be rebound. An unlinked panel still uses its own seconds.
+
+With a linked **Waveform**, choose **Compare hits: arm one shot**, **Compare hits: arm repeat**, or **Compare consecutive beat spans**. One shot collects one new hit each time you arm it; repeat waits for the current 250 ms span to end before accepting the next estimate. Beat comparison needs beat one first. In the comparison the previous waveform is an outline; the two history strips are separate. Point at a strip to inspect its own source-relative time. In the linked Waveform, the left/right arrows inspect the span and up/down move between passes. Choose **Close time comparison** to keep the grid, or **Return to seconds** to leave both modes and get back your original seconds spans.
+
+Tempo, span, grouping and the grid switch can be saved; phase, pending attacks and comparison ranges are session-only. After interruption or a source/format change, set phase or re-arm as needed. A held picture does not acquire new passes or phase. The usual wheel zoom changes seconds in seconds mode; in Local mode use the span setting or the linked time keys (`+`, `-`, `0`).
+
 ## Channels
 
 - Spectrogram options also offer **Mid + Side blend**, off by default and saved per panel. While it is on, channel selection is unavailable in options, the panel menu, palette and shortcuts; the controls explain that it resumes when the blend is off. Turning it off restores the unchanged channel choice and palette; Mel is unaffected. Its blue–neutral–amber legend explains balance and stereo-mean brightness. Tiny tiles omit the legend but retain the title and hover explanation. Mono is named as mono, never as measured equal Mid/Side. See [rendering](rendering.md) for pairing and missing-data behavior.

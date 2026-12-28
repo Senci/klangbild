@@ -34,6 +34,7 @@ use crate::{
     launcher::{Launcher, Prompt, Then},
     layout::{Axis, Layout, LayoutId, MAIN, Owner, Panel, PanelId, Side, View},
     live::{Feed, Live, Parts, Pump, Retired, Shown, wait_until},
+    local_time::{self, Mode},
     panels::{self, PanelCx, Scene},
     preferences::Preferences,
     reference::References,
@@ -1511,10 +1512,14 @@ impl App {
         let place = |live: &Live| (live.view().edge, live.view().looks_back());
         let before = place(live);
         let seconds = self.workspace.span().unwrap_or_default();
-        live.look_at(
-            edge,
-            f64::from(seconds) * f64::from(live.view().sample_rate()),
-        );
+        let signal = live.view();
+        let local = signal.local.preferences;
+        let length = if local.enabled {
+            60.0 * local.beats / local.bpm
+        } else {
+            f64::from(seconds)
+        };
+        live.look_at(edge, length * f64::from(signal.sample_rate()));
         let now = place(live);
         if now.0 == before.0 {
             return;
@@ -1573,6 +1578,94 @@ impl App {
         feed.send(command);
     }
 
+    fn local_action(&mut self, ctx: &Context, action: Action) {
+        if let Some(reason) = self.obstacle(action, self.in_use) {
+            self.notice = Some(Notice::brief(reason));
+            return;
+        }
+        let mut feed = self.feed.lock().expect("never poisoned");
+        // Tap phase follows the screen before draining newer data, unlike the arm watermark.
+        let shown = feed.live.now();
+        // The right edge is exclusive. When scrolling catches up to the input there is no
+        // sample at that edge yet, but the last sample inside the displayed strip is valid.
+        let displayed = shown.timeline.moment(shown.edge.ceil() - 1.0);
+        feed.drain();
+        let live = &mut feed.live;
+        if live.is_frozen()
+            && !matches!(
+                action,
+                Action::LocalBeats(false) | Action::CompareTime(Mode::Off)
+            )
+        {
+            self.notice = Some(Notice::brief("Resume the linked picture first"));
+            drop(feed);
+            self.repaint_all(ctx);
+            return;
+        }
+        let analysis = &mut self.document.settings.analysis;
+        match action {
+            Action::LocalBeats(false) => {
+                analysis.local_grid = false;
+                live.stop_comparison();
+            }
+            Action::LocalBeats(true) => analysis.local_grid = true,
+            Action::TapTempo | Action::BeatAtCursor | Action::BeatAtAttack => {
+                if analysis.local_grid {
+                    live.configure_local(analysis.local_time());
+                    match action {
+                        Action::TapTempo => {
+                            let time = ctx.input(|input| input.time);
+                            if let Some(bpm) = live.tap_local(time, displayed) {
+                                analysis.local_bpm = bpm;
+                            }
+                            if displayed.is_none() || !live.now().is_running() {
+                                self.notice =
+                                    Some(Notice::brief("Waiting for a displayed source moment"));
+                            }
+                        }
+                        Action::BeatAtCursor => {
+                            let at = self.cursor.filter(|it| it.linked).and_then(|it| it.moment);
+                            if !at.is_some_and(|at| live.anchor_cursor(at)) {
+                                self.notice = Some(Notice::brief(
+                                    "Point at retained audio of the current linked source",
+                                ));
+                            }
+                        }
+                        Action::BeatAtAttack if !live.anchor_next() => {
+                            self.notice = Some(Notice::brief(
+                                "Waiting for a running source and an input stamp",
+                            ));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.notice = Some(Notice::brief("Turn on local beats first"));
+                }
+            }
+            Action::CompareTime(Mode::Off) => live.stop_comparison(),
+            Action::CompareTime(mode) => {
+                live.configure_local(analysis.local_time());
+                live.arm_comparison(mode);
+                if !self
+                    .workspace
+                    .panels()
+                    .any(|panel| panel.linked && matches!(panel.view, View::Waveform(_)))
+                {
+                    self.notice = Some(Notice::brief(
+                        "Open a linked Waveform to see the comparison",
+                    ));
+                }
+            }
+            _ => unreachable!("not a local time action"),
+        }
+        live.configure_local(analysis.local_time());
+        let needed = panels::demand(self.workspace.panels());
+        feed.observe(needed);
+        drop(feed);
+        self.changed();
+        self.repaint_all(ctx);
+    }
+
     fn act(&mut self, ctx: &Context, number: u32, action: Action) {
         let locked = self.workspace.locked;
         if locked && action.rearranges() {
@@ -1592,6 +1685,14 @@ impl App {
         };
         let focused = window.target();
         match action {
+            Action::LocalSettings => {
+                self.overlay = Some((number, Overlay::Preferences(Preferences::local_time())));
+            }
+            Action::LocalBeats(_)
+            | Action::TapTempo
+            | Action::BeatAtCursor
+            | Action::BeatAtAttack
+            | Action::CompareTime(_) => self.local_action(ctx, action),
             Action::Freeze => {
                 let mut panels = self.workspace.panels();
                 let linked = panels.any(|panel| panel.linked && panel.view != View::Audit);
@@ -1648,6 +1749,23 @@ impl App {
                     return;
                 };
                 let (id, linked) = (panel.id, panel.linked);
+                if linked && self.document.settings.analysis.local_grid {
+                    if self.frozen {
+                        return;
+                    }
+                    let analysis = &mut self.document.settings.analysis;
+                    let old = analysis.local_beats;
+                    let new = match action {
+                        Action::LessTime => old / 1.25,
+                        Action::MoreTime => old * 1.25,
+                        _ => local_time::Preferences::default().beats,
+                    };
+                    let range = local_time::Preferences::SPANS;
+                    analysis.local_beats = new.clamp(*range.start(), *range.end());
+                    self.changed();
+                    self.repaint_all(ctx);
+                    return;
+                }
                 let old = panel.view.span().unwrap_or_default();
                 let seconds = match action {
                     Action::LessTime => old / 1.25,
@@ -1667,7 +1785,14 @@ impl App {
             Action::Pan(side) => {
                 let span = self.workspace.span().unwrap_or_default();
                 let feed = self.feed.lock().expect("never poisoned");
-                let samples = f64::from(span) * f64::from(feed.live.view().sample_rate()) / 10.0;
+                let signal = feed.live.view();
+                let local = signal.local.preferences;
+                let span = if local.enabled {
+                    60.0 * local.beats / local.bpm
+                } else {
+                    f64::from(span)
+                };
+                let samples = span * f64::from(signal.sample_rate()) / 10.0;
                 // The same way back.
                 let samples = samples.round();
                 let towards = if side == Side::Left { -1.0 } else { 1.0 };
@@ -2283,6 +2408,8 @@ impl App {
         // Also for panels that something else hides: they must have no hole when they come back.
         let needed = panels::demand(self.workspace.panels());
         let mut feed = self.feed.lock().expect("never poisoned");
+        feed.live
+            .configure_local(self.document.settings.analysis.local_time());
         feed.observe(needed);
         drop(feed);
         let input = ctx.input(|input| {
@@ -2746,6 +2873,90 @@ pub mod tests {
             bench.app.workspace.panel_mut(id).unwrap().view.channel(),
             Some(ChannelMode::Right)
         );
+    }
+
+    #[test]
+    fn local_grid_uses_tap_keys_and_restores_the_original_seconds_span() {
+        use crate::cursor::tests::{named, tabs};
+        use klangbild_core::{Channels, Stamp};
+        let mut bench = Bench::new("tap-grid");
+        bench.ctx.enable_accesskit();
+        bench.arrange(serde_json::json!({"windows": [{"number": 1, "root": tabs("spectrogram")}]}));
+        let row = crate::live::tests::row(1, 9600, -22.0);
+        bench.feed(vec![
+            named("fixture", 1, Channels::Stereo),
+            EngineEvent::Spectrum(row),
+        ]);
+        bench.frame();
+        bench.act(Action::LocalBeats(true));
+        let key = |pressed| Event::Key {
+            key: Key::T,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = bench.time;
+        let mut edges = Vec::new();
+        for i in 0..4 {
+            bench.time = start + f64::from(i) * 0.6;
+            bench.pass(MAIN, vec![key(true), key(false)]);
+            let feed = bench.feed_lock();
+            edges.push((feed.live.now().edge, feed.live.now().timeline.end()));
+        }
+        let grid = {
+            let feed = bench.feed_lock();
+            let signal = feed.live.now();
+            signal.local.grid(signal.timeline.era())
+        };
+        assert!(
+            grid.is_some(),
+            "four key taps set phase: {edges:?}; {}",
+            bench.notice()
+        );
+        let anchor = {
+            let feed = bench.feed_lock();
+            let signal = feed.live.now();
+            let grid = grid.unwrap();
+            assert!((grid.bpm - 100.0).abs() <= 0.01);
+            let native = signal.moment(Stamp {
+                epoch: 1,
+                frame: 9600,
+            });
+            assert_eq!(grid.anchor.era, native.era);
+            assert!(grid.anchor.frame < signal.timeline.watermark().unwrap().frame);
+            grid.anchor
+        };
+        let seconds = bench.app.workspace.span();
+        bench.act(Action::LessTime);
+        assert_eq!(bench.app.workspace.span(), seconds);
+        assert!(bench.app.document.settings.analysis.local_beats < 4.0);
+        assert_eq!(
+            bench
+                .feed_lock()
+                .live
+                .now()
+                .local
+                .grid(Some(anchor.era))
+                .unwrap()
+                .anchor,
+            anchor
+        );
+        bench.act(Action::LocalBeats(false));
+        assert_eq!(bench.app.workspace.span(), seconds);
+        assert!(
+            bench
+                .feed_lock()
+                .live
+                .now()
+                .local
+                .grid(Some(anchor.era))
+                .is_none()
+        );
+        let (normal, _) = bench.pass(MAIN, vec![]);
+        assert!(!normal.iter().any(
+            |it| matches!(&it.shape, egui::Shape::Text(text) if text.galley.text().starts_with("Local ·"))
+        ));
     }
 
     #[test]

@@ -730,6 +730,30 @@ impl App {
                 Some(Some(why)) if action == Action::KeepReference => (false, why),
                 Some(_) => (true, ""),
             },
+            Action::TapTempo | Action::BeatAtCursor | Action::BeatAtAttack => {
+                if self.is_frozen() {
+                    (false, "Resume the linked picture first")
+                } else {
+                    (
+                        self.document.settings.analysis.local_grid,
+                        "Turn on local beats first",
+                    )
+                }
+            }
+            Action::LocalBeats(true)
+            | Action::CompareTime(
+                crate::local_time::Mode::HitOnce | crate::local_time::Mode::HitRepeat,
+            ) => (!self.is_frozen(), "Resume the linked picture first"),
+            Action::CompareTime(crate::local_time::Mode::Beats) => {
+                if self.is_frozen() {
+                    (false, "Resume the linked picture first")
+                } else {
+                    (
+                        self.document.settings.analysis.local_grid,
+                        "Turn on local beats and set beat one first",
+                    )
+                }
+            }
             Action::HideCursor => (self.cursor.is_some(), "There is no cursor"),
             Action::Undo => (self.history.can_undo(), "Nothing to undo"),
             Action::Redo => (self.history.can_redo(), "Nothing to redo"),

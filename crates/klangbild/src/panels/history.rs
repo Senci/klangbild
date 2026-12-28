@@ -34,6 +34,15 @@ impl TimeAxis {
         }
     }
 
+    pub fn for_panel(seconds: f32, signal: &Signal, linked: bool) -> Self {
+        let local = signal.local.preferences;
+        let mut axis = Self::new(seconds, signal);
+        if linked && local.enabled {
+            axis.span = (local.beats * 60.0 * f64::from(signal.sample_rate()) / local.bpm).round();
+        }
+        axis
+    }
+
     /// The columns of a picture that is so many pixels wide.
     pub fn strip(&self, width: f32) -> Strip {
         Strip::new(self.edge, self.span, width as usize)
@@ -166,10 +175,23 @@ impl Times {
 /// source, because nobody knows how long the change took.
 pub fn describe(seconds: f32, live: &Live, linked: bool) -> String {
     let timeline = &live.seen(linked).timeline;
-    let axis = TimeAxis::new(seconds, live.seen(linked));
+    let signal = live.seen(linked);
+    let axis = TimeAxis::for_panel(seconds, signal, linked);
     let times = Times::new(&axis, live, linked);
     let parts = timeline.parts(&axis.strip(1.0));
-    let duration = format!("{} s", number(seconds, usize::from(seconds.fract() != 0.0)));
+    let detail = linked && signal.local.preferences.enabled;
+    let seconds = times.seconds;
+    let duration = format!(
+        "{} s",
+        number(
+            seconds,
+            if detail {
+                2
+            } else {
+                usize::from(seconds.fract() != 0.0)
+            }
+        )
+    );
     let name = |part: &Part<'_>| match part.name {
         "" => "an earlier source".to_owned(),
         name => name.to_owned(),
@@ -195,7 +217,20 @@ pub fn describe(seconds: f32, live: &Live, linked: bool) -> String {
         });
     }
     let held = if live.holds(linked) { ", frozen" } else { "" };
-    texts.join(" ") + held
+    let mut text = texts.join(" ") + held;
+    if detail {
+        let prefs = signal.local.preferences;
+        let phase = if signal.local.grid(timeline.era()).is_some() {
+            "beat one set"
+        } else {
+            "waiting for beat one"
+        };
+        text += &format!(
+            ", local beats, {:.2} BPM, {:.2} beats, {phase}",
+            prefs.bpm, prefs.beats
+        );
+    }
+    text
 }
 
 /// A time that is some seconds back from the newest one, in words.
@@ -234,6 +269,89 @@ pub fn ruler(ui: &Ui, plot: Rect, axis: &TimeAxis, parts: &[Part<'_>], cx: &Pane
             part.name,
             font::small(),
             color,
+        );
+    }
+}
+
+/// Draw only ticks of the newest confirmed segment. The existing seconds ruler is unchanged.
+pub fn local_grid(ui: &Ui, plot: Rect, axis: &TimeAxis, cx: &PanelCx<'_>) {
+    if !cx.link.linked {
+        return;
+    }
+    let signal = cx.live.view();
+    let prefs = signal.local.preferences;
+    if !prefs.enabled {
+        return;
+    }
+    let timeline = &signal.timeline;
+    let grid = signal.local.grid(timeline.era());
+    if let Some(grid) = grid
+        && let Some(offset) = timeline.offset(grid.anchor.era)
+    {
+        let left = (axis.edge - axis.span).max(signal.local_start() as f64);
+        let right = axis.edge.min(timeline.end());
+        let native = |at: f64| (at as i64).saturating_sub(offset).max(0) as u64;
+        let first = native(left).max(signal.local.floor());
+        let last = native(right);
+        if left <= right && first <= last {
+            let start = grid.index_at(first).floor() as i64;
+            let end = grid.index_at(last).ceil() as i64;
+            let step = (50.0 * axis.span / (grid.period() * f64::from(plot.width().max(1.0))))
+                .ceil()
+                .max(1.0) as i64;
+            let stride = if step > 1 { ((step + 3) / 4) * 4 } else { 1 };
+            let index = start.div_euclid(stride) * stride;
+            let painter = ui.painter().with_clip_rect(plot);
+            for k in (index..=end).step_by(stride as usize) {
+                let Some(frame) = grid.tick(k).filter(|frame| (first..=last).contains(frame))
+                else {
+                    continue;
+                };
+                let x = axis.x(plot, frame as f64 + offset as f64);
+                let accent = prefs.accent && k.rem_euclid(4) == 0;
+                let color = cx
+                    .look
+                    .tokens
+                    .accent
+                    .gamma_multiply(if accent { 0.5 } else { 0.24 });
+                painter.vline(x, plot.y_range(), Stroke::new(1.0, color));
+                if plot.height() >= 45.0 && x > plot.left() + 16.0 && x < plot.right() - 16.0 {
+                    painter.text(
+                        pos2(x, plot.top() + 4.0),
+                        Align2::CENTER_TOP,
+                        k + 1,
+                        font::small(),
+                        cx.look.tokens.text,
+                    );
+                }
+            }
+        }
+    }
+    let seconds = axis.span / f64::from(signal.sample_rate());
+    let title = if plot.width() < 160.0 {
+        format!("Local {:.2}s", seconds)
+    } else if grid.is_some() {
+        format!(
+            "Local · {:.2} s · {} BPM",
+            seconds,
+            number(prefs.bpm as f32, 1)
+        )
+    } else if signal.local.awaiting_anchor() {
+        format!("Local · {:.2} s · waiting for attack", seconds)
+    } else {
+        format!("Local · {:.2} s · waiting for beat one", seconds)
+    };
+    if plot.height() >= 34.0 {
+        label(ui, &cx.look, plot, Align2::LEFT_TOP, &title);
+    } else if plot.height() >= 13.0 {
+        elided(
+            &ui.painter().with_clip_rect(plot),
+            plot.min + vec2(3.0, 0.0),
+            Align2::LEFT_TOP,
+            (plot.width() - 6.0).max(1.0),
+            &title,
+            font::small(),
+            cx.look.tokens.text,
         );
     }
 }
@@ -462,11 +580,12 @@ pub fn navigate(
     cx: &mut PanelCx<'_>,
 ) {
     let frozen = cx.live.holds(cx.link.linked);
+    let local = cx.link.linked && cx.live.view().local.preferences.enabled;
     let zoom = |factor: f32, at: Pos2| {
         // The newest moment stays at the edge while the picture runs.
         let strip = axis.strip(pixels(ui, plot)[0]);
         let anchor = frozen.then(|| strip.centre(pixel_at(ui, plot, at)[0]));
-        (factor != 1.0).then(|| Command::Span(panel, seconds / factor, anchor))
+        (factor != 1.0 && !local).then(|| Command::Span(panel, seconds / factor, anchor))
     };
     // The first finger counts as a button that is held down, so nothing is hovered meanwhile.
     let shows = |at| plot.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
@@ -489,6 +608,14 @@ pub fn navigate(
 /// The option for the time span. It also belongs to the other linked panels.
 pub fn span_setting(ui: &mut Ui, panel: PanelId, shown: f32, default: f32, cx: &mut PanelCx<'_>) {
     let look = cx.look;
+    if cx.link.linked && cx.live.view().local.preferences.enabled {
+        faint(
+            ui,
+            &look,
+            "Local beats use the span in Local time settings. The seconds span is kept.",
+        );
+        return;
+    }
     let mut seconds = shown;
     setting(
         ui,

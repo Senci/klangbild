@@ -6,7 +6,7 @@
 use eframe::egui::{Role, Ui};
 
 use super::{
-    OLD, PanelCx, age_of_reading, graph::Shown, history, scope, spectrum::Price, title,
+    OLD, PanelCx, age_of_reading, graph::Shown, history, scope, spectrum::Price, temporal, title,
     waiting_text,
 };
 use crate::{
@@ -27,7 +27,17 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
         return;
     }
     let link = &cx.link;
+    let signal = cx.live.seen(panel.linked);
     let (time, reading) = match panel.view.span() {
+        Some(_)
+            if matches!(panel.view, View::Waveform(_))
+                && temporal::active(signal, panel.linked) =>
+        {
+            (
+                temporal::describe(signal, cx.live.holds(panel.linked)),
+                link.reading.as_ref(),
+            )
+        }
         // It says why there is no reading, if the moment of the cursor is somewhere else.
         Some(seconds) => (
             history::describe(seconds, cx.live, panel.linked),
@@ -59,7 +69,6 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
             panel.view,
             View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_)
         );
-    let signal = cx.live.seen(panel.linked);
     let other = signal.other_size(cx.settings.analysis.fft_size);
     if let Some(size) = other.filter(|_| is_main) {
         name += &format!(", FFT size {size}");

@@ -29,6 +29,7 @@ enum Tab {
     Appearance,
     Windows,
     Analysis,
+    LocalTime,
     Shortcuts,
 }
 
@@ -53,6 +54,13 @@ impl Default for Preferences {
 const LOW: f32 = 260.0;
 
 impl Preferences {
+    pub fn local_time() -> Self {
+        Self {
+            tab: Tab::LocalTime,
+            ..Self::default()
+        }
+    }
+
     pub fn is_recording(&self) -> bool {
         self.recording.is_some()
     }
@@ -128,6 +136,7 @@ impl Preferences {
                 (Tab::Appearance, "Appearance"),
                 (Tab::Windows, "Windows"),
                 (Tab::Analysis, "Analysis"),
+                (Tab::LocalTime, "Local time"),
                 (Tab::Shortcuts, "Shortcuts"),
             ];
             segmented(ui, look, &mut self.tab, &tabs);
@@ -148,6 +157,7 @@ impl Preferences {
                 }
                 Tab::Windows => windows(ui, look, app),
                 Tab::Analysis => analysis(ui, look, theme, app, live),
+                Tab::LocalTime => local_time(ui, look, app, live),
                 Tab::Shortcuts => self.shortcuts(ui, look, app),
             };
             if is_low {
@@ -546,6 +556,128 @@ fn analysis(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App, live: &
     trigger_settings(ui, &mut cx);
 }
 
+fn local_time(ui: &mut Ui, look: &Look, app: &mut App, live: &Live) {
+    use crate::local_time::{BPM, Mode, Preferences as Defaults};
+    let frozen = live.is_frozen();
+    let defaults = Defaults::default();
+    let analysis = &mut app.document.settings.analysis;
+    section(
+        ui,
+        look,
+        "Local beats",
+        "Quarter-note grid for linked panels. Seconds stay visible; audio and meters do not change.",
+    );
+    ui.add_enabled_ui(!frozen, |ui| {
+        setting(
+            ui,
+            look,
+            "Use local beats",
+            &mut analysis.local_grid,
+            &defaults.enabled,
+            |ui, value| {
+                toggle(ui, look, value, "Use local beats");
+            },
+        );
+        setting(
+            ui,
+            look,
+            "Tempo (BPM)",
+            &mut analysis.local_bpm,
+            &defaults.bpm,
+            |ui, value| {
+                ui.add(
+                    egui::DragValue::new(value)
+                        .range(BPM)
+                        .speed(0.25)
+                        .max_decimals(3)
+                        .suffix(" BPM"),
+                )
+                .widget_info(|| egui::WidgetInfo::slider(true, *value, "Local tempo in BPM"));
+            },
+        );
+        setting(
+            ui,
+            look,
+            "Span (beats)",
+            &mut analysis.local_beats,
+            &defaults.beats,
+            |ui, value| {
+                ui.add(
+                    egui::DragValue::new(value)
+                        .range(Defaults::SPANS)
+                        .speed(0.25)
+                        .max_decimals(3)
+                        .suffix(" beats"),
+                )
+                .widget_info(|| egui::WidgetInfo::slider(true, *value, "Local span in beats"));
+            },
+        );
+        ui.horizontal_wrapped(|ui| {
+            for beats in [1.0, 2.0, 4.0, 8.0] {
+                if ui
+                    .selectable_label(analysis.local_beats == beats, format!("{beats} beats"))
+                    .clicked()
+                {
+                    analysis.local_beats = beats;
+                }
+            }
+        });
+        setting(
+            ui,
+            look,
+            "Accent every four",
+            &mut analysis.local_accent,
+            &defaults.accent,
+            |ui, value| {
+                toggle(ui, look, value, "Accent every four");
+            },
+        );
+    });
+    let local = &live.view().local;
+    let status = if frozen {
+        "Held · resume to change phase or arm"
+    } else if local.awaiting_anchor() {
+        "Waiting for the next estimated attack"
+    } else if local.grid(live.now().timeline.era()).is_some() {
+        "Beat one is set"
+    } else if analysis.local_grid {
+        "Waiting for beat one"
+    } else {
+        "Seconds"
+    };
+    note(ui, look, status);
+    let grid = analysis.local_grid;
+    let mut button = |ui: &mut Ui, action: Action, enabled| {
+        ui.add_enabled_ui(enabled, |ui| {
+            if text_button(ui, look, action.entry().title, false).clicked() {
+                app.commands.push(Command::Action(action));
+            }
+        });
+    };
+    ui.horizontal_wrapped(|ui| {
+        for action in [Action::TapTempo, Action::BeatAtCursor, Action::BeatAtAttack] {
+            button(ui, action, grid && !frozen);
+        }
+        button(ui, Action::LocalBeats(false), true);
+    });
+    section(
+        ui,
+        look,
+        "Compare in linked Waveform",
+        "Hits: estimated attack, 30 ms before it in a 250 ms view. Beat spans: no pre-roll.",
+    );
+    note(ui, look, local.status());
+    ui.horizontal_wrapped(|ui| {
+        for mode in [Mode::HitOnce, Mode::HitRepeat, Mode::Beats, Mode::Off] {
+            button(
+                ui,
+                Action::CompareTime(mode),
+                mode == Mode::Off || (!frozen && (mode != Mode::Beats || grid)),
+            );
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,7 +692,13 @@ mod tests {
                     ..Appearance::default()
                 };
                 appearance(ui, &look(), egui::Theme::Dark, &mut settings, "O");
-                let tabs = ["Appearance", "Windows", "Analysis", "Shortcuts"];
+                let tabs = [
+                    "Appearance",
+                    "Windows",
+                    "Analysis",
+                    "Local time",
+                    "Shortcuts",
+                ];
                 let tabs: Vec<_> = tabs.iter().map(|tab| (*tab, *tab)).collect();
                 segmented(ui, &look(), &mut "Windows", &tabs);
             });
