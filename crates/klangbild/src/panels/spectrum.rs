@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
+use bytemuck::Zeroable as _;
 use eframe::egui::{Align, Align2, Rect, Sense, Stroke, Ui, pos2, text::LayoutJob, vec2};
-use klangbild_core::{BASS_TOP_HZ, MEL_BANDS, Series};
+use klangbild_core::{BASS_TOP_HZ, Series};
 
 use super::{
     PanelCx, Readout, colours, faint, hint,
@@ -14,14 +15,11 @@ use super::{
     label, notice, pixel_at, pixels, tag_beside,
 };
 use crate::{
-    axis::{
-        FREQUENCIES, FrequencyAxis, highest_start, hz_to_mel, lowest_end, mel_limits, mel_range,
-        shown_range, stft_bin,
-    },
+    axis::{FREQUENCIES, FrequencyAxis, highest_start, lowest_end, mel_limits, shown_range},
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
     live::{Layer, STORED_DB, Signal},
-    render::{HistoryPaint, HistoryView, mid_side_colour, palette_row, premultiplied},
+    render::{Bins, HistoryPaint, HistoryView, Scan, mid_side_colour, palette_row, premultiplied},
     settings::{
         Bass, ChannelMode, Choice as _, FFT_SIZES, LEAST_DB, LEVELS, Palette, Scale, Spectrum,
     },
@@ -141,26 +139,17 @@ impl Projection {
     }
 
     /// What the shader needs to draw this, without its palette.
-    fn picture(&self, view: &Spectrum, size: [f32; 2], fft: usize, rate: u32) -> HistoryView {
-        let (axis, bin_scale, bin_offset) = mapping(self.axis, fft, rate);
+    fn picture(view: &Spectrum, size: [f32; 2]) -> HistoryView {
         let (stored_low, stored_high) = STORED_DB;
         let decibels = (stored_high - stored_low) / 65_535.0;
         let range = view.max_db - view.min_db;
         HistoryView {
             size,
-            axis,
-            bin_scale,
-            bin_offset,
             level_scale: decibels / range,
             level_offset: (stored_low - view.min_db) / range,
-            logarithmic: u32::from(matches!(self.axis, FrequencyAxis::Log { .. })),
-            palette: 0,
-            blend: [0.0; 2],
-            gap: [0.0; 4],
             tilt: view.tilt / range,
             contrast: view.contrast,
-            mel: u32::from(matches!(self.axis, FrequencyAxis::Mel { .. })),
-            _padding: 0,
+            ..HistoryView::zeroed()
         }
     }
 
@@ -282,6 +271,13 @@ pub fn show(
     };
     let fft = cx.live.seen(cx.link.linked).fft_size(layer);
     let size = pixels(ui, plot);
+    let bins = Bins {
+        axis,
+        count: ring.lock().expect("never poisoned").bins(),
+        fft,
+        rate,
+    };
+    let scan = scan(ui, bins, size[1] as usize);
     let uniforms = HistoryView {
         palette: palette_row(palette, cx.theme),
         blend: [
@@ -289,7 +285,7 @@ pub fn show(
             f32::from(cx.theme == eframe::egui::Theme::Light),
         ],
         gap: premultiplied(tokens.text_faint.gamma_multiply(0.35)),
-        ..projection.picture(view, size, fft, rate)
+        ..Projection::picture(view, size)
     };
     let strip = projection.time.strip(size[0]);
     let signal = cx.live.seen(cx.link.linked);
@@ -304,6 +300,7 @@ pub fn show(
         side: blend.then(|| Arc::clone(signal.ring(klangbild_core::Projection::Side, layer))),
         total,
         columns: columns.clone(),
+        scan: Arc::clone(&scan),
         view: uniforms,
         refused,
         window: (ui.ctx().clone(), ui.ctx().viewport_id()),
@@ -468,9 +465,9 @@ pub fn show(
         let side = signal.ring(klangbild_core::Projection::Side, layer);
         // Mono-only histories can be aliases. Never lock the same mutex twice.
         Some(if Arc::ptr_eq(signal.ring(shown, layer), side) {
-            uniforms.read_pair(&ring, &ring, &columns, pixel)
+            scan.read_pair(&ring, &ring, &columns, pixel)
         } else {
-            uniforms.read_pair(
+            scan.read_pair(
                 &ring,
                 &side.lock().expect("never poisoned"),
                 &columns,
@@ -482,7 +479,7 @@ pub fn show(
     };
     let peak = pair
         .as_ref()
-        .map_or_else(|| uniforms.read(&ring, &columns, pixel), |pair| pair.peak);
+        .map_or_else(|| scan.read(&ring, &columns, pixel), |pair| pair.peak);
     drop(ring);
     // The channel at that moment, which can be of another source than the newest one. A border is
     // of none.
@@ -556,17 +553,16 @@ pub fn show(
     tag_beside(ui, &cx.look, at + offset, anchor, &readout, plot, tilted);
 }
 
-/// Range of an axis for the shader, and the factor and offset from its values to bins.
-fn mapping(axis: FrequencyAxis, fft: usize, rate: u32) -> ([f32; 2], f32, f32) {
-    match axis {
-        FrequencyAxis::Linear { min, max } => ([min, max], stft_bin(1.0, fft, rate), 0.0),
-        FrequencyAxis::Log { min, max } => ([min.ln(), max.ln()], stft_bin(1.0, fft, rate), 0.0),
-        FrequencyAxis::Mel { min, max } => {
-            let (low, high) = mel_range(rate);
-            let bands = (MEL_BANDS + 1) as f32 / (high - low);
-            ([hz_to_mel(min), hz_to_mel(max)], bands, -low * bands - 1.0)
-        }
-    }
+/// Which bins the lines of a picture show. It is kept until the range or the height changes.
+fn scan(ui: &Ui, bins: Bins, height: usize) -> Arc<Scan> {
+    let id = ui.scope_id().with("scan");
+    let known = ui.data(|data| data.get_temp::<Arc<Scan>>(id));
+    let known = known.filter(|scan| scan.is_for(&bins, height));
+    known.unwrap_or_else(|| {
+        let scan = Arc::new(Scan::new(bins, height));
+        ui.data_mut(|data| data.insert_temp(id, Arc::clone(&scan)));
+        scan
+    })
 }
 
 /// What the detail of the bass costs in time, in seconds.
@@ -858,7 +854,7 @@ pub fn swatch(
 mod tests {
     use std::collections::VecDeque;
 
-    use klangbild_core::Event;
+    use klangbild_core::{Event, MEL_BANDS};
 
     use super::*;
     use crate::{
@@ -951,8 +947,13 @@ mod tests {
                     let projection = Projection::new(&view, layer, signal);
                     let plot = Rect::from_min_size(pos2(50.0, 20.0), vec2(width, 200.0));
                     let ring = signal.ring(Default::default(), layer).lock().unwrap();
-                    let size = [width, 200.0];
-                    let picture = projection.picture(&view, size, signal.fft_size(layer), 48_000);
+                    let bins = Bins {
+                        axis: projection.axis,
+                        count: ring.bins(),
+                        fft: signal.fft_size(layer),
+                        rate: 48_000,
+                    };
+                    let picture = Scan::new(bins, 200);
                     let strip = projection.time.strip(width);
                     let columns = signal.timeline.columns(layer.series(), &strip);
                     let column = strip.column(position).unwrap();
@@ -982,99 +983,14 @@ mod tests {
             min: 30.0,
             max: 20_000.0,
         };
-        let (_, scale, offset) = mapping(axis, MEL_BANDS, 48_000);
-        let band = |hz: f32| hz_to_mel(hz) * scale + offset;
-        assert!((band(1505.69) - 26.0).abs() < 0.01);
-        assert_eq!(band(1500.0).round(), 26.0);
-    }
-
-    #[test]
-    fn a_loud_bin_is_there_at_every_size_and_range() {
-        use crate::{live::Ring, time::Column};
-        const RATE: u32 = 48_000;
-        let mut faults = std::collections::BTreeMap::new();
-        for (name, layer, scale, fft) in [
-            ("log", Layer::Stft, Scale::Log, 2048),
-            ("linear", Layer::Stft, Scale::Linear, 1024),
-            ("Mel", Layer::Mel, Scale::Log, 2048),
-            (
-                "bass",
-                Layer::Bass,
-                Scale::Log,
-                klangbild_core::BASS_FFT_SIZE,
-            ),
-        ] {
-            let bins = match layer {
-                Layer::Mel => MEL_BANDS,
-                Layer::Bass => klangbild_core::bass_bins(RATE),
-                Layer::Stft => fft / 2 + 1,
-            };
-            // Each row has its loud bin somewhere else, and a column of its own.
-            let mut ring = Ring::new(bins, 0);
-            for loud in 0..bins {
-                let mut levels = vec![-90.0; bins];
-                levels[loud] = -10.0;
-                ring.push(&levels);
-            }
-            let columns: Vec<_> = (0..bins as u32)
-                .map(|first| Column {
-                    first,
-                    count: 1,
-                    ..Column::default()
-                })
-                .collect();
-            for (min_hz, max_hz) in [(30.0, 20_000.0), (20.0, 300.0), (400.0, 4000.0)] {
-                let view = Spectrum {
-                    scale,
-                    min_hz,
-                    max_hz,
-                    ..Spectrum::default()
-                };
-                let axis = match layer {
-                    Layer::Mel => FrequencyAxis::Mel {
-                        min: min_hz,
-                        max: max_hz,
-                    },
-                    _ => frequency_axis(scale, min_hz, max_hz, RATE),
-                };
-                let projection = Projection {
-                    axis,
-                    time: TimeAxis {
-                        edge: 0.0,
-                        span: 1.0,
-                    },
-                };
-                for height in [40, 68, 96, 133, 180, 260, 420, 640, 900, 1800] {
-                    let size = [bins as f32, height as f32];
-                    let picture = projection.picture(&view, size, fft, RATE);
-                    for x in 0..bins {
-                        // Where it is, from the axis of the shader.
-                        let value = (x as f32 - picture.bin_offset) / picture.bin_scale;
-                        let value = if picture.logarithmic == 1 {
-                            value.ln()
-                        } else {
-                            value
-                        };
-                        let [from, to] = picture.axis;
-                        let y = (1.0 - (value - from) / (to - from)) * height as f32;
-                        if !(1.0..height as f32 - 1.0).contains(&y) {
-                            continue;
-                        }
-                        let near = (y as usize).saturating_sub(1)..(y as usize + 2).min(height);
-                        let levels = near.map(|y| picture.read(&ring, &columns, [x, y]));
-                        let level = levels.filter_map(|it| it.level).fold(f32::MIN, f32::max);
-                        if (level + 10.0).abs() > 0.1 {
-                            let entry = faults.entry(name).or_insert((0, 0.0_f32));
-                            *entry = (entry.0 + 1, entry.1.min(level));
-                        }
-                    }
-                }
-            }
-        }
-        assert!(
-            faults.is_empty(),
-            "how many, and the worst for -10 dB: {faults:?}"
-        );
+        let bins = Bins {
+            axis,
+            count: MEL_BANDS,
+            fft: 2048,
+            rate: 48_000,
+        };
+        assert!((bins.place(1505.69) - 26.0).abs() < 0.001);
+        assert_eq!(bins.place(1500.0).round(), 26.0);
     }
 
     /// The formula of the design, written down once more.
@@ -1117,7 +1033,6 @@ mod tests {
     fn the_card_colours_every_picture_by_the_formula() {
         use crate::{render::tests::Picture, settings::Choice as _};
         use eframe::egui::Theme;
-        const RATE: u32 = 48_000;
         let Some(mut screen) = Picture::new() else {
             eprintln!("skipped: no Vulkan device");
             return;
@@ -1144,12 +1059,11 @@ mod tests {
                 },
                 _ => frequency_axis(scale, min_hz, max_hz, RATE),
             };
-            let projection = Projection {
+            let kind = Bins {
                 axis,
-                time: TimeAxis {
-                    edge: 0.0,
-                    span: 1.0,
-                },
+                count: bins,
+                fft,
+                rate: RATE,
             };
             for (contrast, tilt) in [(1.0, 0.0), (0.5, 3.0), (2.0, -3.0), (1.0, 3.0), (0.7, 0.0)] {
                 for blend in [false, true] {
@@ -1164,7 +1078,7 @@ mod tests {
                         ..Spectrum::default()
                     };
                     let size = Picture::SIZE.map(|it| it as f32);
-                    let picture = projection.picture(&view, size, fft, RATE);
+                    let picture = Projection::picture(&view, size);
                     for (index, palette) in Palette::ALL.iter().enumerate() {
                         for theme in [Theme::Dark, Theme::Light] {
                             let is_light = theme == Theme::Light;
@@ -1176,7 +1090,8 @@ mod tests {
                             let levels = |bin: usize, row: usize| {
                                 -112.0 + ((bin * 7 + row * 11 + index) % 124) as f32
                             };
-                            let shown = screen.draw(uniforms, bins, levels);
+                            let scan = Scan::new(kind, Picture::SIZE[1]);
+                            let shown = screen.draw(uniforms, scan, bins, levels);
                             let lut = crate::theme::lut(*palette, theme);
                             for (at, (level, side, pixel)) in shown.into_iter().enumerate() {
                                 let y = at / Picture::SIZE[0];
@@ -1248,5 +1163,392 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A kind of picture, with a place for each tone that is worked out here once more.
+    #[derive(Clone, Copy, Debug)]
+    struct Setup {
+        layer: Layer,
+        axis: FrequencyAxis,
+        fft: usize,
+    }
+
+    const RATE: u32 = 48_000;
+
+    impl Setup {
+        fn new(layer: Layer, scale: Scale, fft: usize, [min, max]: [f32; 2]) -> Self {
+            let axis = match layer {
+                Layer::Mel => FrequencyAxis::Mel { min, max },
+                _ => FrequencyAxis::new(scale, min, max),
+            };
+            Self { layer, axis, fft }
+        }
+
+        fn bins(&self) -> usize {
+            match self.layer {
+                Layer::Mel => MEL_BANDS,
+                Layer::Bass => klangbild_core::bass_bins(RATE),
+                Layer::Stft => self.fft / 2 + 1,
+            }
+        }
+
+        fn hz(&self, bin: usize) -> f64 {
+            match self.layer {
+                // Corners in equal steps of ln(700 + f) from 20 Hz to 20 kHz.
+                Layer::Mel => 720.0 * (20_700.0_f64 / 720.0).powf((bin + 1) as f64 / 81.0) - 700.0,
+                _ => bin as f64 * f64::from(RATE) / self.fft as f64,
+            }
+        }
+
+        /// The pixel that a frequency is in, from the top. What is on the line between two of them
+        /// is in the upper one, and both ends of the range are in the picture.
+        fn pixel(&self, hz: f64, height: usize) -> Option<usize> {
+            let ([min, max], place): ([f32; 2], fn(f64) -> f64) = match self.axis {
+                FrequencyAxis::Linear { min, max } => ([min, max], |hz| hz),
+                FrequencyAxis::Log { min, max } => ([min, max], f64::ln),
+                FrequencyAxis::Mel { min, max } => ([min, max], |hz| (700.0 + hz).ln()),
+            };
+            // As exactly as a limit can be set.
+            let is = |a: f64, b: f32| (a - f64::from(b)).abs() <= a * 1e-7;
+            let [low, high] = [min, max].map(|it| place(f64::from(it)));
+            let y = (high - place(hz)) / (high - low) * height as f64;
+            let near = y.round();
+            let y = if (y - near).abs() < 1e-5 { near } else { y };
+            if is(hz, max) {
+                Some(0)
+            } else if is(hz, min) {
+                Some(height - 1)
+            } else {
+                (y > 0.0 && y <= height as f64).then(|| y.ceil() as usize - 1)
+            }
+        }
+
+        fn is_end(&self, hz: f64) -> bool {
+            let (FrequencyAxis::Linear { min, max }
+            | FrequencyAxis::Log { min, max }
+            | FrequencyAxis::Mel { min, max }) = self.axis;
+            [min, max]
+                .iter()
+                .any(|end| (hz - f64::from(*end)).abs() <= hz * 1e-7)
+        }
+
+        /// What the analysis has for one loud thing: a bin alone, or a sine of -10 dBFS.
+        fn row(&self, tone: Tone) -> Vec<f32> {
+            let bins = self.bins();
+            match tone {
+                Tone::Bin(loud) => (0..bins)
+                    .map(|bin| if bin == loud { -10.0 } else { -90.0 })
+                    .collect(),
+                Tone::Sine(hz) => {
+                    let at = hz * self.fft as f64 / f64::from(RATE);
+                    let power = |bin: usize| 0.1 * hann(bin as f64 - at).powi(2);
+                    let level = |power: f64| 10.0 * power.max(1e-11).log10() as f32;
+                    if self.layer != Layer::Mel {
+                        return (0..bins).map(|bin| level(power(bin))).collect();
+                    }
+                    let corner = |index: usize| if index == 0 { 20.0 } else { self.hz(index - 1) };
+                    let all: Vec<_> = (0..=self.fft / 2).map(power).collect();
+                    let band = |band: usize| {
+                        let [a, b, c] = [band, band + 1, band + 2].map(corner);
+                        let sum = all.iter().enumerate().map(|(bin, power)| {
+                            let hz = bin as f64 * f64::from(RATE) / self.fft as f64;
+                            power * ((hz - a) / (b - a)).min((c - hz) / (c - b)).max(0.0)
+                        });
+                        level(sum.sum())
+                    };
+                    (0..bins).map(band).collect()
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Tone {
+        Bin(usize),
+        Sine(f64),
+    }
+
+    /// Amplitude of a sine so many bins beside its frequency, through a periodic Hann window.
+    fn hann(off: f64) -> f64 {
+        let x = std::f64::consts::PI * off;
+        if off.abs() < 1e-9 {
+            1.0
+        } else if (off.abs() - 1.0).abs() < 1e-9 {
+            0.5
+        } else {
+            (x.sin() / (x * (1.0 - off * off))).abs()
+        }
+    }
+
+    #[test]
+    fn a_sine_through_the_window_has_these_levels() {
+        let (size, at) = (1024, 100.3);
+        let turn =
+            |bin: f64, index: usize| 2.0 * std::f64::consts::PI * bin * index as f64 / size as f64;
+        for bin in 96..106 {
+            let (mut re, mut im) = (0.0, 0.0);
+            for index in 0..size {
+                let sample = (0.5 - 0.5 * turn(1.0, index).cos()) * (turn(at, index) + 0.7).sin();
+                re += sample * turn(bin as f64, index).cos();
+                im -= sample * turn(bin as f64, index).sin();
+            }
+            // The window has a sum of half its length.
+            let measured = f64::hypot(re, im) * 4.0 / size as f64;
+            assert!((measured - hann(bin as f64 - at)).abs() < 1e-3, "{bin}");
+        }
+    }
+
+    /// Everything that can go wrong with the bins of a picture: heights, ranges and kinds.
+    fn setups() -> Vec<(Setup, Vec<usize>)> {
+        let all = |setup| {
+            (
+                setup,
+                vec![36, 56, 96, 133, 185, 234, 260, 349, 369, 420, 640, 900],
+            )
+        };
+        let (log, linear) = (Scale::Log, Scale::Linear);
+        let (stft, usual) = (Layer::Stft, [30.0, 20_000.0]);
+        // Band 26 is centred at 1505.69 Hz, see signal.md.
+        let mel = Setup::new(Layer::Mel, log, 2048, usual);
+        assert!((mel.hz(26) - 1505.69).abs() < 0.01);
+        let band = |band: usize| Setup::new(Layer::Mel, log, 2048, usual).hz(band) as f32;
+        vec![
+            all(Setup::new(stft, log, 2048, usual)),
+            all(Setup::new(stft, linear, 2048, usual)),
+            all(Setup::new(stft, log, 8192, usual)),
+            all(Setup::new(Layer::Mel, log, 2048, [20.0, 20_000.0])),
+            all(Setup::new(
+                Layer::Bass,
+                log,
+                klangbild_core::BASS_FFT_SIZE,
+                [20.0, 300.0],
+            )),
+            // Places exactly between two pixels.
+            (
+                Setup::new(stft, linear, 2048, [100.0, 4000.0]),
+                vec![78, 117, 156, 234, 312, 468],
+            ),
+            (
+                Setup::new(stft, log, 2048, [500.0, 1500.0]),
+                vec![101, 202, 505],
+            ),
+            // Bins exactly on both ends.
+            (
+                Setup::new(stft, linear, 2048, [750.0, 12_000.0]),
+                vec![76, 150, 300, 900],
+            ),
+            (
+                Setup::new(stft, linear, 1024, [750.0, 24_000.0]),
+                vec![100, 450],
+            ),
+            (
+                Setup::new(stft, log, 2048, [1500.0, 6000.0]),
+                vec![40, 150, 300, 900],
+            ),
+            (
+                Setup::new(Layer::Bass, linear, 16_384, [93.75, 187.5]),
+                vec![20, 64, 300],
+            ),
+            (
+                Setup::new(Layer::Mel, log, 2048, [band(20), band(60)]),
+                vec![30, 80, 333],
+            ),
+        ]
+    }
+
+    /// Bins to look at in a picture: those at its ends, and some all over it.
+    fn some_bins(setup: &Setup) -> Vec<usize> {
+        let inside = |bin: &usize| setup.pixel(setup.hz(*bin), 1).is_some();
+        let all: Vec<_> = (0..setup.bins()).filter(inside).collect();
+        let step = (all.len() / 26).max(1);
+        let mut some: Vec<_> = all.iter().copied().step_by(step).collect();
+        some.extend(all.iter().rev().take(3).chain(all.iter().take(3)));
+        some.sort_unstable();
+        some.dedup();
+        some
+    }
+
+    #[test]
+    fn every_pixel_has_the_level_that_is_read_there() {
+        use crate::{render::tests::Picture, theme::lut};
+        use eframe::egui::Theme;
+        let Some(mut screen) = Picture::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let grey = lut(Palette::Mono, Theme::Dark).map(|it| it.to_array());
+        // The level that a colour stands for, in steps of a third of a dB.
+        let seen = |pixel: [u8; 3]| {
+            let far = |at: &usize| {
+                (0..3)
+                    .map(|c| u32::from(grey[*at][c].abs_diff(pixel[c])))
+                    .sum::<u32>()
+            };
+            (0..grey.len()).min_by_key(far).unwrap() as f32 / 255.0 * 100.0 - 100.0
+        };
+        let view = Spectrum {
+            min_db: -100.0,
+            ..Spectrum::default()
+        };
+        // Between colour and reading, and between reading and tone in its own pixel.
+        let mut worst = [
+            [(0.0_f32, String::new()), (0.0, String::new())],
+            [(0.0, String::new()), (0.0, String::new())],
+        ];
+        let (mut checked, mut wrong) = (0, [0; 2]);
+        for (setup, heights) in setups() {
+            let bins = some_bins(&setup);
+            for height in heights {
+                for kind in 0..2 {
+                    let tone = |bin: usize| match kind {
+                        0 => Tone::Bin(bin),
+                        _ => Tone::Sine(setup.hz(bin)),
+                    };
+                    for blend in [false, true] {
+                        if blend && setup.layer != Layer::Stft {
+                            continue;
+                        }
+                        for bins in bins.chunks(Picture::SIZE[0]) {
+                            let rows: Vec<_> =
+                                bins.iter().map(|bin| setup.row(tone(*bin))).collect();
+                            let level = |bin: usize, row: usize| {
+                                let row = &rows[row.min(rows.len() - 1)];
+                                row[bin.min(row.len() - 1)]
+                            };
+                            let shown = shown(&mut screen, &setup, &view, height, blend, &level);
+                            for (at, (level, share, pixel)) in shown.into_iter().enumerate() {
+                                let [x, y] = [at % Picture::SIZE[0], at / Picture::SIZE[0]];
+                                let what = || {
+                                    format!(
+                                        "{setup:?} {height} bin {} {kind} {blend} y {y}: {level}",
+                                        bins[x.min(bins.len() - 1)]
+                                    )
+                                };
+                                let off = if blend {
+                                    let unit = ((level + 100.0) / 100.0).clamp(0.0, 1.0);
+                                    let expected =
+                                        mid_side_colour(share.unwrap_or(0.5), unit, false);
+                                    let off = |c: usize| {
+                                        (f32::from(pixel[c]) / 255.0 - expected[c]).abs() * 100.0
+                                    };
+                                    (0..3).map(off).fold(0.0, f32::max)
+                                } else {
+                                    (seen(pixel) - level.max(-100.0)).abs()
+                                };
+                                checked += 1;
+                                wrong[kind] += usize::from(off > 1.0);
+                                if off > worst[kind][0].0 {
+                                    worst[kind][0] = (off, what());
+                                }
+                                if blend
+                                    || x >= bins.len()
+                                    || setup.pixel(setup.hz(bins[x]), height) != Some(y)
+                                {
+                                    continue;
+                                }
+                                if setup.is_end(setup.hz(bins[x])) {
+                                    continue;
+                                }
+                                let loudest = rows[x].iter().copied().fold(f32::MIN, f32::max);
+                                let off = (loudest - level).abs();
+                                if off > worst[kind][1].0 {
+                                    worst[kind][1] = (off, what());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (kind, worst) in ["one bin", "a sine"].iter().zip(&worst) {
+            println!("{kind}: colour against reading {:?}", worst[0]);
+            println!(
+                "{kind}: reading against the tone in its pixel {:?}",
+                worst[1]
+            );
+        }
+        println!("{wrong:?} of {checked} pixels read another level than they show");
+        assert!(
+            worst.iter().all(|it| it[0].0 < 1.0 && it[1].0 < 0.01),
+            "{worst:#?}"
+        );
+    }
+
+    fn shown(
+        screen: &mut crate::render::tests::Picture,
+        setup: &Setup,
+        view: &Spectrum,
+        height: usize,
+        blend: bool,
+        level: &dyn Fn(usize, usize) -> f32,
+    ) -> Vec<(f32, Option<f32>, [u8; 3])> {
+        use crate::render::tests::Picture;
+        let size = [Picture::SIZE[0] as f32, height as f32];
+        let uniforms = HistoryView {
+            palette: palette_row(Palette::Mono, eframe::egui::Theme::Dark),
+            blend: [f32::from(blend), 0.0],
+            ..Projection::picture(view, size)
+        };
+        let bins = Bins {
+            axis: setup.axis,
+            count: setup.bins(),
+            fft: setup.fft,
+            rate: RATE,
+        };
+        let scan = Scan::new(bins, height);
+        screen.draw(uniforms, scan, setup.bins(), level)
+    }
+
+    #[test]
+    fn the_table_of_bins_is_only_made_for_another_range_or_height() {
+        use crate::{app::tests::Bench, cursor::tests, layout::MAIN, render::BUILT};
+        use klangbild_core::Channels;
+        use serde_json::json;
+        let mut bench = Bench::new("table");
+        let root = tests::split("column", tests::tabs("spectrogram"), tests::tabs("mel"));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": root },
+            { "number": 2, "root": tests::tabs("bass") },
+        ] }));
+        bench.feed(vec![tests::named("Deck", 1, Channels::Stereo)]);
+        let made = |bench: &mut Bench| {
+            let before = BUILT.get();
+            for _ in 0..5 {
+                bench.pass(MAIN, Vec::new());
+                bench.pass(2, Vec::new());
+            }
+            BUILT.get() - before
+        };
+        made(&mut bench);
+        let id = tests::panel(&bench, MAIN, 0);
+        let set = |bench: &mut Bench, change: fn(&mut Spectrum)| {
+            let panel = bench.app.workspace.panel_mut(id).unwrap();
+            let crate::layout::View::Spectrogram(view) = &mut panel.view else {
+                unreachable!()
+            };
+            change(view);
+        };
+        // Rows that arrive, colours, time and the pointer need no other one.
+        for at in 0..20 {
+            bench.feed(vec![Event::Spectrum(row(1, 2048 + at * 512, -20.0))]);
+            assert_eq!(made(&mut bench), 0);
+        }
+        set(&mut bench, |view| {
+            (view.tilt, view.contrast, view.min_db) = (3.0, 0.5, -70.0)
+        });
+        assert_eq!(made(&mut bench), 0);
+        set(&mut bench, |view| view.seconds = 3.0);
+        assert_eq!(made(&mut bench), 0);
+        let over = vec2(300.0, 200.0).to_pos2();
+        bench.pass(MAIN, vec![eframe::egui::Event::PointerMoved(over)]);
+        assert_eq!(made(&mut bench), 0);
+        set(&mut bench, |view| view.max_hz = 4000.0);
+        assert_eq!(made(&mut bench), 1);
+        set(&mut bench, |view| view.scale = Scale::Linear);
+        assert_eq!(made(&mut bench), 1);
+        bench.size = Some(vec2(700.0, 500.0));
+        assert_eq!(made(&mut bench), 3, "all of them have another height");
+        bench.size = Some(vec2(500.0, 500.0));
+        assert_eq!(made(&mut bench), 0, "only the width");
     }
 }

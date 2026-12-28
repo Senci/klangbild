@@ -21,8 +21,9 @@ use wgpu::util::DeviceExt as _;
 
 use crate::{
     layout::PanelId,
-    live::{HISTORY, Peak, Ring, UNSUPPORTED, dequantize},
+    live::{HISTORY, Ring},
     settings::{Choice as _, Palette},
+    slice::POWERS,
     theme::{LUT, lut},
     time::Column,
 };
@@ -30,99 +31,31 @@ use crate::{
 const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
 mod mid_side;
+mod scan;
 pub use mid_side::colour as mid_side_colour;
+#[cfg(test)]
+pub use scan::BUILT;
+pub use scan::{Bins, Scan};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct HistoryView {
     pub size: [f32; 2],
-    pub axis: [f32; 2],
-    pub bin_scale: f32,
-    pub bin_offset: f32,
     pub level_scale: f32,
     pub level_offset: f32,
-    pub logarithmic: u32,
     pub palette: u32,
-    /// Mid + Side blend enabled, light theme enabled.
-    pub blend: [f32; 2],
-    pub gap: [f32; 4],
     /// How the brightness differs from the level: more of the palette per octave above 1 kHz, and an
     /// exponent. The pointer reads levels, so it does not need them.
     pub tilt: f32,
     pub contrast: f32,
-    /// Whether the axis is in Mel, which is needed to know the frequency.
-    pub mel: u32,
     pub _padding: u32,
-}
-
-impl HistoryView {
-    /// What a pixel shows, counted from the top left. The same steps as in the shader.
-    pub fn read(&self, ring: &Ring, columns: &[Column], [x, y]: [usize; 2]) -> Peak {
-        let y = y as f32;
-        let (low, high) = (self.bin_at(y + 1.0), self.bin_at(y));
-        let column = columns.get(x).copied();
-        let column = column.unwrap_or_default();
-        let row = |after: u32| row_level(ring, (column.first + after) % SLOTS, low, high);
-        let mut level = (0..column.count).map(row).reduce(f32::max);
-        if column.toward != 0.0
-            && let Some(near) = level.filter(|level| *level > 0.0)
-        {
-            let far = row(if column.toward > 0.0 { 1 } else { SLOTS - 1 });
-            if far > 0.0 {
-                level = Some(near + (far - near) * column.toward.abs());
-            }
-        }
-        Peak {
-            level: level.filter(|level| *level > 0.0).map(dequantize),
-            gap: column.gap(),
-            unsupported: level == Some(0.0),
-        }
-    }
-
-    fn bin_at(&self, y: f32) -> f32 {
-        let unit = 1.0 - y / self.size[1];
-        let value = self.axis[0] + (self.axis[1] - self.axis[0]) * unit;
-        let value = if self.logarithmic == 1 {
-            value.exp()
-        } else {
-            value
-        };
-        value * self.bin_scale + self.bin_offset
-    }
+    pub gap: [f32; 4],
+    /// Mid + Side blend enabled, light theme enabled.
+    pub blend: [f32; 2],
+    pub _more_padding: [f32; 2],
 }
 
 const SLOTS: u32 = HISTORY as u32;
-
-/// As in the shader: 0 if there is no data for these bins.
-fn row_level(ring: &Ring, slot: u32, low: f32, high: f32) -> f32 {
-    let last = ring.bins() as i64 - 1;
-    let stored = |bin: i64| ring.stored(slot, bin.clamp(0, last) as usize);
-    let level = |stored: u16| {
-        if stored <= UNSUPPORTED {
-            0.0
-        } else {
-            f32::from(stored)
-        }
-    };
-    if high - low < 1.0 {
-        let centre = (low + high) * 0.5;
-        let part = centre - centre.floor();
-        let base = centre.floor() as i64;
-        let (a, b) = (level(stored(base)), level(stored(base + 1)));
-        if a == 0.0 || b == 0.0 {
-            return if part < 0.5 { a } else { b };
-        }
-        let level = a + (b - a) * part;
-        // A bin whose place is in this pixel is not in another one, so it must not get darker here.
-        let own = low.ceil();
-        let bin = if own as i64 == base { a } else { b };
-        return if own < high { level.max(bin) } else { level };
-    }
-    let first = (low.ceil() as i64).clamp(0, last);
-    let end = (high.ceil() as i64 - 1).clamp(first, last);
-    let loudest = (first..=end).map(stored).max();
-    loudest.map_or(0.0, level)
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -190,6 +123,9 @@ enum PanelResources {
     History {
         uniform: wgpu::Buffer,
         columns: wgpu::Texture,
+        lines: wgpu::Texture,
+        /// What `lines` has. It only changes with the range or the height of the picture.
+        scan: Option<Arc<Scan>>,
         bind_group: wgpu::BindGroup,
         /// Which of the textures it is bound to.
         ring: Weak<Mutex<Ring>>,
@@ -209,6 +145,8 @@ pub struct Gpu {
     trace_layout: wgpu::BindGroupLayout,
     phosphor_layout: wgpu::BindGroupLayout,
     palettes: wgpu::TextureView,
+    /// See [`POWERS`].
+    powers: wgpu::TextureView,
     histories: Vec<HistoryTexture>,
     panels: HashMap<PanelId, PanelResources>,
     /// Set when something failed that no picture tells about.
@@ -280,7 +218,7 @@ impl Gpu {
 
         let uint = Some(wgpu::TextureSampleType::Uint);
         let float = Some(wgpu::TextureSampleType::Float { filterable: false });
-        let history_layout = bindings(device, &[None, uint, float, uint, uint]);
+        let history_layout = bindings(device, &[None, uint, float, uint, uint, uint, float]);
         let trace_layout = bindings(device, &[None]);
         let phosphor_layout = bindings(device, &[None, float]);
 
@@ -359,6 +297,19 @@ impl Gpu {
             cast_slice(&rows),
         );
 
+        let powers = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("powers"),
+                size: extent(256, 256),
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                ..texture_defaults()
+            },
+            wgpu::wgt::TextureDataOrder::LayerMajor,
+            cast_slice(&POWERS),
+        );
+
         Self {
             history_pipeline: pipeline(
                 "history",
@@ -414,6 +365,7 @@ impl Gpu {
             trace_layout,
             phosphor_layout,
             palettes: palettes.create_view(&Default::default()),
+            powers: powers.create_view(&Default::default()),
             histories: Vec::new(),
             panels: HashMap::new(),
             failed: Arc::default(),
@@ -670,15 +622,26 @@ impl HistoryTexture {
     }
 }
 
-/// What a picture shows in each of its columns, for the shader.
-fn columns_texture(device: &wgpu::Device, width: u32) -> wgpu::Texture {
+/// What a picture shows in each of its columns or lines, for the shader.
+fn list_texture(device: &wgpu::Device, length: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("columns"),
-        size: extent(width, 1),
+        label: Some("columns or lines"),
+        size: extent(length, 1),
         format: wgpu::TextureFormat::Rgba32Uint,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         ..texture_defaults()
     })
+}
+
+/// Writes all of such a list.
+fn write_list<T: Pod>(queue: &wgpu::Queue, texture: &wgpu::Texture, list: &[T]) {
+    let size = extent(list.len() as u32, 1);
+    let layout = wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(size.width * size_of::<T>() as u32),
+        rows_per_image: None,
+    };
+    queue.write_texture(texture.as_image_copy(), cast_slice(list), layout, size);
 }
 
 impl Lines {
@@ -778,6 +741,7 @@ pub struct HistoryPaint {
     /// Rows in the ring at that time.
     pub total: u64,
     pub columns: Vec<Column>,
+    pub scan: Arc<Scan>,
     pub view: HistoryView,
     /// Whether the panel says that there is no memory for the picture, and where to ask for another
     /// frame when that is no longer right.
@@ -867,15 +831,18 @@ impl HistoryPaint {
         let checked = side.check(&checked, self.total);
 
         let width = self.columns.len().max(1) as u32;
+        let height = self.scan.lines.len() as u32;
         let current = matches!(
             gpu.panels.get(&self.panel),
-            Some(PanelResources::History { ring, side, columns, .. })
-                if ring.ptr_eq(&own) && side.ptr_eq(&side_own) && columns.width() == width
+            Some(PanelResources::History { ring, side, columns, lines, .. })
+                if ring.ptr_eq(&own)
+                    && side.ptr_eq(&side_own)
+                    && [columns.width(), lines.width()] == [width, height]
         );
         if !current {
             let resources = attempt(device, || {
                 let uniform = uniform::<HistoryView>(device);
-                let columns = columns_texture(device, width);
+                let [columns, lines] = [width, height].map(|it| list_texture(device, it));
                 let bind_group = bind(
                     device,
                     &gpu.history_layout,
@@ -887,11 +854,15 @@ impl HistoryPaint {
                             &columns.create_view(&Default::default()),
                         ),
                         wgpu::BindingResource::TextureView(&side.view),
+                        wgpu::BindingResource::TextureView(&lines.create_view(&Default::default())),
+                        wgpu::BindingResource::TextureView(&gpu.powers),
                     ],
                 );
                 PanelResources::History {
                     uniform,
                     columns,
+                    lines,
+                    scan: None,
                     bind_group,
                     ring: own,
                     side: side_own,
@@ -903,18 +874,20 @@ impl HistoryPaint {
             gpu.panels.insert(self.panel, resources);
         }
         if let Some(PanelResources::History {
-            uniform, columns, ..
-        }) = gpu.panels.get(&self.panel)
+            uniform,
+            columns,
+            lines,
+            scan,
+            ..
+        }) = gpu.panels.get_mut(&self.panel)
         {
             queue.write_buffer(uniform, 0, bytes_of(&self.view));
-            let size = extent(self.columns.len() as u32, 1);
-            let layout = wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(size.width * size_of::<Column>() as u32),
-                rows_per_image: None,
-            };
-            let bytes = cast_slice(&checked);
-            queue.write_texture(columns.as_image_copy(), bytes, layout, size);
+            write_list(queue, columns, &checked);
+            let is_known = |scan: &Arc<Scan>| Arc::ptr_eq(scan, &self.scan);
+            if !scan.as_ref().is_some_and(is_known) {
+                write_list(queue, lines, &self.scan.lines);
+                *scan = Some(Arc::clone(&self.scan));
+            }
         }
         true
     }
@@ -1089,7 +1062,8 @@ pub mod tests {
     use super::*;
     use klangbild_core::Series;
 
-    use crate::live::{Layer, tests::asked};
+    use crate::axis::FrequencyAxis;
+    use crate::live::{Layer, Peak, tests::asked};
     use crate::time::{Era, Gap, Moment, Strip, Timeline};
 
     const WIDTH: usize = 16;
@@ -1187,7 +1161,8 @@ pub mod tests {
         }
 
         fn draw_rgb(&mut self, paint: &HistoryPaint) -> Vec<[u8; 3]> {
-            let size = [WIDTH as u32, HEIGHT as u32];
+            let height = paint.view.size[1] as usize;
+            let size = [WIDTH as u32, height as u32];
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 size: extent(size[0], size[1]),
                 format: wgpu::TextureFormat::Rgba8Unorm,
@@ -1213,7 +1188,7 @@ pub mod tests {
                     ..Default::default()
                 })
                 .forget_lifetime();
-            let area = Rect::from_min_size(Default::default(), [16.0, 8.0].into());
+            let area = Rect::from_min_size(Default::default(), size.map(|it| it as f32).into());
             let info = PaintCallbackInfo {
                 viewport: area,
                 clip_rect: area,
@@ -1225,7 +1200,7 @@ pub mod tests {
             // Rows of a copy are aligned to 256 bytes.
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: 256 * HEIGHT as u64,
+                size: 256 * height as u64,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
@@ -1248,7 +1223,7 @@ pub mod tests {
                 .unwrap();
             let bytes = buffer.get_mapped_range(..).unwrap();
             let line = |y: usize| &bytes[256 * y..][..4 * WIDTH];
-            let pixels = (0..HEIGHT).flat_map(|y| line(y).as_chunks::<4>().0);
+            let pixels = (0..height).flat_map(|y| line(y).as_chunks::<4>().0);
             pixels.map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect()
         }
     }
@@ -1258,20 +1233,26 @@ pub mod tests {
         let range = 100.0;
         HistoryView {
             size: [WIDTH as f32, HEIGHT as f32],
-            axis: [0.0, BINS as f32],
-            bin_scale: 1.0,
-            bin_offset: 0.0,
             level_scale: (high - low) / 65_535.0 / range,
             level_offset: (low + 100.0) / range,
-            logarithmic: 0,
             palette: palette_row(Palette::ALL[0], Theme::Dark),
-            blend: [0.0; 2],
-            gap: [0.3, 0.3, 0.3, 0.35],
             tilt: 0.0,
             contrast: 1.0,
-            mel: 0,
-            _padding: 0,
+            gap: [0.3, 0.3, 0.3, 0.35],
+            ..HistoryView::zeroed()
         }
+    }
+
+    /// A picture as high as the others whose lowest and highest frequency are given in bins.
+    fn scan([min, max]: [f32; 2], count: usize) -> Arc<Scan> {
+        let axis = FrequencyAxis::Linear { min, max };
+        let bins = Bins {
+            axis,
+            count,
+            fft: 1,
+            rate: 1,
+        };
+        Arc::new(Scan::new(bins, HEIGHT))
     }
 
     const HOP: u64 = 512;
@@ -1328,8 +1309,10 @@ pub mod tests {
         fn picture(&self, rows_per_px: f64, lag: f64, view: HistoryView) -> HistoryPaint {
             let step = rows_per_px * HOP as f64;
             let edge = self.timeline.end() - lag * HOP as f64;
+            let bins = self.ring.lock().unwrap().bins();
             HistoryPaint {
                 panel: 1,
+                scan: scan([0.0, bins as f32], bins),
                 ring: Arc::clone(&self.ring),
                 side: None,
                 total: self.ring.lock().unwrap().total(),
@@ -1346,7 +1329,7 @@ pub mod tests {
     fn read(paint: &HistoryPaint, x: f32, y: f32) -> Peak {
         let ring = paint.ring.lock().unwrap();
         let pixel = [x as usize, y as usize];
-        paint.view.read(&ring, &paint.columns, pixel)
+        paint.scan.read(&ring, &paint.columns, pixel)
     }
 
     /// A quiet history with one loud value, or with one lost row.
@@ -1439,16 +1422,16 @@ pub mod tests {
             for per_px in [0.35, 1.0, 7.0] {
                 for axis in [[0.0, BINS as f32], [20.1, 20.8]] {
                     let mut view = view();
-                    view.axis = axis;
                     view.blend = [1.0, f32::from(light)];
                     let mut paint = m.picture(per_px, 3.2, view);
+                    paint.scan = scan(axis, BINS);
                     paint.side = Some(Arc::clone(&s.ring));
                     let pixels = screen.draw_rgb(&paint);
                     let mid = m.ring.lock().unwrap();
                     let side = s.ring.lock().unwrap();
                     for y in 0..HEIGHT {
                         for x in 0..WIDTH {
-                            let read = view.read_pair(&mid, &side, &paint.columns, [x, y]);
+                            let read = paint.scan.read_pair(&mid, &side, &paint.columns, [x, y]);
                             let db = read.peak.level.unwrap();
                             let stored = 1.0 + (db + 110.0) * (65534.0 / 130.0);
                             let unit =
@@ -1669,13 +1652,17 @@ pub mod tests {
                 let signal = live.seen(panel < 2);
                 let strip = Strip::new(signal.timeline.end(), 48_000.0, WIDTH);
                 let ring = Arc::clone(signal.ring(projection, Layer::Stft));
-                let total = ring.lock().unwrap().total();
+                let (total, bins) = {
+                    let ring = ring.lock().unwrap();
+                    (ring.total(), ring.bins())
+                };
                 let paint = HistoryPaint {
                     panel: panel as PanelId + 1,
                     ring,
                     side: None,
                     total,
                     columns: signal.columns(projection, Layer::Stft, &strip).0,
+                    scan: scan([0.0, bins as f32], bins),
                     view: view(),
                     refused: false,
                     window: (Context::default(), ViewportId::ROOT),
@@ -1833,13 +1820,17 @@ pub mod tests {
                 let start = Instant::now();
                 for (panel, projection) in (1..).zip(Projection::ALL) {
                     let ring = Arc::clone(signal.ring(projection, Layer::Stft));
-                    let total = ring.lock().unwrap().total();
+                    let (total, bins) = {
+                        let ring = ring.lock().unwrap();
+                        (ring.total(), ring.bins())
+                    };
                     let paint = HistoryPaint {
                         panel,
                         total,
                         ring,
                         side: None,
                         columns: signal.columns(projection, Layer::Stft, &strip).0,
+                        scan: scan([0.0, bins as f32], bins),
                         view: view(),
                         refused: false,
                         window: (Context::default(), ViewportId::ROOT),
@@ -1916,11 +1907,8 @@ pub mod tests {
         let (mut levels, mut drawn) = (Vec::new(), Vec::new());
         for rows_per_px in [0.23, 0.9, 1.0, 1.7, 12.0] {
             for (low, high) in [(0.0, 60.0), (2.0, 6.1), (10.3, 19.2), (18.0, 25.0)] {
-                let view = HistoryView {
-                    axis: [low, high],
-                    ..view()
-                };
-                let paint = history.picture(rows_per_px, 0.37, view);
+                let mut paint = history.picture(rows_per_px, 0.37, view());
+                paint.scan = scan([low, high], BINS);
                 for (at, pixel) in screen.draw(&paint).into_iter().enumerate() {
                     let (x, y) = (at % WIDTH, at / WIDTH);
                     let reading = read(&paint, x as f32 + 0.5, y as f32 + 0.5);
@@ -2138,11 +2126,8 @@ pub mod tests {
             history.push_supported(&[f32::NEG_INFINITY; BINS], &supported);
         }
         for (low, high) in [(0.0, 60.0), (28.0, 32.0)] {
-            let view = HistoryView {
-                axis: [low, high],
-                ..view()
-            };
-            let paint = history.picture(1.0, 0.0, view);
+            let mut paint = history.picture(1.0, 0.0, view());
+            paint.scan = scan([low, high], BINS);
             let above = read(&paint, 3.5, 0.5).text("dB in band");
             let below = read(&paint, 3.5, 7.5).text("dB in band");
             assert_eq!(above, "\u{2264} \u{2212}110 dB in band");
@@ -2202,11 +2187,9 @@ pub mod tests {
         history.push(&[f32::NEG_INFINITY, -140.0, -42.04]);
         // Every pixel shows only this bin, and one or two rows.
         let read = |history: &History, bin: f32, rows_per_px: f64, x: f32| {
-            let view = HistoryView {
-                axis: [bin, bin],
-                ..view()
-            };
-            let peak = read(&history.picture(rows_per_px, 0.0, view), x, 4.5);
+            let mut paint = history.picture(rows_per_px, 0.0, view());
+            paint.scan = scan([bin, bin], 3);
+            let peak = read(&paint, x, 4.5);
             let note = peak.note().map(|note| format!(", {note}"));
             peak.text("dBFS") + &note.unwrap_or_default()
         };
@@ -2271,7 +2254,8 @@ pub mod tests {
         let mut faults = Vec::new();
         for blend in [0.0, 1.0] {
             let draw = |screen: &mut Screen, history: &History, axis| {
-                let mut paint = history.picture(1.0, 0.0, HistoryView { axis, ..view() });
+                let mut paint = history.picture(1.0, 0.0, view());
+                paint.scan = scan(axis, BINS);
                 paint.view.blend[0] = blend;
                 paint.side = (blend == 1.0).then(|| Arc::clone(&silent.ring));
                 let pixels = screen.draw(&paint);
@@ -2281,11 +2265,11 @@ pub mod tests {
                     let peak = if blend == 1.0 {
                         let side = silent.ring.lock().unwrap();
                         paint
-                            .view
+                            .scan
                             .read_pair(&ring, &side, &paint.columns, [8, y])
                             .peak
                     } else {
-                        paint.view.read(&ring, &paint.columns, [8, y])
+                        paint.scan.read(&ring, &paint.columns, [8, y])
                     };
                     peak.level.unwrap()
                 };
@@ -2321,6 +2305,29 @@ pub mod tests {
         const TIMES: u32 = 200;
         let mut screen = Screen::new().unwrap();
         println!("{:?}", screen.device.adapter_info().name);
+        for (bins, height) in [(1025, 900), (4097, 900), (4097, 1800)] {
+            for axis in [
+                FrequencyAxis::Log {
+                    min: 30.0,
+                    max: 20_000.0,
+                },
+                FrequencyAxis::Mel {
+                    min: 30.0,
+                    max: 20_000.0,
+                },
+            ] {
+                let kind = Bins {
+                    axis,
+                    count: bins,
+                    fft: 2 * (bins - 1),
+                    rate: 48_000,
+                };
+                let start = std::time::Instant::now();
+                (0..100).for_each(|_| drop(std::hint::black_box(Scan::new(kind, height))));
+                let took = start.elapsed().as_secs_f64() * 10.0;
+                println!("the table for {height} lines, {axis:?}: {took:.3} ms");
+            }
+        }
         for bins in [1025, 4097] {
             let (mut mid, mut side) = (History::new(bins), History::new(bins));
             for row in 0..HISTORY {
@@ -2341,15 +2348,22 @@ pub mod tests {
                         tilt,
                         contrast: if tilt == 0.0 { 1.0 } else { 0.5 },
                         size: size.map(|it| it as f32),
-                        axis: [30_f32.ln(), 20_000_f32.ln()],
-                        bin_scale: (bins - 1) as f32 / 24_000.0,
-                        logarithmic: 1,
                         blend: [blend, 0.0],
                         ..view()
                     };
                     let strip =
                         Strip::new(mid.timeline.end(), seconds * 48_000.0, size[0] as usize);
+                    let kind = Bins {
+                        axis: FrequencyAxis::Log {
+                            min: 30.0,
+                            max: 20_000.0,
+                        },
+                        count: bins,
+                        fft: 2 * (bins - 1),
+                        rate: 48_000,
+                    };
                     let paint = HistoryPaint {
+                        scan: Arc::new(Scan::new(kind, size[1] as usize)),
                         columns: mid.timeline.columns(Series::Main, &strip),
                         side: (blend == 1.0).then(|| Arc::clone(&side.ring)),
                         ..mid.picture(1.0, 0.0, view)
@@ -2426,6 +2440,7 @@ pub mod tests {
         pub fn draw(
             &mut self,
             view: HistoryView,
+            scan: Scan,
             bins: usize,
             level: impl Fn(usize, usize) -> f32,
         ) -> Vec<(f32, Option<f32>, [u8; 3])> {
@@ -2435,6 +2450,7 @@ pub mod tests {
                 side.push(&(0..bins).map(|bin| level(bin + 3, row)).collect::<Vec<_>>());
             }
             let mut paint = own.picture(1.0, 0.0, view);
+            paint.scan = Arc::new(scan);
             let is_blended = view.blend[0] == 1.0;
             paint.side = is_blended.then(|| Arc::clone(&side.ring));
             let pixels = self.0.draw_rgb(&paint);
@@ -2442,10 +2458,10 @@ pub mod tests {
             let read = |(at, pixel): (usize, [u8; 3])| {
                 let at = [at % WIDTH, at / WIDTH];
                 if is_blended {
-                    let read = view.read_pair(&own, &side, &paint.columns, at);
+                    let read = paint.scan.read_pair(&own, &side, &paint.columns, at);
                     (read.peak.level.unwrap(), read.side_fraction, pixel)
                 } else {
-                    let read = view.read(&own, &paint.columns, at);
+                    let read = paint.scan.read(&own, &paint.columns, at);
                     (read.level.unwrap(), None, pixel)
                 }
             };
@@ -2473,14 +2489,26 @@ pub mod tests {
             let view = HistoryView {
                 tilt,
                 contrast,
-                // Around 1 kHz, so that a tilt has an effect up and down.
-                axis: [0.0, 4000.0],
-                bin_scale: BINS as f32 / 4000.0,
                 ..view()
             };
-            let paint = history.picture(1.0, -2.0, view);
+            let mut paint = history.picture(1.0, -2.0, view);
+            // Around 1 kHz, so that a tilt has an effect up and down.
+            let kind = Bins {
+                axis: FrequencyAxis::Linear {
+                    min: 0.0,
+                    max: 4000.0,
+                },
+                count: BINS,
+                fft: BINS,
+                rate: 4000,
+            };
+            paint.scan = Arc::new(Scan::new(kind, HEIGHT));
             let ring = history.ring.lock().unwrap();
-            let read = |at| view.read(&ring, &paint.columns, [at % WIDTH, at / WIDTH]);
+            let read = |at| {
+                paint
+                    .scan
+                    .read(&ring, &paint.columns, [at % WIDTH, at / WIDTH])
+            };
             let is_missing: Vec<_> = (0..WIDTH * HEIGHT)
                 .map(|at| read(at).level.is_none())
                 .collect();
@@ -2501,5 +2529,69 @@ pub mod tests {
             }
             assert!(changed > 20, "{contrast} {tilt}: {changed}");
         }
+    }
+
+    #[test]
+    fn pairs_that_are_equally_loud_are_decided_as_the_pointer_does() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        // Mid alone and Side alone take turns, by bin and by row, with the same power. Then levels
+        // of all kinds, of which some are equal only as sums.
+        let levels: [fn(usize, usize) -> [f32; 2]; 3] = [
+            |row, bin| {
+                if (row + bin) % 2 == 0 {
+                    [-10.0, -110.0]
+                } else {
+                    [-110.0, -10.0]
+                }
+            },
+            |row, bin| {
+                if row / 3 % 2 == 0 && bin % 3 > 0 {
+                    [-10.0, -30.0]
+                } else {
+                    [-30.0, -10.0]
+                }
+            },
+            |row, bin| {
+                [(row * 7 + bin * 13) % 5, (row * 11 + bin * 3) % 5].map(|it| -10.0 - it as f32)
+            },
+        ];
+        let (mut checked, mut worst) = (0, 0.0_f32);
+        for level in levels {
+            let (mut mid, mut side) = (History::new(BINS), History::new(BINS));
+            for row in 0..400 {
+                mid.push(&(0..BINS).map(|bin| level(row, bin)[0]).collect::<Vec<_>>());
+                side.push(&(0..BINS).map(|bin| level(row, bin)[1]).collect::<Vec<_>>());
+            }
+            for per_px in [0.09, 0.5, 1.0, 2.6, 17.0] {
+                for (low, wide) in [
+                    (0.0, 60.0),
+                    (3.3, 41.7),
+                    (10.0, 8.0),
+                    (10.25, 4.0),
+                    (7.1, 0.9),
+                ] {
+                    let mut paint = mid.picture(per_px, 1.3, view());
+                    paint.view.blend = [1.0, 0.0];
+                    paint.side = Some(Arc::clone(&side.ring));
+                    paint.scan = scan([low, low + wide], BINS);
+                    let pixels = screen.draw_rgb(&paint);
+                    let (mid, side) = (mid.ring.lock().unwrap(), side.ring.lock().unwrap());
+                    for (at, pixel) in pixels.into_iter().enumerate() {
+                        let at = [at % WIDTH, at / WIDTH];
+                        let read = paint.scan.read_pair(&mid, &side, &paint.columns, at);
+                        let unit = (read.peak.level.unwrap() + 100.0) / 100.0;
+                        let expected = mid_side_colour(read.side_fraction.unwrap(), unit, false);
+                        for (is, expected) in pixel.into_iter().zip(expected) {
+                            worst = worst.max((f32::from(is) - expected * 255.0).abs());
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked == 3 * 25 * WIDTH * HEIGHT && worst < 1.5, "{worst}");
     }
 }

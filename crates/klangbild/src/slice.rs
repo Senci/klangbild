@@ -16,7 +16,7 @@ use crate::{
 
 /// Powers of all levels that a ring can store. `10^(level / 10)` for each bin of so many rows would
 /// take longer than everything else in a frame.
-static POWERS: LazyLock<Vec<f32>> = LazyLock::new(|| {
+pub static POWERS: LazyLock<Vec<f32>> = LazyLock::new(|| {
     let power = |stored| 10f32.powf(dequantize(stored as f32) / 10.0);
     (0..=u32::from(u16::MAX)).map(power).collect()
 });

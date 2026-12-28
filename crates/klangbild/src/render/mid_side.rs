@@ -1,8 +1,9 @@
 //! Paired-bin Mid + Side sampling. Keep the shader's `*_pair` functions in step with this.
 
-use super::{HistoryView, SLOTS};
+use super::{SLOTS, Scan, scan::Line};
 use crate::{
-    live::{Peak, Ring, STORED_DB, UNSUPPORTED, dequantize},
+    live::{Peak, Ring, STORED_DB, UNSUPPORTED},
+    slice::POWERS,
     time::Column,
 };
 
@@ -24,9 +25,13 @@ fn mix(a: [f32; 2], b: [f32; 2], part: f32) -> [f32; 2] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part)
 }
 
-fn bin_pair(mid: &Ring, side: &Ring, slot: u32, bin: i64) -> [f32; 2] {
-    let last = mid.bins().min(side.bins()) as i64 - 1;
-    let bin = bin.clamp(0, last) as usize;
+/// Whether a pair takes the place of another one. The first one stays unless this is louder by more
+/// than rounding can do, so the shader never takes another pair than the pointer.
+fn is_louder(pair: [f32; 2], best: [f32; 2]) -> bool {
+    pair[0] >= 0.0 && (best[0] < 0.0 || sum(pair) > sum(best) * 1.0001)
+}
+
+fn bin_pair(mid: &Ring, side: &Ring, slot: u32, bin: usize) -> [f32; 2] {
     let stored = [mid.stored(slot, bin), side.stored(slot, bin)];
     if stored.iter().any(|v| *v <= UNSUPPORTED) {
         return [-1.0; 2];
@@ -35,45 +40,40 @@ fn bin_pair(mid: &Ring, side: &Ring, slot: u32, bin: i64) -> [f32; 2] {
         if v <= UNSUPPORTED + 1 {
             0.0
         } else {
-            10.0_f32.powf(dequantize(f32::from(v)) * 0.1)
+            POWERS[usize::from(v)]
         }
     })
 }
 
-fn row_pair(mid: &Ring, side: &Ring, slot: u32, low: f32, high: f32) -> [f32; 2] {
+/// As [`Line::level`], for pairs.
+fn row_pair(mid: &Ring, side: &Ring, slot: u32, line: Line) -> [f32; 2] {
     let pair = |bin| bin_pair(mid, side, slot, bin);
-    if high - low < 1.0 {
-        let centre = (low + high) * 0.5;
-        let base = centre.floor() as i64;
-        let (a, b) = (pair(base), pair(base + 1));
-        let part = centre - centre.floor();
-        if a[0] < 0.0 || b[0] < 0.0 {
-            return if part < 0.5 { a } else { b };
+    let mut own = [-1.0; 2];
+    for candidate in line.own().map(pair) {
+        if is_louder(candidate, own) {
+            own = candidate;
         }
-        let between = mix(a, b, part);
-        // As in `row_level`: a bin does not get darker in its own pixel.
-        let own = low.ceil();
-        let bin = if own as i64 == base { a } else { b };
-        return if own < high && sum(bin) > sum(between) {
-            bin
+    }
+    if line.part == 0.0 {
+        return if line.count == 0 {
+            pair(line.base as usize)
         } else {
-            between
+            own
         };
     }
-    let last = mid.bins().min(side.bins()) as i64 - 1;
-    let first = (low.ceil() as i64).clamp(0, last);
-    let end = (high.ceil() as i64 - 1).clamp(first, last);
-    let mut best = [-1.0; 2];
-    for bin in first..=end {
-        let candidate = pair(bin);
-        if sum(candidate) > sum(best) {
-            best = candidate;
-        }
+    let (a, b) = (pair(line.base as usize), pair(line.base as usize + 1));
+    if a[0] < 0.0 || b[0] < 0.0 {
+        return if line.part < 0.5 { a } else { b };
     }
-    best
+    let between = mix(a, b, line.part);
+    if is_louder(between, own) {
+        between
+    } else {
+        own
+    }
 }
 
-impl HistoryView {
+impl Scan {
     pub fn read_pair(
         &self,
         mid: &Ring,
@@ -82,12 +82,12 @@ impl HistoryView {
         [x, y]: [usize; 2],
     ) -> PairReading {
         let column = columns.get(x).copied().unwrap_or_default();
-        let (low, high) = (self.bin_at(y as f32 + 1.0), self.bin_at(y as f32));
-        let row = |after: u32| row_pair(mid, side, (column.first + after) % SLOTS, low, high);
+        let line = self.line(y);
+        let row = |after: u32| row_pair(mid, side, (column.first + after) % SLOTS, line);
         let mut pair = [-1.0; 2];
         for after in 0..column.count {
             let candidate = row(after);
-            if sum(candidate) > sum(pair) {
+            if is_louder(candidate, pair) {
                 pair = candidate;
             }
         }
@@ -135,15 +135,20 @@ pub fn colour(fraction: f32, unit: f32, light: bool) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytemuck::Zeroable;
+    use crate::{axis::FrequencyAxis, render::Bins};
 
-    fn view(bins: usize, height: f32) -> HistoryView {
-        HistoryView {
-            size: [1.0, height],
-            axis: [0.0, bins as f32],
-            bin_scale: 1.0,
-            ..HistoryView::zeroed()
-        }
+    fn view(count: usize, height: usize) -> Scan {
+        let axis = FrequencyAxis::Linear {
+            min: 0.0,
+            max: count as f32,
+        };
+        let bins = Bins {
+            axis,
+            count,
+            fft: 1,
+            rate: 1,
+        };
+        Scan::new(bins, height)
     }
     fn column(count: u32) -> [Column; 1] {
         [Column {
@@ -164,7 +169,7 @@ mod tests {
             let (mut m, mut s) = (Ring::new(1, 0), Ring::new(1, 0));
             m.push(&[mid]);
             s.push(&[side]);
-            let read = view(1, 1.0).read_pair(&m, &s, &column(1), [0, 0]);
+            let read = view(1, 1).read_pair(&m, &s, &column(1), [0, 0]);
             assert!((read.peak.level.unwrap() - wanted).abs() < 0.02);
             assert!((read.side_fraction.unwrap() - fraction).abs() < 0.001);
         }
@@ -177,7 +182,7 @@ mod tests {
         s.push(&[-90.0, -4.0]);
         m.push(&[-90.0, -90.0]);
         s.push(&[-4.0, -90.0]);
-        let read = view(2, 1.0).read_pair(&m, &s, &column(2), [0, 0]);
+        let read = view(2, 1).read_pair(&m, &s, &column(2), [0, 0]);
         assert!((read.peak.level.unwrap() - (-6.0103)).abs() < 0.02);
         assert!(read.side_fraction.unwrap() < 0.001);
     }
@@ -194,18 +199,18 @@ mod tests {
             toward: 0.5,
             ..Column::default()
         }];
-        let read = view(1, 1.0).read_pair(&m, &s, &cols, [0, 0]);
+        let read = view(1, 1).read_pair(&m, &s, &cols, [0, 0]);
         assert!((read.peak.level.unwrap() + 6.0206).abs() < 0.02);
         assert!((read.side_fraction.unwrap() - 0.5).abs() < 0.001);
         let (mut m, mut s) = (Ring::new(1, 0), Ring::new(1, 0));
         m.push(&[f32::NEG_INFINITY]);
         s.push(&[f32::NEG_INFINITY]);
-        let read = view(1, 1.0).read_pair(&m, &s, &column(1), [0, 0]);
+        let read = view(1, 1).read_pair(&m, &s, &column(1), [0, 0]);
         assert_eq!(read.peak.level, Some(-110.0));
         assert_eq!(read.side_fraction, None);
         let missing = Ring::new(1, 0);
         assert!(
-            view(1, 1.0)
+            view(1, 1)
                 .read_pair(&m, &missing, &column(1), [0, 0])
                 .peak
                 .level
