@@ -53,6 +53,7 @@ pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
         (0..BANDS.len()).map(band_range).find(holds)
     });
     Mark {
+        pass: None,
         time: match cursor.moment {
             Some(_) if !shown => When::Newest,
             _ => When::Unmarked,

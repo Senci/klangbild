@@ -664,7 +664,6 @@ impl Analyzer {
                 .get_or_insert_with(|| Detector::new(RATE as u32));
         } else {
             self.attacks = None;
-            self.attack_skipping = false;
         }
         let mono = self.mono;
         let asked = |spectra: &[Projection]| -> Vec<_> {
@@ -736,12 +735,11 @@ impl Analyzer {
     pub fn process(&mut self, samples: &[[f32; 2]], skipped: u64) -> Vec<Event> {
         let mut events = Vec::new();
         let start = self.stamp(0);
-        if !samples.is_empty()
-            && let Some(detector) = &mut self.attacks
-        {
-            if std::mem::take(&mut self.attack_skipping) {
-                events.push(Event::Attack(AttackEvent::new(start, AttackKind::Resumed)));
-            }
+        // A loss already announced still needs a resume, even with estimates disabled.
+        if !samples.is_empty() && std::mem::take(&mut self.attack_skipping) {
+            events.push(Event::Attack(AttackEvent::new(start, AttackKind::Resumed)));
+        }
+        if let Some(detector) = &mut self.attacks {
             let channels = if self.mono { 1 } else { 2 };
             for (index, frame) in samples.iter().enumerate() {
                 let at = Stamp {
@@ -1422,6 +1420,245 @@ mod tests {
         );
     }
 
+    fn comparison_bench(name: &str) -> (crate::app::tests::Bench, Analyzer) {
+        use crate::{
+            app::tests::Bench,
+            cursor::tests::{named, tabs},
+        };
+
+        let mut bench = Bench::new(name);
+        bench.arrange(serde_json::json!({"windows": [{"number": 1, "root": tabs("waveform")}]}));
+        bench.feed(vec![named("Test", 1, Channels::Stereo)]);
+        let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), false);
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        (bench, analyzer)
+    }
+
+    #[test]
+    fn demo_comparison_recovers_when_input_resumes_in_seconds_mode() {
+        use crate::{action::Action, local_time::Mode};
+
+        let (mut bench, mut analyzer) = comparison_bench("loss-in-seconds");
+        bench.act(Action::LocalBeats(true));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for _ in 0..10 {
+            bench.feed(analyzer.process(&[[0.0; 2]; 480], 0));
+        }
+        bench.act(Action::BeatAtAttack);
+        bench.feed(analyzer.process(&[[0.6; 2]; 480], 0));
+        let era = bench.feed_lock().live.now().timeline.era();
+        assert!(bench.feed_lock().live.now().local.grid(era).is_some());
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        bench.feed(analyzer.gap(512).into_iter().collect());
+        assert!(bench.feed_lock().live.now().local.grid(era).is_none());
+        bench.act(Action::LocalBeats(false));
+        let demand = bench.feed_lock().observed().unwrap().clone();
+        assert!(!demand.attacks);
+        analyzer.observe(&demand);
+        assert!(only_attacks(analyzer.process(&[], 512)).is_empty());
+
+        // Turning analysis back on before PCM arrives must not unblock an arm.
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        assert!(
+            bench
+                .feed_lock()
+                .live
+                .now()
+                .local
+                .status()
+                .starts_with("Audio interrupted")
+        );
+        bench.act(Action::LocalBeats(false));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for _ in 0..12 {
+            bench.feed(analyzer.process(&[[0.0; 2]; 480], 512));
+        }
+        bench.act(Action::LocalBeats(true));
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for i in 0..50 {
+            let pcm = if i == 8 { [0.6, -0.6] } else { [0.0; 2] };
+            bench.feed(analyzer.process(&[pcm; 480], 512));
+        }
+        let feed = bench.feed_lock();
+        let local = &feed.live.now().local;
+        let (grid, passes, status) = (local.grid(era), local.passes(), local.status());
+        drop(feed);
+        assert!(grid.is_none(), "must set a new phase");
+        assert_eq!(
+            passes.map(|p| p.map(|p| p.trigger)),
+            [None, Some(15_392)],
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn missing_wave_publication_breaks_beat_pair_but_not_grid() {
+        use crate::{action::Action, local_time::Mode};
+
+        let (mut bench, mut analyzer) = comparison_bench("beat-delivery-hole");
+        bench.app.document.settings.analysis.local_beats = 0.25;
+        bench.act(Action::LocalBeats(true));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for _ in 0..10 {
+            bench.feed(analyzer.process(&[[0.0; 2]; 480], 0));
+        }
+        bench.act(Action::BeatAtAttack);
+        bench.feed(analyzer.process(&[[0.6; 2]; 480], 0));
+        bench.act(Action::CompareTime(Mode::Beats));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+
+        for i in 11..74 {
+            let mut events = analyzer.process(&[[0.0; 2]; 480], 0);
+            if i == 40 {
+                let count = events.len();
+                events.retain(|e| !matches!(e, Event::Wave { .. }));
+                assert_eq!(count - events.len(), 1);
+            }
+            bench.feed(events);
+            if i == 61 || i == 73 {
+                let feed = bench.feed_lock();
+                let signal = feed.live.now();
+                let grid = signal.local.grid(signal.timeline.era());
+                let passes = signal.local.passes();
+                drop(feed);
+                assert_eq!(grid.unwrap().anchor.frame, 4800);
+                let expected = if i == 61 {
+                    [None, Some((22_800, 28_800))]
+                } else {
+                    [Some((22_800, 28_800)), Some((28_800, 34_800))]
+                };
+                assert_eq!(passes.map(|p| p.map(|p| (p.start.frame, p.end))), expected);
+            }
+        }
+    }
+
+    fn overlapping_hits(name: &str) -> crate::app::tests::Bench {
+        use crate::{action::Action, local_time::Mode};
+
+        let (mut bench, mut analyzer) = comparison_bench(name);
+        bench.ctx.enable_accesskit();
+        for _ in 0..10 {
+            bench.feed(analyzer.process(&[[0.0; 2]; 240], 0));
+        }
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for i in 10..120 {
+            let v = match i {
+                20 => 0.6,
+                65 => 0.8,
+                _ => 0.0,
+            };
+            bench.feed(analyzer.process(&[[v, -v]; 240], 0));
+        }
+        let passes = bench.feed_lock().live.now().local.passes();
+        assert_eq!(
+            passes.map(|p| p.map(|p| p.trigger)),
+            [Some(4800), Some(15_600)]
+        );
+        assert!(passes[1].unwrap().start.frame < passes[0].unwrap().end);
+        let panel = bench.app.workspace.panels().next().unwrap().id;
+        bench.app.workspace.focus(1, panel);
+        bench
+    }
+
+    #[test]
+    fn overlap_keys_keep_pass_in_both_directions_and_switch_at_equal_offsets() {
+        use crate::{
+            action::Action,
+            layout::Side::{Above, Below, Left, Right},
+        };
+
+        let mut bench = overlapping_hits("overlap-keys");
+        let checks = [
+            (Left, 15_480, "Current"),
+            (Left, 15_360, "Current"),
+            (Left, 15_240, "Current"),
+            (Right, 15_360, "Current"),
+            (Right, 15_480, "Current"),
+            (Right, 15_600, "Current"),
+            (Above, 4800, "Previous"),
+            (Right, 4920, "Previous"),
+            (Below, 15_720, "Current"),
+            (Left, 15_600, "Current"),
+        ];
+        for (key, frame, name) in checks {
+            bench.act(Action::Cursor(key));
+            bench.pass(1, Vec::new());
+            assert_eq!(bench.app.cursor.unwrap().moment.unwrap().frame, frame);
+            assert!(
+                bench
+                    .spoken
+                    .iter()
+                    .any(|(_, value)| value.starts_with(name)),
+                "{frame}: {:?}",
+                bench.spoken
+            );
+        }
+    }
+
+    #[test]
+    fn overlap_pointer_marks_only_its_strip_and_keeps_that_pass_on_key_handoff() {
+        use crate::{
+            action::Action,
+            cursor::tests::plot,
+            layout::Side::{Left, Right},
+        };
+        use eframe::egui::{Event::PointerMoved, Rect, Shape, epaint::ClippedShape, pos2};
+
+        let marks = |shapes: &[ClippedShape], strip: Rect| {
+            shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        shape.shape,
+                        Shape::LineSegment { points: [a, b], .. }
+                            if a.x == b.x && strip.x_range().contains(a.x)
+                                && a.y == strip.top() && b.y == strip.bottom()
+                    )
+                })
+                .count()
+        };
+
+        let mut bench = overlapping_hits("overlap-pointer");
+        let (shapes, _) = bench.pass(1, Vec::new());
+        let previous = plot(&shapes, 0);
+        let current = plot(&shapes, 1);
+        bench.pass(
+            1,
+            vec![PointerMoved(pos2(
+                previous.left() + previous.width() * 0.96,
+                previous.center().y,
+            ))],
+        );
+        let (shapes, _) = bench.pass(1, Vec::new());
+        let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
+        assert!((14_160..15_240).contains(&frame), "pointer frame {frame}");
+        assert!(
+            bench
+                .spoken
+                .iter()
+                .any(|(_, value)| value.starts_with("Previous"))
+        );
+        assert_eq!(marks(&shapes, previous), 1);
+        assert_eq!(marks(&shapes, current), 0);
+
+        for (key, at) in [(Right, frame + 120), (Left, frame)] {
+            bench.act(Action::Cursor(key));
+            let (shapes, _) = bench.pass(1, Vec::new());
+            assert_eq!(bench.app.cursor.unwrap().moment.unwrap().frame, at);
+            assert!(
+                bench
+                    .spoken
+                    .iter()
+                    .any(|(_, value)| value.starts_with("Previous"))
+            );
+            assert_eq!(marks(&shapes, previous), 1);
+            assert_eq!(marks(&shapes, current), 0);
+        }
+    }
+
     fn only_attacks(events: Vec<Event>) -> Vec<(klangbild_core::AttackKind, u64)> {
         events
             .into_iter()
@@ -1991,6 +2228,7 @@ mod tests {
                 epoch: 1,
             };
             self.bench.app.cursor = Some(crate::cursor::Cursor {
+                pass: None,
                 panel: self.panel,
                 window: crate::layout::MAIN,
                 linked: true,

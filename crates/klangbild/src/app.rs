@@ -1722,13 +1722,16 @@ impl App {
                 let panel = focused.and_then(|id| self.workspace.panel_mut(id));
                 let Some(panel) = panel else { return };
                 let to = panels::step(panel, live, self.cursor.as_ref(), side);
-                let Some((moment, hz)) = to else { return };
+                let Some(panels::CursorStep { moment, hz, pass }) = to else {
+                    return;
+                };
                 // What is found there is known once the panel is drawn. Until then the others keep
                 // what they have, so that they move once and not twice.
                 let before = self.cursor.filter(|cursor| cursor.panel == panel.id);
                 self.cursor = Some(Cursor {
                     moment,
                     hz,
+                    pass,
                     panel: panel.id,
                     window: number,
                     linked: panel.linked,

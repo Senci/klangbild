@@ -256,10 +256,18 @@ impl Comparison {
             }
             if coverage == Coverage::Missing {
                 self.reason = Some("Waveform support missing");
+                if self.mode == Mode::Beats {
+                    // A publication hole breaks the run of complete spans, not the clock.
+                    self.previous = None;
+                    self.current = None;
+                }
                 continue;
             }
             self.reason = None;
-            self.previous = self.current.replace(pass);
+            self.previous = self.current.replace(pass).filter(|previous| {
+                self.mode != Mode::Beats
+                    || (previous.start.era == pass.start.era && previous.end == pass.start.frame)
+            });
             if self.mode == Mode::HitOnce {
                 self.hits = None;
                 self.candidates.clear();

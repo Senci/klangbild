@@ -446,6 +446,38 @@ mod tests {
     }
 
     #[test]
+    fn announced_live_loss_resumes_once_even_with_attack_demand_off() {
+        use klangbild_core::AttackKind::{Estimate, LossPending, Resumed};
+        let (mut writer, mut live, events) = setup();
+        feed(&mut writer, 0.0, BLOCK);
+        assert!(attack_events(&mut live, &events).is_empty());
+        corrupt(&mut writer, BLOCK);
+        assert_eq!(attack_events(&mut live, &events), [(LossPending, 256)]);
+
+        let off = Wishes::default();
+        live.analyzer(&off).observe(&off.demand);
+        let drain_off = |live: &mut Live| {
+            live.drain(&off, &events);
+            std::iter::from_fn(|| events.pop())
+                .filter_map(|ev| match ev {
+                    Event::Attack(attack) => Some((attack.kind, attack.at.frame)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(drain_off(&mut live).is_empty(), "no PCM has arrived");
+        feed(&mut writer, 0.8, BLOCK);
+        assert_eq!(drain_off(&mut live), [(Resumed, 512)]);
+        assert!(drain_off(&mut live).is_empty());
+
+        live.analyzer(&attack_wishes())
+            .observe(&attack_wishes().demand);
+        feed(&mut writer, 0.0, BLOCK);
+        feed(&mut writer, 0.8, BLOCK);
+        assert_eq!(attack_events(&mut live, &events), [(Estimate, 1008)]);
+    }
+
+    #[test]
     fn live_attack_demand_does_not_change_other_publications() {
         let replay = |attacks| {
             let (mut writer, mut live, events) = setup();

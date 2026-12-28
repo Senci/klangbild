@@ -205,6 +205,7 @@ pub fn mark(view: &Spectrum, layer: Layer, signal: &Signal, linked: bool, cursor
     let when = |moment| projection.time.when(&signal.timeline, moment);
     let time = cursor.moment.map(when);
     Mark {
+        pass: None,
         time: time.unwrap_or_default(),
         hz: mark_hz(projection.axis, cursor.hz),
     }
@@ -1027,6 +1028,7 @@ mod tests {
         let signal = live.view();
         let moment = signal.timeline.moment((loud * 512) as f64);
         let cursor = Cursor {
+            pass: None,
             moment,
             hz: Some([440.0; 2]),
             panel: 0,

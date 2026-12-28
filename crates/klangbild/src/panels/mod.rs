@@ -26,6 +26,7 @@ use crate::{
     cursor::{Cursor, Link, Mark, When},
     layout::{LayoutId, Panel, PanelId, Side, View},
     live::{Layer, Live, Parts, Signal},
+    local_time::Pass,
     settings::{ChannelMode, Choice as _, Scale, Settings, Trigger},
     theme::font,
     time::{Moment, Part},
@@ -296,16 +297,24 @@ pub fn gestures(view: &View, keymap: &Keymap) -> Vec<(String, &'static str)> {
     all
 }
 
+#[derive(Default)]
+pub struct CursorStep {
+    pub moment: Option<Moment>,
+    pub hz: Option<[f32; 2]>,
+    pub pass: Option<Pass>,
+}
+
 /// Moves the cursor by one step inside a panel, or sets it if it is not there yet. Returns what it
 /// points at.
-pub fn step(
-    panel: &Panel,
-    live: &Live,
-    cursor: Option<&Cursor>,
-    side: Side,
-) -> Option<(Option<Moment>, Option<[f32; 2]>)> {
-    let from = mark(panel, live, cursor);
+pub fn step(panel: &Panel, live: &Live, cursor: Option<&Cursor>, side: Side) -> Option<CursorStep> {
     let signal = live.seen(panel.linked);
+    if matches!(panel.view, View::Waveform(_)) && temporal::active(signal, panel.linked) {
+        let cursor = cursor
+            .filter(|it| it.reaches(panel.id, panel.linked))
+            .map(|it| it.seen_from(panel.id));
+        return Some(temporal::step(signal, cursor.as_ref(), side));
+    }
+    let from = mark(panel, live, cursor);
     match &panel.view {
         View::Spectrogram(view) => Some(spectrum::step(
             view,
@@ -336,20 +345,17 @@ pub fn step(
             let set = own.and_then(|it| it.seen_from(panel.id).moment);
             Some(graph::step(view, signal, from, set, side))
         }
-        View::Waveform(_) if temporal::active(signal, panel.linked) => Some((
-            temporal::step(
-                signal,
-                cursor.and_then(|it| it.seen_from(panel.id).moment),
-                side,
-            ),
-            None,
-        )),
         View::Waveform(view) => {
             Some((waveform::step(view, signal, panel.linked, from, side), None))
         }
         View::Scope(_) => scope::step(live.scope_ms, signal, from, side),
         _ => None,
     }
+    .map(|(moment, hz)| CursorStep {
+        moment,
+        hz,
+        pass: None,
+    })
 }
 
 /// Whether the keyboard can move the cursor in this view.

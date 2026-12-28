@@ -269,9 +269,9 @@ impl Analyzer {
     }
 
     pub fn resume_attacks(&mut self) {
-        if let Some(boundary) = &mut self.attack_boundary {
-            boundary.kind = AttackKind::Resumed;
-        }
+        // The worker has placed an already published loss at the start of a real block.
+        // Complete that notice even if attack estimation was turned off in the meantime.
+        self.attack_boundary = Some(AttackEvent::new(self.end(), AttackKind::Resumed));
     }
 
     fn end(&self) -> Stamp {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use eframe::egui::{Align2, Rect, Sense, Shape, Stroke, Ui, emath::GuiRounding as _, pos2};
 use klangbild_core::{Projection, Series};
 
-use super::{PanelCx, history::TimeAxis, label, pixel_at, pixels, spectrum, waveform};
+use super::{CursorStep, PanelCx, history::TimeAxis, label, pixel_at, pixels, spectrum, waveform};
 use crate::{
     axis::FrequencyAxis,
     cursor::{Cursor, Found, Mark, When},
@@ -79,18 +79,14 @@ pub(super) fn parts(signal: &Signal) -> Vec<Part<'_>> {
 
 pub(super) fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
     let mut mark = Mark::default();
-    if let Some(at) = cursor.moment {
+    if cursor.moment.is_some() {
         mark.time = When::Absent("Cursor is outside the comparison");
-        if signal
-            .local
-            .passes()
-            .into_iter()
-            .flatten()
-            .any(|pass| contains(pass, at))
+        if let Some((pass, at)) = selected(signal, cursor)
             && let Place::At(at) = signal.timeline.find(at)
         {
             mark.time = When::At(at);
             mark.hz = cursor.hz;
+            mark.pass = Some(pass);
         }
     }
     mark
@@ -100,30 +96,50 @@ fn contains(pass: Pass, at: Moment) -> bool {
     pass.start.era == at.era && (pass.start.frame..pass.end).contains(&at.frame)
 }
 
-pub(super) fn step(signal: &Signal, at: Option<Moment>, side: Side) -> Option<Moment> {
+fn selected(signal: &Signal, cursor: &Cursor) -> Option<(Pass, Moment)> {
+    let at = cursor.moment?;
+    // Bare native moments (from other linked panels) prefer the current pass in the overlap.
+    // A comparison cursor has an exact range, including when that range rolls to previous.
+    signal
+        .local
+        .passes()
+        .into_iter()
+        .rev()
+        .flatten()
+        .find(|pass| cursor.pass.is_none_or(|selected| selected == *pass) && contains(*pass, at))
+        .map(|pass| (pass, at))
+}
+
+pub(super) fn step(signal: &Signal, cursor: Option<&Cursor>, side: Side) -> CursorStep {
     let [previous, current] = signal.local.passes();
-    let current = current?;
-    let selected = previous
-        .filter(|pass| at.is_some_and(|at| contains(*pass, at)))
-        .unwrap_or(current);
-    let here = at
-        .filter(|at| contains(selected, *at))
-        .map_or(selected.trigger, |at| at.frame);
+    let Some(current) = current else {
+        return CursorStep::default();
+    };
+    let (selected, here) = cursor
+        .and_then(|it| selected(signal, it))
+        .map(|(pass, at)| (pass, at.frame))
+        .unwrap_or((current, current.trigger));
     let stride = ((selected.end - selected.start.frame) / 100).max(1);
     let relative = here - selected.start.frame;
     let (pass, frame) = match side {
         Side::Left => (selected, here.saturating_sub(stride)),
         Side::Right => (selected, here.saturating_add(stride)),
         Side::Above => {
-            let previous = previous?;
+            let Some(previous) = previous else {
+                return CursorStep::default();
+            };
             (previous, previous.start.frame + relative)
         }
         Side::Below => (current, current.start.frame + relative),
     };
-    Some(Moment {
-        frame: frame.clamp(pass.start.frame, pass.end - 1),
-        ..pass.start
-    })
+    CursorStep {
+        moment: Some(Moment {
+            frame: frame.clamp(pass.start.frame, pass.end - 1),
+            ..pass.start
+        }),
+        pass: Some(pass),
+        hz: None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +148,13 @@ struct PassView {
     time: TimeAxis,
     from: i64,
     to: i64,
+}
+
+struct Inspection {
+    pass: Pass,
+    moment: Moment,
+    hz: Option<f32>,
+    text: String,
 }
 
 impl PassView {
@@ -287,50 +310,46 @@ pub(super) fn show(ui: &mut Ui, rect: Rect, panel: PanelId, wave: &Wave, cx: &mu
         if let Some(position) = signal_at(cx, current, &strip, x) {
             let signal = cx.live.view();
             let text = current.label(signal, "Current envelope", position);
-            inspected = signal
-                .timeline
-                .moment(position)
-                .map(|moment| (moment, None, text));
+            inspected = signal.timeline.moment(position).map(|moment| Inspection {
+                pass: current.pass,
+                moment,
+                hz: None,
+                text,
+            });
         }
     }
-    if let Some((at, hz, text)) = inspected {
-        cx.link.point(panel, Some(at), hz.map(|hz| [hz; 2]));
+    if let Some(Inspection {
+        pass,
+        moment,
+        hz,
+        text,
+    }) = inspected
+    {
+        cx.link
+            .point_with_pass(panel, Some(moment), hz.map(|hz| [hz; 2]), Some(pass));
         cx.link.found(Found {
-            moment: Some(at),
+            moment: Some(moment),
             hz,
         });
-        cx.link.reading = Some(text.clone());
         label(ui, &cx.look, wave_box, Align2::LEFT_BOTTOM, &text);
-    } else if let When::At(at) = cx.link.mark.time {
-        if current.includes(at) {
-            ui.painter().vline(
-                current.time.x(wave_box, at),
-                wave_box.y_range(),
-                Stroke::new(1.0, cx.look.tokens.text),
-            );
-            label(
-                ui,
-                &cx.look,
-                wave_box,
-                Align2::LEFT_BOTTOM,
-                &current.label(cx.live.view(), "Current", at),
-            );
-            cx.link.reading = Some(current.label(cx.live.view(), "Current", at));
-        } else if let Some(previous) = previous.filter(|old| old.includes(at)) {
-            ui.painter().vline(
-                previous.time.x(wave_box, at),
-                wave_box.y_range(),
-                Stroke::new(1.0, cx.look.tokens.text),
-            );
-            label(
-                ui,
-                &cx.look,
-                wave_box,
-                Align2::LEFT_BOTTOM,
-                &previous.label(cx.live.view(), "Previous", at),
-            );
-            cx.link.reading = Some(previous.label(cx.live.view(), "Previous", at));
+        cx.link.reading = Some(text);
+    } else if let (When::At(at), Some(pass)) = (cx.link.mark.time, cx.link.mark.pass)
+        && let Some((view, name)) = if pass == current.pass {
+            Some((current, "Current"))
+        } else {
+            previous
+                .filter(|old| old.pass == pass)
+                .map(|view| (view, "Previous"))
         }
+    {
+        ui.painter().vline(
+            view.time.x(wave_box, at),
+            wave_box.y_range(),
+            Stroke::new(1.0, cx.look.tokens.text),
+        );
+        let text = view.label(cx.live.view(), name, at);
+        label(ui, &cx.look, wave_box, Align2::LEFT_BOTTOM, &text);
+        cx.link.reading = Some(text);
     }
 }
 
@@ -349,7 +368,7 @@ fn history(
     view: PassView,
     previous: bool,
     cx: &PanelCx<'_>,
-) -> Option<(Moment, Option<f32>, String)> {
+) -> Option<Inspection> {
     if plot.height() < 1.0 {
         return None;
     }
@@ -452,7 +471,7 @@ fn history(
         Stroke::new(1.0, cx.look.tokens.hairline),
     );
     if let When::At(position) = cx.link.mark.time
-        && view.includes(position)
+        && cx.link.mark.pass == Some(view.pass)
     {
         let x = view.time.x(plot, position);
         ui.painter()
@@ -493,5 +512,10 @@ fn history(
             read.peak.text("dBFS")
         }
     );
-    signal.timeline.moment(position).map(|at| (at, hz, text))
+    signal.timeline.moment(position).map(|moment| Inspection {
+        pass: view.pass,
+        moment,
+        hz,
+        text,
+    })
 }

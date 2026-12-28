@@ -8,13 +8,16 @@ use std::rc::Rc;
 use eframe::egui::{Align2, Rect, Response, Sense, Ui, Vec2, vec2};
 
 use crate::{
-    layout::PanelId, panels::Scene, theme::font, time::Moment, wheel::Wheel, widgets::Look,
+    layout::PanelId, local_time::Pass, panels::Scene, theme::font, time::Moment, wheel::Wheel,
+    widgets::Look,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cursor {
     /// `None` where the view it points at has no time, such as between two sources.
     pub moment: Option<Moment>,
+    /// Two comparison passes can contain the same native moment.
+    pub pass: Option<Pass>,
     /// Lowest and highest frequency; equal for a single one.
     pub hz: Option<[f32; 2]>,
     /// The panel it was set in.
@@ -71,6 +74,7 @@ impl Cursor {
 pub struct Mark {
     pub time: When,
     pub hz: Option<[f32; 2]>,
+    pub pass: Option<Pass>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -129,8 +133,19 @@ impl Link {
 
     /// Sets the cursor from the view under the pointer.
     pub fn point(&mut self, panel: PanelId, moment: Option<Moment>, hz: Option<[f32; 2]>) {
+        self.point_with_pass(panel, moment, hz, None);
+    }
+
+    pub fn point_with_pass(
+        &mut self,
+        panel: PanelId,
+        moment: Option<Moment>,
+        hz: Option<[f32; 2]>,
+        pass: Option<Pass>,
+    ) {
         self.hovered = Some(Cursor {
             moment,
+            pass,
             hz,
             panel,
             window: self.window,
@@ -2241,6 +2256,7 @@ pub mod tests {
                 },
                 frame: 48_000,
             }),
+            pass: None,
             hz: None,
             panel: panel(&bench, MAIN, 0),
             window: MAIN,
@@ -2318,6 +2334,7 @@ pub mod tests {
             bench.feed(events);
             bench.app.cursor = Some(Cursor {
                 moment: None,
+                pass: None,
                 hz,
                 panel: panel(&bench, MAIN, 0),
                 window: MAIN,
@@ -2860,6 +2877,7 @@ pub mod tests {
                     },
                     frame: peak + 16,
                 }),
+                pass: None,
                 hz: None,
                 panel: panel(&bench, MAIN, 0),
                 window: MAIN,
@@ -3450,6 +3468,7 @@ pub mod tests {
                     },
                     frame,
                 }),
+                pass: None,
                 hz: None,
                 panel: panel(&bench, MAIN, 0),
                 window: MAIN,

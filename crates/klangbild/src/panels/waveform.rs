@@ -39,6 +39,7 @@ pub fn mark(view: &Wave, signal: &Signal, linked: bool, cursor: &Cursor) -> Mark
     let axis = TimeAxis::for_panel(view.seconds, signal, linked);
     let when = |moment| axis.when(&signal.timeline, moment);
     Mark {
+        pass: None,
         time: cursor.moment.map(when).unwrap_or_default(),
         hz: None,
     }
