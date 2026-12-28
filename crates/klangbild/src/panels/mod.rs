@@ -3,6 +3,7 @@
 mod audit;
 #[cfg(test)]
 pub mod bass;
+mod compare;
 mod graph;
 mod history;
 mod meters;
@@ -12,7 +13,7 @@ mod spoken;
 mod stereo;
 mod waveform;
 
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use eframe::egui::{self, Align2, Color32, Rect, Sense, Stroke, Theme, Ui, pos2, vec2};
 use klangbild_core::{Demand, Projection, ScopeFrame, Stamp, Status};
@@ -21,7 +22,7 @@ use crate::{
     action::{Action, Keymap},
     command::Command,
     cursor::{Cursor, Link, Mark, When},
-    layout::{Panel, Side, View},
+    layout::{Panel, PanelId, Side, View},
     live::{Layer, Live, Parts, Signal},
     settings::{ChannelMode, Choice as _, Scale, Settings, Trigger},
     theme::font,
@@ -48,6 +49,8 @@ pub struct PanelCx<'a> {
     pub clock: f64,
     /// Text of the path field in the file audit.
     pub audit_path: &'a mut String,
+    /// The panel that a dropped file is for. Without one it is audited.
+    pub takes_files: Option<PanelId>,
     pub link: Link,
 }
 
@@ -60,6 +63,8 @@ pub struct Scene {
     is_own: bool,
     /// The moment that a spectrum is of.
     spectrum: Option<graph::Shown>,
+    /// What a spectrum compares, if it does.
+    compared: Option<Rc<compare::Compared>>,
     /// What to call the channel, if it is not the usual one.
     channel: Option<String>,
     /// Whether choosing a channel would change nothing, neither in the picture nor in what comes
@@ -83,8 +88,15 @@ impl Scene {
                 kinds.name(|mono| channel.and_then(|it| it.name(mono)))
             }
         };
+        let compared = match (&panel.view, &spectrum) {
+            (View::Spectrum(view), Some(shown)) => {
+                compare::Compared::new(view, shown, panel.linked, live).map(Rc::new)
+            }
+            _ => None,
+        };
         Self {
             mark,
+            compared,
             is_own: cursor.is_some_and(|it| it.panel == panel.id),
             spectrum,
             channel,
@@ -98,6 +110,7 @@ pub fn title(panel: &Panel, scene: &Scene) -> String {
     let title = match &panel.view {
         View::Spectrogram(spectrum) if spectrum.scale == Scale::Linear => "Spectrogram (linear)",
         View::Bass(bass) if bass.0.scale == Scale::Linear => "Bass (linear)",
+        View::Spectrum(graph) if graph.compare => "Spectrum (compare)",
         view => view.kind().label(),
     };
     let channel = scene.channel.as_ref();
@@ -341,7 +354,7 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
 /// it all for the others.
 pub fn legend(ui: &mut Ui, look: &Look, view: &View) {
     match view {
-        View::Spectrum(_) => graph::legend(ui, look),
+        View::Spectrum(view) => graph::legend(ui, look, view),
         View::Waveform(_) => waveform::legend(ui, look),
         _ => {}
     }
@@ -372,6 +385,11 @@ pub fn follows_edge(view: &View, turned: bool) -> bool {
 /// The data that a panel draws.
 pub fn parts(view: &View, trigger: Trigger) -> Parts {
     match view {
+        View::Spectrum(graph) if graph.compare => {
+            let mut parts = Parts::BANDS;
+            parts |= Parts::PROFILE;
+            parts
+        }
         View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_) => Parts::SPECTRA,
         View::Bass(_) => Parts::BASS,
         View::Waveform(_) => Parts::WAVE,
@@ -393,6 +411,7 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
     let mut demand = Demand {
         spectra: Vec::new(),
         bass: Vec::new(),
+        bands: Vec::new(),
         wave: false,
     };
     for panel in panels {
@@ -404,14 +423,20 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
                 demand.spectra.push(view.channel.projection());
             }
             View::Bass(view) => demand.bass.push(view.0.channel.projection()),
-            View::Spectrum(view) => demand.spectra.push(view.channel.projection()),
+            View::Spectrum(view) => {
+                // The curves go on while it compares, so that they have no hole afterwards.
+                demand.spectra.push(view.channel.projection());
+                if view.compare {
+                    demand.bands.push(view.channel.projection());
+                }
+            }
             // It has all channels, so another choice shows no gap.
             View::Waveform(_) => demand.wave = true,
             // The oscilloscope gets the samples of both channels.
             _ => {}
         }
     }
-    for spectra in [&mut demand.spectra, &mut demand.bass] {
+    for spectra in [&mut demand.spectra, &mut demand.bass, &mut demand.bands] {
         let asked = std::mem::take(spectra);
         let all = Projection::ALL.into_iter();
         *spectra = all.filter(|it| asked.contains(it)).collect();
@@ -1005,6 +1030,7 @@ pub mod tests {
                 titled: true,
                 clock: 0.0,
                 audit_path: &mut String::new(),
+                takes_files: None,
                 link: Link {
                     linked: panel.linked,
                     ..Link::default()
@@ -1039,6 +1065,7 @@ pub mod tests {
                         titled: true,
                         clock: 0.0,
                         audit_path: &mut String::new(),
+                        takes_files: None,
                         link: Link::default(),
                     };
                     options(ui, &mut panel, &mut cx);

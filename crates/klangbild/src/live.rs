@@ -15,13 +15,15 @@ use std::{
 
 use eframe::egui::{Context, ViewportId};
 use klangbild_core::{
-    AnalysisConfig, AuditId, AuditReport, ChannelMeter, Channels, Command, Demand, Engine, Event,
-    Format, MEL_BANDS, Meters, Projection, ScopeFrame, Series, SourceId, SourceInfo, Spectrum,
-    SpectrumRow, Stamp, Status, StereoFrame, Waker, WaveBlock, bass_bins,
+    AnalysisConfig, AuditId, AuditReport, BandRow, BandSum, ChannelMeter, Channels, Command,
+    Demand, Engine, Event, Format, MEL_BANDS, Meters, PROFILE_BANDS, PROFILE_FFT_SIZE, PROFILE_HOP,
+    PROFILE_SECONDS, ProfileSource, ProfileState, Projection, ScopeFrame, Series, SourceId,
+    SourceInfo, Spectrum, SpectrumRow, Stamp, Status, StereoFrame, Waker, WaveBlock, bass_bins,
 };
 
 use crate::{
     layout::PanelId,
+    reference::{References, Running},
     slice::Slice,
     time::{Column, Era, Gap, Moment, Strip, Timeline},
     wave::Waveform,
@@ -458,6 +460,25 @@ pub struct Stream {
     pub format: Format,
 }
 
+/// The mean of the input for a while.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Past {
+    /// Linear power per band.
+    pub mean: [f64; PROFILE_BANDS],
+    /// How long it was.
+    pub seconds: f64,
+    pub sample_rate: u32,
+}
+
+/// Why there is none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoPast {
+    /// Nobody asked for this channel at that time.
+    Channel,
+    /// So many steps with signal are not enough.
+    Few { rows: u32, active_rows: u32 },
+}
+
 /// Everything the panels draw. A copy of it is a held moment.
 pub struct Signal {
     pub status: Status,
@@ -467,6 +488,8 @@ pub struct Signal {
     bass: Spectra,
     /// On the same axis as the rows. Empty where no panel needed it.
     pub wave: Waveform,
+    /// Levels per third octave, oldest first, with their places on the same axis.
+    bands: VecDeque<(f64, Era, Arc<BandRow>)>,
     /// Where the rows of all rings lie in time, and what the input was. It also knows a source of
     /// which nothing has arrived yet, unlike the rows.
     pub timeline: Timeline,
@@ -496,6 +519,7 @@ impl Signal {
             main: Spectra::new(Series::Main, vec![Projection::Stereo], 1025, 0),
             bass: Spectra::new(Series::Bass, Vec::new(), bass_bins(48_000), 0),
             wave: Waveform::default(),
+            bands: VecDeque::new(),
             timeline: Timeline::new(512, 2048, 48_000),
             engine: 0,
             edge: 0.0,
@@ -518,6 +542,7 @@ impl Signal {
             main: self.main.snapshot(),
             bass: self.bass.snapshot(),
             wave: self.wave.clone(),
+            bands: self.bands.clone(),
             timeline: self.timeline.held(),
             scope: self.scope.clone(),
             stereo: self.stereo.clone(),
@@ -660,6 +685,7 @@ impl Signal {
         self.bass = Spectra::new(Series::Bass, bass, bass_bins(sample_rate), 0);
         // It lies on the axis that ends here.
         self.wave = Waveform::default();
+        self.bands.clear();
         self.timeline = Timeline::new(hop, fft_size, sample_rate);
         self.timeline.want_bass(!self.bass.wanted.is_empty());
         self.edge = 0.0;
@@ -790,6 +816,102 @@ impl Signal {
             hop: self.timeline.hop(Series::Main) as i64,
             sample_rate: self.sample_rate(),
         })
+    }
+
+    /// The mean of what was up to a position, at most as long as a reference takes and only since the
+    /// last loss or change of source. It has the rows that a reference would have of these samples.
+    pub fn past(&self, projection: Projection, at: f64) -> Result<Past, NoPast> {
+        let few = NoPast::Few {
+            rows: 0,
+            active_rows: 0,
+        };
+        let half = PROFILE_FFT_SIZE as f64 / 2.0;
+        let after = self.bands.partition_point(|it| it.0 <= at);
+        // The newest one is as old as half of its samples and what is not complete yet.
+        let is_near = |it: &&(f64, Era, Arc<BandRow>)| at - it.0 <= half + 2.0 * PROFILE_HOP as f64;
+        let Some(newest) = after
+            .checked_sub(1)
+            .map(|it| &self.bands[it])
+            .filter(is_near)
+        else {
+            // It only began, or nobody had asked for it at that time.
+            let is_new = after == self.bands.len() && !self.is_held;
+            return Err(if is_new { few } else { NoPast::Channel });
+        };
+        let era = self.timeline.moment(at).map(|it| it.era);
+        // The main series has rows again before this one if samples were lost in between.
+        let begun = self.timeline.row_at(at).map(|row| {
+            let hop = self.timeline.hop(Series::Main);
+            let window = self.timeline.window(Series::Main) as f64;
+            row.centre - row.before as f64 * hop - window / 2.0
+        });
+        let is_cleared = |from: f64| {
+            self.timeline
+                .resized()
+                .is_some_and(|it| (it - from).abs() < 1.0)
+        };
+        let is_after_loss = begun.is_some_and(|from| from >= newest.0 + half && !is_cleared(from));
+        if era != Some(newest.1) || is_after_loss {
+            return Err(few);
+        }
+        let end = newest.0 + half;
+        let start = end - f64::from(PROFILE_SECONDS) * f64::from(self.sample_rate());
+        let mut sum = BandSum::default();
+        let mut first = newest.0;
+        for (centre, era, row) in self.bands.iter().take(after).rev() {
+            let own = |wanted: Projection| row.bands.iter().find(|it| it.0 == wanted);
+            let mono = || own(Projection::Stereo).filter(|_| row.bands.len() == 1);
+            let is_mono = self.timeline.is_mono_at(*centre) == Some(true);
+            let powers = own(projection).or_else(|| mono().filter(|_| is_mono));
+            let Some((_, powers)) = powers.filter(|_| *era == newest.1 && centre - half >= start)
+            else {
+                break;
+            };
+            sum.add(powers);
+            first = *centre;
+            if row.gap_before {
+                break;
+            }
+        }
+        if sum.rows == 0 {
+            return Err(NoPast::Channel);
+        }
+        let Some([mean, _]) = sum.levels() else {
+            return Err(NoPast::Few {
+                rows: sum.rows,
+                active_rows: sum.active_rows,
+            });
+        };
+        Ok(Past {
+            mean,
+            seconds: (end - first + half) / f64::from(self.sample_rate()),
+            sample_rate: self.sample_rate(),
+        })
+    }
+
+    /// Returns whether the row belongs to the current source.
+    fn push_bands(&mut self, row: BandRow) -> bool {
+        let era = Era {
+            engine: self.engine,
+            epoch: row.centre.epoch,
+        };
+        let offset = self.timeline.offset(era);
+        let Some(offset) = offset.filter(|_| self.belongs(row.centre)) else {
+            return false;
+        };
+        let at = (row.centre.frame as i64 + offset) as f64;
+        let is_later = self.bands.back().is_none_or(|it| it.0 < at);
+        if row.sample_rate != self.sample_rate() || !is_later {
+            return false;
+        }
+        self.bands.push_back((at, era, Arc::new(row)));
+        // What the oldest moment that is still there has behind it.
+        let reach = f64::from(PROFILE_SECONDS + 1) * f64::from(self.sample_rate());
+        let oldest = self.timeline.oldest() as f64 - reach;
+        while self.bands.front().is_some_and(|it| it.0 < oldest) {
+            self.bands.pop_front();
+        }
+        true
     }
 
     /// Returns whether the row belongs to the current source.
@@ -939,6 +1061,7 @@ pub struct Live {
     /// Length of the oscilloscope in milliseconds.
     pub scope_ms: f32,
     pub audit: Audit,
+    pub references: References,
 }
 
 /// The file audit. It belongs to an engine of its own, so it does not depend on the source: a
@@ -963,15 +1086,7 @@ impl Audit {
         self.newest
     }
 
-    /// Takes the events of the file engine. Returns whether anything visible changed.
-    fn drain(&mut self, engine: &mut dyn Engine) -> bool {
-        let mut changed = false;
-        while let Some(event) = engine.poll() {
-            changed |= self.apply(event);
-        }
-        changed
-    }
-
+    /// Takes an event of the file engine. Returns whether anything visible changed.
     fn apply(&mut self, event: Event) -> bool {
         // Anything else belongs to a request that was replaced.
         let newest = self.newest;
@@ -1028,6 +1143,7 @@ impl Live {
             clock: 0.0,
             scope_ms: AnalysisConfig::default().scope_ms,
             audit: Audit::default(),
+            references: References::default(),
         }
     }
 
@@ -1187,6 +1303,18 @@ impl Live {
             }
             // Only the file engine is asked for audits.
             Event::Audit(_) => return Parts::NONE,
+            Event::Profile { id, state } => {
+                return match self.references.apply(id, state) {
+                    true => Parts::PROFILE,
+                    false => Parts::NONE,
+                };
+            }
+            Event::Bands(row) => {
+                if !signal.push_bands(row) {
+                    return Parts::NONE;
+                }
+                Parts::BANDS
+            }
             Event::Spectrum(row) if signal.push_row(&row) => match row.series {
                 Series::Main => Parts::SPECTRA,
                 Series::Bass => Parts::BASS,
@@ -1224,7 +1352,7 @@ impl Live {
 
 /// Kinds of data, so that only windows that show something new are drawn again.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Parts(u8);
+pub struct Parts(u16);
 
 impl Parts {
     pub const NONE: Self = Self(0);
@@ -1237,8 +1365,11 @@ impl Parts {
     pub const STATUS: Self = Self(32);
     pub const WAVE: Self = Self(64);
     pub const BASS: Self = Self(128);
+    pub const BANDS: Self = Self(256);
+    /// The job that measures a reference.
+    pub const PROFILE: Self = Self(512);
     /// For a window that was not drawn yet.
-    pub const ALL: Self = Self(255);
+    pub const ALL: Self = Self(u16::MAX);
 
     fn overlaps(self, other: Self) -> bool {
         self.0 & other.0 != 0
@@ -1306,6 +1437,24 @@ impl Feed {
 
     /// Continues with another engine and returns the old one, which may need a while to stop.
     pub fn replace(&mut self, engine: Box<dyn Engine>) -> Option<Box<dyn Engine>> {
+        let is_live = |running: &Running| running.file.is_none();
+        if self.live.references.running.as_ref().is_some_and(is_live) {
+            // Its source ends here, and what it has until then is still worth something.
+            self.send(Command::Stop);
+            wait_until(Duration::from_millis(200), || {
+                let mut events = std::iter::from_fn(|| self.engine.as_mut()?.poll());
+                let ends = |event: &Event| {
+                    matches!(event, Event::Profile { state, .. }
+                        if !matches!(state, ProfileState::Running { .. }))
+                };
+                let end = events.find(ends);
+                if let Some(Event::Profile { id, state }) = end {
+                    self.live.references.apply(id, state);
+                }
+                self.live.references.running.is_none()
+            });
+            self.live.references.interrupt();
+        }
         self.live.reconnect();
         self.observed = None;
         self.engine.replace(engine)
@@ -1349,13 +1498,17 @@ impl Feed {
     fn affected(&self, changed: Parts) -> impl Iterator<Item = ViewportId> {
         let frozen = self.live.is_frozen();
         let concerned = move |shown: &Shown| {
-            // The state of the source and an audit go on while the signal is frozen.
+            // The state of the source and work on files and references go on while the signal is
+            // frozen.
             let mut parts = Parts::STATUS;
             parts |= shown.own;
+            for goes_on in [Parts::AUDIT, Parts::PROFILE] {
+                if shown.linked.overlaps(goes_on) {
+                    parts |= goes_on;
+                }
+            }
             if !frozen {
                 parts |= shown.linked;
-            } else if shown.linked.overlaps(Parts::AUDIT) {
-                parts |= Parts::AUDIT;
             }
             parts.overlaps(changed)
         };
@@ -1378,12 +1531,66 @@ impl Feed {
         if let Some(engine) = &mut self.engine {
             changed |= self.live.drain(engine.as_mut());
         }
-        if let Some(files) = &mut self.files
-            && self.live.audit.drain(files.as_mut())
-        {
-            changed |= Parts::AUDIT;
+        if let Some(files) = &mut self.files {
+            while let Some(event) = files.poll() {
+                if let Event::Profile { id, state } = event {
+                    if self.live.references.apply(id, state) {
+                        changed |= Parts::PROFILE;
+                    }
+                } else if self.live.audit.apply(event) {
+                    changed |= Parts::AUDIT;
+                }
+            }
         }
         changed
+    }
+
+    /// Has the next half minute or a file measured as a reference for a panel. Everything else goes
+    /// on.
+    pub fn capture(
+        &mut self,
+        panel: PanelId,
+        file: Option<PathBuf>,
+        projection: Projection,
+        start: impl FnOnce() -> Box<dyn Engine>,
+    ) {
+        self.end_capture(false);
+        let id = self.live.references.start(panel, file.as_deref());
+        match file {
+            Some(path) => {
+                let files = self.files.get_or_insert_with(start);
+                files.send(Command::CaptureProfile {
+                    id,
+                    from: ProfileSource::File(path),
+                    projection,
+                });
+            }
+            None => self.send(Command::CaptureProfile {
+                id,
+                from: ProfileSource::Live,
+                projection,
+            }),
+        }
+    }
+
+    /// Ends that job, with what it has or without a result.
+    pub fn end_capture(&mut self, keep: bool) {
+        let references = &mut self.live.references;
+        let Some(running) = &references.running else {
+            return;
+        };
+        let end = Command::EndProfile {
+            id: running.id,
+            keep,
+        };
+        let is_file = running.file.is_some();
+        if !keep {
+            references.cancel();
+        }
+        match &mut self.files {
+            Some(files) if is_file => files.send(end),
+            _ => self.send(end),
+        }
     }
 }
 
@@ -2570,6 +2777,7 @@ pub mod tests {
         let source = Fake::default();
         let mut feed = Feed::new(Box::new(source.clone()));
         let demand = |needed: &[Projection], wave| Demand {
+            bands: Vec::new(),
             bass: Vec::new(),
             spectra: needed.to_vec(),
             wave,

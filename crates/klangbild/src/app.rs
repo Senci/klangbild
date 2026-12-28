@@ -34,8 +34,9 @@ use crate::{
     live::{Feed, Live, Parts, Pump, Retired, Shown, wait_until},
     panels::{self, PanelCx, Scene},
     preferences::Preferences,
+    reference::References,
     render::Gpu,
-    settings::{Choice as _, Headers, SCALE_RANGE, ThemeChoice},
+    settings::{Choice as _, Graph, Headers, SCALE_RANGE, ThemeChoice},
     theme::{self, Metrics, Tokens},
     transfer::{Transfer, Transfers},
     wheel::Wheel,
@@ -120,6 +121,12 @@ pub struct App {
     cursor_hidden: bool,
     /// Whether the linked panels stand still.
     frozen: bool,
+    /// Whether a reference is being measured, and why it cannot be stopped with a result yet.
+    pub measuring: Option<Option<&'static str>>,
+    /// The names of all references that have a file.
+    references: HashMap<String, String>,
+    /// The reference that is about to get a name.
+    naming: Option<String>,
     /// Panels in which there is no choice of a channel.
     mono: HashSet<PanelId>,
     /// The change of a time span that is under way.
@@ -160,6 +167,8 @@ enum Stake {
     File(u64),
     /// One that failed, which nobody has dismissed so far.
     Failure(u64),
+    /// A reference that was measured but has no name.
+    Capture(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,6 +177,8 @@ enum About {
     Start,
     /// Settings and layouts that cannot be saved.
     Changes,
+    /// References that cannot be read.
+    References,
     Graphics,
     File(u64, PathBuf),
 }
@@ -389,7 +400,15 @@ impl App {
             text,
             action: protected.then_some(("Set aside", Action::SetAside)),
         });
-        let problems = Vec::from_iter(problem);
+        let (known, unread) = References::load(&path);
+        let references = known.names();
+        feed.lock().expect("never poisoned").live.references = known;
+        let unread = unread.map(|text| Problem {
+            about: About::References,
+            text,
+            action: None,
+        });
+        let problems = Vec::from_iter(problem.into_iter().chain(unread));
         let notice = first_run.then(|| Notice::welcome(welcome));
         let transfers = Transfers::new(waker_of_windows(ctx, &feed));
         let spread = document.clone();
@@ -435,6 +454,9 @@ impl App {
             cursor: None,
             cursor_hidden: false,
             frozen: false,
+            measuring: None,
+            references,
+            naming: None,
             mono: HashSet::new(),
             turn: None,
             wheels: HashMap::new(),
@@ -487,12 +509,22 @@ impl App {
             .into_iter()
             .next()
             .map(|file| file.path().to_owned());
-        self.commands.extend(dropped.map(Command::Audit));
+        let onto = self.takes_files(number);
+        self.commands.extend(dropped.map(|path| match onto {
+            Some(panel) => Command::Reference(panel, path),
+            None => Command::Audit(path),
+        }));
+        self.take_reference();
 
         let feed = Arc::clone(&self.feed);
         let mut feed = feed.lock().expect("never poisoned");
         feed.live.advance(ctx.input(|input| input.time));
         self.frozen = feed.live.is_frozen();
+        let references = &feed.live.references;
+        self.measuring = references
+            .running
+            .is_some()
+            .then(|| references.keep_obstacle());
         let panels = self.workspace.panels();
         let mono = panels
             .filter(|panel| Scene::new(panel, &feed.live, self.cursor.as_ref()).has_one_channel);
@@ -567,6 +599,7 @@ impl App {
         live: &mut Live,
     ) -> (bool, Shown) {
         let locked = self.workspace.locked;
+        let takes_files = self.takes_files(number);
         let Some(window) = self.workspace.window_mut(number) else {
             return (false, Shown::default());
         };
@@ -607,6 +640,7 @@ impl App {
                 target: &self.target,
                 clock,
                 audit_path: &mut self.audit_path,
+                takes_files,
                 link: Link {
                     cursor: self.cursor,
                     hidden: self.cursor_hidden,
@@ -876,7 +910,12 @@ impl App {
                 About::File(number, _) => Some(Stake::Failure(number)),
                 _ => None,
             });
-        changes.into_iter().chain(files).chain(failures).collect()
+        let feed = self.feed.lock().expect("never poisoned");
+        let number = |id: &str| u64::from_str_radix(id, 16).unwrap_or_default();
+        let unnamed = feed.live.references.unnamed();
+        let unnamed = unnamed.map(|entry| Stake::Capture(number(&entry.id)));
+        let files = changes.into_iter().chain(files);
+        files.chain(failures).chain(unnamed).collect()
     }
 
     /// Whether waiting could still bring some of that to its end.
@@ -943,6 +982,12 @@ impl App {
         if !open.is_empty() {
             text += &format!("Not finished yet: {}. ", open.join(", "));
         }
+        let unnamed = |stake: &&Stake| matches!(stake, Stake::Capture(_));
+        text += match self.at_stake().iter().filter(unnamed).count() {
+            0 => "",
+            1 => "A reference has no name yet and would be lost. ",
+            _ => "Some references have no name yet and would be lost. ",
+        };
         text += "Quit again to leave anyway.";
         self.question = Some(Question {
             stakes: self.at_stake(),
@@ -1005,6 +1050,21 @@ impl App {
                 }
                 Transfer::Exported(Ok(())) => {
                     Notice::brief(format!("Exported to {}", path.display()))
+                }
+                Transfer::Reference(outcome) => {
+                    let mut feed = self.feed.lock().expect("never poisoned");
+                    let settled = feed.live.references.settle(outcome);
+                    self.references = feed.live.references.names();
+                    drop(feed);
+                    // The panels hold the name for the time when it is missing.
+                    self.changed();
+                    match settled {
+                        Ok(text) => Notice::brief(text),
+                        Err(what) => {
+                            self.report_file(path, &what);
+                            continue;
+                        }
+                    }
                 }
                 Transfer::Imported(Err(error)) => {
                     self.report_file(path, &format!("was not imported: {error}"));
@@ -1195,6 +1255,29 @@ impl App {
                 // Files are always decoded for real, also while the demo plays.
                 feed.audit(path, || (self.start)(false, Arc::clone(&self.waker)).0);
             }
+            Command::Reference(id, path) => self.capture(id, Some(path)),
+            Command::NameReference(name) => {
+                let Some(id) = self.naming.take() else {
+                    return;
+                };
+                let feed = self.feed.lock().expect("never poisoned");
+                let work = feed.live.references.name(&id, &name);
+                drop(feed);
+                if let Some((path, job)) = self.explain(work) {
+                    self.transfer(path, move || Transfer::Reference(job()));
+                }
+            }
+            Command::DeleteReference(id) => {
+                let mut feed = self.feed.lock().expect("never poisoned");
+                let work = feed.live.references.delete(&id);
+                // One without a file is only here.
+                feed.live.references.discard(&id);
+                drop(feed);
+                if let Some((path, job)) = work {
+                    self.transfer(path, move || Transfer::Reference(job()));
+                }
+                self.repaint_all(ctx);
+            }
             Command::Import(path) => {
                 self.transfer(path.clone(), move || {
                     Transfer::Imported(document::import_file(&path))
@@ -1349,7 +1432,7 @@ impl App {
         }
         if let Some(reason) = self
             .obstacle(action, number)
-            .filter(|_| action.needs_panel())
+            .filter(|_| action.needs_panel() || action.needs_spectrum())
         {
             self.notice = Some(Notice::brief(reason));
             return;
@@ -1455,6 +1538,34 @@ impl App {
                     *own = channel;
                     self.changed();
                 }
+            }
+            Action::Compare | Action::CaptureReference | Action::ReferenceFile => {
+                let Some(id) = self.compared_panel(number, action).map(|it| it.0) else {
+                    return;
+                };
+                match action {
+                    Action::CaptureReference => self.capture(id, None),
+                    Action::ReferenceFile => self.choose(ctx, Then::Reference(id)),
+                    _ => self.edit_graph(id, |view| view.compare = !view.compare),
+                }
+            }
+            Action::KeepReference | Action::CancelReference => {
+                let keep = action == Action::KeepReference;
+                let mut feed = self.feed.lock().expect("never poisoned");
+                feed.end_capture(keep);
+                drop(feed);
+                self.repaint_all(ctx);
+            }
+            Action::NameReference => {
+                let panel = self.compared_panel(number, action);
+                let Some(id) =
+                    panel.and_then(|(_, view)| Some(view.reference.as_ref()?.id.clone()))
+                else {
+                    return;
+                };
+                let name = self.references.get(&id).cloned().unwrap_or_default();
+                self.naming = Some(id);
+                self.prompt(number, Then::NameReference, name);
             }
             Action::ResetMeters => self.send(EngineCommand::ResetMeters),
             Action::OpenFile => self.choose(ctx, Then::Audit),
@@ -1728,6 +1839,91 @@ impl App {
         }
     }
 
+    /// The spectrum that an action about references is meant for: the panel in use, or else another
+    /// one of the same window. A name is first of all for a reference that has none.
+    pub fn compared_panel(&self, number: u32, action: Action) -> Option<(PanelId, &Graph)> {
+        let window = self.workspace.window(number)?;
+        let spectra = window.dock.iter_all_tabs().filter_map(|(_, panel)| {
+            let View::Spectrum(view) = &panel.view else {
+                return None;
+            };
+            Some((panel.id, view))
+        });
+        let spectra: Vec<_> = spectra.collect();
+        let named = action != Action::NameReference;
+        let fits = |view: &Graph| named || view.reference.is_some();
+        let unnamed = |view: &Graph| {
+            let id = view.reference.as_ref().map(|it| &it.id);
+            named || id.is_some_and(|id| !self.references.contains_key(id))
+        };
+        let mut all = spectra.iter();
+        let focused = all.find(|(id, view)| Some(*id) == window.target() && fits(view));
+        let other = || spectra.iter().find(|(_, view)| unnamed(view));
+        focused.or_else(other).or(spectra.first()).copied()
+    }
+
+    /// Which panel gets a file that is dropped on a window. Without one it is for an audit.
+    fn takes_files(&self, number: u32) -> Option<PanelId> {
+        let target = self.workspace.window(number)?.target()?;
+        let panel = self.workspace.panels().find(|panel| panel.id == target)?;
+        matches!(&panel.view, View::Spectrum(view) if view.compare).then_some(target)
+    }
+
+    fn edit_graph(&mut self, id: PanelId, change: impl FnOnce(&mut Graph)) {
+        if let Some(panel) = self.workspace.panel_mut(id)
+            && let View::Spectrum(view) = &mut panel.view
+        {
+            change(view);
+            self.changed();
+        }
+    }
+
+    /// Has a reference measured for a panel, which compares from then on.
+    fn capture(&mut self, id: PanelId, file: Option<PathBuf>) {
+        let mut projection = None;
+        self.edit_graph(id, |view| {
+            view.compare = true;
+            projection = Some(view.channel.projection());
+        });
+        let Some(projection) = projection else {
+            return;
+        };
+        let mut feed = self.feed.lock().expect("never poisoned");
+        // Files are always decoded for real, also while the demo plays.
+        feed.capture(id, file, projection, || {
+            (self.start)(false, Arc::clone(&self.waker)).0
+        });
+    }
+
+    /// Gives a new reference to the panel that it was measured for.
+    fn take_reference(&mut self) {
+        let mut feed = self.feed.lock().expect("never poisoned");
+        let references = &mut feed.live.references;
+        let Some((panel, id)) = references.take_finished() else {
+            return;
+        };
+        let entry = references
+            .find(&id)
+            .map(|it| (it.reference(), it.obstacle()));
+        drop(feed);
+        let Some((reference, obstacle)) = entry else {
+            return;
+        };
+        // One step to undo, which brings back the one before it.
+        self.record();
+        self.edit_graph(panel, |view| {
+            view.compare = true;
+            view.reference = Some(reference);
+        });
+        self.notice = Some(match obstacle {
+            Some(why) => Notice::brief(why),
+            None => {
+                let text = "The reference is ready. It is kept once it has a name";
+                Notice::with_action(text, "Name\u{2026}", Action::NameReference)
+            }
+        });
+    }
+
     fn add(&mut self, number: u32, view: View) {
         self.add_panel(number, Panel::new(view));
     }
@@ -1786,9 +1982,14 @@ impl App {
 
     /// Copies the arrangement on screen into the document and saves what changed.
     fn record(&mut self) {
+        // A new name is no step to undo, but has to be in the file.
+        let is_renamed = self.workspace.rename_references(&self.references);
         self.document.record(self.workspace.capture());
         self.document.closed.clone_from(&self.workspace.closed);
         self.saver.record(&mut self.history, &self.document);
+        if is_renamed {
+            self.saver.renew(&self.document);
+        }
     }
 
     /// Applies the consequences of this pass.

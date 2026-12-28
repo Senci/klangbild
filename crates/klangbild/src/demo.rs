@@ -15,10 +15,12 @@ use std::{
 
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{
-    AnalysisConfig, BASS_FFT_SIZE, BASS_HOP, ChannelMeter, Channels, Command, Demand, Edge, Engine,
-    Event, FLOOR_DB, Format, Loudness, MEL_BANDS, Meters, Projection, Reading, ScopeFrame, Series,
-    SourceId, SourceInfo, SourceKind, Spectrum, SpectrumRow, Stamp, Status, StereoFrame,
-    TriggerMode, WAVE_BLOCK, WIDTH_BAND_EDGES, Waker, WaveBlock, WaveLevel, bass_bins,
+    AnalysisConfig, BASS_FFT_SIZE, BASS_HOP, BandPowers, BandRow, BandSum, ChannelMeter, Channels,
+    Command, Demand, Edge, Engine, Event, FLOOR_DB, Format, Loudness, MEL_BANDS, Meters,
+    PROFILE_FFT_SIZE, PROFILE_HOP, PROFILE_SECONDS, ProfileEnd, ProfileId, ProfileSource,
+    ProfileState, Projection, Reading, ScopeFrame, Series, SourceId, SourceInfo, SourceKind,
+    Spectrum, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WAVE_BLOCK, WIDTH_BAND_EDGES,
+    Waker, WaveBlock, WaveLevel, band_bins, bass_bins,
 };
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
@@ -121,7 +123,13 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
     // Only display events may be dropped when the interface is slow.
     let send = |event: Event| {
         let sent = match event {
-            Event::Sources(_) | Event::Status(_) | Event::Audit(_) => events.send(event).is_ok(),
+            Event::Profile {
+                state: ProfileState::Running { .. },
+                ..
+            } => events.try_send(event).is_ok(),
+            Event::Sources(_) | Event::Status(_) | Event::Audit(_) | Event::Profile { .. } => {
+                events.send(event).is_ok()
+            }
             _ => events.try_send(event).is_ok(),
         };
         waker();
@@ -196,6 +204,11 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                 Err(_) => return,
             },
         };
+        if let Some(Command::FollowDefaultOutput | Command::Select(_) | Command::Stop) = command
+            && let Job::Play { analyzer, .. } = &mut job
+        {
+            analyzer.end_capture(ProfileEnd::Interrupted).map(send);
+        }
         match command {
             Some(Command::FollowDefaultOutput) => {
                 job = connect(0);
@@ -237,6 +250,34 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
                 let reason = "the demo does not read files".to_owned();
                 send(Event::Status(Status::AuditFailed { id, path, reason }));
             }
+            Some(Command::CaptureProfile {
+                id,
+                from,
+                projection,
+            }) => {
+                let why = match (&mut job, from) {
+                    (_, ProfileSource::File(_)) => "the demo does not read files",
+                    (Job::Play { analyzer, .. }, _) => {
+                        analyzer.capture(id, projection);
+                        continue;
+                    }
+                    _ => "no source is running",
+                };
+                let state = ProfileState::Failed(why.to_owned());
+                send(Event::Profile { id, state });
+            }
+            Some(Command::EndProfile { id, keep }) => {
+                if let Job::Play { analyzer, .. } = &mut job
+                    && analyzer
+                        .bands
+                        .capture
+                        .as_ref()
+                        .is_some_and(|it| it.id == id)
+                {
+                    let end = analyzer.end_capture(ProfileEnd::Stopped);
+                    end.filter(|_| keep).map(send);
+                }
+            }
             None => {}
         }
 
@@ -257,6 +298,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
         }
         let seconds = *frame as f32 / RATE as f32;
         if *source == 2 && seconds > LIFETIME {
+            analyzer.end_capture(ProfileEnd::Interrupted).map(send);
             send(Event::Status(Status::Lost {
                 label: SOURCES[2].2.to_owned(),
             }));
@@ -461,6 +503,44 @@ impl Bass {
     }
 }
 
+/// Levels per third octave, for the interface and for one reference, by the rules of the engine.
+struct Bands {
+    wanted: Vec<Projection>,
+    /// How many samples there are since it was asked for, or since the last gap.
+    samples: usize,
+    loss: Loss,
+    capture: Option<Capture>,
+    fft: Arc<dyn RealToComplex<f32>>,
+    window: Vec<f32>,
+}
+
+struct Capture {
+    id: ProfileId,
+    projection: Projection,
+    samples: usize,
+    sum: BandSum,
+    /// Samples are missing after those that it has.
+    is_broken: bool,
+}
+
+impl Bands {
+    fn new() -> Self {
+        Self {
+            wanted: Vec::new(),
+            samples: 0,
+            loss: Loss::default(),
+            capture: None,
+            fft: RealFftPlanner::new().plan_fft_forward(PROFILE_FFT_SIZE),
+            window: hann(PROFILE_FFT_SIZE),
+        }
+    }
+
+    /// Whether a row ends with the last of so many samples.
+    fn is_due(samples: usize) -> bool {
+        samples >= PROFILE_FFT_SIZE && (samples - PROFILE_FFT_SIZE).is_multiple_of(PROFILE_HOP)
+    }
+}
+
 fn hann(size: usize) -> Vec<f32> {
     let window = |index: usize| 0.5 - 0.5 * (TAU * index as f32 / size as f32).cos();
     (0..size).map(window).collect()
@@ -500,6 +580,7 @@ struct Analyzer {
     /// Only while somebody needs it.
     bass: Option<Bass>,
     bass_loss: Loss,
+    bands: Bands,
     /// Only while somebody needs it.
     wave: Option<WaveState>,
     wave_loss: Loss,
@@ -530,6 +611,7 @@ impl Analyzer {
             wanted: vec![Projection::Stereo],
             bass: None,
             bass_loss: Loss::default(),
+            bands: Bands::new(),
             wave: None,
             wave_loss: Loss::default(),
             mono,
@@ -598,6 +680,11 @@ impl Analyzer {
             wanted,
             ..self.bass.take().unwrap_or_else(Bass::new)
         });
+        let wanted = asked(&demand.bands);
+        if self.bands.wanted.is_empty() {
+            self.bands.samples = 0;
+        }
+        self.bands.wanted = wanted;
     }
 
     fn reset_meters(&mut self) {
@@ -612,6 +699,11 @@ impl Analyzer {
         self.gap_before = true;
         self.bass_loss.note(self.bass.is_some());
         self.wave_loss.note(self.wave.is_some());
+        self.bands.loss.note(!self.bands.wanted.is_empty());
+        self.bands.samples = 0;
+        if let Some(capture) = &mut self.bands.capture {
+            capture.is_broken = capture.samples > 0;
+        }
         if let Some(bass) = &mut self.bass {
             bass.samples = 0;
         }
@@ -641,14 +733,102 @@ impl Analyzer {
             events.push(Event::Spectrum(self.spectrum()));
         }
         events.extend(self.bass(samples.len()).map(Event::Spectrum));
+        events.extend(self.bands(samples.len()));
+        events.extend(self.collect(samples.len()));
         self.since_publish += samples.len();
         if self.since_publish >= RATE / 30 {
             self.since_publish = 0;
             events.extend(self.scope().map(Event::Scope));
             events.push(Event::Stereo(self.stereo()));
             events.push(Event::Meters(self.meters(skipped)));
+            events.extend(self.progress());
         }
         events
+    }
+
+    /// The band powers of the newest samples.
+    fn powers(&self, wanted: &[Projection]) -> Vec<(Projection, BandPowers)> {
+        let Bands { fft, window, .. } = &self.bands;
+        let frames = &self.recent[self.recent.len() - PROFILE_FFT_SIZE..];
+        let [left, right] = transform(frames, window, fft.as_ref());
+        let squares: f32 = window.iter().map(|it| it * it).sum();
+        let scale = 2.0 / (PROFILE_FFT_SIZE as f32 * squares);
+        let powers = |projection| {
+            let power = |bin: usize| square(projection, left[bin], right[bin]) * scale;
+            std::array::from_fn(|band| band_bins(RATE as u32, band).map(power).sum())
+        };
+        wanted.iter().map(|it| (*it, powers(*it))).collect()
+    }
+
+    fn bands(&mut self, count: usize) -> Option<Event> {
+        if self.bands.wanted.is_empty() {
+            return None;
+        }
+        self.bands.samples += count;
+        if !Bands::is_due(self.bands.samples) {
+            return None;
+        }
+        Some(Event::Bands(BandRow {
+            centre: self.stamp(PROFILE_FFT_SIZE / 2),
+            sample_rate: RATE as u32,
+            gap_before: self.bands.loss.take(),
+            bands: self.powers(&self.bands.wanted),
+        }))
+    }
+
+    fn capture(&mut self, id: ProfileId, projection: Projection) {
+        self.bands.capture = Some(Capture {
+            id,
+            projection: if self.mono {
+                Projection::Stereo
+            } else {
+                projection
+            },
+            samples: 0,
+            sum: BandSum::default(),
+            is_broken: false,
+        });
+    }
+
+    fn end_capture(&mut self, end: ProfileEnd) -> Option<Event> {
+        let capture = self.bands.capture.take()?;
+        Some(Event::Profile {
+            id: capture.id,
+            state: capture.sum.finish(capture.projection, RATE as u32, end),
+        })
+    }
+
+    /// Feeds the reference that is being measured. Returns its result once there is one.
+    fn collect(&mut self, count: usize) -> Option<Event> {
+        let capture = self.bands.capture.as_mut()?;
+        if capture.is_broken {
+            return self.end_capture(ProfileEnd::Interrupted);
+        }
+        capture.samples += count;
+        let (samples, projection) = (capture.samples, capture.projection);
+        if Bands::is_due(samples) {
+            let [(_, powers)] = self.powers(&[projection])[..] else {
+                unreachable!("one was asked for");
+            };
+            self.bands.capture.as_mut()?.sum.add(&powers);
+        }
+        (samples >= RATE * PROFILE_SECONDS as usize)
+            .then(|| self.end_capture(ProfileEnd::Complete))
+            .flatten()
+    }
+
+    fn progress(&self) -> Option<Event> {
+        let capture = self.bands.capture.as_ref()?;
+        Some(Event::Profile {
+            id: capture.id,
+            state: ProfileState::Running {
+                frames: capture.samples as u64,
+                sample_rate: RATE as u32,
+                total: Some(RATE as u64 * u64::from(PROFILE_SECONDS)),
+                rows: capture.sum.rows,
+                active_rows: capture.sum.active_rows,
+            },
+        })
     }
 
     /// Blocks of the newest samples, by the same rules as in the engine. The power of the last
@@ -1075,6 +1255,7 @@ mod tests {
                 analyzer.observe(&Demand {
                     spectra: Vec::new(),
                     bass: Vec::new(),
+                    bands: Vec::new(),
                     wave,
                 });
                 let mut blocks = Vec::new();

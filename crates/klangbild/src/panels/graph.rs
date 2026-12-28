@@ -10,7 +10,7 @@ use eframe::egui::{
 use klangbild_core::Series;
 
 use super::{
-    OLD, PanelCx, Readout, hint,
+    OLD, PanelCx, Readout, compare, hint,
     history::{Age, CLEARED, layout, tell_size},
     name_channel, notice, pixel_at, pixels, spectrum, tag,
 };
@@ -30,7 +30,7 @@ use crate::{
 const MEAN: f64 = 0.5;
 const HIGHEST: f64 = 1.0;
 /// How strong the area of the chosen column is.
-const CHOSEN: f32 = 0.09;
+pub const CHOSEN: f32 = 0.09;
 
 /// One of the three curves. They differ in weight and pattern, not only in colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,7 +109,7 @@ impl Curve {
 
 /// A finely dashed line. The gaps are shorter than anything that has to be seen in it. The pattern
 /// starts over at fixed places, so that a change at one end does not make all of it crawl.
-fn dashed(points: &[eframe::egui::Pos2], stroke: Stroke) -> Shape {
+pub fn dashed(points: &[eframe::egui::Pos2], stroke: Stroke) -> Shape {
     const ON: f32 = 4.0;
     const OFF: f32 = 2.5;
     const PLACES: f32 = 24.0;
@@ -137,7 +137,7 @@ fn dashed(points: &[eframe::egui::Pos2], stroke: Stroke) -> Shape {
     Shape::Vec(dashes)
 }
 
-fn axis(view: &Graph, signal: &Signal) -> FrequencyAxis {
+pub fn axis(view: &Graph, signal: &Signal) -> FrequencyAxis {
     spectrum::frequency_axis(view.scale, view.min_hz, view.max_hz, signal.sample_rate())
 }
 
@@ -204,8 +204,28 @@ impl Shown {
             .unwrap_or_default()
     }
 
+    pub fn at(&self) -> Option<f64> {
+        self.at
+    }
+
+    pub fn mono(&self) -> Option<bool> {
+        self.mono
+    }
+
+    pub fn age(&self) -> Option<&Age> {
+        self.age.as_ref()
+    }
+
+    /// Why there is nothing to show without a moment.
+    pub fn absence(&self) -> &'static str {
+        match self.state {
+            State::Gone(why) => why,
+            _ => "No signal yet",
+        }
+    }
+
     /// Whether it is of now, which needs no words.
-    fn is_now(&self) -> bool {
+    pub fn is_now(&self) -> bool {
         matches!(self.state, State::Waiting | State::Live)
     }
 
@@ -288,6 +308,9 @@ pub fn step(
         Side::Below => (chosen, -1.0),
     };
     let axis = axis(view, signal);
+    if view.compare {
+        return (moment, compare::step(axis, from.hz, side));
+    }
     let size = signal.fft_size(Layer::Stft);
     let bin = |hz: f32| stft_bin(hz, size, signal.sample_rate());
     let hz = |bin: f32| bin / stft_bin(1.0, size, signal.sample_rate());
@@ -326,6 +349,21 @@ struct Trace {
     levels: Option<Vec<f32>>,
 }
 
+/// Where the picture is, whether it has labels, and where its legend is if there is room for one.
+///
+/// The legend has a line of its own, so it never covers a curve. It is below, because a header that
+/// appears near the pointer covers what is at the top.
+pub fn areas(ui: &Ui, rect: Rect, labels: bool) -> (Rect, bool, Option<Rect>) {
+    let (mut plot, labels, _) = layout(ui, rect, labels);
+    let scale = ui.ctx().pixels_per_point();
+    let legend = (labels && rect.height() > 150.0).then(|| {
+        plot.max.y = ((plot.bottom() - 18.0) * scale).round() / scale;
+        let top = plot.bottom() + 21.0;
+        Rect::from_x_y_ranges(plot.x_range(), top..=top + 16.0)
+    });
+    (plot, labels, legend)
+}
+
 pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let (id, linked) = (panel.id, panel.linked);
     let scene = Rc::clone(&cx.link.scene);
@@ -335,16 +373,13 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let crate::layout::View::Spectrum(view) = &mut panel.view else {
         return;
     };
+    if let Some(compared) = &scene.compared {
+        compare::show(ui, rect, id, linked, view, compared, cx);
+        return;
+    }
     let tokens = cx.look.tokens;
-    let (mut plot, labels, _) = layout(ui, rect, view.labels);
+    let (plot, labels, legend) = areas(ui, rect, view.labels);
     let scale = ui.ctx().pixels_per_point();
-    // The legend has a line of its own, so it never covers a curve. It is below, because a header
-    // that appears near the pointer covers what is at the top.
-    let legend = (labels && rect.height() > 150.0).then(|| {
-        plot.max.y = ((plot.bottom() - 18.0) * scale).round() / scale;
-        let top = plot.bottom() + 21.0;
-        Rect::from_x_y_ranges(plot.x_range(), top..=top + 16.0)
-    });
 
     let signal = cx.live.seen(linked);
     let axis = axis(view, signal);
@@ -611,7 +646,15 @@ fn reading(partition: &Partition, traces: &[Trace], column: usize) -> Reading {
     Reading { readout, at }
 }
 
-fn grid(ui: &Ui, plot: Rect, axis: FrequencyAxis, view: &Graph, labels: bool, cx: &PanelCx<'_>) {
+/// The lines and names of frequencies.
+pub fn frequency_grid(
+    ui: &Ui,
+    plot: Rect,
+    axis: FrequencyAxis,
+    view: &Graph,
+    labels: bool,
+    cx: &PanelCx<'_>,
+) {
     let tokens = cx.look.tokens;
     let color = tokens.text_faint;
     let line = Stroke::new(1.0, tokens.grid);
@@ -628,6 +671,21 @@ fn grid(ui: &Ui, plot: Rect, axis: FrequencyAxis, view: &Graph, labels: bool, cx
                 .text(at, Align2::CENTER_CENTER, text, small.clone(), color);
         }
     }
+}
+
+pub fn grid(
+    ui: &Ui,
+    plot: Rect,
+    axis: FrequencyAxis,
+    view: &Graph,
+    labels: bool,
+    cx: &PanelCx<'_>,
+) {
+    frequency_grid(ui, plot, axis, view, labels, cx);
+    let tokens = cx.look.tokens;
+    let color = tokens.text_faint;
+    let line = Stroke::new(1.0, tokens.grid);
+    let small = font::small();
     let levels = round_values(view.min_db, view.max_db, plot.height(), 28.0);
     let decimals = levels.decimals();
     for level in levels.values {
@@ -735,7 +793,11 @@ fn show_legend(
 }
 
 /// Explains the curves with a piece of each.
-pub fn legend(ui: &mut Ui, look: &Look) {
+pub fn legend(ui: &mut Ui, look: &Look, view: &Graph) {
+    if view.compare {
+        compare::legend(ui, look);
+        return;
+    }
     section(ui, look, "What it shows", "");
     for curve in Curve::ALL {
         ui.horizontal(|ui| {
@@ -752,8 +814,10 @@ pub fn legend(ui: &mut Ui, look: &Look) {
     ui.add_space(6.0);
 }
 
-pub fn options(ui: &mut Ui, _: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>) {
+pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>) {
     let look = cx.look;
+    compare::options(ui, id, view, cx);
+    section(ui, &look, "Picture", "");
     let default = Graph::default();
     spectrum::scale_setting(ui, &look, &mut view.scale, &default.scale);
     let range = [&mut view.min_hz, &mut view.max_hz];
@@ -764,23 +828,26 @@ pub fn options(ui: &mut Ui, _: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>) 
     let names = ["Lowest level", "Highest level"];
     let range = [&mut view.min_db, &mut view.max_db];
     spectrum::level_settings(ui, &look, names, range, [default.min_db, default.max_db]);
-    for curve in Curve::ALL {
+    let curves = Curve::ALL.into_iter().filter(|_| !view.compare);
+    for curve in curves.collect::<Vec<_>>() {
         let usual = curve.is_on(&default);
         let value = curve.switch(view);
         setting(ui, &look, curve.name(), value, &usual, |ui, value| {
             toggle(ui, &look, value, curve.name());
         });
     }
-    let columns = &mut view.columns;
-    setting(ui, &look, "Columns", columns, &default.columns, |ui, it| {
-        let choices = [
-            (None, "Off"),
-            (Some(24), "24"),
-            (Some(48), "48"),
-            (Some(96), "96"),
-        ];
-        segmented(ui, &look, it, &choices);
-    });
+    if !view.compare {
+        let columns = &mut view.columns;
+        setting(ui, &look, "Columns", columns, &default.columns, |ui, it| {
+            let choices = [
+                (None, "Off"),
+                (Some(24), "24"),
+                (Some(48), "48"),
+                (Some(96), "96"),
+            ];
+            segmented(ui, &look, it, &choices);
+        });
+    }
     for (label, value, default) in [
         ("Grid", &mut view.grid, default.grid),
         ("Axis labels", &mut view.labels, default.labels),
@@ -789,6 +856,10 @@ pub fn options(ui: &mut Ui, _: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>) 
         setting(ui, &look, label, value, &default, |ui, value| {
             toggle(ui, &look, value, label);
         });
+    }
+    if view.compare {
+        // It has an FFT size of its own, which is a part of the method.
+        return;
     }
     section(ui, &look, "Analysis", "Shared by all panels and windows.");
     spectrum::fft_setting(ui, cx);

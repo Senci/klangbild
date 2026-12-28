@@ -1,0 +1,1081 @@
+//! Compare: what the input of a spectrum was like for the last half minute, against a reference. Both
+//! are levels per third octave, so neither is a curve of the usual graph.
+
+use std::{rc::Rc, sync::Arc};
+
+use eframe::egui::{
+    Align2, Color32, CursorIcon, Pos2, Rect, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui,
+    WidgetInfo, pos2, vec2,
+};
+use klangbild_core::{
+    PROFILE_BANDS, PROFILE_MIN_ROWS, PROFILE_SECONDS, Profile, ProfileEnd, band_bins, band_edges,
+};
+
+use super::{
+    PanelCx, Readout, audit::invite_drop, faint, graph, hint, link, notice, pixel_at, pixels, tag,
+};
+use crate::{
+    action::Action,
+    axis::{FrequencyAxis, round_values},
+    command::Command,
+    cursor::Cursor,
+    layout::{PanelId, Side},
+    live::{Live, NoPast, Past},
+    reference::{Running, unequal},
+    settings::{ChannelMode, Choice as _, Graph, OFFSET_RANGE},
+    theme::font,
+    widgets::{
+        Icon, Look, hertz, menu_item, number, section, segmented, setting, slider, text_button,
+        toggle,
+    },
+};
+
+/// With fewer bins than this the level of a band depends on where exactly they lie in it.
+const FEW: usize = 3;
+
+/// What a panel compares in one frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compared {
+    /// The input, or why there is nothing of it.
+    input: Result<Past, String>,
+    reference: Against,
+    /// By how many decibels the reference is moved.
+    offset: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Against {
+    /// None is chosen.
+    Nothing,
+    /// The chosen one is not here, with what to say about it.
+    Missing(String),
+    Known {
+        name: String,
+        profile: Arc<Profile>,
+        /// Why the two cannot be compared.
+        unequal: Option<String>,
+    },
+}
+
+/// Two levels of one band, as far as there are any.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Pair {
+    input: Option<f64>,
+    /// With its offset.
+    reference: Option<f64>,
+    max: Option<f64>,
+}
+
+impl Pair {
+    /// How much louder the input is. Without any power on either side there is no answer.
+    fn difference(self) -> Option<f64> {
+        Some(self.input? - self.reference?)
+    }
+}
+
+/// In decibels, if there is any.
+fn level(power: f64) -> Option<f64> {
+    (power > 0.0).then(|| 10.0 * power.log10())
+}
+
+impl Compared {
+    pub fn new(view: &Graph, shown: &graph::Shown, linked: bool, live: &Live) -> Option<Self> {
+        if !view.compare {
+            return None;
+        }
+        let signal = live.seen(linked);
+        let mono = shown.mono();
+        let input = match shown.at() {
+            Some(at) => signal
+                .past(view.channel.projection(), at)
+                .map_err(|why| match why {
+                    NoPast::Channel => {
+                        let name = if mono == Some(true) {
+                            "Mono"
+                        } else {
+                            view.channel.label()
+                        };
+                        format!("{name} was not compared at this moment")
+                    }
+                    NoPast::Few { rows, .. } if rows > 2 * PROFILE_MIN_ROWS => {
+                        "Too little signal to compare".to_owned()
+                    }
+                    NoPast::Few { active_rows, .. } => {
+                        format!("Collecting the input: {active_rows} of {PROFILE_MIN_ROWS} steps")
+                    }
+                }),
+            None => Err(shown.absence().to_owned()),
+        };
+        let known = |id: &str| live.references.find(id);
+        let reference = match &view.reference {
+            None => Against::Nothing,
+            Some(reference) => match known(&reference.id) {
+                Some(entry) => {
+                    let projection = match mono {
+                        Some(true) => ChannelMode::Stereo.projection(),
+                        _ => view.channel.projection(),
+                    };
+                    Against::Known {
+                        name: entry.label(),
+                        profile: Arc::clone(&entry.profile),
+                        unequal: unequal(&entry.profile, projection),
+                    }
+                }
+                None if reference.name.is_empty() => {
+                    Against::Missing("The reference had no name, so it was not kept".to_owned())
+                }
+                None => Against::Missing(format!(
+                    "The reference \u{201c}{}\u{201d} is not here",
+                    reference.name
+                )),
+            },
+        };
+        Some(Self {
+            input,
+            reference,
+            offset: f64::from(view.offset_db),
+        })
+    }
+
+    /// The reference, if it can stand beside the input.
+    fn profile(&self) -> Option<&Profile> {
+        match &self.reference {
+            Against::Known {
+                profile,
+                unequal: None,
+                ..
+            } => Some(profile),
+            _ => None,
+        }
+    }
+
+    fn pair(&self, band: usize) -> Pair {
+        let input = self.input.as_ref().ok();
+        let input = input.filter(|it| !band_bins(it.sample_rate, band).is_empty());
+        let reference = self
+            .profile()
+            .filter(|it| !band_bins(it.sample_rate, band).is_empty());
+        let moved = |power: f64| level(power).map(|level| level + self.offset);
+        Pair {
+            input: input.and_then(|it| level(it.mean[band])),
+            reference: reference.and_then(|it| moved(it.mean[band])),
+            max: reference.and_then(|it| moved(it.max[band])),
+        }
+    }
+
+    /// What the reference is called, with its offset.
+    fn reference_name(&self) -> Option<String> {
+        let Against::Known { name, .. } = &self.reference else {
+            return None;
+        };
+        Some(if self.offset == 0.0 {
+            name.clone()
+        } else {
+            format!("{name} {} dB", signed(self.offset))
+        })
+    }
+
+    /// Over which time the input is, in words. `is_now` says whether that ends now.
+    fn time(&self, is_now: bool) -> String {
+        let seconds = match &self.input {
+            Ok(past) => past.seconds,
+            Err(_) => f64::from(PROFILE_SECONDS),
+        };
+        let seconds = number(seconds as f32, usize::from(seconds < 9.95));
+        if is_now {
+            format!("last {seconds} s")
+        } else {
+            format!("{seconds} s before it")
+        }
+    }
+
+    /// What is compared with what, for screen readers.
+    pub fn describe(&self, is_now: bool) -> String {
+        let time = self.time(is_now);
+        match &self.reference {
+            Against::Nothing => format!("mean of the {time}, no reference chosen"),
+            Against::Missing(why) => format!("mean of the {time}. {why}"),
+            Against::Known {
+                unequal: Some(why), ..
+            } => format!("mean of the {time}. {why}"),
+            Against::Known { .. } => {
+                let name = self.reference_name().unwrap_or_default();
+                format!("mean of the {time}, compared with {name}")
+            }
+        }
+    }
+}
+
+/// With a sign, unless it is nothing.
+fn signed(value: f64) -> String {
+    let text = number(value as f32, 1);
+    if value > 0.0 && text != "0.0" {
+        format!("+{text}")
+    } else {
+        text
+    }
+}
+
+fn band_at(hz: f32) -> Option<usize> {
+    (0..PROFILE_BANDS).find(|band| {
+        let [low, high] = band_edges(*band);
+        low <= f64::from(hz) && f64::from(hz) < high
+    })
+}
+
+fn centre(band: usize) -> f32 {
+    let [low, high] = band_edges(band);
+    (low * high).sqrt() as f32
+}
+
+/// Goes from band to band.
+pub fn step(axis: FrequencyAxis, from: Option<[f32; 2]>, side: Side) -> Option<[f32; 2]> {
+    let bands: Vec<_> = (0..PROFILE_BANDS)
+        .filter(|band| (0.0..=1.0).contains(&axis.position(centre(*band))))
+        .collect();
+    let (first, last) = (*bands.first()?, *bands.last()?);
+    let to = match from {
+        None => bands[bands.len() / 2],
+        Some([low, high]) => {
+            let hz = (low * high).sqrt();
+            let next = |up: bool| match up {
+                true => bands.iter().find(|band| centre(**band) > hz * 1.001),
+                false => bands.iter().rfind(|band| centre(**band) < hz * 0.999),
+            };
+            match side {
+                Side::Above => next(true).copied().unwrap_or(last),
+                Side::Below => next(false).copied().unwrap_or(first),
+                _ => return from,
+            }
+        }
+    };
+    Some([centre(to); 2])
+}
+
+/// The lines differ in weight and pattern, not only in colour.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Input,
+    Reference,
+    Max,
+}
+
+impl Line {
+    fn stroke(self, look: &Look) -> Stroke {
+        let tokens = look.tokens;
+        match self {
+            Self::Input => Stroke::new(2.4, tokens.accent),
+            Self::Reference => Stroke::new(1.6, tokens.text),
+            Self::Max => Stroke::new(1.0, tokens.text_muted),
+        }
+    }
+
+    fn draw(self, points: Vec<Pos2>, look: &Look) -> Shape {
+        match self {
+            Self::Reference => graph::dashed(&points, self.stroke(look)),
+            _ => Shape::line(points, self.stroke(look)),
+        }
+    }
+}
+
+/// Steps over the bands that have a level. Where one has none the line is interrupted.
+fn steps(
+    levels: impl Fn(usize) -> Option<f64>,
+    x: impl Fn(f64) -> f32,
+    y: impl Fn(f64) -> f32,
+) -> Vec<Vec<Pos2>> {
+    let mut lines = vec![Vec::new()];
+    for band in 0..PROFILE_BANDS {
+        let Some(level) = levels(band) else {
+            lines.push(Vec::new());
+            continue;
+        };
+        let line = lines.last_mut().expect("there is always one");
+        line.extend(band_edges(band).map(|hz| pos2(x(hz), y(level))));
+    }
+    lines.retain(|line| !line.is_empty());
+    lines
+}
+
+pub fn show(
+    ui: &mut Ui,
+    rect: Rect,
+    id: PanelId,
+    linked: bool,
+    view: &mut Graph,
+    compared: &Rc<Compared>,
+    cx: &mut PanelCx<'_>,
+) {
+    let scene = Rc::clone(&cx.link.scene);
+    let Some(shown) = &scene.spectrum else {
+        return;
+    };
+    let tokens = cx.look.tokens;
+    let (plot, labels, legend) = graph::areas(ui, rect, view.labels);
+    let axis = graph::axis(view, cx.live.seen(linked));
+    let [width, _] = pixels(ui, plot);
+    let x = |hz: f64| plot.left() + axis.position(hz as f32) * plot.width();
+    let is_known = compared.profile().is_some();
+    let difference = view.difference && is_known;
+    let range = if difference {
+        [-view.difference_db, view.difference_db]
+    } else {
+        [view.min_db, view.max_db]
+    };
+    let y = |level: f64| {
+        let unit = (level as f32 - range[0]) / (range[1] - range[0]);
+        let low = if difference { 0.0 } else { 3.0 };
+        // As in the usual graph: what is too high stays at the edge, what is too low is not there.
+        (plot.bottom() - unit.min(1.0) * plot.height()).min(plot.bottom() + low)
+    };
+    if difference {
+        grid(ui, plot, axis, view, labels, cx);
+    } else {
+        graph::grid(ui, plot, axis, view, labels, cx);
+    }
+    let painter = ui.painter().with_clip_rect(plot.intersect(ui.clip_rect()));
+    let draw = |line: Line, levels: &dyn Fn(usize) -> Option<f64>| {
+        for points in steps(levels, x, y) {
+            painter.add(line.draw(points, &cx.look));
+        }
+    };
+    if difference {
+        let levels = |band| compared.pair(band).difference();
+        for band in 0..PROFILE_BANDS {
+            if let Some(level) = levels(band) {
+                let [left, right] = band_edges(band).map(x);
+                let area = Rect::from_two_pos(pos2(left, y(0.0)), pos2(right, y(level)));
+                painter.rect_filled(area, 0.0, tokens.accent.gamma_multiply(0.16));
+            }
+        }
+        draw(Line::Input, &levels);
+    } else {
+        if view.reference_max {
+            draw(Line::Max, &|band| compared.pair(band).max);
+        }
+        // The heavy line first, so that the other one stays visible on it.
+        draw(Line::Input, &|band| compared.pair(band).input);
+        draw(Line::Reference, &|band| compared.pair(band).reference);
+    }
+
+    let is_now = shown.is_now();
+    let told = legend.is_some_and(|line| show_legend(ui, line, view, compared, is_now, cx));
+    let brief = (!told).then(|| brief(compared, difference));
+    let names = scene
+        .channel
+        .iter()
+        .filter(|_| !cx.titled || brief.is_some());
+    corner(ui, plot, names.cloned().collect(), brief, cx);
+
+    let stopped = notice(ui, plot, cx);
+    let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
+    if stopped {
+        return;
+    }
+    let busy = card(ui, plot, id, compared, cx);
+    if cx.takes_files == Some(id) {
+        invite_drop(ui, rect, "Drop to use as reference", cx);
+    }
+    if let Err(why) = &compared.input {
+        cx.link.reading = Some(why.clone());
+        if !busy {
+            hint(ui, &cx.look, plot, why);
+        }
+    }
+
+    let pointer = cx.link.pointer(ui, &response);
+    let pointer = pointer.map(|at| (at, pixel_at(ui, plot, at)[0]));
+    let scale = ui.ctx().pixels_per_point();
+    let middle = |x: usize| plot.left() + (x as f32 + 0.5) / scale;
+    if let Some((_, pixel)) = pointer {
+        // As in the usual graph: there is no time under the pointer.
+        let keeps = |it: &Cursor| it.panel == id || (it.by_key && it.reaches(id, linked));
+        let moment = cx.link.cursor.filter(keeps).and_then(|it| it.moment);
+        let hz = axis.hz((pixel as f32 + 0.5) / width);
+        cx.link.point(id, moment, Some([hz, hz]));
+    }
+    let mark = cx.link.mark;
+    let marked = mark.hz.map(|range| {
+        range.map(|hz| (axis.position(hz) * width).floor().clamp(0.0, width - 1.0) as usize)
+    });
+    let line = Stroke::new(1.0, tokens.text.gamma_multiply(0.35));
+    let steered = marked.filter(|_| cx.link.is_steered(id)).map(|it| it[0]);
+    let read = pointer.map(|(_, x)| x).or(steered);
+    let Some(pixel) = read.filter(|_| view.readout || pointer.is_none()) else {
+        for x in marked.into_iter().flatten().chain(read) {
+            ui.painter().vline(middle(x), plot.y_range(), line);
+        }
+        cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_TOP);
+        return;
+    };
+    ui.painter().vline(middle(pixel), plot.y_range(), line);
+    let hz = match (pointer, mark.hz) {
+        (None, Some([hz, _])) => hz,
+        _ => axis.hz((pixel as f32 + 0.5) / width),
+    };
+    let band = band_at(hz);
+    if let Some(band) = band {
+        let [left, right] = band_edges(band).map(x);
+        let area = Rect::from_x_y_ranges(left..=right, plot.y_range());
+        painter.rect_filled(area, 0.0, tokens.text.gamma_multiply(graph::CHOSEN));
+    }
+    if compared.input.is_err() && !is_known {
+        cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_TOP);
+        return;
+    }
+    let mut readout = Readout::default();
+    readout.channel(scene.channel.as_deref());
+    readout
+        .0
+        .extend(reading(compared, band, view.reference_max).0);
+    readout.detail(format!("Cursor {}", crate::widgets::cursor_frequency(hz)));
+    readout.age(shown.age().filter(|_| !is_now));
+    cx.link.reading = Some(readout.spoken());
+    let (anchor, offset) = if middle(pixel) > plot.center().x {
+        (Align2::RIGHT_BOTTOM, -8.0)
+    } else {
+        (Align2::LEFT_BOTTOM, 8.0)
+    };
+    let height = pointer.map_or(plot.center().y, |(at, _)| at.y);
+    let at = pos2(middle(pixel) + offset, height - 8.0);
+    tag(ui, &cx.look, at, anchor, &readout, plot);
+}
+
+/// "1.27 to 1.6 kHz"
+fn range_text(band: usize) -> String {
+    let [low, high] = band_edges(band).map(|hz| hertz(hz as f32));
+    let unit = |text: &str| text.split(' ').nth(1).map(str::to_owned);
+    if unit(&low) == unit(&high) {
+        let low = low.split(' ').next().unwrap_or_default();
+        format!("{low} to {high}")
+    } else {
+        format!("{low} to {high}")
+    }
+}
+
+/// What is known about a band.
+fn reading(compared: &Compared, band: Option<usize>, with_max: bool) -> Readout {
+    let mut readout = Readout::default();
+    let Some(band) = band else {
+        readout.add("outside of the bands");
+        return readout;
+    };
+    readout.add(range_text(band));
+    let input = compared.input.as_ref().ok().map(|it| it.sample_rate);
+    let reference = compared.profile().map(|it| it.sample_rate);
+    let bins = |rate: u32| band_bins(rate, band).len();
+    let support = |rate: u32| match bins(rate) {
+        0 => "no data".to_owned(),
+        1 => "only 1 bin".to_owned(),
+        few @ ..FEW => format!("only {few} bins"),
+        many => format!("{many} bins"),
+    };
+    match (input, reference) {
+        (Some(input), Some(reference)) if bins(input) != bins(reference) => {
+            readout.detail(format!(
+                "input {}, reference {}",
+                support(input),
+                support(reference)
+            ));
+        }
+        (Some(rate), _) | (None, Some(rate)) => readout.detail(support(rate)),
+        (None, None) => {}
+    }
+    let pair = compared.pair(band);
+    let text = |rate: Option<u32>, level: Option<f64>| match (rate, level) {
+        (Some(rate), _) if bins(rate) == 0 => "no data".to_owned(),
+        (_, Some(level)) => format!("{} dB", crate::widgets::level(level as f32)),
+        _ => "silent".to_owned(),
+    };
+    if input.is_some() {
+        readout.note(format!("input {}", text(input, pair.input)));
+    }
+    if reference.is_some() {
+        readout.note(format!("reference {}", text(reference, pair.reference)));
+        if compared.offset != 0.0 {
+            readout.detail(format!("moved by {} dB", signed(compared.offset)));
+        }
+        if with_max && pair.max.is_some() {
+            readout.detail(format!("its maximum {}", text(reference, pair.max)));
+        }
+    }
+    if input.is_some() && reference.is_some() {
+        readout.add(match pair.difference() {
+            Some(difference) => format!("difference {} dB", signed(difference)),
+            None => "no difference".to_owned(),
+        });
+    }
+    readout
+}
+
+/// What is compared with what, where there is no room for the legend.
+fn brief(compared: &Compared, difference: bool) -> String {
+    match compared
+        .reference_name()
+        .filter(|_| compared.profile().is_some())
+    {
+        Some(name) if difference => format!("Input \u{2212} {name}"),
+        Some(name) => format!("Input and {name}"),
+        None => "Input, no reference".to_owned(),
+    }
+}
+
+/// Names the channel and what is compared.
+fn corner(ui: &Ui, plot: Rect, names: Vec<String>, brief: Option<String>, cx: &PanelCx<'_>) {
+    let all: Vec<_> = names.into_iter().chain(brief).collect();
+    if all.is_empty() {
+        return;
+    }
+    let text = all.join(" \u{b7} ");
+    // Also below a header, which only names the channel.
+    super::label(ui, &cx.look, plot.shrink(4.0), Align2::LEFT_TOP, &text);
+}
+
+fn grid(ui: &Ui, plot: Rect, axis: FrequencyAxis, view: &Graph, labels: bool, cx: &PanelCx<'_>) {
+    let tokens = cx.look.tokens;
+    graph::frequency_grid(ui, plot, axis, view, labels, cx);
+    let range = view.difference_db;
+    let levels = round_values(-range, range, plot.height(), 24.0);
+    let decimals = levels.decimals();
+    for level in levels.values {
+        let y = plot.center().y - level / range * plot.height() / 2.0;
+        let is_zero = level.abs() < levels.step / 2.0;
+        if is_zero {
+            let line = Stroke::new(1.0, tokens.text_muted);
+            ui.painter().hline(plot.x_range(), y, line);
+        } else if view.grid {
+            let line = Stroke::new(1.0, tokens.grid);
+            ui.painter().hline(plot.x_range(), y, line);
+        }
+        if labels {
+            let at = pos2(plot.left() - 7.0, y.max(plot.top() + 3.0));
+            let text = match number(level, decimals) {
+                text if level > 0.0 && !is_zero => format!("+{text}"),
+                text => text,
+            };
+            let color = tokens.text_faint;
+            ui.painter()
+                .text(at, Align2::RIGHT_CENTER, text, font::small(), color);
+        }
+    }
+}
+
+/// Names the lines with a piece of each. Returns whether there was room for it.
+fn show_legend(
+    ui: &mut Ui,
+    line: Rect,
+    view: &mut Graph,
+    compared: &Compared,
+    is_now: bool,
+    cx: &PanelCx<'_>,
+) -> bool {
+    const SAMPLE: f32 = 16.0;
+    const SPACE: f32 = 14.0;
+    let tokens = cx.look.tokens;
+    let name = compared
+        .reference_name()
+        .filter(|_| compared.profile().is_some());
+    let time = compared.time(is_now);
+    let mut items = Vec::new();
+    match &name {
+        Some(name) if view.difference => {
+            items.push((Some(Line::Input), format!("Input, {time}, minus {name}")));
+        }
+        _ => items.push((Some(Line::Input), format!("Input, {time}"))),
+    }
+    if let Some(name) = name {
+        if !view.difference {
+            items.push((Some(Line::Reference), name));
+            items.push((Some(Line::Max), "Its maximum".to_owned()));
+        }
+        let other = if view.difference {
+            "Levels"
+        } else {
+            "Difference"
+        };
+        items.push((None, other.to_owned()));
+    }
+    let galleys: Vec<_> = items
+        .into_iter()
+        .map(|(line, text)| {
+            let layout =
+                ui.painter()
+                    .layout_no_wrap(text.clone(), font::small(), Color32::PLACEHOLDER);
+            (line, text, layout)
+        })
+        .collect();
+    let sample = |line: Option<Line>| line.map_or(0.0, |_| SAMPLE + 5.0);
+    let widths = galleys
+        .iter()
+        .map(|(line, _, it)| sample(*line) + it.size().x);
+    let whole = widths.sum::<f32>() + SPACE * (galleys.len() - 1) as f32;
+    if whole > line.width() {
+        return false;
+    }
+    let mut left = line.left();
+    for (kind, text, galley) in galleys {
+        let size = vec2(sample(kind) + galley.size().x, line.height());
+        let mut place = Rect::from_min_size(pos2(left, line.top()), size);
+        left = place.right() + SPACE;
+        let is_switch = kind.is_none();
+        if is_switch {
+            place = place.translate(vec2(line.right() - place.right(), 0.0));
+        }
+        let is_max = kind == Some(Line::Max);
+        let is_on = !is_max || view.reference_max;
+        let mut color = if is_on {
+            tokens.text_muted
+        } else {
+            tokens.text_faint
+        };
+        if is_max || is_switch {
+            let id = ui.scope_id().with(if is_max { "max" } else { "switch" });
+            let response = ui.interact(place.expand2(vec2(4.0, 1.0)), id, Sense::click());
+            if response.clicked() {
+                let value = if is_max {
+                    &mut view.reference_max
+                } else {
+                    &mut view.difference
+                };
+                *value = !*value;
+            }
+            let role = if is_max { Role::CheckBox } else { Role::Button };
+            response.widget_info(|| match is_max {
+                true => WidgetInfo::selected(role, true, is_on, "Maximum of the reference"),
+                false => WidgetInfo::labeled(role, true, &text),
+            });
+            if response.hovered() || response.has_focus() {
+                color = tokens.text;
+            } else if is_switch {
+                color = tokens.accent;
+            }
+            if response.has_focus() {
+                let line = Stroke::new(1.0, tokens.accent);
+                ui.painter().hline(place.x_range(), place.bottom(), line);
+            }
+            let help = match (is_max, view.difference) {
+                (true, _) => "The loudest step of the reference in each band. Click to switch it.",
+                (_, false) => "Show how much louder or quieter the input is than the reference",
+                _ => "Show both levels",
+            };
+            response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(help);
+        }
+        let y = place.center().y;
+        if let Some(kind) = kind.filter(|_| is_on) {
+            let ends = vec![pos2(place.left(), y), pos2(place.left() + SAMPLE, y)];
+            ui.painter().add(kind.draw(ends, &cx.look));
+        }
+        let at = pos2(place.left() + sample(kind), y - galley.size().y / 2.0);
+        if !is_on {
+            let across = at.x..=at.x + galley.size().x;
+            ui.painter().hline(across, y + 0.5, Stroke::new(1.0, color));
+        }
+        ui.painter()
+            .galley_with_override_text_color(at, galley, color);
+    }
+    true
+}
+
+/// How far a job is, in words.
+fn progress_text(running: &Running) -> String {
+    let what = match &running.file {
+        Some(name) => format!("Analysing {name}"),
+        None => "Capturing the reference".to_owned(),
+    };
+    let seconds = |it: f64| number(it as f32, 1);
+    match running.state {
+        None => format!("{what}\u{2026}"),
+        Some(it) => match it.total {
+            Some(total) => format!(
+                "{what}: {} of {} s",
+                seconds(it.seconds),
+                number(total as f32, 0)
+            ),
+            None => format!("{what}: {} s", seconds(it.seconds)),
+        },
+    }
+}
+
+/// How much of it counts.
+fn coverage_text(running: &Running) -> Option<String> {
+    let it = running.state?;
+    Some(format!("Signal in {} of {} steps", it.active_rows, it.rows))
+}
+
+/// A job that runs, or what can be done without a reference. Returns whether there is something.
+fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut PanelCx<'_>) -> bool {
+    let act = |action| Command::On(id, action);
+    let references = &cx.live.references;
+    let failed = references.failed.as_ref();
+    let failed = failed.filter(|(panel, _)| *panel == id).map(|(_, why)| why);
+    let next = (
+        format!("Use the next {PROFILE_SECONDS} s"),
+        act(Action::CaptureReference),
+    );
+    let file = ("Analyse a file".to_owned(), act(Action::ReferenceFile));
+    let other = ("Choose another".to_owned(), act(Action::PanelOptions));
+    let saved = ("Choose a saved one".to_owned(), act(Action::PanelOptions));
+    let mut share = None;
+    let mut detail = None;
+    let (title, links) = if let Some(running) = &references.running {
+        share = running
+            .state
+            .and_then(|it| Some((it.seconds / it.total?) as f32));
+        detail = coverage_text(running);
+        let mut links = vec![("Cancel".to_owned(), act(Action::CancelReference))];
+        if references.keep_obstacle().is_none() {
+            links.insert(0, ("Stop and keep".to_owned(), act(Action::KeepReference)));
+        }
+        (progress_text(running), links)
+    } else if let Some(why) = failed {
+        (format!("No reference: {why}"), vec![next, file])
+    } else {
+        match &compared.reference {
+            Against::Nothing => {
+                let mut links = vec![next, file];
+                if !references.all().is_empty() {
+                    links.push(saved);
+                }
+                ("Compare with a reference".to_owned(), links)
+            }
+            Against::Missing(why)
+            | Against::Known {
+                unequal: Some(why), ..
+            } => (why.clone(), vec![other, next]),
+            Against::Known { .. } => return false,
+        }
+    };
+    if cx.link.reading.is_none() {
+        cx.link.reading = Some(match &detail {
+            Some(detail) => format!("{title}. {detail}"),
+            None => title.clone(),
+        });
+    }
+
+    let tokens = cx.look.tokens;
+    let layout = |text: String, font, color| {
+        let room = (plot.width() - 32.0).clamp(1.0, 420.0);
+        ui.painter().layout(text, font, color, room)
+    };
+    let title = layout(title, font::strong(), tokens.text);
+    let detail = detail.map(|it| layout(it, font::label(), tokens.text_muted));
+    let widths: Vec<_> = links
+        .iter()
+        .map(|(text, _)| {
+            let text = layout(text.clone(), font::body(), tokens.accent);
+            text.size().x + 20.0
+        })
+        .collect();
+    const ROW: f32 = 22.0;
+    let room = plot.width() - 24.0;
+    let beside = widths.iter().sum::<f32>();
+    let is_stacked = beside > room;
+    let rows = if is_stacked { links.len() } else { 1 } as f32 * ROW;
+    let across = widths.iter().copied().fold(0.0, f32::max);
+    let across = if is_stacked { across } else { beside };
+    let text = title.size().y + detail.as_ref().map_or(0.0, |it| it.size().y + 2.0);
+    let bar = if share.is_some() { 9.0 } else { 0.0 };
+    let whole = text + bar + 6.0 + rows + 14.0;
+    // Without room for the links there are still the options and the keys.
+    let has_links = whole <= plot.height() - 8.0 && across <= room;
+    let height = if has_links { whole } else { text + bar + 12.0 };
+    if height > plot.height() || room < 40.0 {
+        return true;
+    }
+    let widest = detail
+        .as_ref()
+        .map_or(0.0, |it| it.size().x)
+        .max(title.size().x);
+    let widest = widest.max(if has_links { across } else { 0.0 });
+    let size = vec2((widest + 28.0).min(plot.width() - 4.0), height);
+    // It stays off the levels as far as it can if there are any to look at.
+    let place = if compared.profile().is_some() {
+        Align2::CENTER_TOP.align_size_within_rect(size, plot.shrink(4.0))
+    } else {
+        Align2::CENTER_CENTER.align_size_within_rect(size, plot)
+    };
+    let edge = Stroke::new(1.0, tokens.hairline);
+    let fill = tokens.raised.gamma_multiply(0.94);
+    ui.painter()
+        .rect(place, 7.0, fill, edge, StrokeKind::Inside);
+    let mut top = place.top() + 7.0;
+    for galley in [Some(title), detail].into_iter().flatten() {
+        let at = pos2(place.center().x - galley.size().x / 2.0, top);
+        top += galley.size().y + 2.0;
+        ui.painter().galley(at, galley, tokens.text);
+    }
+    if let Some(share) = share {
+        let bar = Rect::from_min_size(
+            pos2(place.left() + 14.0, top + 2.0),
+            vec2(size.x - 28.0, 3.0),
+        );
+        ui.painter().rect_filled(bar, 1.5, tokens.control);
+        let done = bar.with_max_x(bar.left() + bar.width() * share.clamp(0.0, 1.0));
+        ui.painter().rect_filled(done, 1.5, tokens.accent);
+        top += bar.height() + 4.0;
+    }
+    if has_links {
+        top += 4.0;
+        let mut left = place.center().x - across / 2.0;
+        for ((text, command), width) in links.into_iter().zip(widths) {
+            let width = if is_stacked { across } else { width };
+            let at = Rect::from_min_size(pos2(left, top), vec2(width, ROW));
+            if is_stacked {
+                top += ROW;
+            } else {
+                left += width;
+            }
+            if link(ui, &cx.look, at, &text) {
+                cx.commands.push(command);
+            }
+        }
+    }
+    true
+}
+
+/// Explains the lines.
+pub fn legend(ui: &mut Ui, look: &Look) {
+    section(ui, look, "What it shows", "");
+    for (line, text) in [
+        (
+            Line::Input,
+            "Mean power of the input per third octave, over the last 30 s or as long as it runs",
+        ),
+        (
+            Line::Reference,
+            "Mean power of the reference, moved by its offset",
+        ),
+        (Line::Max, "The loudest step of the reference in each band"),
+    ] {
+        ui.horizontal(|ui| {
+            let (place, _) = ui.allocate_exact_size(vec2(18.0, 12.0), Sense::hover());
+            let ends = vec![place.left_center(), place.right_center()];
+            ui.painter().add(line.draw(ends, look));
+            let text = RichText::new(text).font(font::label());
+            let text = text.color(look.tokens.text_muted);
+            ui.add(eframe::egui::Label::new(text).wrap());
+        });
+    }
+    faint(
+        ui,
+        look,
+        "A band is left out where the FFT has no bin in it. Only steps with signal count.",
+    );
+    ui.add_space(6.0);
+}
+
+/// The settings of the comparison. Its switch is there in any case.
+pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>) {
+    let look = cx.look;
+    let default = Graph::default();
+    setting(
+        ui,
+        &look,
+        "Compare",
+        &mut view.compare,
+        &false,
+        |ui, value| {
+            toggle(ui, &look, value, "Compare");
+        },
+    );
+    if !view.compare {
+        let help = "Levels per third octave against another piece of audio, instead of curves.";
+        faint(ui, &look, help);
+        return;
+    }
+    let act = |action| Command::On(id, action);
+    let height = (cx.live.references.all().len() + 1) as f32 * (look.metrics.control + 1.0);
+    let chosen = view.reference.as_ref().map(|it| it.id.clone());
+    section(ui, &look, "Reference", "");
+    eframe::egui::ScrollArea::vertical()
+        .id_salt("references")
+        .max_height(height.min(190.0))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let icon = |on: bool| on.then_some(Icon::Check);
+            if menu_item(ui, &look, icon(chosen.is_none()), "None", "").clicked() {
+                view.reference = None;
+            }
+            for entry in cx.live.references.all() {
+                let is_on = chosen.as_ref() == Some(&entry.id);
+                let about = about(&entry.profile);
+                ui.push_id(&entry.id, |ui| {
+                    if menu_item(ui, &look, icon(is_on), &entry.label(), &about).clicked() {
+                        view.reference = Some(entry.reference());
+                    }
+                });
+            }
+        });
+    let entry = chosen.as_ref().and_then(|it| cx.live.references.find(it));
+    let missing = chosen.is_some() && entry.is_none();
+    if missing {
+        faint(
+            ui,
+            &look,
+            "The chosen reference is not here. Choose another one.",
+        );
+    }
+    let asked = ui.scope_id().with("delete");
+    let is_asked: bool = ui.data(|data| data.get_temp(asked)).unwrap_or(false);
+    let mut ask = None;
+    if let Some(entry) = entry {
+        faint(ui, &look, &details(&entry.profile));
+        if let Some(why) = entry.obstacle() {
+            faint(ui, &look, why);
+        } else if !entry.is_saved() {
+            faint(ui, &look, "It is not kept until it has a name.");
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if is_asked {
+                let text = format!("Delete {} for good?", entry.label());
+                ui.label(RichText::new(text).color(look.tokens.text));
+                if text_button(ui, &look, "Delete", true).clicked() {
+                    let id = entry.id.clone();
+                    cx.commands.push(Command::DeleteReference(id));
+                    ask = Some(false);
+                }
+                if text_button(ui, &look, "Keep", false).clicked() {
+                    ask = Some(false);
+                }
+                return;
+            }
+            if entry.obstacle().is_none() {
+                let text = if entry.is_saved() {
+                    "Rename\u{2026}"
+                } else {
+                    "Name\u{2026}"
+                };
+                if text_button(ui, &look, text, !entry.is_saved()).clicked() {
+                    cx.commands.push(act(Action::NameReference));
+                }
+            }
+            let text = if entry.is_saved() {
+                "Delete\u{2026}"
+            } else {
+                "Discard\u{2026}"
+            };
+            if text_button(ui, &look, text, false).clicked() {
+                ask = Some(true);
+            }
+        });
+    }
+    if let Some(ask) = ask {
+        ui.data_mut(|data| data.insert_temp(asked, ask));
+    }
+    ui.add_space(6.0);
+    let running = cx.live.references.running.as_ref().map(progress_text);
+    if let Some(text) = running {
+        faint(ui, &look, &text);
+        ui.horizontal_wrapped(|ui| {
+            let why = cx.live.references.keep_obstacle();
+            ui.add_enabled_ui(why.is_none(), |ui| {
+                if text_button(ui, &look, "Stop and keep", false).clicked() {
+                    cx.commands.push(act(Action::KeepReference));
+                }
+            });
+            if text_button(ui, &look, "Cancel", false).clicked() {
+                cx.commands.push(act(Action::CancelReference));
+            }
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            let next = format!("Use the next {PROFILE_SECONDS} s");
+            if text_button(ui, &look, &next, false).clicked() {
+                cx.commands.push(act(Action::CaptureReference));
+            }
+            if text_button(ui, &look, "Analyse a file\u{2026}", false).clicked() {
+                cx.commands.push(act(Action::ReferenceFile));
+            }
+        });
+    }
+    ui.add_space(6.0);
+    let offset = &mut view.offset_db;
+    setting(
+        ui,
+        &look,
+        "Offset of the reference",
+        offset,
+        &default.offset_db,
+        |ui, it| {
+            slider(ui, it, OFFSET_RANGE, false, |value| {
+                format!("{} dB", signed(value.into()))
+            });
+        },
+    );
+    let shown = &mut view.difference;
+    setting(ui, &look, "Show", shown, &default.difference, |ui, it| {
+        segmented(ui, &look, it, &[(false, "Levels"), (true, "Difference")]);
+    });
+    let range = &mut view.difference_db;
+    setting(
+        ui,
+        &look,
+        "Difference up to",
+        range,
+        &default.difference_db,
+        |ui, it| {
+            let choices = Graph::DIFFERENCES.map(|db| {
+                (
+                    db,
+                    match db {
+                        6.0 => "6 dB",
+                        12.0 => "12 dB",
+                        _ => "24 dB",
+                    },
+                )
+            });
+            segmented(ui, &look, it, &choices);
+        },
+    );
+    let max = &mut view.reference_max;
+    setting(
+        ui,
+        &look,
+        "Maximum of the reference",
+        max,
+        &default.reference_max,
+        |ui, it| {
+            toggle(ui, &look, it, "Maximum of the reference");
+        },
+    );
+}
+
+fn channel_of(profile: &Profile) -> &'static str {
+    let mut all = ChannelMode::ALL.iter().copied();
+    let mode = all.find(|it| it.projection() == profile.projection);
+    mode.map_or("", ChannelMode::label)
+}
+
+fn seconds(profile: &Profile) -> String {
+    let seconds = profile.frames as f32 / profile.sample_rate as f32;
+    if seconds < 90.0 {
+        format!("{} s", number(seconds, 0))
+    } else {
+        format!("{} min", number(seconds / 60.0, 1))
+    }
+}
+
+/// In a list.
+fn about(profile: &Profile) -> String {
+    format!("{}, {}", channel_of(profile), seconds(profile))
+}
+
+/// All about a reference, in one line.
+fn details(profile: &Profile) -> String {
+    let end = match profile.end {
+        ProfileEnd::Complete => "",
+        ProfileEnd::Stopped => ", stopped early",
+        ProfileEnd::Interrupted => ", interrupted",
+    };
+    format!(
+        "{}, {} at {}, signal in {} of {} steps{end}",
+        channel_of(profile),
+        seconds(profile),
+        hertz(profile.sample_rate as f32),
+        profile.active_rows,
+        profile.rows
+    )
+}

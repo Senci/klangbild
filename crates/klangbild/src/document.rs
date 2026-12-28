@@ -379,7 +379,7 @@ fn recognise(value: &Value) -> Result<(), String> {
 
 /// Whether everything that `file` holds would still be there once `text` takes its place. Entries
 /// may be added, but none may go or change.
-fn keeps(text: &str, file: &[u8]) -> bool {
+pub fn keeps(text: &str, file: &[u8]) -> bool {
     fn holds(new: &Value, old: &Value) -> bool {
         match (new, old) {
             (Value::Object(new), Value::Object(old)) => old
@@ -580,6 +580,41 @@ impl Destination {
         let path = self.held()?.join(&self.name);
         replace(&path, text, || check(&path))
     }
+}
+
+/// Writes a file of Klangbild's own: in place of `known`, which is what was read or written there, or
+/// where there is nothing. Anything else stays, and so does a link.
+pub fn put(path: &Path, text: &str, known: Option<&[u8]>) -> io::Result<()> {
+    reach(folder_of(path))?;
+    let destination = Destination::open(path)?;
+    let _lock = destination.lock()?;
+    destination.replace_if(text, |file| match known {
+        Some(known) => is_still(file, known),
+        None => match fs::symlink_metadata(file) {
+            Err(error) if is_missing(&error) => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other("another file has this name")),
+        },
+    })
+}
+
+/// Deletes such a file, by the same rules.
+pub fn take_away(path: &Path, known: &[u8]) -> io::Result<()> {
+    let destination = Destination::open(path)?;
+    let _lock = destination.lock()?;
+    let file = destination.held()?.join(&destination.name);
+    is_still(&file, known)?;
+    fs::remove_file(file)
+}
+
+fn is_still(file: &Path, known: &[u8]) -> io::Result<()> {
+    if !fs::symlink_metadata(file)?.is_file() {
+        return Err(io::Error::other("it is a link or a folder by now"));
+    }
+    if read(file)? != known {
+        return Err(io::Error::other("the file was changed by something else"));
+    }
+    Ok(())
 }
 
 /// Is in a folder only while somebody writes there.
@@ -864,7 +899,7 @@ pub struct Loaded {
 }
 
 /// Opens only regular files of a sensible size. Pipes and devices could block forever.
-fn read(path: &Path) -> io::Result<Vec<u8>> {
+pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -1289,14 +1324,19 @@ impl Saver {
     pub fn record(&mut self, history: &mut History, document: &Document) {
         history.commit(document);
         if *document != self.last {
-            self.last = document.clone();
-            self.update(|queue| {
-                queue.pending = Some(document.to_json());
-                queue.newest += 1;
-                queue.stuck = false;
-                queue.refuse();
-            });
+            self.renew(document);
         }
+    }
+
+    /// Saves a document that is equal to the last one and still has something else to write.
+    pub fn renew(&mut self, document: &Document) {
+        self.last = document.clone();
+        self.update(|queue| {
+            queue.pending = Some(document.to_json());
+            queue.newest += 1;
+            queue.stuck = false;
+            queue.refuse();
+        });
     }
 
     /// Writes without delay, also after a failure.

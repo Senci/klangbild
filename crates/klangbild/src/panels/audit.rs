@@ -40,6 +40,13 @@ pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
         empty_view(&mut content, area, cx);
     }
 
+    if cx.takes_files.is_none() {
+        invite_drop(ui, rect, "Drop to audit", cx);
+    }
+}
+
+/// Says what happens to a file that is held over the window.
+pub fn invite_drop(ui: &Ui, rect: Rect, text: &str, cx: &PanelCx<'_>) {
     let hovering = ui.input(|input| !input.raw.hovered_files.is_empty());
     if hovering {
         let tokens = cx.look.tokens;
@@ -52,7 +59,7 @@ pub fn show(ui: &mut Ui, rect: Rect, cx: &mut PanelCx<'_>) {
         ui.painter().text(
             frame.center(),
             Align2::CENTER_CENTER,
-            "Drop to audit",
+            text,
             font::strong(),
             tokens.text,
         );

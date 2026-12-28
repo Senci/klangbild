@@ -9,6 +9,7 @@ use crate::{
     action::Chord,
     axis::{FREQUENCIES, is_allowed},
     lenient::Checked,
+    reference::Reference,
 };
 
 /// One of a few named options.
@@ -120,6 +121,8 @@ pub const SCOPE_MS_RANGE: std::ops::RangeInclusive<f32> = 1.0..=200.0;
 pub const TRIGGER_RANGE: std::ops::RangeInclusive<f32> = -1.0..=1.0;
 /// Magnification and line width of oscilloscope and stereo field.
 pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 1.0..=64.0;
+/// How far the reference of a comparison can be moved, in dB.
+pub const OFFSET_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
 pub const LINE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=5.0;
 pub const FFT_SIZES: [usize; 4] = [1024, 2048, 4096, 8192];
 
@@ -306,10 +309,20 @@ pub struct Graph {
     pub grid: bool,
     pub labels: bool,
     pub readout: bool,
+    /// Levels per third octave beside a reference, instead of the curves.
+    pub compare: bool,
+    pub reference: Option<Reference>,
+    /// Moves the reference, never the input.
+    pub offset_db: f32,
+    /// Whether to show the difference instead of both levels, and how far its axis reaches.
+    pub difference: bool,
+    pub difference_db: f32,
+    pub reference_max: bool,
 }
 
 impl Graph {
     pub const COLUMNS: [usize; 3] = [24, 48, 96];
+    pub const DIFFERENCES: [f32; 3] = [6.0, 12.0, 24.0];
 }
 
 impl Default for Graph {
@@ -337,6 +350,12 @@ impl Default for Graph {
             grid: true,
             labels: true,
             readout: true,
+            compare: false,
+            reference: None,
+            offset_db: 0.0,
+            difference: false,
+            difference_db: 12.0,
+            reference_max: true,
         }
     }
 }
@@ -362,7 +381,7 @@ impl Serialize for Graph {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         changed_fields!(self, Self::default(), serializer, Self {
             channel, scale, min_hz, max_hz, min_db, max_db, live, mean, max, columns, grid, labels,
-            readout,
+            readout, compare, reference, offset_db, difference, difference_db, reference_max,
         })
     }
 }
@@ -422,6 +441,8 @@ impl Checked for Graph {
         is_allowed([self.min_hz, self.max_hz], FREQUENCIES)
             && are_levels(self.min_db, self.max_db)
             && self.columns.is_none_or(|it| Self::COLUMNS.contains(&it))
+            && OFFSET_RANGE.contains(&self.offset_db)
+            && Self::DIFFERENCES.contains(&self.difference_db)
     }
 }
 

@@ -630,6 +630,25 @@ impl App {
                     (true, "")
                 }
             }
+            action if action.needs_spectrum() => {
+                let has_reference = || {
+                    let panel = self.compared_panel(number, action);
+                    panel.is_some_and(|(_, view)| view.reference.is_some())
+                };
+                if self.compared_panel(number, action).is_none() {
+                    (false, "Open a spectrum first")
+                } else if action == Action::NameReference {
+                    (has_reference(), "This panel has no reference")
+                } else {
+                    let is_busy = action != Action::Compare && self.measuring.is_some();
+                    (!is_busy, "Another reference is being measured")
+                }
+            }
+            Action::KeepReference | Action::CancelReference => match self.measuring {
+                None => (false, "No reference is being measured"),
+                Some(Some(why)) if action == Action::KeepReference => (false, why),
+                Some(_) => (true, ""),
+            },
             Action::HideCursor => (self.cursor.is_some(), "There is no cursor"),
             Action::Undo => (self.history.can_undo(), "Nothing to undo"),
             Action::Redo => (self.history.can_redo(), "Nothing to redo"),

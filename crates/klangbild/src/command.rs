@@ -24,6 +24,12 @@ pub enum Command {
     /// Looks at another part of the frozen picture, so many samples later.
     Pan(f64),
     Audit(PathBuf),
+    /// Measures a file as a reference for a panel.
+    Reference(PanelId, PathBuf),
+    /// Gives the reference that was asked about a name.
+    NameReference(String),
+    /// Deletes a reference and its file.
+    DeleteReference(String),
     Import(PathBuf),
     Export(PathBuf),
     SaveAs(String),

@@ -498,6 +498,10 @@ impl Viewer<'_> {
             let icon = Some(Icon::Sliders);
             item(ui, icon, "Options", Action::PanelOptions, true);
         }
+        if let View::Spectrum(view) = &panel.view {
+            let icon = view.compare.then_some(Icon::Check);
+            item(ui, icon, "Compare with a reference", Action::Compare, true);
+        }
         if panel.view != View::Audit {
             let label = if panel.linked {
                 "Unlink: keep its own time"
