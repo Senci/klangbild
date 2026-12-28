@@ -13,6 +13,7 @@ A Linux desktop app, written in Rust, for seeing and auditing audio signals. Des
 - **Sources:** system output, single applications, microphones, or a built-in demo signal
 - **File audit:** measures a whole audio file and shows evidence such as a high-frequency cutoff
 - **Channels:** stereo, left, right, mid or side for each spectrogram, Mel, waveform and oscilloscope panel
+- **References:** compare your input with another track, from live audio or a file, per third octave
 - **Linked time:** point at a moment in one view and see it in the others, across windows; freeze and zoom them together
 - **Layouts:** drag, split and tab panels, or detach them into real windows that Hyprland can tile; save, export and switch layouts
 - **Themes:** light and dark, following the system by default
