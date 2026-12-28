@@ -275,7 +275,8 @@ pub fn dock_style(tokens: &Tokens, header: f32, locked: bool) -> egui_dock::Styl
     };
 
     style.separator.width = 1.0;
-    style.separator.extra = 56.0;
+    // The dock would change the shares for good to keep a distance, see `shares`.
+    style.separator.extra = 0.0;
     style.separator.color_idle = tokens.hairline;
     let (hover, grab) = if locked {
         // A negative width leaves nothing to grab.
