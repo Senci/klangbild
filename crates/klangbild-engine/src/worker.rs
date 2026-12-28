@@ -585,6 +585,8 @@ mod tests {
             move || super::run(jobs, events)
         });
         let playing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // It only goes on while somebody looks, so that no job ends by itself in between.
+        let budget = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let players = std::cell::RefCell::new(Vec::new());
         let stream = |frames: u64| {
             let shared = Arc::new(StreamShared::default());
@@ -593,19 +595,21 @@ mod tests {
                 shared.rate.store(48_000, Ordering::Relaxed);
                 shared.channels.store(1, Ordering::Relaxed);
                 shared.ready.store(true, Ordering::Release);
-                let playing = playing.clone();
+                let (playing, budget) = (playing.clone(), budget.clone());
                 players.borrow_mut().push(std::thread::spawn(move || {
                     // A square wave: a constant would have nothing in any band.
                     let mut left = frames;
                     let mut value = 0.5;
                     while left > 0 && playing.load(Ordering::Relaxed) {
-                        // Slowly enough that the worker never loses any.
-                        for _ in 0..64 {
-                            feed(&mut writer, value, BLOCK / 8);
-                            value = -value;
+                        // However slow the worker is, nothing gets lost.
+                        if writer.room() < 2 || budget.load(Ordering::Relaxed) == 0 {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
                         }
-                        left = left.saturating_sub(8 * BLOCK as u64);
-                        std::thread::sleep(Duration::from_millis(3));
+                        budget.fetch_sub(1, Ordering::Relaxed);
+                        feed(&mut writer, value, BLOCK);
+                        value = -value;
+                        left = left.saturating_sub(BLOCK as u64);
                     }
                 }));
             }
@@ -616,6 +620,7 @@ mod tests {
             }
         };
         let jobs_events = || {
+            budget.store(16, Ordering::Relaxed);
             let all = std::iter::from_fn(|| events.pop());
             all.filter(|it| matches!(it, Event::Profile { .. }))
                 .collect()
@@ -636,7 +641,7 @@ mod tests {
 
     /// Waits until a job says something that is not progress.
     fn outcome(events: &dyn Fn() -> Vec<Event>) -> (u64, ProfileState) {
-        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let until = std::time::Instant::now() + Duration::from_secs(60);
         while std::time::Instant::now() < until {
             for event in events() {
                 if let Event::Profile { id, state } = event
@@ -652,7 +657,7 @@ mod tests {
 
     /// Waits until a job has so many rows that it can have a result.
     fn running(events: &dyn Fn() -> Vec<Event>, wanted: u64) {
-        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let until = std::time::Instant::now() + Duration::from_secs(60);
         while std::time::Instant::now() < until {
             for event in events() {
                 match event {
