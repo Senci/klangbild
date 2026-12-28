@@ -2,13 +2,11 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{
-    Align, Align2, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, text::LayoutJob, vec2,
-};
+use eframe::egui::{Align, Align2, Rect, Sense, Stroke, Ui, pos2, text::LayoutJob, vec2};
 use klangbild_core::{BASS_TOP_HZ, MEL_BANDS, Series};
 
 use super::{
-    PanelCx, Readout, faint, hint,
+    PanelCx, Readout, colours, faint, hint,
     history::{
         Age, CLEARED, TimeAxis, layout, longest, name_parts, navigate, ruler, span_setting,
         tell_cleared, tell_forgotten, tell_size,
@@ -18,7 +16,7 @@ use super::{
 use crate::{
     axis::{
         FREQUENCIES, FrequencyAxis, highest_start, hz_to_mel, lowest_end, mel_limits, mel_range,
-        round_values, shown_range, stft_bin,
+        shown_range, stft_bin,
     },
     cursor::{Cursor, Mark, When},
     layout::{PanelId, Side},
@@ -27,7 +25,7 @@ use crate::{
     settings::{
         Bass, ChannelMode, Choice as _, FFT_SIZES, LEAST_DB, LEVELS, Palette, Scale, Spectrum,
     },
-    theme::{self, font},
+    theme::font,
     time::{Column, Gap, Moment, Part},
     widgets::{
         Look, choose, hertz, hertz_apart, hertz_short, musical_note, number, section, segmented,
@@ -142,7 +140,7 @@ impl Projection {
         }
     }
 
-    /// What the shader needs to draw this, without its colours.
+    /// What the shader needs to draw this, without its palette.
     fn picture(&self, view: &Spectrum, size: [f32; 2], fft: usize, rate: u32) -> HistoryView {
         let (axis, bin_scale, bin_offset) = mapping(self.axis, fft, rate);
         let (stored_low, stored_high) = STORED_DB;
@@ -159,6 +157,10 @@ impl Projection {
             palette: 0,
             blend: [0.0; 2],
             gap: [0.0; 4],
+            tilt: view.tilt / range,
+            contrast: view.contrast,
+            mel: u32::from(matches!(self.axis, FrequencyAxis::Mel { .. })),
+            _padding: 0,
         }
     }
 
@@ -280,7 +282,6 @@ pub fn show(
     };
     let fft = cx.live.seen(cx.link.linked).fft_size(layer);
     let size = pixels(ui, plot);
-    let range = view.max_db - view.min_db;
     let uniforms = HistoryView {
         palette: palette_row(palette, cx.theme),
         blend: [
@@ -331,53 +332,6 @@ pub fn show(
         }
         ruler(ui, plot, &projection.time, &parts, cx);
     }
-    if scale_bar {
-        let bar = Rect::from_min_max(
-            pos2(plot.right() + 9.0, plot.top()),
-            pos2(plot.right() + 13.0, plot.bottom()),
-        );
-        if blend {
-            // Neutral hue: this scale describes brightness, not the Mid/Side balance.
-            for index in 0..32 {
-                let t = index as f32 / 31.0;
-                let colour = mid_side_colour(0.5, t, cx.theme == eframe::egui::Theme::Light);
-                let colour = eframe::egui::Color32::from_rgb(
-                    (colour[0] * 255.0) as u8,
-                    (colour[1] * 255.0) as u8,
-                    (colour[2] * 255.0) as u8,
-                );
-                let part = Rect::from_min_max(
-                    pos2(
-                        bar.left(),
-                        bar.bottom() - (index + 1) as f32 * bar.height() / 32.0,
-                    ),
-                    pos2(
-                        bar.right(),
-                        bar.bottom() - index as f32 * bar.height() / 32.0,
-                    ),
-                );
-                ui.painter().rect_filled(part, 0.0, colour);
-            }
-        } else {
-            ui.painter().add(gradient(bar, palette, cx.theme, true));
-        }
-        let levels = round_values(view.min_db, view.max_db, plot.height(), 34.0);
-        let decimals = levels.decimals();
-        for level in levels.values {
-            let y = plot.bottom() - (level - view.min_db) / range * plot.height();
-            let y = y.clamp(plot.top() + 5.0, plot.bottom() - 5.0);
-            let at = pos2(bar.right() + 6.0, y);
-            let color = tokens.text_faint;
-            ui.painter().text(
-                at,
-                Align2::LEFT_CENTER,
-                number(level, decimals),
-                font::small(),
-                color,
-            );
-        }
-    }
-
     tell_forgotten(ui, plot, &projection.time, cx);
     let timeline = &cx.live.seen(cx.link.linked).timeline;
 
@@ -402,7 +356,7 @@ pub fn show(
         let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
         hint(ui, &cx.look, area, &text);
     }
-    name_parts(
+    let named = name_parts(
         ui,
         plot,
         &projection.time,
@@ -421,10 +375,19 @@ pub fn show(
         tell_size(ui, plot, cx);
     }
 
+    colours::tell_tilt(ui, plot, view, named, cx);
+
     let is_one_source = parts.iter().all(|it| it.is_newest);
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
+    let tell_scale = |ui: &Ui, hz: Option<f32>, cx: &PanelCx<'_>| {
+        if scale_bar {
+            let colours = (!blend).then_some(palette);
+            colours::level_scale(ui, plot, view, colours, colours::usual_hz(axis, hz), cx);
+        }
+    };
     if stopped {
+        tell_scale(ui, None, cx);
         return;
     }
     navigate(
@@ -441,6 +404,10 @@ pub fn show(
     let pointer = pointer.map(|at| pixel_at(ui, plot, at));
     let centre =
         |[x, y]: [usize; 2]| plot.min + (vec2(x as f32, y as f32) + vec2(0.5, 0.5)) / scale;
+    // The frequency of the cursor can also come from another panel.
+    let marked_hz = cx.link.mark.hz.map(|[low, high]| (low * high).sqrt());
+    let pointed_hz = pointer.map(|pixel| projection.hz(plot, centre(pixel).y));
+    tell_scale(ui, pointed_hz.or(marked_hz), cx);
     let timeline = &cx.live.seen(cx.link.linked).timeline;
     let mut position = pointer.and_then(|[x, _]| timeline.position_in(&strip, x, columns[x]));
     if let Some(pixel) = pointer {
@@ -568,6 +535,10 @@ pub fn show(
     if let Some(note) = peak.note() {
         readout.detail(note);
     }
+    // The level is the measured one. A small panel has no scale, so this has to stay.
+    if view.tilt != 0.0 && peak.level.is_some() {
+        readout.add(colours::shift_text(view.raised(hz)));
+    }
     // Of the frequency that is named above.
     if let Some(note) = musical_note(if is_beyond { last } else { hz }) {
         readout.derived(note);
@@ -678,32 +649,6 @@ fn tell_pending(ui: &Ui, plot: Rect, columns: &[Column], cx: &PanelCx<'_>) {
     }
 }
 
-/// The palette as a strip, loud at the top or at the right.
-pub fn gradient(rect: Rect, palette: Palette, theme: eframe::egui::Theme, vertical: bool) -> Shape {
-    let lut = theme::lut(palette, theme);
-    let mut mesh = Mesh::default();
-    let steps = 32;
-    for index in 0..=steps {
-        let t = index as f32 / steps as f32;
-        let color = lut[(t * 255.0) as usize];
-        if vertical {
-            let y = rect.bottom() - t * rect.height();
-            mesh.colored_vertex(pos2(rect.left(), y), color);
-            mesh.colored_vertex(pos2(rect.right(), y), color);
-        } else {
-            let x = rect.left() + t * rect.width();
-            mesh.colored_vertex(pos2(x, rect.top()), color);
-            mesh.colored_vertex(pos2(x, rect.bottom()), color);
-        }
-        if index > 0 {
-            let base = 2 * index - 2;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 2, base + 3);
-        }
-    }
-    Shape::mesh(mesh)
-}
-
 pub fn scale_setting(ui: &mut Ui, look: &Look, scale: &mut Scale, default: &Scale) {
     setting(ui, look, "Frequency scale", scale, default, |ui, value| {
         choose(ui, look, value);
@@ -811,6 +756,7 @@ pub fn options(
     let names = ["Darkest level", "Brightest level"];
     let range = [&mut view.min_db, &mut view.max_db];
     level_settings(ui, &look, names, range, [default.min_db, default.max_db]);
+    colours::settings(ui, &look, view, &default);
     span_setting(ui, panel, view.seconds, default.seconds, cx);
     let theme = cx.theme;
     let general = cx.settings.appearance.palette;
@@ -895,7 +841,7 @@ pub fn swatch(
     let (rect, response) = ui.allocate_exact_size(vec2(width, 18.0), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, palette.label()));
     ui.painter()
-        .add(gradient(rect.shrink(2.0), palette, theme, false));
+        .add(colours::gradient(rect.shrink(2.0), palette, theme, false));
     let stroke = if on {
         Stroke::new(1.5, look.tokens.accent)
     } else if response.hovered() || response.has_focus() {
@@ -1129,5 +1075,178 @@ mod tests {
             faults.is_empty(),
             "how many, and the worst for -10 dB: {faults:?}"
         );
+    }
+
+    /// The formula of the design, written down once more.
+    fn formula(view: &Spectrum, db: f32, hz: f32) -> f32 {
+        let raised = db + view.tilt * (hz.max(20.0) / 1000.0).log2();
+        let unit = (raised - view.min_db) / (view.max_db - view.min_db);
+        unit.clamp(0.0, 1.0).powf(view.contrast)
+    }
+
+    #[test]
+    fn colours_follow_the_formula_of_the_design() {
+        let view = |contrast, tilt| Spectrum {
+            min_db: -110.0,
+            contrast,
+            tilt,
+            ..Spectrum::default()
+        };
+        let unit = |view: &Spectrum, db: f32, hz: f32| {
+            let place = (db + view.raised(hz) - view.min_db) / (view.max_db - view.min_db);
+            view.brightness(place.clamp(0.0, 1.0))
+        };
+        assert_eq!(unit(&view(1.0, 0.0), -55.0, 5000.0), 0.5);
+        assert_eq!(unit(&view(2.0, 0.0), -55.0, 50.0), 0.25);
+        // One octave above 1 kHz, one below, and no further down than 20 Hz.
+        assert_eq!(view(1.0, 3.0).raised(2000.0), 3.0);
+        assert_eq!(view(1.0, 3.0).raised(500.0), -3.0);
+        assert_eq!(view(1.0, 3.0).raised(1000.0), 0.0);
+        assert_eq!(view(1.0, 3.0).raised(20.0), view(1.0, 3.0).raised(5.0));
+        for (contrast, tilt) in [(0.5, -3.0), (1.0, 1.5), (2.0, 3.0), (1.3, 0.0)] {
+            let view = view(contrast, tilt);
+            for db in [-140.0, -110.0, -72.3, -20.0, 0.0, 12.0] {
+                for hz in [5.0, 20.0, 333.0, 1000.0, 20_000.0] {
+                    assert!((unit(&view, db, hz) - formula(&view, db, hz)).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_card_colours_every_picture_by_the_formula() {
+        use crate::{render::tests::Picture, settings::Choice as _};
+        use eframe::egui::Theme;
+        const RATE: u32 = 48_000;
+        let Some(mut screen) = Picture::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let mut worst = (0.0_f32, String::new());
+        for (layer, scale, [min_hz, max_hz]) in [
+            (Layer::Stft, Scale::Log, [30.0, 20_000.0]),
+            (Layer::Stft, Scale::Linear, [10.0, 24_000.0]),
+            (Layer::Mel, Scale::Log, [30.0, 20_000.0]),
+            (Layer::Bass, Scale::Log, [10.0, 300.0]),
+        ] {
+            let (fft, bins) = match layer {
+                Layer::Stft => (2048, 1025),
+                Layer::Mel => (2048, MEL_BANDS),
+                Layer::Bass => (
+                    klangbild_core::BASS_FFT_SIZE,
+                    klangbild_core::bass_bins(RATE),
+                ),
+            };
+            let axis = match layer {
+                Layer::Mel => FrequencyAxis::Mel {
+                    min: min_hz,
+                    max: max_hz,
+                },
+                _ => frequency_axis(scale, min_hz, max_hz, RATE),
+            };
+            let projection = Projection {
+                axis,
+                time: TimeAxis {
+                    edge: 0.0,
+                    span: 1.0,
+                },
+            };
+            for (contrast, tilt) in [(1.0, 0.0), (0.5, 3.0), (2.0, -3.0), (1.0, 3.0), (0.7, 0.0)] {
+                for blend in [false, true] {
+                    if blend && layer != Layer::Stft {
+                        continue;
+                    }
+                    let view = Spectrum {
+                        contrast,
+                        tilt,
+                        scale,
+                        min_db: -100.0,
+                        ..Spectrum::default()
+                    };
+                    let size = Picture::SIZE.map(|it| it as f32);
+                    let picture = projection.picture(&view, size, fft, RATE);
+                    for (index, palette) in Palette::ALL.iter().enumerate() {
+                        for theme in [Theme::Dark, Theme::Light] {
+                            let is_light = theme == Theme::Light;
+                            let uniforms = HistoryView {
+                                palette: palette_row(*palette, theme),
+                                blend: [f32::from(blend), f32::from(is_light)],
+                                ..picture
+                            };
+                            let levels = |bin: usize, row: usize| {
+                                -112.0 + ((bin * 7 + row * 11 + index) % 124) as f32
+                            };
+                            let shown = screen.draw(uniforms, bins, levels);
+                            let lut = crate::theme::lut(*palette, theme);
+                            for (at, (level, side, pixel)) in shown.into_iter().enumerate() {
+                                let y = at / Picture::SIZE[0];
+                                let hz = axis.hz(1.0 - (y as f32 + 0.5) / size[1]);
+                                let unit = formula(&view, level, hz);
+                                let expected = if blend {
+                                    mid_side_colour(side.unwrap_or(0.5), unit, is_light)
+                                        .map(|it| it * 255.0)
+                                } else {
+                                    let place = unit * 255.0;
+                                    let [a, b] = [place.floor(), (place.floor() + 1.0).min(255.0)]
+                                        .map(|it| lut[it as usize].to_array());
+                                    std::array::from_fn(|it| {
+                                        let (a, b) = (f32::from(a[it]), f32::from(b[it]));
+                                        a + (b - a) * place.fract()
+                                    })
+                                };
+                                for (is, expected) in pixel.into_iter().zip(expected) {
+                                    let off = (f32::from(is) - expected).abs();
+                                    if off > worst.0 {
+                                        let what = format!(
+                                            "{layer:?} {contrast} {tilt} {blend} {palette:?} \
+                                             {theme:?} at {at}: {pixel:?} for {expected}"
+                                        );
+                                        worst = (off, what);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("worst difference in 1/255: {worst:?}");
+        assert!(worst.0 <= 1.0, "{worst:?}");
+    }
+
+    #[test]
+    fn contrast_and_tilt_are_saved_only_if_they_are_set() {
+        use serde_json::json;
+        for (saved, issues) in [
+            (json!({ "contrast": 0.5, "tilt": -3.0 }), &[][..]),
+            (json!({ "contrast": 2.0, "tilt": 0.0 }), &[]),
+            (
+                json!({ "contrast": 0.4, "tilt": 3.5 }),
+                &["contrast", "tilt"],
+            ),
+            (json!({ "contrast": "much", "tilt": 1.0 }), &["contrast"]),
+        ] {
+            let (mut own, mut other) = (Vec::new(), Vec::new());
+            let view: Spectrum = crate::lenient::read(&saved, &mut own);
+            let bass: Bass = crate::lenient::read(&saved, &mut other);
+            for (view, written, found) in [
+                (&view, serde_json::to_value(&view).unwrap(), own),
+                (&bass.0, serde_json::to_value(&bass).unwrap(), other),
+            ] {
+                let mut found = found;
+                found.sort();
+                assert_eq!(found, issues, "{saved}");
+                let kept = |key: &str, usual: f32| {
+                    let value = saved[key].as_f64().filter(|_| !issues.contains(&key));
+                    value.map(|it| it as f32).filter(|it| *it != usual)
+                };
+                assert_eq!(view.contrast, kept("contrast", 1.0).unwrap_or(1.0));
+                assert_eq!(view.tilt, kept("tilt", 0.0).unwrap_or(0.0));
+                for (key, usual) in [("contrast", 1.0), ("tilt", 0.0)] {
+                    let written = written.get(key).map(|it| it.as_f64().unwrap() as f32);
+                    assert_eq!(written, kept(key, usual), "{key} of {saved}");
+                }
+            }
+        }
     }
 }

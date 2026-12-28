@@ -123,6 +123,10 @@ pub const TRIGGER_RANGE: std::ops::RangeInclusive<f32> = -1.0..=1.0;
 pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 1.0..=64.0;
 /// How far the reference of a comparison can be moved, in dB.
 pub const OFFSET_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
+/// How strongly brightness falls off below the brightest level, and how much brighter high
+/// frequencies are drawn, in dB per octave.
+pub const CONTRAST_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
+pub const TILT_RANGE: std::ops::RangeInclusive<f32> = -3.0..=3.0;
 pub const LINE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=5.0;
 pub const FFT_SIZES: [usize; 4] = [1024, 2048, 4096, 8192];
 
@@ -247,6 +251,11 @@ pub struct Spectrum {
     pub max_hz: f32,
     pub min_db: f32,
     pub max_db: f32,
+    /// Both change only the colours, never a level.
+    #[serde(default = "usual_contrast", skip_serializing_if = "is_usual_contrast")]
+    pub contrast: f32,
+    #[serde(default, skip_serializing_if = "is_level")]
+    pub tilt: f32,
     pub seconds: f32,
     /// `None` follows the global palette.
     pub palette: Option<Palette>,
@@ -265,11 +274,44 @@ impl Default for Spectrum {
             max_hz: 20_000.0,
             min_db: -90.0,
             max_db: 0.0,
+            contrast: usual_contrast(),
+            tilt: 0.0,
             seconds: 12.0,
             palette: None,
             grid: false,
             labels: true,
             readout: true,
+        }
+    }
+}
+
+fn usual_contrast() -> f32 {
+    1.0
+}
+
+fn is_usual_contrast(contrast: &f32) -> bool {
+    *contrast == usual_contrast()
+}
+
+fn is_level(tilt: &f32) -> bool {
+    *tilt == 0.0
+}
+
+impl Spectrum {
+    /// How many dB louder a level at a frequency is coloured than it is. Around 1 kHz it is none.
+    pub fn raised(&self, hz: f32) -> f32 {
+        if self.tilt == 0.0 {
+            return 0.0;
+        }
+        self.tilt * (hz.max(20.0) / 1000.0).log2()
+    }
+
+    /// Brightness from 0 to 1 for a place between the darkest and the brightest level.
+    pub fn brightness(&self, place: f32) -> f32 {
+        if self.contrast == 1.0 {
+            place
+        } else {
+            place.powf(self.contrast)
         }
     }
 }
@@ -286,6 +328,8 @@ impl Checked for Spectrum {
     fn check(&self) -> bool {
         is_allowed([self.min_hz, self.max_hz], FREQUENCIES)
             && are_levels(self.min_db, self.max_db)
+            && CONTRAST_RANGE.contains(&self.contrast)
+            && TILT_RANGE.contains(&self.tilt)
             && SPAN_RANGE.contains(&self.seconds)
     }
 }
@@ -410,7 +454,8 @@ impl Serialize for Bass {
     #[rustfmt::skip]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         changed_fields!(&self.0, Self::default().0, serializer, Spectrum {
-            channel, scale, min_hz, max_hz, min_db, max_db, seconds, palette, grid, labels, readout,
+            channel, scale, min_hz, max_hz, min_db, max_db, contrast, tilt, seconds, palette, grid,
+            labels, readout,
         } without mid_side)
     }
 }

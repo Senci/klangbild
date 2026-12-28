@@ -18,6 +18,12 @@ struct View {
     blend: vec2f,
     // Premultiplied colour of the lines that mark time without data.
     gap: vec4f,
+    // Colours only: share of the palette per octave above 1 kHz, and exponent of the brightness.
+    tilt: f32,
+    contrast: f32,
+    // The axis is in Mel.
+    mel: u32,
+    padding: u32,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -43,13 +49,34 @@ fn vertex(@builtin(vertex_index) index: u32) -> Vertex {
     return Vertex(vec4f(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0), corner * view.size);
 }
 
-fn bin_at(y: f32) -> f32 {
+fn axis_at(y: f32) -> f32 {
     let unit = 1.0 - y / view.size.y;
-    var value = mix(view.axis_min, view.axis_max, unit);
+    let value = mix(view.axis_min, view.axis_max, unit);
     if view.logarithmic == 1u {
-        value = exp(value);
+        return exp(value);
     }
-    return value * view.bin_scale + view.bin_offset;
+    return value;
+}
+
+fn bin_at(y: f32) -> f32 {
+    return axis_at(y) * view.bin_scale + view.bin_offset;
+}
+
+// Position in the palette. Without tilt and contrast nothing is added to the level.
+fn brightness(level: f32, y: f32) -> f32 {
+    var unit = level * view.level_scale + view.level_offset;
+    if view.tilt != 0.0 {
+        var hz = axis_at(y);
+        if view.mel == 1u {
+            hz = 700.0 * (pow(10.0, hz / 2595.0) - 1.0);
+        }
+        unit += view.tilt * log2(max(hz, 20.0) / 1000.0);
+    }
+    unit = clamp(unit, 0.0, 1.0);
+    if view.contrast != 1.0 && unit > 0.0 {
+        unit = pow(unit, view.contrast);
+    }
+    return unit;
 }
 
 // Level of one row between two bins, or 0 if there is no data for these bins. `HistoryView::read`
@@ -199,7 +226,7 @@ fn fragment(in: Vertex) -> @location(0) vec4f {
         }
         return view.gap * line;
     }
-    let position = clamp(level * view.level_scale + view.level_offset, 0.0, 1.0) * 255.0;
+    let position = brightness(level, pixel.y + 0.5) * 255.0;
     let base = i32(floor(position));
     let palette = i32(view.palette);
     let a = textureLoad(palettes, vec2i(base, palette), 0).rgb;

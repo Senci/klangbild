@@ -46,6 +46,13 @@ pub struct HistoryView {
     /// Mid + Side blend enabled, light theme enabled.
     pub blend: [f32; 2],
     pub gap: [f32; 4],
+    /// How the brightness differs from the level: more of the palette per octave above 1 kHz, and an
+    /// exponent. The pointer reads levels, so it does not need them.
+    pub tilt: f32,
+    pub contrast: f32,
+    /// Whether the axis is in Mel, which is needed to know the frequency.
+    pub mel: u32,
+    pub _padding: u32,
 }
 
 impl HistoryView {
@@ -1076,7 +1083,7 @@ impl CallbackTrait for PhosphorPaint {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 
     use super::*;
@@ -1260,6 +1267,10 @@ mod tests {
             palette: palette_row(Palette::ALL[0], Theme::Dark),
             blend: [0.0; 2],
             gap: [0.3, 0.3, 0.3, 0.35],
+            tilt: 0.0,
+            contrast: 1.0,
+            mel: 0,
+            _padding: 0,
         }
     }
 
@@ -2389,6 +2400,97 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The real shader for tests of whole pictures, with nothing but levels in them.
+    pub struct Picture(Screen);
+
+    impl Picture {
+        pub const SIZE: [usize; 2] = [WIDTH, HEIGHT];
+
+        pub fn new() -> Option<Self> {
+            Screen::new().map(Self)
+        }
+
+        /// For each pixel the level that can be read there, the share of Side, and its colour.
+        pub fn draw(
+            &mut self,
+            view: HistoryView,
+            bins: usize,
+            level: impl Fn(usize, usize) -> f32,
+        ) -> Vec<(f32, Option<f32>, [u8; 3])> {
+            let (mut own, mut side) = (History::new(bins), History::new(bins));
+            for row in 0..WIDTH {
+                own.push(&(0..bins).map(|bin| level(bin, row)).collect::<Vec<_>>());
+                side.push(&(0..bins).map(|bin| level(bin + 3, row)).collect::<Vec<_>>());
+            }
+            let mut paint = own.picture(1.0, 0.0, view);
+            let is_blended = view.blend[0] == 1.0;
+            paint.side = is_blended.then(|| Arc::clone(&side.ring));
+            let pixels = self.0.draw_rgb(&paint);
+            let (own, side) = (own.ring.lock().unwrap(), side.ring.lock().unwrap());
+            let read = |(at, pixel): (usize, [u8; 3])| {
+                let at = [at % WIDTH, at / WIDTH];
+                if is_blended {
+                    let read = view.read_pair(&own, &side, &paint.columns, at);
+                    (read.peak.level.unwrap(), read.side_fraction, pixel)
+                } else {
+                    let read = view.read(&own, &paint.columns, at);
+                    (read.level.unwrap(), None, pixel)
+                }
+            };
+            pixels.into_iter().enumerate().map(read).collect()
+        }
+    }
+
+    #[test]
+    fn missing_data_looks_the_same_whatever_the_colours_are() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        // A lost row, bins without data, and the time after the end.
+        let mut history = History::new(BINS);
+        for row in 0..WIDTH {
+            if row == 5 {
+                history.lose(HOP);
+                continue;
+            }
+            let supported: Vec<_> = (0..BINS).map(|bin| bin > 20).collect();
+            history.push_supported(&[-30.0; BINS], &supported);
+        }
+        let mut draw = |contrast, tilt| {
+            let view = HistoryView {
+                tilt,
+                contrast,
+                // Around 1 kHz, so that a tilt has an effect up and down.
+                axis: [0.0, 4000.0],
+                bin_scale: BINS as f32 / 4000.0,
+                ..view()
+            };
+            let paint = history.picture(1.0, -2.0, view);
+            let ring = history.ring.lock().unwrap();
+            let read = |at| view.read(&ring, &paint.columns, [at % WIDTH, at / WIDTH]);
+            let is_missing: Vec<_> = (0..WIDTH * HEIGHT)
+                .map(|at| read(at).level.is_none())
+                .collect();
+            drop(ring);
+            (screen.draw_rgb(&paint), is_missing)
+        };
+        let (usual, is_missing) = draw(1.0, 0.0);
+        assert!(is_missing.iter().filter(|it| **it).count() > 2 * HEIGHT);
+        for (contrast, tilt) in [(0.5, 0.03), (2.0, -0.03), (0.5, -0.03), (1.0, 0.03)] {
+            let (pixels, _) = draw(contrast, tilt);
+            let mut changed = 0;
+            for (at, is_missing) in is_missing.iter().enumerate() {
+                if *is_missing {
+                    assert_eq!(pixels[at], usual[at], "{contrast} {tilt} at {at}");
+                } else {
+                    changed += usize::from(pixels[at] != usual[at]);
+                }
+            }
+            assert!(changed > 20, "{contrast} {tilt}: {changed}");
         }
     }
 }

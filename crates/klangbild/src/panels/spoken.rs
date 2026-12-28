@@ -64,6 +64,9 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
     if let Some(size) = other.filter(|_| is_main) {
         name += &format!(", FFT size {size}");
     }
+    if let Some(tilt) = super::colours::spoken_tilt(&panel.view) {
+        name += &format!(", {tilt}");
+    }
     if matches!(&panel.view, View::Spectrogram(view) if view.mid_side) {
         name.push_str(". ");
         name.push_str(super::spectrum::MID_SIDE_HELP);

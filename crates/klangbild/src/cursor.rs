@@ -238,7 +238,7 @@ pub mod tests {
     }
 
     /// The area of a picture in a window.
-    fn plot(shapes: &[ClippedShape], index: usize) -> Rect {
+    pub fn plot(shapes: &[ClippedShape], index: usize) -> Rect {
         let pictures = shapes.iter().filter_map(|shape| match &shape.shape {
             Shape::Callback(callback) => Some(callback.rect),
             _ => None,
@@ -1633,7 +1633,7 @@ pub mod tests {
     }
 
     /// Where exactly this text is on screen.
-    fn placed(shapes: &[ClippedShape], wanted: &str) -> Vec<Rect> {
+    pub fn placed(shapes: &[ClippedShape], wanted: &str) -> Vec<Rect> {
         let place = |shape: &ClippedShape| match &shape.shape {
             Shape::Text(text) if text.galley.text() == wanted => {
                 Some(text.galley.rect.translate(text.pos.to_vec2()))

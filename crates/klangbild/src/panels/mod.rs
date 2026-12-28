@@ -3,6 +3,7 @@
 mod audit;
 #[cfg(test)]
 pub mod bass;
+mod colours;
 pub mod compare;
 mod graph;
 mod history;
@@ -525,13 +526,12 @@ pub fn held_sources(drawn: &[&Panel], live: &Live, cursor: Option<&Cursor>) -> (
     (text, current)
 }
 
-/// Names the channel in a picture, if it is not the usual one and no header does it.
-fn name_channel(ui: &Ui, plot: Rect, name: Option<&str>, cx: &PanelCx<'_>) {
-    if let Some(name) = name.filter(|_| !cx.titled) {
-        let at = plot.min + vec2(6.0, 6.0);
-        let name = Readout::new(name);
-        tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, plot);
-    }
+/// Names the channel in a picture, if it is not the usual one and no header does it. Returns where.
+fn name_channel(ui: &Ui, plot: Rect, name: Option<&str>, cx: &PanelCx<'_>) -> Option<Rect> {
+    let name = name.filter(|_| !cx.titled)?;
+    let at = plot.min + vec2(6.0, 6.0);
+    let name = Readout::new(name);
+    Some(tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, plot))
 }
 
 /// Why channel selection is unavailable for this view.
@@ -769,7 +769,14 @@ impl Readout {
 ///
 /// If that is higher than the picture, it says less. What is still too long after that ends with an
 /// ellipsis, which can only be the name of a source.
-fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, readout: &Readout, bounds: Rect) {
+fn tag(
+    ui: &Ui,
+    look: &Look,
+    at: egui::Pos2,
+    anchor: Align2,
+    readout: &Readout,
+    bounds: Rect,
+) -> Rect {
     let room = bounds.size() - vec2(22.0, 16.0);
     let mut readout = readout.clone();
     let mut galley = wrapped(ui, look, &readout, room.x, usize::MAX);
@@ -781,7 +788,7 @@ fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, readout: &Readout, 
         let lines = (room.y / line).max(1.0) as usize;
         galley = wrapped(ui, look, &readout, room.x, lines);
     }
-    boxed(ui, look, at, anchor, galley, bounds);
+    boxed(ui, look, at, anchor, galley, bounds)
 }
 
 fn wrapped(
@@ -849,7 +856,7 @@ fn boxed(
     anchor: Align2,
     galley: std::sync::Arc<egui::Galley>,
     bounds: Rect,
-) {
+) -> Rect {
     let tokens = look.tokens;
     let size = galley.size() + vec2(14.0, 8.0);
     let mut rect = anchor.anchor_size(at, size);
@@ -880,6 +887,7 @@ fn boxed(
     // Centred text begins left of its origin.
     let at = rect.min + vec2(7.0, 4.0) - galley.rect.min.to_vec2();
     ui.painter().galley(at, galley, Color32::PLACEHOLDER);
+    rect
 }
 
 /// Physical size of a rectangle, matching the viewport egui gives to paint callbacks.
@@ -1256,6 +1264,8 @@ pub mod tests {
         let mut blended = linear.clone();
         blended.mid_side = true;
         views.push(View::Spectrogram(blended));
+        (linear.tilt, linear.contrast) = (3.0, 0.5);
+        views.push(View::Spectrogram(linear.clone()));
         linear.seconds = 1.0;
         views.push(View::Mel(linear));
 
