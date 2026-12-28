@@ -1177,6 +1177,7 @@ fn rising(kind: &str, rate: u32, count: u64) -> Vec<EngineEvent> {
     let row = |index: u64| {
         let mut row = match kind {
             "bass" => row(1, HALF + index * HOP, &[(Projection::Stereo, 0.0)]),
+            "blend" => crate::live::tests::row_of(1, 1024 + index * 512, &pair(0.0, 0.0)),
             _ => crate::live::tests::row_of(1, 1024 + index * 512, &[(Projection::Stereo, 0.0)]),
         };
         row.sample_rate = rate;
@@ -1187,7 +1188,9 @@ fn rising(kind: &str, rate: u32, count: u64) -> Vec<EngineEvent> {
         };
         let step = rate as f32 / row.fft_size as f32;
         let level = |bin| rises(kind, bin as f32 * step);
-        row.spectra[0].stft_db = (0..bins).map(level).collect();
+        for spectrum in &mut row.spectra {
+            spectrum.stft_db = (0..bins).map(level).collect();
+        }
         EngineEvent::Spectrum(row)
     };
     std::iter::once(start).chain((0..count).map(row)).collect()
@@ -1205,7 +1208,7 @@ fn rises(kind: &str, hz: f32) -> f32 {
 fn the_range_that_is_set_is_the_one_that_is_shown() {
     use crate::axis::FrequencyAxis;
     let mut checked = 0;
-    for kind in ["spectrogram", "bass", "mel", "graph"] {
+    for kind in ["spectrogram", "blend", "bass", "mel", "graph"] {
         let ranges: &[[f32; 2]] = match kind {
             "bass" => &[
                 [20.0, 300.0],
@@ -1228,9 +1231,18 @@ fn the_range_that_is_set_is_the_one_that_is_shown() {
             ],
         };
         for rate in [8_000, 11_025, 48_000, 192_000] {
-            let name = if kind == "graph" { "spectrum" } else { kind };
+            let name = match kind {
+                "graph" => "spectrum",
+                "blend" => "spectrogram",
+                kind => kind,
+            };
             let mut bench = Bench::new("range");
-            bench.arrange(alone(tabs(name)));
+            let blend = if kind == "blend" {
+                json!({ "mid_side": true })
+            } else {
+                json!({})
+            };
+            bench.arrange(alone(tab(name, blend)));
             bench.pass(MAIN, Vec::new());
             let hop = if kind == "bass" { HOP } else { 512 };
             bench.feed(rising(kind, rate, u64::from(rate) * 5 / hop));
@@ -1267,6 +1279,9 @@ fn the_range_that_is_set_is_the_one_that_is_shown() {
                     let mut settings = json!({ "scale": scale, "min_hz": min, "max_hz": max });
                     if kind != "graph" {
                         settings["seconds"] = json!(4.0);
+                    }
+                    if kind == "blend" {
+                        settings["mid_side"] = json!(true);
                     }
                     // As it comes from a file.
                     let mut issues = Vec::new();
@@ -1314,12 +1329,13 @@ fn the_range_that_is_set_is_the_one_that_is_shown() {
                             "{case}: {hz:?} {read:?}"
                         );
                         // The picture has the same range as the pointer.
-                        if kind == "spectrogram" || kind == "bass" {
+                        if ["spectrogram", "blend", "bass"].contains(&kind) {
                             let ends = [-1.0, 1.0].map(|it| axis.hz(place + it / pixels));
                             let last = (bass_bins(rate) - 1) as f32 * rate as f32 / 16_384.0;
                             let limit = if kind == "bass" { last } else { nyquist };
                             let [low, high] = ends.map(|hz| rises(kind, hz.clamp(0.0, limit)));
-                            let level = number_in(&read[1]) as f32;
+                            let level = read.iter().find(|it| it.contains("dBFS")).unwrap();
+                            let level = number_in(level) as f32;
                             let bin = if kind == "bass" {
                                 0.0
                             } else {
