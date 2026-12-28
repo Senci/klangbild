@@ -2049,3 +2049,47 @@ fn a_blend_reads_pairs_of_the_same_rows_after_another_size() {
         }
     }
 }
+
+#[test]
+fn a_blend_names_every_part_and_nothing_on_a_border() {
+    for headers in [Headers::Shown, Headers::Hidden] {
+        let mut bench = Bench::new("blend-border");
+        bench.app.document.settings.appearance.headers = headers;
+        bench.arrange(alone(tab(
+            "spectrogram",
+            json!({ "mid_side": true, "seconds": 8.0 }),
+        )));
+        bench.pass(MAIN, Vec::new());
+        bench.feed(vec![named("Mic", 1, Channels::Mono)]);
+        bench.feed(rows(1, 0..300, &[(Projection::Stereo, -12.0)]));
+        bench.act(Action::Freeze);
+        let shown = told(&mut bench, MAIN);
+        let is_named = |all: &[String], name: &str| all.iter().any(|it| it == name);
+        assert!(
+            is_named(&shown, "Mono") == (headers == Headers::Hidden),
+            "{shown:?}"
+        );
+        bench.act(Action::Freeze);
+        bench.feed(vec![named("Deck", 2, Channels::Stereo)]);
+        bench.feed(rows(2, 0..300, &pair(-9.0, -40.0)));
+        bench.act(Action::Freeze);
+        let shown = told(&mut bench, MAIN);
+        for name in ["Mono", "Mid + Side"] {
+            assert!(is_named(&shown, name), "{headers:?} {name}: {shown:?}");
+        }
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let plot = picture(&shapes, 0);
+        let mut borders = 0;
+        for x in 0..plot.width() as usize {
+            let to = pos2(plot.left() + x as f32 + 0.5, plot.center().y);
+            bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+            let read = texts(&bench.pass(MAIN, Vec::new()).0).join("|");
+            if read.contains(Gap::Border.text()) {
+                borders += 1;
+                let reading = read.split('|').find(|it| it.contains(Gap::Border.text()));
+                assert!(!reading.unwrap().contains("Mid + Side"), "{reading:?}");
+            }
+        }
+        assert!((1..30).contains(&borders), "{borders}");
+    }
+}

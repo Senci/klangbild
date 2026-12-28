@@ -46,6 +46,15 @@ pub fn is_blended(view: &Spectrum, layer: Layer) -> bool {
     view.mid_side && layer == Layer::Stft
 }
 
+/// What to call the channels of one source in a picture, if they are not the usual ones.
+pub fn name(view: &Spectrum, layer: Layer, mono: bool) -> Option<&'static str> {
+    match (is_blended(view, layer), mono) {
+        (true, true) => Some("Mono"),
+        (true, false) => Some("Mid + Side"),
+        _ => view.channel.name(mono),
+    }
+}
+
 /// A separate, non-overlapping legend. Tiny tiles retain the title and full hover/accessibility help.
 fn blend_legend(ui: &mut Ui, rect: Rect, cx: &PanelCx<'_>) -> Rect {
     if rect.width() < 150.0 || rect.height() < 72.0 {
@@ -397,11 +406,7 @@ pub fn show(
         ui,
         plot,
         &projection.time,
-        if blend {
-            ChannelMode::Stereo
-        } else {
-            view.channel
-        },
+        |mono| name(view, layer, mono),
         &parts,
         labels,
         cx,
@@ -521,15 +526,7 @@ pub fn show(
     // of none.
     let mono = position.and_then(|at| timeline.is_mono_at(at));
     let mut readout = Readout::default();
-    readout.channel(if blend {
-        Some(if mono == Some(true) {
-            "Mono"
-        } else {
-            "Mid + Side"
-        })
-    } else {
-        mono.and_then(|mono| view.channel.name(mono))
-    });
+    readout.channel(mono.and_then(|mono| name(view, layer, mono)));
     readout.add(match layer {
         _ if is_beyond => format!("nearest bin {}", hertz_apart(last, 0.1)),
         Layer::Bass => hertz_apart(hz, 0.1),

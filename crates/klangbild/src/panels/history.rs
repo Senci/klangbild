@@ -12,7 +12,7 @@ use crate::{
     cursor::When,
     layout::PanelId,
     live::{Layer, Live, Signal},
-    settings::{ChannelMode, SPAN_RANGE},
+    settings::SPAN_RANGE,
     theme::font,
     time::{Moment, Part, Place, Strip, Timeline},
     widgets::{elided, hertz, number, setting, slider},
@@ -344,7 +344,7 @@ pub fn name_parts(
     ui: &Ui,
     plot: Rect,
     axis: &TimeAxis,
-    channel: ChannelMode,
+    name: impl Fn(bool) -> Option<&'static str>,
     parts: &[Part<'_>],
     ruler: bool,
     cx: &PanelCx<'_>,
@@ -362,15 +362,15 @@ pub fn name_parts(
         }
     }
     if let [(_, mono)] = kinds[..] {
-        name_channel(ui, plot, channel.name(mono), cx);
+        name_channel(ui, plot, name(mono), cx);
     } else if kinds.is_empty() {
         let mono = cx.live.seen(cx.link.linked).is_mono();
-        name_channel(ui, plot, channel.name(mono), cx);
+        name_channel(ui, plot, name(mono), cx);
     } else {
         let fits = |(place, _): &(Rect, bool)| place.width() >= 56.0;
         if cx.titled || kinds.iter().all(fits) {
             for (place, mono) in kinds.iter().filter(|it| fits(it)) {
-                if let Some(name) = channel.name(*mono) {
+                if let Some(name) = name(*mono) {
                     let at = place.min + vec2(6.0, 6.0);
                     let name = Readout::new(name);
                     tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, *place);
@@ -381,7 +381,7 @@ pub fn name_parts(
                 stereo: true,
                 mono: true,
             };
-            name_channel(ui, plot, both.name(channel).as_deref(), cx);
+            name_channel(ui, plot, both.name(name).as_deref(), cx);
         }
     }
     if ruler {

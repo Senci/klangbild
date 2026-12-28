@@ -77,15 +77,11 @@ impl Scene {
         };
         let kinds = Kinds::of(&sources(&panel.view, signal, spectrum.as_ref()), signal);
         let channel = match &panel.view {
-            View::Spectrogram(view) if view.mid_side => Some(
-                match (kinds.stereo, kinds.mono) {
-                    (true, true) => "Mid + Side, Mono",
-                    (true, false) => "Mid + Side",
-                    _ => "Mono",
-                }
-                .to_owned(),
-            ),
-            _ => panel.view.channel().and_then(|it| kinds.name(it)),
+            View::Spectrogram(view) => kinds.name(|mono| spectrum::name(view, Layer::Stft, mono)),
+            view => {
+                let channel = view.channel();
+                kinds.name(|mono| channel.and_then(|it| it.name(mono)))
+            }
         };
         Self {
             mark,
@@ -446,12 +442,13 @@ impl Kinds {
         kinds
     }
 
-    /// What to call a channel of all of them, if it is not the usual one.
-    fn name(self, channel: ChannelMode) -> Option<String> {
-        let name = channel.name(!self.stereo)?;
+    /// What to call the channel of all of them, if it is not the usual one. `name` knows it for one
+    /// source, which can be mono.
+    fn name(self, name: impl Fn(bool) -> Option<&'static str>) -> Option<String> {
+        let first = name(!self.stereo)?;
         Some(match (self.stereo, self.mono) {
-            (true, true) => format!("{name}, {}", channel.name(true)?),
-            _ => name.to_owned(),
+            (true, true) => format!("{first}, {}", name(true)?),
+            _ => first.to_owned(),
         })
     }
 }

@@ -342,7 +342,8 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
         let area = Rect::from_x_y_ranges(from..=to, plot.y_range());
         hint(ui, &cx.look, area, "The waveform was not analysed");
     }
-    name_parts(ui, plot, &axis, view.channel, &parts, labels, cx);
+    let name = |mono| view.channel.name(mono);
+    name_parts(ui, plot, &axis, name, &parts, labels, cx);
     if view.channel == ChannelMode::Stereo && !mono {
         // Both lanes show the only channel there.
         for part in parts.iter().filter(|part| part.is_mono) {
