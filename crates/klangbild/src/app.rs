@@ -1874,7 +1874,7 @@ impl App {
         matches!(&panel.view, View::Spectrum(view) if view.compare).then_some(target)
     }
 
-    fn edit_graph(&mut self, id: PanelId, change: impl FnOnce(&mut Graph)) {
+    pub fn edit_graph(&mut self, id: PanelId, change: impl FnOnce(&mut Graph)) {
         if let Some(panel) = self.workspace.panel_mut(id)
             && let View::Spectrum(view) = &mut panel.view
         {

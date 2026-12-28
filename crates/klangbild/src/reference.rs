@@ -304,6 +304,8 @@ pub struct References {
     newest: ProfileId,
     /// The last job, if it failed: for which panel and why.
     pub failed: Option<(PanelId, String)>,
+    /// The names of those that were deleted, because panels and layouts may still ask for them.
+    gone: HashMap<String, String>,
     /// A result that its panel does not have yet.
     finished: Option<(PanelId, String)>,
 }
@@ -384,6 +386,11 @@ impl References {
     pub fn names(&self) -> HashMap<String, String> {
         let saved = self.entries.iter().filter(|it| it.is_saved());
         saved.map(|it| (it.id.clone(), it.name.clone())).collect()
+    }
+
+    /// What one that is not here was called at last, or nothing if that is not known.
+    pub fn last_name<'a>(&'a self, reference: &'a Reference) -> &'a str {
+        self.gone.get(&reference.id).unwrap_or(&reference.name)
     }
 
     pub fn find(&self, id: &str) -> Option<&Entry> {
@@ -590,7 +597,9 @@ impl References {
                     .result
                     .map_err(|error| format!("was not deleted: {error}"))?;
                 let label = self.find(&id).map_or(String::new(), Entry::label);
-                self.entries.retain(|it| it.id != id);
+                if let Some(at) = self.entries.iter().position(|it| it.id == id) {
+                    self.gone.insert(id, self.entries.remove(at).name);
+                }
                 Ok(format!("Deleted {label}"))
             }
         }

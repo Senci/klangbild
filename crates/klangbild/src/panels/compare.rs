@@ -34,6 +34,10 @@ use crate::{
 /// With fewer bins than this the level of a band depends on where exactly they lie in it.
 const FEW: usize = 3;
 
+/// The window spreads a tone over two bins on each side, so with so many at most each of them is
+/// within reach of a tone beside the band.
+const REACHED: usize = 4;
+
 /// A picture that is not higher has no room for a reading beside a card.
 const LOW: f32 = 180.0;
 
@@ -125,13 +129,10 @@ impl Compared {
                         unequal: unequal(&entry.profile, projection),
                     }
                 }
-                None if reference.name.is_empty() => {
-                    Against::Missing("The reference had no name, so it was not kept".to_owned())
-                }
-                None => Against::Missing(format!(
-                    "The reference \u{201c}{}\u{201d} is not here",
-                    reference.name
-                )),
+                None => Against::Missing(match live.references.last_name(reference) {
+                    "" => "The reference is not here".to_owned(),
+                    name => format!("The reference \u{201c}{name}\u{201d} is not here"),
+                }),
             },
         };
         Some(Self {
@@ -511,8 +512,12 @@ fn reading(compared: &Compared, band: Option<usize>, with_max: bool) -> Readout 
     if input.is_some() && reference.is_some() {
         readout.add(match pair.difference() {
             Some(difference) => format!("difference {} dB", signed(difference)),
-            None => "no difference".to_owned(),
+            None => "difference unavailable".to_owned(),
         });
+    }
+    let is_reached = |rate: u32| (1..=REACHED).contains(&bins(rate));
+    if input.into_iter().chain(reference).any(is_reached) {
+        readout.detail("Nearby notes can spill into this band".to_owned());
     }
     readout
 }
@@ -943,8 +948,10 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
         );
     }
     let asked = ui.scope_id().with("delete");
-    let is_asked: bool = ui.data(|data| data.get_temp(asked)).unwrap_or(false);
-    let mut ask = None;
+    // It is about one reference, so another choice is an answer as well.
+    let about: Option<String> = ui.data(|data| data.get_temp(asked));
+    let is_asked = about.is_some() && about == chosen;
+    let mut ask = (about.is_some() && !is_asked).then_some(false);
     if let Some(entry) = entry {
         faint(ui, &look, &details(&entry.profile));
         if let Some(why) = entry.obstacle() {
@@ -988,7 +995,12 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
         });
     }
     if let Some(ask) = ask {
-        ui.data_mut(|data| data.insert_temp(asked, ask));
+        ui.data_mut(|data| match chosen.filter(|_| ask) {
+            Some(id) => {
+                data.insert_temp(asked, id);
+            }
+            None => data.remove::<String>(asked),
+        });
     }
     ui.add_space(6.0);
     let running = cx.live.references.running.as_ref().map(progress_text);
@@ -1099,6 +1111,7 @@ pub mod tests {
         app::tests::Bench,
         cursor::tests::{named, panel, rows, split, tabs, texts},
         layout::{MAIN, View},
+        reference::Reference,
         settings::Headers,
         time::{Era, Moment},
     };
@@ -1300,7 +1313,7 @@ pub mod tests {
                         }
                     } else {
                         assert!(read.contains("reference no data"), "{read}");
-                        assert!(read.contains("no difference"), "{read}");
+                        assert!(read.contains("difference unavailable"), "{read}");
                     }
                     assert_eq!(read.contains("moved by"), offset != 0.0, "{read}");
                     let spoken = bench
@@ -1408,7 +1421,7 @@ pub mod tests {
             put(&mut bench, id, None, Some(centre(band)));
             let shown = all_text(&mut bench, MAIN).join("|");
             assert!(
-                shown.contains(expected) && shown.contains("no difference"),
+                shown.contains(expected) && shown.contains("difference unavailable"),
                 "{shown}"
             );
         }
@@ -2078,5 +2091,121 @@ pub mod tests {
                 bench.notice()
             );
         }
+    }
+
+    #[test]
+    fn a_band_with_few_bins_says_that_notes_beside_it_reach_into_it() {
+        const HINT: &str = "Nearby notes can spill into this band";
+        for rate in [F, 192_000] {
+            let (mut bench, id) = with_reference(json!({}));
+            bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+            bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+                input(band)
+            }));
+            measured(&mut bench, id, profile(rate, Projection::Stereo, other));
+            for band in 0..PROFILE_BANDS {
+                put(&mut bench, id, None, Some(centre(band)));
+                let shown = all_text(&mut bench, MAIN).join("|");
+                // The window spreads a tone over two bins on each side.
+                let bins = [F, rate].map(|rate| band_bins(rate, band).len());
+                let is_reached = bins.iter().any(|count| (1..=4).contains(count));
+                assert_eq!(shown.contains(HINT), is_reached, "{rate} {band}: {shown}");
+                // Its level is told all the same.
+                assert!(
+                    (number_after(&shown, "input") - input(band)).abs() < 0.051,
+                    "{shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_question_before_deleting_belongs_to_one_reference() {
+        let (mut bench, id) = with_reference(json!({}));
+        bench.size = Some(vec2(1000.0, 1400.0));
+        measured(&mut bench, id, profile(F, Projection::Stereo, input));
+        name_by_notice(&mut bench, "First");
+        let first = graph(&bench, id).reference.unwrap();
+        measured(&mut bench, id, profile(F, Projection::Stereo, other));
+        name_by_notice(&mut bench, "Second");
+        bench.app.notice = None;
+        let second = graph(&bench, id).reference.unwrap();
+        bench.run(Command::On(id, Action::PanelOptions));
+        let choose = |bench: &mut Bench, reference: &Reference| {
+            bench
+                .app
+                .edit_graph(id, |view| view.reference = Some(reference.clone()));
+            all_text(bench, MAIN).join("|")
+        };
+        choose(&mut bench, &second);
+        click_on(&mut bench, "Delete\u{2026}");
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(
+            shown.contains("Delete \u{201c}Second\u{201d} for good?"),
+            "{shown}"
+        );
+        for reference in [&first, &second] {
+            let shown = choose(&mut bench, reference);
+            assert!(!shown.contains("for good?"), "{}: {shown}", reference.name);
+        }
+        // Answered, it deletes what it named.
+        click_on(&mut bench, "Delete\u{2026}");
+        click_on(&mut bench, "Delete");
+        assert!(crate::live::wait_until(
+            std::time::Duration::from_secs(5),
+            || {
+                bench.frame();
+                bench.app.is_at_rest()
+            }
+        ));
+        let feed = bench.feed_lock();
+        let left: Vec<_> = feed
+            .live
+            .references
+            .all()
+            .iter()
+            .map(|it| &*it.name)
+            .collect();
+        assert_eq!(left, ["First"]);
+    }
+
+    #[test]
+    fn a_reference_that_was_deleted_is_not_here() {
+        let (mut bench, id) = with_reference(json!({}));
+        measured(&mut bench, id, profile(F, Projection::Stereo, other));
+        // As it was before it had a name, which a saved layout or a step back still has.
+        let unnamed = graph(&bench, id).reference.unwrap();
+        assert_eq!(unnamed.name, "");
+        name_by_notice(&mut bench, "Mix");
+        bench.run(Command::DeleteReference(unnamed.id.clone()));
+        assert!(crate::live::wait_until(
+            std::time::Duration::from_secs(5),
+            || {
+                bench.frame();
+                bench.app.is_at_rest()
+            }
+        ));
+        bench.settle();
+        for reference in [graph(&bench, id).reference.unwrap(), unnamed] {
+            bench
+                .app
+                .edit_graph(id, |view| view.reference = Some(reference));
+            let shown = all_text(&mut bench, MAIN).join("|");
+            assert!(
+                shown.contains("The reference \u{201c}Mix\u{201d} is not here"),
+                "{shown}"
+            );
+        }
+        // One that nobody here knows anything about.
+        let unknown = Reference {
+            id: "0123456789abcdef".to_owned(),
+            name: String::new(),
+        };
+        bench
+            .app
+            .edit_graph(id, |view| view.reference = Some(unknown));
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(shown.contains("The reference is not here"), "{shown}");
+        assert!(!shown.contains("had no name"), "{shown}");
     }
 }
