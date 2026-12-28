@@ -674,4 +674,153 @@ mod tests {
             assert!(quiet[2].height() > LEAST - 1.5, "{quiet:?}");
         }
     }
+
+    /// Two windows with a divider each.
+    fn pair(name: &str) -> Bench {
+        let root = |a, b| split("column", tabs(a), tabs(b));
+        let mut bench = Bench::new(&format!("shares-{name}"));
+        bench.size = Some(vec2(700.0, 500.0));
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": root("spectrogram", "scope") },
+            { "number": 2, "root": root("mel", "bass") },
+        ] }));
+        bench.settle();
+        bench
+    }
+
+    #[test]
+    fn one_drag_is_one_step_whichever_window_is_drawn_in_between() {
+        for (dragged, other) in [(MAIN, 2), (2, MAIN)] {
+            let mut bench = pair("steps");
+            let (before, steps) = (now(&bench), bench.app.history.steps);
+            let above = groups(&bench, dragged)[0];
+            let from = pos2(above.center().x, above.bottom());
+            bench.pass(dragged, vec![Event::PointerMoved(from)]);
+            bench.pass(dragged, vec![button(from, true)]);
+            for step in 1..=8 {
+                let at = from - vec2(0.0, 10.0 * step as f32);
+                bench.pass(dragged, vec![Event::PointerMoved(at)]);
+                for _ in 0..4 {
+                    // The pointer passes over it as well.
+                    bench.pass(other, vec![Event::PointerMoved(at)]);
+                }
+                assert_eq!(bench.app.history.steps, steps, "{dragged}: still held");
+            }
+            bench.pass(dragged, vec![button(from - vec2(0.0, 80.0), false)]);
+            bench.settle();
+            assert_eq!(bench.app.history.steps, steps + 1, "{dragged}");
+            let after = now(&bench);
+            assert!(after != before);
+            bench.act(Action::Undo);
+            assert_eq!(now(&bench), before, "{dragged}");
+            bench.act(Action::Redo);
+            assert_eq!(now(&bench), after, "{dragged}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_closes_during_a_drag_holds_nothing_up() {
+        let mut bench = pair("closes");
+        let above = groups(&bench, 2)[0];
+        let from = pos2(above.center().x, above.bottom());
+        bench.pass(2, vec![Event::PointerMoved(from)]);
+        bench.pass(2, vec![button(from, true)]);
+        bench.pass(2, vec![Event::PointerMoved(from - vec2(0.0, 40.0))]);
+        bench.closing = vec![2];
+        bench.frame();
+        bench.closing.clear();
+        assert!(bench.app.workspace.window(2).is_none());
+        // It would never end if something still waited for the button.
+        for _ in 0..20 {
+            bench.pass(MAIN, Vec::new());
+        }
+        assert_eq!(bench.app.settle, 0);
+    }
+
+    #[test]
+    fn every_built_in_layout_keeps_its_shares_in_small_windows() {
+        let names: Vec<_> = crate::layout::BUILTIN.to_vec();
+        for (scale, zoom) in [(1.0, 1.0), (1.25, 1.0), (1.0, 2.0)] {
+            let mut bench = Bench::new("shares-built-in");
+            bench.app.document.settings.appearance.scale = zoom;
+            bench.scale = scale;
+            let mut windows = Vec::new();
+            for name in &names {
+                size(&mut bench, FULL);
+                bench.run(Command::Layout((*name).to_owned()));
+                size(&mut bench, FULL);
+                windows.push(bench.app.workspace.windows.len());
+                let asked = now(&bench);
+                let built = crate::layout::builtin(name).unwrap();
+                assert_eq!(asked, ratios(&built), "{name}");
+                let before = bench.app.document.to_json();
+                let steps = bench.app.history.steps;
+                let sizes = [
+                    [180.0, 100.0],
+                    [260.0, 160.0],
+                    [320.0, 180.0],
+                    [320.0, 900.0],
+                    [1600.0, 131.0],
+                    [480.0, 360.0],
+                    [640.0, 480.0],
+                    [900.0, 600.0],
+                ];
+                let sizes = sizes.map(|area| area.map(|it: f32| it / scale / zoom));
+                for small in sizes {
+                    size(&mut bench, small);
+                    assert_eq!(now(&bench), asked, "{name} {small:?}");
+                    let is_modified = bench.app.document.current().is_modified();
+                    assert!(!is_modified, "{name} {small:?}");
+                }
+                size(&mut bench, FULL);
+                assert_eq!(bench.app.document.to_json(), before, "{name}");
+                assert_eq!(bench.app.history.steps, steps, "{name}");
+                // Chosen while the window is that small already.
+                for small in sizes {
+                    bench.run(Command::Layout("Overview".to_owned()));
+                    size(&mut bench, small);
+                    bench.run(Command::Layout((*name).to_owned()));
+                    size(&mut bench, small);
+                    assert_eq!(now(&bench), asked, "{name} {small:?} chosen there");
+                    assert!(!bench.app.document.current().is_modified());
+                }
+            }
+            let pairs = windows.iter().filter(|count| **count == 2).count();
+            assert!(pairs >= 2, "Master and Two windows: {windows:?}");
+        }
+    }
+
+    #[test]
+    fn a_layout_with_two_windows_keeps_the_shares_of_both() {
+        let mut bench = bench("sweep-two");
+        let mut second = asked();
+        second["ratio"] = json!(0.05);
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": asked() },
+            { "number": 2, "root": second },
+        ] }));
+        bench.run(Command::SaveAs("Pair of mine".to_owned()));
+        size(&mut bench, FULL);
+        let expected = [&ASKED[..], &[0.05], &ASKED[1..]].concat();
+        assert_eq!(now(&bench), expected);
+        let before = bench.app.document.to_json();
+        for width in [180.0, 260.0, 320.0, 480.0, 900.0] {
+            for height in [100.0, 160.0, 240.0, 600.0] {
+                // One of them alone gets small, as on a tiling desktop.
+                for number in [MAIN, 2] {
+                    bench.size = Some(vec2(width, height));
+                    for _ in 0..3 {
+                        bench.pass(number, Vec::new());
+                    }
+                    bench.size = Some(FULL.into());
+                    bench.pass(if number == MAIN { 2 } else { MAIN }, Vec::new());
+                    bench.settle();
+                    assert_eq!(now(&bench), expected, "{number}: {width}x{height}");
+                }
+            }
+        }
+        size(&mut bench, FULL);
+        assert!(!bench.app.document.current().is_modified());
+        assert_eq!(bench.app.document.to_json(), before);
+    }
 }

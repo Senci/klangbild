@@ -19,7 +19,7 @@ use crate::{
     theme::font,
     widgets::{
         Icon, hairline, icon_button, keycap, link_button, link_word, menu_body, menu_item, number,
-        section, setting, slider,
+        popup_body, section, setting, slider,
     },
 };
 
@@ -409,16 +409,13 @@ impl Viewer<'_> {
             return;
         }
         let look = self.cx.look;
-        let available = anchor.ctx.content_rect();
         Popup::from_response(anchor)
             .id(Id::unique(("panel options", panel.id)))
             .open_bool(&mut open)
             .align(egui::RectAlign::BOTTOM_END)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                let width = 372.0f32.min(available.width() - 40.0);
-                ui.set_width(width);
-                egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
+                popup_body(ui, 372.0, |ui| {
                     let heading = RichText::new(panels::title(panel, &self.cx.link.scene))
                         .font(font::title());
                     let heading = heading.color(look.tokens.text);
@@ -431,7 +428,7 @@ impl Viewer<'_> {
                             }
                         });
                     };
-                    if width < 280.0 {
+                    if ui.available_width() < 270.0 {
                         ui.label(heading);
                         reset(ui);
                     } else {
@@ -441,18 +438,10 @@ impl Viewer<'_> {
                         });
                     }
                     ui.add_space(2.0);
-                    let height = (available.height() - 120.0).max(120.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(height)
-                        .min_scrolled_height(height.min(560.0))
-                        .show(ui, |ui| {
-                            // Keeps controls clear of the scroll bar.
-                            ui.set_max_width(ui.available_width() - 10.0);
-                            panels::options(ui, panel, &mut self.cx);
-                            panels::legend(ui, &look, &panel.view);
-                            section(ui, &look, "Gestures and keys", "");
-                            self.gestures(ui, &panel.view);
-                        });
+                    panels::options(ui, panel, &mut self.cx);
+                    panels::legend(ui, &look, &panel.view);
+                    section(ui, &look, "Gestures and keys", "");
+                    self.gestures(ui, &panel.view);
                 });
             });
         if !open {

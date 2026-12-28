@@ -16,11 +16,10 @@ sources:
 
 ## Next
 
-- [ ] Second reading of the split share fix, together with the task layouts
-- [ ] With a second window visible, one drag of a divider becomes many undo steps
+- [ ] Second reading of the split share fix and of the last fixes to the task layouts, together with the next feature
+- [ ] A reference that arrives during a drag splits that drag into two undo steps
+- [ ] An older version that saves newer settings turns changed built-in layouts into own ones; it makes a backup first
 - [ ] A small window moves floating groups for good
-- [ ] The spectrum graph's "500 ms before" includes up to half an FFT window after the cursor
-- [ ] Against a silent band the comparison shows "−∞" beside a finite difference
 - [ ] An MP3 with a length header may lack up to 4096 samples unnoticed
 - [ ] A meter reset also empties the stereo field for about 0.1 s
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
@@ -30,7 +29,6 @@ sources:
 
 Order and acceptance checks: [product design](../research/product-design.md).
 
-- [ ] Layouts by task: mix, bass, master, file audit, small tile
 - [ ] Contrast and tilt controls, attack detection, local beat grid
 
 ## Later
@@ -42,6 +40,7 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Layouts by task: Mix, Bass, Master, File audit and Tile
 - [x] References: compare the input with a captured or analysed track, per third octave
 - [x] Musical note, octave and cents for the crosshair frequency
 - [x] Optional Mid + Side spectrogram blend with stereo level and component readings

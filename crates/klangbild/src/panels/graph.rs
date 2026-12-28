@@ -3,8 +3,7 @@
 use std::rc::Rc;
 
 use eframe::egui::{
-    Align2, Color32, CursorIcon, Rect, RichText, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2,
-    vec2,
+    Align2, Color32, CursorIcon, Rect, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2, vec2,
 };
 
 use klangbild_core::Series;
@@ -23,7 +22,7 @@ use crate::{
     slice::{Edges, Partition, Strongest},
     theme::font,
     time::{Gap, Moment, Part, Place, Strip},
-    widgets::{Look, hertz_short, number, section, segmented, setting, toggle},
+    widgets::{Look, explained, hertz_short, number, section, segmented, setting, toggle},
 };
 
 /// Seconds of the mean and of the maximum.
@@ -222,6 +221,17 @@ impl Shown {
         self.at
     }
 
+    /// Up to where the audio goes that may be in what is before this spectrum. With the cursor that
+    /// is its moment, and otherwise the end of what is behind the last spectrum on screen.
+    fn until(&self, signal: &Signal) -> Option<f64> {
+        let at = self.at?;
+        if self.state == State::Chosen {
+            return Some(at);
+        }
+        let end = at + signal.timeline.window(Series::Main) as f64 / 2.0;
+        Some(signal.heard_until().map_or(end, |heard| heard.min(end)))
+    }
+
     pub fn mono(&self) -> Option<bool> {
         self.mono
     }
@@ -415,14 +425,17 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let partition = Partition::new(axis, columns, bins, signal.sample_rate());
     let needed = partition.needed();
     let traces = shown.at.map(|at| {
-        let slice = signal.slice(view.channel.projection(), at)?;
+        let projection = view.channel.projection();
+        // Each one holds the rows, so there is never more than one at a time.
+        let mut levels = Some(signal.slice(projection, at)?.levels(&needed));
+        let before = signal.slice_before(projection, shown.until(signal).unwrap_or(at));
         let curves = Curve::ALL.into_iter().filter(|curve| curve.is_on(view));
         let traces = curves.map(|curve| Trace {
             curve,
             levels: match curve {
-                Curve::Live => Some(slice.levels(&needed)),
-                Curve::Mean => slice.mean(MEAN, &needed),
-                Curve::Highest => slice.highest(HIGHEST, &needed),
+                Curve::Live => levels.take(),
+                Curve::Mean => before.as_ref().and_then(|it| it.mean(MEAN, &needed)),
+                Curve::Highest => before.as_ref().and_then(|it| it.highest(HIGHEST, &needed)),
             },
         });
         Ok(traces.collect::<Vec<_>>())
@@ -825,15 +838,9 @@ pub fn legend(ui: &mut Ui, look: &Look, view: &Graph) {
     }
     section(ui, look, "What it shows", "");
     for curve in Curve::ALL {
-        ui.horizontal(|ui| {
-            let (place, _) = ui.allocate_exact_size(vec2(18.0, 12.0), Sense::hover());
-            let ends = [
-                pos2(place.left(), place.center().y),
-                pos2(place.right(), place.center().y),
-            ];
+        explained(ui, look, 18.0, curve.about(), |ui, place| {
+            let ends = [place.left_center(), place.right_center()];
             ui.painter().add(curve.draw(ends, look));
-            let text = RichText::new(curve.about()).font(font::label());
-            ui.label(text.color(look.tokens.text_muted));
         });
     }
     ui.add_space(6.0);
@@ -906,7 +913,7 @@ mod tests {
             click, cursor_color, draw_until_calm, heard, levels, lines, named, observed, panel,
             place, press, rows, split, steady, tabs, texts,
         },
-        layout::{BUILTIN, Kind, MAIN, View, builtin},
+        layout::{BUILTIN, Kind, LATER, MAIN, View, builtin},
         lenient,
         live::tests::{row, running},
         settings::Headers,
@@ -1563,14 +1570,15 @@ mod tests {
         let (text, all, _) = look(394);
         assert_eq!(text, "");
         assert!(all.contains(&"Not analysed".to_owned()), "{all:?}");
-        // The first one after each gap, and when each window is full.
+        // The first one after each gap, and when each window is full. Half of a spectrum, which is two
+        // rows, is after its moment and does not count yet.
         for start in [240, 400] {
             for (rows, mean, highest) in [
                 (1, false, false),
-                (46, false, false),
-                (47, true, false),
-                (93, true, false),
-                (94, true, true),
+                (48, false, false),
+                (49, true, false),
+                (95, true, false),
+                (96, true, true),
             ] {
                 let (text, all, curves) = look(start + rows - 1);
                 assert!(text.contains("\u{2212}40.0 dBFS") && curves > 0, "{text}");
@@ -1824,8 +1832,8 @@ mod tests {
     }
 
     #[test]
-    fn it_is_easy_to_find_and_in_no_layout() {
-        for name in BUILTIN {
+    fn it_is_easy_to_find_and_in_no_older_layout() {
+        for name in BUILTIN.into_iter().filter(|name| !LATER.contains(name)) {
             let layout = serde_json::to_string(&builtin(name).unwrap()).unwrap();
             assert!(!layout.contains("\"spectrum\""), "{name}");
         }
@@ -2714,6 +2722,43 @@ mod tests {
                 }
                 assert!(said, "{case}");
             }
+        }
+    }
+
+    #[test]
+    fn a_short_fft_takes_no_average_over_from_the_source_before() {
+        let mut bench = Bench::new("graph-short");
+        bench.app.document.settings.appearance.headers = Headers::Hidden;
+        bench.arrange(alone(graph(json!({}))));
+        let id = panel(&bench, MAIN, 0);
+        for (epoch, level) in [(1, -20.0), (2, -50.0)] {
+            bench.feed(vec![named("Deck", epoch, Channels::Stereo)]);
+            let rows = (0..200).map(|index| {
+                let centre = 512 + index * 512;
+                EngineEvent::Spectrum(row_with(epoch, centre, 513, &[Projection::Stereo], |_| {
+                    level
+                }))
+            });
+            bench.feed(rows.collect());
+        }
+        bench.act(Action::Freeze);
+        // The first row of a source is only half a window, and just one hop, after its beginning.
+        for (frame, is_ready) in [(300, false), (511, false), (1100, false), (60_000, true)] {
+            let moment = at(&bench, 2, frame);
+            put(&mut bench, id, moment, Some(1500.0));
+            bench.pass(MAIN, Vec::new());
+            let text = said(&bench.pass(MAIN, Vec::new()).0);
+            assert!(text.contains("\u{2212}50.0 dBFS"), "{frame}: {text}");
+            assert_eq!(
+                text.contains("mean \u{2212}50.0 dB"),
+                is_ready,
+                "{frame}: {text}"
+            );
+            assert_eq!(
+                text.contains("mean not ready"),
+                !is_ready,
+                "{frame}: {text}"
+            );
         }
     }
 }

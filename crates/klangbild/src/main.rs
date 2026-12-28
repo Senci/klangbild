@@ -14,12 +14,16 @@ mod layout;
 mod lenient;
 mod live;
 mod panels;
+#[cfg(test)]
+mod popups;
 mod preferences;
 mod reference;
 mod render;
 mod settings;
 mod shares;
 mod slice;
+#[cfg(test)]
+mod tasks;
 mod theme;
 mod time;
 mod transfer;

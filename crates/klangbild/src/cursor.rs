@@ -3423,7 +3423,7 @@ pub mod tests {
             action::ACTIONS,
             layout::{BUILTIN, LATER, builtin},
         };
-        for name in BUILTIN.into_iter().filter(|name| *name != LATER) {
+        for name in BUILTIN.into_iter().filter(|name| !LATER.contains(name)) {
             let layout = serde_json::to_string(&builtin(name).unwrap()).unwrap();
             assert!(!layout.contains("waveform"), "{name}");
         }

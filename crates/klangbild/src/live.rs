@@ -22,7 +22,7 @@ use klangbild_core::{
 };
 
 use crate::{
-    layout::PanelId,
+    layout::{Owner, PanelId},
     reference::{References, Running},
     slice::Slice,
     time::{Column, Era, Gap, Moment, Strip, Timeline},
@@ -818,6 +818,26 @@ impl Signal {
         })
     }
 
+    /// The last spectrum that has nothing after a position in it. `None` if the one that should end
+    /// there is missing, or if it is of another source.
+    pub fn slice_before(&self, projection: Projection, position: f64) -> Option<Slice<'_>> {
+        let main = Series::Main;
+        let hop = self.timeline.hop(main);
+        // Rows stand at the middle of their samples.
+        let latest = position - self.timeline.window(main) as f64 / 2.0;
+        let near = self.timeline.row_from(main, latest, false)?;
+        let centre = if near <= latest {
+            near
+        } else {
+            self.timeline.row_from(main, near - hop, false)?
+        };
+        let era = |at| self.timeline.moment(at).map(|it| it.era);
+        if latest - centre >= hop || era(centre) != era(position) {
+            return None;
+        }
+        self.slice(projection, centre).ok()
+    }
+
     /// The mean of what was up to a position, at most as long as a reference takes. It is one unbroken
     /// run and has the rows that a reference would have of these samples. Rows can be missing for more
     /// reasons than a loss, and nobody tells all of them, so only their places decide.
@@ -1564,13 +1584,13 @@ impl Feed {
     /// on.
     pub fn capture(
         &mut self,
-        panel: PanelId,
+        owner: Owner,
         file: Option<PathBuf>,
         projection: Projection,
         start: impl FnOnce() -> Box<dyn Engine>,
     ) {
         self.end_capture(false);
-        let id = self.live.references.start(panel, file.as_deref());
+        let id = self.live.references.start(owner, file.as_deref());
         match file {
             Some(path) => {
                 let files = self.files.get_or_insert_with(start);
@@ -3058,7 +3078,11 @@ pub mod tests {
             let mut feed = Feed::new(Box::new(old.clone()));
             let path = file.then(|| PathBuf::from("/music/a.wav"));
             let start = || Box::new(files.clone()) as Box<dyn Engine>;
-            feed.capture(7, path, Projection::Side, start);
+            let owner = Owner {
+                layout: crate::layout::LayoutId::fresh(),
+                panel: 7,
+            };
+            feed.capture(owner, path, Projection::Side, start);
             let id = feed.live.references.running.as_ref().unwrap().id;
             let asked = if file { &files } else { &old };
             let sent = asked.sent.lock().unwrap().last().cloned();

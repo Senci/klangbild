@@ -1,8 +1,8 @@
 //! Small building blocks shared by panels, menus and settings.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Role, Sense, Shape,
-    Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Response, Role,
+    Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use crate::{
@@ -300,9 +300,13 @@ pub fn link_button(
 /// A button with text; `primary` marks the one suggested action.
 pub fn text_button(ui: &mut Ui, look: &Look, text: &str, primary: bool) -> Response {
     let tokens = &look.tokens;
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font::strong(), Color32::PLACEHOLDER);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        font::strong(),
+        Color32::PLACEHOLDER,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((ui.max_rect().width() - 24.0).max(1.0));
+    let galley = ui.painter().layout_job(job);
     let size = vec2(galley.size().x + 24.0, look.metrics.control + 2.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
@@ -546,6 +550,28 @@ pub fn parse_number(text: &str) -> Option<f64> {
     Some(if kilo { number * 1000.0 } else { number })
 }
 
+/// One line of a legend: a mark and what it means, which wraps beside it.
+pub fn explained(ui: &mut Ui, look: &Look, width: f32, text: &str, mark: impl FnOnce(&Ui, Rect)) {
+    const GAP: f32 = 8.0;
+    let room = (ui.available_width() - width - GAP).max(1.0);
+    let color = look.tokens.text_muted;
+    let text = ui
+        .painter()
+        .layout(text.to_owned(), font::label(), color, room);
+    let size = vec2(width + GAP + text.size().x, text.size().y.max(12.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.text()));
+    // The mark belongs to the first line.
+    let line = text.rows.first().map_or(12.0, |row| row.height());
+    let place = Rect::from_center_size(
+        pos2(rect.left() + width / 2.0, rect.top() + line / 2.0),
+        vec2(width, 12.0),
+    );
+    mark(ui, place);
+    let at = pos2(rect.left() + width + GAP, rect.top());
+    ui.painter().galley(at, text, color);
+}
+
 /// Heading of a group of settings.
 pub fn section(ui: &mut Ui, look: &Look, title: &str, note: &str) {
     ui.add_space(10.0);
@@ -567,14 +593,74 @@ pub fn section(ui: &mut Ui, look: &Look, title: &str, note: &str) {
     ui.add_space(2.0);
 }
 
+/// The width of a scroll bar, which floats over the content. A control below it would scroll away
+/// when it is pressed there.
+pub const BAR: f32 = 10.0;
+
+/// The inside of a popup with settings. All of it scrolls, because in a small window nothing beside
+/// the scrolled part would leave room for it.
+pub fn popup_body(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
+    // What the frame of a popup takes, with its line.
+    const FRAME: f32 = 16.0;
+    let room = ui.ctx().content_rect().size() - vec2(FRAME, FRAME);
+    let width = width.min(room.x);
+    ui.set_width(width);
+    egui::ScrollArea::vertical()
+        .max_height(room.y)
+        .min_scrolled_height(0.0)
+        .show(ui, |ui| {
+            let margin = if width < 280.0 { 2.0 } else { 8.0 };
+            let place = Margin {
+                left: margin as i8,
+                right: BAR as i8,
+                top: margin as i8,
+                bottom: margin as i8,
+            };
+            egui::Frame::new().inner_margin(place).show(ui, |ui| {
+                ui.set_width(width - margin - BAR);
+                content(ui);
+            });
+        });
+}
+
+/// Scrolls what is higher than this, and only then keeps it clear of the bar. egui would move the
+/// content bit by bit when the bar appears, away from a pointer that is about to press.
+pub fn scrolled(ui: &mut Ui, id: &str, height: f32, content: impl FnOnce(&mut Ui)) {
+    let known = ui.scope_id().with((id, "overflows"));
+    let overflows: bool = ui.data(|data| data.get_temp(known).unwrap_or_default());
+    let shown = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(height)
+        // Inside of something that scrolls, or in an area, there seems to be less room.
+        .min_scrolled_height(height)
+        .show(ui, |ui| {
+            if overflows {
+                ui.set_max_width(ui.available_width() - BAR);
+            }
+            content(ui);
+        });
+    let now = shown.content_size.y > height + 0.5;
+    if now != overflows {
+        ui.data_mut(|data| data.insert_temp(known, now));
+        ui.ctx().request_discard("a scroll bar needs room");
+    }
+}
+
+/// Shows something as it is, or scrolled in a window that is too small for it.
+pub fn scrolled_if(ui: &mut Ui, is_small: bool, height: f32, content: impl FnOnce(&mut Ui)) {
+    if !is_small {
+        content(ui);
+        return;
+    }
+    scrolled(ui, "small", height, content);
+}
+
 /// The inside of a menu: never wider or taller than the window, scrolling if necessary.
 pub fn menu_body(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
     let screen = ui.ctx().content_rect().size();
     ui.set_width(width.min(screen.x - 24.0));
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical()
-        .max_height((screen.y - 24.0).max(60.0))
-        .show(ui, content);
+    scrolled(ui, "menu", screen.y - 24.0, content);
 }
 
 /// One line of a menu, with an optional check mark and shortcut.
@@ -585,6 +671,20 @@ pub fn menu_item(
     label: &str,
     shortcut: &str,
 ) -> Response {
+    menu_item_about(ui, look, icon, label, "", shortcut)
+}
+
+/// The same with a few words beside the label, as far as there is room.
+pub fn menu_item_about(
+    ui: &mut Ui,
+    look: &Look,
+    icon: Option<Icon>,
+    label: &str,
+    about: &str,
+    shortcut: &str,
+) -> Response {
+    // Where they begin, so that they are below each other.
+    const COLUMN: f32 = 96.0;
     let tokens = &look.tokens;
     let enabled = ui.is_enabled();
     let layout = |text: &str, font: FontId, width: f32| {
@@ -607,7 +707,13 @@ pub fn menu_item(
     };
     let size = vec2(width, look.metrics.control + 1.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    response.widget_info(|| {
+        let name = match about {
+            "" => label.to_owned(),
+            about => format!("{label}: {about}"),
+        };
+        WidgetInfo::labeled(Role::Button, enabled, name)
+    });
     if enabled && (response.hovered() || response.has_focus()) {
         ui.painter().rect_filled(rect, 5.0, tokens.control_hover);
     }
@@ -628,6 +734,23 @@ pub fn menu_item(
     let y = |height: f32| rect.center().y - height / 2.0;
     let text_at = pos2(rect.left() + 30.0, y(text.size().y));
     let keys_at = pos2(rect.right() - 9.0 - keys.size().x, y(keys.size().y));
+    let about_at = pos2(
+        text_at.x + COLUMN.max(text.size().x + 12.0),
+        rect.center().y,
+    );
+    let left = keys_at.x - gap.min(12.0) - about_at.x;
+    if !about.is_empty() && left > 40.0 {
+        let color = tokens.text_faint;
+        elided(
+            ui.painter(),
+            about_at,
+            Align2::LEFT_CENTER,
+            left,
+            about,
+            font::label(),
+            color,
+        );
+    }
     ui.painter().galley(text_at, text, color);
     ui.painter().galley(keys_at, keys, tokens.text_faint);
     focus_ring(ui, &response, rect, 5, tokens);
@@ -692,9 +815,12 @@ pub fn number(value: f32, decimals: usize) -> String {
     }
 }
 
-/// A level in decibels or LUFS. Far below anything audible it is silence, not a number.
+/// Far below anything audible, a level is silence and not a number.
+pub const SILENT_DB: f32 = -120.0;
+
+/// A level in decibels or LUFS.
 pub fn level(value: f32) -> String {
-    let silent = value < -120.0;
+    let silent = value < SILENT_DB;
     number(if silent { f32::NEG_INFINITY } else { value }, 1)
 }
 

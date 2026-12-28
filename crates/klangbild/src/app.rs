@@ -32,7 +32,7 @@ use crate::{
     cursor::{Cursor, Link, Mark, When},
     document::{self, Document, History, Kept, Loaded, Saver},
     launcher::{Launcher, Prompt, Then},
-    layout::{Axis, Layout, MAIN, Panel, PanelId, Side, View},
+    layout::{Axis, Layout, LayoutId, MAIN, Owner, Panel, PanelId, Side, View},
     live::{Feed, Live, Parts, Pump, Retired, Shown, wait_until},
     panels::{self, PanelCx, Scene},
     preferences::Preferences,
@@ -111,7 +111,9 @@ pub struct App {
     configured: Option<AnalysisConfig>,
     styled: Option<(Look, f32, bool)>,
     /// Passes until changes are recorded, so that the dock can finish a drag first.
-    settle: u8,
+    pub settle: u8,
+    /// Windows with a drag or a number being typed, which no other window may record half done.
+    held: HashSet<u32>,
     /// Windows that closed but are still known to egui.
     leaving: Vec<u32>,
     /// The window that had the keyboard focus last.
@@ -180,7 +182,7 @@ struct Dialog {
     /// The window that asked.
     window: u32,
     /// The layout that was in use.
-    layout: String,
+    layout: LayoutId,
     answer: Receiver<Chosen>,
 }
 
@@ -256,7 +258,7 @@ pub fn window_title(number: u32) -> String {
     }
 }
 
-fn viewport_id(number: u32) -> ViewportId {
+pub fn viewport_id(number: u32) -> ViewportId {
     if number == MAIN {
         ViewportId::ROOT
     } else {
@@ -270,11 +272,29 @@ fn viewport(number: u32, size: Vec2) -> ViewportBuilder {
         .with_title(window_title(number))
         .with_inner_size(size)
         // Small enough for any tile.
-        .with_min_inner_size(vec2(160.0, 100.0))
+        .with_min_inner_size(vec2(140.0, 80.0))
 }
 
 pub fn main_viewport(document: &Document) -> ViewportBuilder {
     viewport(MAIN, document.current().working().windows[0].size.into())
+}
+
+/// Height of a row of panels, on average, below which headers only appear on hover.
+const LOW_ROW: f32 = 75.0;
+
+/// Where a panel is that something was meant for.
+enum Place {
+    Here,
+    /// In the layout with this name, which is not on screen.
+    Elsewhere(String),
+    Gone,
+}
+
+/// Nothing on screen says how to leave a window without controls.
+fn bare_notice(keymap: &Keymap) -> Notice {
+    let keys = keymap.chord(Action::BareMode);
+    let keys = keys.map_or("Esc".to_owned(), |keys| format!("{} or Esc", keys.label()));
+    Notice::brief(format!("Bare mode. {keys} brings the controls back."))
 }
 
 /// The main window. Detached windows run [`frame`] from viewports of their own.
@@ -470,6 +490,7 @@ impl App {
             configured: None,
             styled: None,
             settle: 0,
+            held: HashSet::new(),
             leaving: Vec::new(),
             in_use: MAIN,
             shown: vec![MAIN],
@@ -502,12 +523,25 @@ impl App {
             // This window is about to close.
             return;
         }
-        if number != MAIN && ctx.input(|input| input.viewport().close_requested()) {
+        // One that is behind others may get no passes, so whichever is drawn looks after all of them.
+        let closing: Vec<u32> = ctx.input(|input| {
+            let is_asked = |number: &u32| {
+                let info = input.raw.viewports.get(&viewport_id(*number));
+                *number != MAIN && info.is_some_and(|info| info.close_requested())
+            };
+            let windows = self.workspace.windows.iter().map(|window| window.number);
+            windows.filter(is_asked).collect()
+        });
+        if !closing.is_empty() {
             let on_close = self.document.settings.windows.on_close;
-            self.workspace.close_window(number, on_close);
+            for number in &closing {
+                self.workspace.close_window(*number, on_close);
+            }
             self.changed();
-            self.finish(&ctx, number);
-            return;
+            if closing.contains(&number) {
+                self.finish(&ctx, number);
+                return;
+            }
         }
         if ctx.input(|input| input.viewport().focused) == Some(true) {
             self.in_use = number;
@@ -642,10 +676,22 @@ impl App {
             .iter()
             .map(|id| (*id, axes.map(|axis| space.share(*id, axis))))
             .collect();
-        let headers = if window.bare {
-            Headers::Hidden
+        let rows = if window.maximized.is_some() {
+            1
         } else {
-            self.document.settings.appearance.headers
+            before.rows()
+        };
+        let layout = self.document.current().id;
+        let owner = live.references.running.as_ref().map(|it| it.owner.layout);
+        let owner = owner.filter(|owner| *owner != layout);
+        let mut layouts = self.document.layouts.iter();
+        let job_for = owner.and_then(|owner| layouts.find(|it| it.id == owner));
+        let job_for = job_for.map(|it| it.name.clone());
+        let headers = match self.document.settings.appearance.headers {
+            _ if window.bare => Headers::Hidden,
+            // They would take more than what they are for.
+            Headers::Shown if area.height() < LOW_ROW * rows as f32 => Headers::Hover,
+            headers => headers,
         };
         let clock = live.clock(true);
         live.scope_ms = self.document.settings.analysis.scope_ms;
@@ -663,6 +709,8 @@ impl App {
                 clock,
                 audit_path: &mut self.audit_path,
                 takes_files,
+                layout,
+                job_for,
                 link: Link {
                     cursor: self.cursor,
                     hidden: self.cursor_hidden,
@@ -1053,16 +1101,16 @@ impl App {
     }
 
     /// Reads or writes a file on another thread.
-    /// Writes the layout with this name, as it is now.
-    fn export(&mut self, path: PathBuf, name: &str) {
+    /// Writes a layout as it is now.
+    fn export(&mut self, path: PathBuf, id: LayoutId) {
         self.record();
         let mut layouts = self.document.layouts.iter();
-        let Some(layout) = layouts.find(|layout| layout.name == name) else {
-            let what = format!("was not exported: the layout \u{201c}{name}\u{201d} is gone");
-            self.report_file(path, Doing::Export, &what);
+        let Some(layout) = layouts.find(|layout| layout.id == id) else {
+            let what = "was not exported: its layout is gone";
+            self.report_file(path, Doing::Export, what);
             return;
         };
-        let text = document::export(name, &layout.working());
+        let text = document::export(&layout.name, &layout.working());
         let settings = self.settings_file.clone();
         self.transfer(path.clone(), Doing::Export, move || {
             let written = document::export_file(&path, &text, &settings);
@@ -1267,21 +1315,25 @@ impl App {
             return;
         };
         match answer {
-            Ok(Ok(Some(path))) if then == Then::Export => self.export(path, &layout),
-            Ok(Ok(Some(path))) => {
-                let command = then.with_path(path);
-                let command = command.map(|it| Command::In(window, Box::new(it)));
-                self.commands.extend(command);
-            }
+            Ok(Ok(Some(path))) => match then {
+                Then::Export => self.export(path, layout),
+                Then::Reference(panel) => self.capture(Owner { layout, panel }, Some(path)),
+                _ => {
+                    let command = then.with_path(path);
+                    let command = command.map(|it| Command::In(window, Box::new(it)));
+                    self.commands.extend(command);
+                }
+            },
             Ok(Ok(None)) | Err(_) => {}
             // Without a portal, ask for the path in the window itself.
             Ok(Err(_)) => {
                 let is_there = self.workspace.window(window).is_some();
                 let window = if is_there { window } else { self.in_use };
-                let current = &self.document.current().name;
-                if then != Then::Export || *current == layout {
-                    let layout = (then == Then::Export).then_some(layout);
-                    let prompt = Prompt::path(then, current).about_layout(layout);
+                let current = self.document.current();
+                let is_bound = matches!(then, Then::Export | Then::Reference(_));
+                if !is_bound || current.id == layout {
+                    let layout = is_bound.then_some(layout);
+                    let prompt = Prompt::path(then, &current.name).about_layout(layout);
                     self.overlay = Some((window, Overlay::Prompt(prompt)));
                 }
             }
@@ -1297,8 +1349,8 @@ impl App {
             }
         }
         // A question about a layout goes with it, or the answer would be for another one.
-        let current = &self.document.current().name;
-        let is_over = |(_, overlay): &mut (u32, Overlay)| matches!(overlay, Overlay::Prompt(it) if it.layout.as_ref().is_some_and(|it| it != current));
+        let current = self.document.current().id;
+        let is_over = |(_, overlay): &mut (u32, Overlay)| matches!(overlay, Overlay::Prompt(it) if it.layout.is_some_and(|it| it != current));
         self.overlay.take_if(is_over);
     }
 
@@ -1328,8 +1380,13 @@ impl App {
             }
             Command::Layout(name) => {
                 self.record();
+                let is_bare = |app: &Self| app.workspace.window(MAIN).is_some_and(|it| it.bare);
+                let was_bare = is_bare(self);
                 if let Some(layout) = self.document.switch(&name) {
                     self.workspace.apply(&layout);
+                    if is_bare(self) && !was_bare {
+                        self.notice = Some(bare_notice(&self.keymap));
+                    }
                 }
             }
             Command::Share(id, axis, share) => {
@@ -1349,7 +1406,7 @@ impl App {
                 // Files are always decoded for real, also while the demo plays.
                 feed.audit(path, || (self.start)(false, Arc::clone(&self.waker)).0);
             }
-            Command::Reference(id, path) => self.capture(id, Some(path)),
+            Command::Reference(id, path) => self.capture(self.owner(id), Some(path)),
             Command::AskName(id) => self.ask_name(number, id),
             Command::NameReference(name) => {
                 let Some(id) = self.naming.take() else {
@@ -1379,18 +1436,12 @@ impl App {
                 });
             }
             Command::Export(path) => {
-                let name = self.document.current().name.clone();
-                self.export(path, &name);
+                let layout = self.document.current().id;
+                self.export(path, layout);
             }
             Command::SaveAs(name) => {
                 self.record();
-                let before = self.document.clone();
-                // The copy takes over the changes; the original goes back to its saved state.
-                self.document.reset_layout();
-                let added = self.document.try_add(&name, self.workspace.capture());
-                if added.is_err() {
-                    self.document = before;
-                }
+                let added = self.document.save_as(&name, self.workspace.capture());
                 if let Some(name) = self.explain(added) {
                     self.announce(format!("Saved as \u{201c}{name}\u{201d}"), true);
                 }
@@ -1634,7 +1685,7 @@ impl App {
                     return;
                 };
                 match action {
-                    Action::CaptureReference => self.capture(id, None),
+                    Action::CaptureReference => self.capture(self.owner(id), None),
                     Action::ReferenceFile => self.choose(ctx, number, Then::Reference(id)),
                     _ => self.edit_graph(id, |view| view.compare = !view.compare),
                 }
@@ -1809,12 +1860,7 @@ impl App {
             }
             Action::BareMode => {
                 window.bare = !window.bare;
-                self.notice = window.bare.then(|| {
-                    let keys = self.keymap.chord(Action::BareMode);
-                    let keys =
-                        keys.map_or("Esc".to_owned(), |keys| format!("{} or Esc", keys.label()));
-                    Notice::brief(format!("Bare mode. {keys} brings the controls back."))
-                });
+                self.notice = window.bare.then(|| bare_notice(&self.keymap));
             }
             Action::CycleHeaders => {
                 let headers = &mut self.document.settings.appearance.headers;
@@ -1863,8 +1909,16 @@ impl App {
             Action::DuplicateLayout => {
                 self.record();
                 let name = self.document.current().name.clone();
-                let added = self.document.try_add(&name, self.workspace.capture());
+                // A copy has panels of its own, or what is meant for one would reach the other.
+                let (copy, ids) = self.workspace.capture().renewed();
+                let added = self.document.try_add(&name, copy);
                 if let Some(name) = self.explain(added) {
+                    self.workspace.renew(&ids);
+                    let renew = |id: PanelId| ids.get(&id).copied().unwrap_or(id);
+                    self.options = self.options.map(renew);
+                    if let Some(cursor) = &mut self.cursor {
+                        cursor.panel = renew(cursor.panel);
+                    }
                     self.offer_undo(&format!("Created \u{201c}{name}\u{201d}"));
                 }
             }
@@ -1967,29 +2021,72 @@ impl App {
         }
     }
 
+    /// A panel of the layout on screen.
+    pub fn owner(&self, panel: PanelId) -> Owner {
+        Owner {
+            layout: self.document.current().id,
+            panel,
+        }
+    }
+
+    /// Changes a spectrum wherever it is, but in no other layout than its own.
+    fn edit_owner(&mut self, owner: Owner, change: impl FnOnce(&mut Graph)) -> Place {
+        let mut is_there = false;
+        let change = |panel: &mut Panel| {
+            if let View::Spectrum(view) = &mut panel.view {
+                change(view);
+                is_there = true;
+            }
+        };
+        let name = if self.document.current().id == owner.layout {
+            self.workspace.panel_mut(owner.panel).map(change);
+            None
+        } else {
+            self.document.edit_panel(owner, change)
+        };
+        if !is_there {
+            return Place::Gone;
+        }
+        self.changed();
+        name.map_or(Place::Here, Place::Elsewhere)
+    }
+
     /// Has a reference measured for a panel, which compares from then on.
-    fn capture(&mut self, id: PanelId, file: Option<PathBuf>) {
+    fn capture(&mut self, owner: Owner, file: Option<PathBuf>) {
+        // The layout on screen may have changes of its own that are not recorded yet.
+        self.record();
         let mut projection = None;
-        self.edit_graph(id, |view| {
+        self.edit_owner(owner, |view| {
             view.compare = true;
             projection = Some(view.channel.projection());
         });
         let Some(projection) = projection else {
+            let text = "Nothing was analysed: the panel that asked for it is gone";
+            self.notice = Some(Notice::brief(text));
             return;
         };
         let mut feed = self.feed.lock().expect("never poisoned");
         // Files are always decoded for real, also while the demo plays.
-        feed.capture(id, file, projection, || {
+        feed.capture(owner, file, projection, || {
             (self.start)(false, Arc::clone(&self.waker)).0
         });
     }
 
-    /// Gives a new reference to the panel that it was measured for.
+    /// Gives a new reference to the panel that it was measured for, and to no other. Without that one
+    /// it only stays in the list.
     fn take_reference(&mut self) {
         let mut feed = self.feed.lock().expect("never poisoned");
         let references = &mut feed.live.references;
-        let Some((panel, id)) = references.take_finished() else {
+        let Some((owner, result)) = references.take_finished() else {
             return;
+        };
+        let id = match result {
+            Ok(id) => id,
+            Err(why) => {
+                drop(feed);
+                self.tell_failure(owner, &why);
+                return;
+            }
         };
         let entry = references
             .find(&id)
@@ -2000,22 +2097,41 @@ impl App {
         };
         // One step to undo, which brings back the one before it.
         self.record();
-        self.edit_graph(panel, |view| {
+        let place = self.edit_owner(owner, |view| {
             view.compare = true;
             view.reference = Some(reference);
         });
-        self.notice = Some(match obstacle {
-            Some(why) => Notice::brief(why),
-            None => {
-                let text = if end == ProfileEnd::OpenEnd {
-                    "The reference is ready, but its file does not say how long it should be. It is \
-                     kept once it has a name"
-                } else {
-                    "The reference is ready. It is kept once it has a name"
-                };
-                Notice::offering(text, Offer::Name(id))
+        if let Some(why) = obstacle {
+            self.notice = Some(Notice::brief(why));
+            return;
+        }
+        let mut text = match place {
+            Place::Here => "The reference is ready.".to_owned(),
+            Place::Elsewhere(name) => {
+                format!("The reference for \u{201c}{name}\u{201d} is ready.")
             }
-        });
+            Place::Gone => {
+                "The reference is ready, but the panel that asked for it is gone.".to_owned()
+            }
+        };
+        if end == ProfileEnd::OpenEnd {
+            text += " Its file does not say how long it should be.";
+        }
+        text += " It is kept once it has a name";
+        self.notice = Some(Notice::offering(text, Offer::Name(id)));
+    }
+
+    /// Tells why there is no reference, if the panel that says so is not on screen.
+    fn tell_failure(&mut self, owner: Owner, why: &str) {
+        let mut layouts = self.document.layouts.iter();
+        let text = match layouts.find(|it| it.id == owner.layout) {
+            Some(layout) if layout.id != self.document.current().id => {
+                format!("No reference for \u{201c}{}\u{201d}: {why}", layout.name)
+            }
+            Some(_) if self.workspace.panels().any(|it| it.id == owner.panel) => return,
+            _ => format!("No reference: {why}"),
+        };
+        self.notice = Some(Notice::brief(text));
     }
 
     fn add(&mut self, number: u32, view: View) {
@@ -2045,7 +2161,7 @@ impl App {
     }
 
     fn prompt(&mut self, number: u32, then: Then, text: String) {
-        let layout = self.document.current().name.clone();
+        let layout = self.document.current().id;
         let prompt = Prompt::new(then, text).about_layout(Some(layout));
         self.overlay = Some((number, Overlay::Prompt(prompt)));
     }
@@ -2057,7 +2173,7 @@ impl App {
         self.dialog = Some(Dialog {
             then,
             window: number,
-            layout: self.document.current().name.clone(),
+            layout: self.document.current().id,
             answer,
         });
     }
@@ -2155,8 +2271,18 @@ impl App {
             self.changed();
         }
         // One drag or one typed value is one step to undo.
-        let busy = ctx.input(|input| input.pointer.any_down()) || ctx.text_edit_focused();
-        if self.settle == 0 || busy {
+        let is_down = ctx.input(|input| input.pointer.any_down());
+        let is_typing = ctx.text_edit_focused();
+        // A field that was left open in a window without the keyboard holds up nothing elsewhere.
+        if is_down || (is_typing && self.in_use == number) {
+            self.held.insert(number);
+        } else {
+            self.held.remove(&number);
+        }
+        let workspace = &self.workspace;
+        self.held
+            .retain(|it| *it == MAIN || workspace.window(*it).is_some());
+        if self.settle == 0 || is_typing || !self.held.is_empty() {
             return;
         }
         // Neither does a turn of the wheel end between two notches.
@@ -2322,6 +2448,10 @@ pub mod tests {
         pub scale: f32,
         /// Windows that something wants to have drawn soon. Timers for later do not count.
         asked: Arc<Mutex<HashSet<ViewportId>>>,
+        /// Windows that the user or the compositor wants to close.
+        pub closing: Vec<u32>,
+        /// The same as they get it.
+        pub nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
         /// What the last pass told screen readers, if they are switched on: names and values.
         pub spoken: Vec<(String, String)>,
     }
@@ -2362,6 +2492,8 @@ pub mod tests {
                 scale: 1.0,
                 asked: Arc::default(),
                 spoken: Vec::new(),
+                nodes: Vec::new(),
+                closing: Vec::new(),
             };
             let asked = Arc::clone(&bench.asked);
             bench.ctx.set_request_repaint_callback(move |request| {
@@ -2408,7 +2540,10 @@ pub mod tests {
                 viewport_id: viewport_id(number),
                 viewports: numbers
                     .map(|number| {
+                        let is_closing = self.closing.contains(number);
+                        let close = is_closing.then_some(egui::ViewportEvent::Close);
                         let info = egui::ViewportInfo {
+                            events: close.into_iter().collect(),
                             native_pixels_per_point: Some(self.scale),
                             ..Default::default()
                         };
@@ -2433,6 +2568,7 @@ pub mod tests {
             let update = output.platform_output.accesskit_update.as_ref();
             let nodes = update.into_iter().flat_map(|update| &update.nodes);
             let text = |text: Option<&str>| text.unwrap_or_default().to_owned();
+            self.nodes = nodes.clone().cloned().collect();
             self.spoken = nodes
                 .map(|(_, node)| (text(node.label()), text(node.value())))
                 .collect();
@@ -4026,7 +4162,7 @@ pub mod tests {
         bench.app.dialog = Some(Dialog {
             then: Then::Export,
             window: MAIN,
-            layout: bench.app.document.current().name.clone(),
+            layout: bench.app.document.current().id,
             answer: receiver,
         });
         sender.send(Ok(Some(path.clone()))).unwrap();
@@ -4174,7 +4310,7 @@ pub mod tests {
         bench.app.dialog = Some(Dialog {
             then,
             window,
-            layout: bench.app.document.current().name.clone(),
+            layout: bench.app.document.current().id,
             answer,
         });
         sender
@@ -4317,5 +4453,104 @@ pub mod tests {
         done(&mut bench);
         assert!(!bench.notice().contains("was not"), "{}", bench.notice());
         assert!(bench.quits(), "{}", bench.notice());
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_audit_layout_is_audited_unless_the_comparison_is_in_use() {
+        let mut bench = Bench::new("tasks-drop");
+        bench.run(Command::Layout("File audit".to_owned()));
+        assert_eq!(bench.app.takes_files(MAIN), None);
+        let comparison = bench.app.workspace.panels().nth(1).unwrap().id;
+        bench.app.workspace.focus(MAIN, comparison);
+        assert_eq!(bench.app.takes_files(MAIN), Some(comparison));
+        // Whatever was in use before the switch does not matter.
+        bench.run(Command::Layout("Mix".to_owned()));
+        bench.run(Command::Layout("File audit".to_owned()));
+        assert_eq!(bench.app.takes_files(MAIN), None);
+        let path = PathBuf::from("/nonexistent/a.wav");
+        bench.run(Command::In(MAIN, Box::new(Command::Audit(path))));
+        let audits = bench.app.workspace.panels();
+        assert_eq!(audits.filter(|it| it.view == View::Audit).count(), 1);
+        // It goes on in other layouts, and is still there afterwards.
+        bench.run(Command::Layout("Mix".to_owned()));
+        assert!(bench.feed_lock().live.audit.running.is_some());
+        bench.run(Command::Layout("File audit".to_owned()));
+        assert!(bench.feed_lock().live.audit.running.is_some());
+    }
+
+    #[test]
+    fn a_window_can_be_as_small_as_a_tile() {
+        let least = viewport(MAIN, vec2(260.0, 160.0)).min_inner_size.unwrap();
+        assert!(least.x <= 180.0 && least.y <= 96.0, "{least}");
+    }
+
+    #[test]
+    fn a_window_that_is_not_drawn_closes_all_the_same() {
+        use crate::settings::OnClose;
+        for on_close in [OnClose::ReturnPanels, OnClose::ClosePanels] {
+            let mut bench = Bench::new(&format!("close-hidden-{on_close:?}"));
+            bench.app.document.settings.windows.on_close = on_close;
+            bench.run(Command::Layout("Master".to_owned()));
+            let count = bench.app.workspace.panels().count();
+            bench.app.shown = vec![MAIN, 2];
+            // It is behind another window, which is the only one that gets any passes.
+            bench.closing = vec![2];
+            bench.frame();
+            bench.closing.clear();
+            bench.settle();
+            assert!(bench.app.workspace.window(2).is_none());
+            let left = bench.app.workspace.panels().count();
+            let lost = usize::from(on_close == OnClose::ClosePanels);
+            assert_eq!(left, count - lost);
+        }
+    }
+
+    #[test]
+    fn an_answer_that_comes_late_is_for_the_layout_that_asked() {
+        let mut bench = two_windows("late-answer");
+        bench.run(Command::SaveAs("Pair".to_owned()));
+        let panel = bench.app.workspace.window(2).unwrap().target().unwrap();
+        // A file that is chosen after a switch is still analysed for the panel that asked.
+        let sender = asked(&mut bench, 2, Then::Reference(panel));
+        bench.run(Command::Layout("Overview".to_owned()));
+        assert!(sender.send(Ok(Some("/nonexistent/a.wav".into()))).is_ok());
+        bench.settle();
+        assert!(bench.feed_lock().live.references.running.is_some());
+        let pair = bench
+            .app
+            .document
+            .layouts
+            .iter()
+            .find(|it| it.name == "Pair")
+            .unwrap();
+        let working = pair.working();
+        let view = &working
+            .panels()
+            .iter()
+            .find(|it| it.id == panel)
+            .unwrap()
+            .view;
+        assert!(matches!(view, View::Spectrum(it) if it.compare));
+
+        // An export follows its layout to another name.
+        bench.run(Command::Layout("Pair".to_owned()));
+        let sender = asked(&mut bench, MAIN, Then::Export);
+        bench.run(Command::Rename("Couple".to_owned()));
+        let path = bench.folder.join("renamed.json");
+        assert!(sender.send(Ok(Some(path.clone()))).is_ok());
+        assert!(wait_until(Duration::from_secs(5), || {
+            bench.frame();
+            bench.app.transfers.is_idle()
+        }));
+        assert_eq!(document::import_file(&path).unwrap().0, "Couple");
+
+        // Without its panel there is nothing to analyse it for, which is told.
+        let sender = asked(&mut bench, 2, Then::Reference(panel));
+        bench.act(Action::DeleteLayout);
+        bench.feed_lock().live.references.cancel();
+        assert!(sender.send(Ok(Some("/nonexistent/a.wav".into()))).is_ok());
+        bench.settle();
+        assert!(bench.feed_lock().live.references.running.is_none());
+        assert!(bench.notice().contains("is gone"), "{}", bench.notice());
     }
 }

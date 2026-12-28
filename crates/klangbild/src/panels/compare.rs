@@ -20,14 +20,14 @@ use crate::{
     axis::{FrequencyAxis, round_values},
     command::Command,
     cursor::Cursor,
-    layout::{PanelId, Side},
+    layout::{Owner, PanelId, Side},
     live::{Live, NoPast, Past},
     reference::{self, Running, unequal},
     settings::{ChannelMode, Choice as _, Graph, OFFSET_RANGE},
     theme::font,
     widgets::{
-        Icon, Look, hertz, menu_item, number, section, segmented, setting, slider, text_button,
-        toggle,
+        Icon, Look, SILENT_DB, explained, hertz, menu_item, number, scrolled, section, segmented,
+        setting, slider, text_button, toggle,
     },
 };
 
@@ -81,9 +81,11 @@ impl Pair {
     }
 }
 
-/// In decibels, if there is any.
+/// In decibels, if there is any. What rounding leaves of silence is none, or it would look like a
+/// huge difference to it.
 fn level(power: f64) -> Option<f64> {
-    (power > 0.0).then(|| 10.0 * power.log10())
+    let level = 10.0 * power.log10();
+    (level >= f64::from(SILENT_DB)).then_some(level)
 }
 
 impl Compared {
@@ -545,7 +547,7 @@ fn reading(
     let pair = compared.pair(band);
     let text = |rate: Option<u32>, level: Option<f64>| match (rate, level) {
         (Some(rate), _) if bins(rate) == 0 => "no data".to_owned(),
-        (_, Some(level)) => format!("{} dB", crate::widgets::level(level as f32)),
+        (_, Some(level)) => format!("{} dB", number(level as f32, 1)),
         _ => "silent".to_owned(),
     };
     if input.is_some() {
@@ -844,10 +846,14 @@ fn show_legend(
 }
 
 /// How far a job is, in words.
-fn progress_text(running: &Running) -> String {
-    let what = match &running.file {
-        Some(name) => format!("Analysing {name}"),
-        None => "Capturing the reference".to_owned(),
+///
+/// `layout` is the name of the one that it is for, if that is not on screen.
+fn progress_text(running: &Running, layout: Option<&str>) -> String {
+    let what = match (&running.file, layout) {
+        (Some(name), None) => format!("Analysing {name}"),
+        (None, None) => "Capturing the reference".to_owned(),
+        (Some(name), Some(layout)) => format!("Analysing {name} for \u{201c}{layout}\u{201d}"),
+        (None, Some(layout)) => format!("Capturing for \u{201c}{layout}\u{201d}"),
     };
     let seconds = |it: f64| number(it as f32, 1);
     match running.state {
@@ -874,7 +880,11 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
     let act = |action| Command::On(id, action);
     let references = &cx.live.references;
     let failed = references.failed.as_ref();
-    let failed = failed.filter(|(panel, _)| *panel == id).map(|(_, why)| why);
+    let owner = Owner {
+        layout: cx.layout,
+        panel: id,
+    };
+    let failed = failed.filter(|(of, _)| *of == owner).map(|(_, why)| why);
     let next = (
         format!("Use the next {PROFILE_SECONDS} s"),
         act(Action::CaptureReference),
@@ -886,7 +896,7 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
     let mut detail = None;
     // A panel that has its own reference goes on showing it.
     let running = references.running.as_ref();
-    let running = running.filter(|it| it.panel == id || compared.profile().is_none());
+    let running = running.filter(|it| it.owner == owner || compared.profile().is_none());
     let (title, links) = if let Some(running) = running {
         share = running
             .state
@@ -896,7 +906,7 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
         if references.keep_obstacle().is_none() {
             links.insert(0, ("Stop and keep".to_owned(), act(Action::KeepReference)));
         }
-        (progress_text(running), links)
+        (progress_text(running, cx.job_for.as_deref()), links)
     } else if let Some(why) = failed {
         (format!("No reference: {why}"), vec![next, file])
     } else {
@@ -942,6 +952,12 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
     let room = plot.width() - 24.0;
     let beside = widths.iter().sum::<f32>();
     let is_stacked = beside > room;
+    // Below each other they need no space between them.
+    let widths: Vec<_> = widths
+        .into_iter()
+        .map(|it| if is_stacked { it - 12.0 } else { it })
+        .collect();
+    let room = if is_stacked { room + 12.0 } else { room };
     let rows = if is_stacked { links.len() } else { 1 } as f32 * ROW;
     let across = widths.iter().copied().fold(0.0, f32::max);
     let across = if is_stacked { across } else { beside };
@@ -1019,13 +1035,9 @@ pub fn legend(ui: &mut Ui, look: &Look) {
         ),
         (Line::Max, "The loudest step of the reference in each band"),
     ] {
-        ui.horizontal(|ui| {
-            let (place, _) = ui.allocate_exact_size(vec2(18.0, 12.0), Sense::hover());
+        explained(ui, look, 18.0, text, |ui, place| {
             let ends = vec![place.left_center(), place.right_center()];
             ui.painter().add(line.draw(ends, look));
-            let text = RichText::new(text).font(font::label());
-            let text = text.color(look.tokens.text_muted);
-            ui.add(eframe::egui::Label::new(text).wrap());
         });
     }
     faint(
@@ -1058,26 +1070,27 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
     let act = |action| Command::On(id, action);
     let height = (cx.live.references.all().len() + 1) as f32 * (look.metrics.control + 1.0);
     let chosen = view.reference.as_ref().map(|it| it.id.clone());
+    // In a small window all of it has to fit at once, or its end is out of reach.
+    let height = height
+        .min(190.0)
+        .min(ui.ctx().content_rect().height() * 0.6);
     section(ui, &look, "Reference", "");
-    eframe::egui::ScrollArea::vertical()
-        .id_salt("references")
-        .max_height(height.min(190.0))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let icon = |on: bool| on.then_some(Icon::Check);
-            if menu_item(ui, &look, icon(chosen.is_none()), "None", "").clicked() {
-                view.reference = None;
-            }
-            for entry in cx.live.references.all() {
-                let is_on = chosen.as_ref() == Some(&entry.id);
-                let about = entry.about();
-                ui.push_id(&entry.id, |ui| {
-                    if menu_item(ui, &look, icon(is_on), &entry.label(), &about).clicked() {
-                        view.reference = Some(entry.reference());
-                    }
-                });
-            }
-        });
+    scrolled(ui, "references", height, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let icon = |on: bool| on.then_some(Icon::Check);
+        if menu_item(ui, &look, icon(chosen.is_none()), "None", "").clicked() {
+            view.reference = None;
+        }
+        for entry in cx.live.references.all() {
+            let is_on = chosen.as_ref() == Some(&entry.id);
+            let about = entry.about();
+            ui.push_id(&entry.id, |ui| {
+                if menu_item(ui, &look, icon(is_on), &entry.label(), &about).clicked() {
+                    view.reference = Some(entry.reference());
+                }
+            });
+        }
+    });
     let entry = chosen.as_ref().and_then(|it| cx.live.references.find(it));
     let missing = chosen.is_some() && entry.is_none();
     if missing {
@@ -1143,7 +1156,8 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
         });
     }
     ui.add_space(6.0);
-    let running = cx.live.references.running.as_ref().map(progress_text);
+    let running = cx.live.references.running.as_ref();
+    let running = running.map(|it| progress_text(it, cx.job_for.as_deref()));
     if let Some(text) = running {
         faint(ui, &look, &text);
         ui.horizontal_wrapped(|ui| {
@@ -1330,10 +1344,8 @@ pub mod tests {
 
     /// Gives a panel a reference, as if it had just been measured.
     pub fn measured(bench: &mut Bench, panel: PanelId, profile: Profile) {
-        let id = {
-            let mut feed = bench.feed_lock();
-            feed.live.references.start(panel, None)
-        };
+        let owner = bench.app.owner(panel);
+        let id = bench.feed_lock().live.references.start(owner, None);
         let state = ProfileState::Done(Box::new(profile));
         bench.feed(vec![EngineEvent::Profile { id, state }]);
         bench.settle();
@@ -2184,7 +2196,8 @@ pub mod tests {
             }
             bench.app.notice = None;
             // Started for the right one and finished while the left one is in use.
-            let job = bench.feed_lock().live.references.start(right, None);
+            let owner = bench.app.owner(right);
+            let job = bench.feed_lock().live.references.start(owner, None);
             bench.app.workspace.focus(MAIN, left);
             if what == "closed" {
                 bench.app.workspace.close_panel(MAIN, right);
@@ -2519,7 +2532,8 @@ pub mod tests {
                     // There is one to choose, which needs a line more.
                     bench.app.edit_graph(id, |view| view.reference = None);
                 } else {
-                    let job = bench.feed_lock().live.references.start(id, None);
+                    let owner = bench.app.owner(id);
+                    let job = bench.feed_lock().live.references.start(owner, None);
                     if what == "failed" {
                         let state = ProfileState::Failed("too short".into());
                         bench.feed(vec![EngineEvent::Profile { id: job, state }]);
@@ -2559,5 +2573,56 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_silent_band_has_neither_a_level_nor_a_difference() {
+        // Rounding leaves something like this in a band without any signal.
+        let nothing = |band: usize| if band == 12 { -150.0 } else { -40.0 };
+        for (silent, offset) in [("reference", 0.0), ("reference", 24.0), ("input", 0.0)] {
+            for difference in [false, true] {
+                let settings = json!({ "difference": difference, "offset_db": offset });
+                let (mut bench, id) = with_reference(settings);
+                bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+                let is_input = silent == "input";
+                let heard = move |_, band| if is_input { nothing(band) } else { -40.0 };
+                bench.feed(powers(1, 0, 747, &[Projection::Stereo], heard));
+                let stored = move |band| if is_input { -40.0 } else { nothing(band) };
+                measured(&mut bench, id, profile(F, Projection::Stereo, stored));
+                put(&mut bench, id, None, Some(centre(12)));
+                let mut shown = all_text(&mut bench, MAIN);
+                shown.extend(bench.spoken.iter().map(|it| it.1.clone()));
+                let shown = shown.join("|").replace('\u{a0}', " ");
+                assert!(shown.contains(&format!("{silent} silent")), "{shown}");
+                assert!(shown.contains("difference unavailable"), "{shown}");
+                assert!(!shown.contains('\u{221e}'), "{shown}");
+                assert!(!shown.contains("beyond the axis"), "{shown}");
+                put(&mut bench, id, None, Some(centre(13)));
+                let shown = all_text(&mut bench, MAIN).join("|");
+                assert!(!shown.contains("silent"), "{shown}");
+            }
+        }
+        // A quiet one that is moved down is still a number.
+        let (mut bench, id) = with_reference(json!({ "offset_db": -24.0 }));
+        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+        bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, _| -40.0));
+        measured(
+            &mut bench,
+            id,
+            profile(F, Projection::Stereo, |band| {
+                if band == 12 { -110.0 } else { -40.0 }
+            }),
+        );
+        bench.app.notice = None;
+        put(&mut bench, id, None, Some(centre(12)));
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(
+            (number_after(&shown, "reference") + 134.0).abs() < 0.051,
+            "{shown}"
+        );
+        assert!(
+            (number_after(&shown, "difference") - 94.0).abs() < 0.051,
+            "{shown}"
+        );
     }
 }

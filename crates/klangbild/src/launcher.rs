@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{
     self, Align, Align2, Color32, Context, Id, Key, Layout, Margin, Modal, RichText, Sense, Stroke,
-    TextEdit, Ui, UiBuilder,
+    TextEdit, Ui,
     text::{CCursor, CCursorRange},
     vec2,
 };
@@ -15,11 +15,11 @@ use crate::{
     appearance::parse_path,
     chrome::kind_label,
     command::Command,
-    layout::PanelId,
+    layout::{LayoutId, PanelId, purpose},
     live::{Live, source_name},
     settings::Choice as _,
     theme::font,
-    widgets::{Look, elided, text_button},
+    widgets::{Look, elided, scrolled, scrolled_if, text_button},
     workspace::Window,
 };
 
@@ -27,6 +27,8 @@ struct Entry {
     title: String,
     /// Shown on the right: its shortcut, or what kind of thing it is.
     detail: String,
+    /// What of that is left where there is no room for all.
+    short: String,
     command: Command,
     /// Whether it would do something now. If not, the detail says why.
     ready: bool,
@@ -59,7 +61,12 @@ impl Launcher {
     ) -> bool {
         let screen = ctx.content_rect();
         let width = 520.0f32.min(screen.width() - 24.0);
-        let top = (screen.height() * 0.12).min(90.0);
+        let is_low = screen.height() < LOW;
+        let top = if is_low {
+            4.0
+        } else {
+            (screen.height() * 0.12).min(90.0)
+        };
         let mut run = None;
         let modal = dialog(look, "command palette", top).show(ctx, |ui| {
             ui.set_width(width);
@@ -77,7 +84,10 @@ impl Launcher {
                 .id(Id::unique("command palette query"))
                 .hint_text("Search actions, layouts and sources")
                 .font(font::title())
-                .frame(egui::Frame::new().inner_margin(Margin::symmetric(16, 13)))
+                .frame(
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(16, if is_low { 5 } else { 13 })),
+                )
                 .desired_width(width);
             let response = ui.add(field);
             response.request_focus();
@@ -96,12 +106,15 @@ impl Launcher {
             }
             self.selected = self.selected.min(entries.len().saturating_sub(1));
 
-            let height = (screen.height() - top - 90.0).clamp(80.0, 380.0);
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    egui::Frame::new().inner_margin(6.0).show(ui, |ui| {
+            let height = if is_low {
+                screen.height() - top - rect.height() - 6.0
+            } else {
+                (screen.height() - top - 90.0).clamp(80.0, 380.0)
+            };
+            scrolled(ui, "entries", height, |ui| {
+                egui::Frame::new()
+                    .inner_margin(if is_low { 1.0 } else { 6.0 })
+                    .show(ui, |ui| {
                         if entries.is_empty() {
                             ui.add_space(10.0);
                             ui.vertical_centered(|ui| {
@@ -127,13 +140,16 @@ impl Launcher {
                         }
                         self.follow = false;
                     });
-                });
+            });
         });
         let done = run.is_some();
         app.commands.extend(run);
         !done && !modal.should_close()
     }
 }
+
+/// Below this height of a window a dialog uses all of it and scrolls.
+const LOW: f32 = 260.0;
 
 /// A dialog near the top of the window.
 fn dialog(look: &Look, name: &str, top: f32) -> Modal {
@@ -176,8 +192,14 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
         let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
         galley.size().x
     };
-    let fits = width(&entry.title, font::body()) + width(&entry.detail, font::label()) <= room;
-    let detail = if fits {
+    let title = width(&entry.title, font::body());
+    let fits = |detail: &str| title + width(detail, font::label()) <= room;
+    let text = if fits(&entry.detail) || entry.short.is_empty() {
+        &entry.detail
+    } else {
+        &entry.short
+    };
+    let detail = if fits(text) {
         room
     } else if entry.ready {
         0.0
@@ -189,7 +211,7 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
         rect.right_center() - vec2(10.0, 0.0),
         Align2::RIGHT_CENTER,
         detail,
-        if detail > 0.0 { &entry.detail } else { "" },
+        if detail > 0.0 { text } else { "" },
         font::label(),
         tokens.text_faint,
     );
@@ -211,6 +233,95 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
         color,
     );
     response
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::{
+        app::tests::Bench,
+        cursor::tests::texts,
+        layout::{BUILTIN, MAIN},
+    };
+
+    fn found(bench: &Bench, query: &str) -> Vec<Entry> {
+        let feed = bench.feed_lock();
+        search(query, &bench.app, MAIN, &feed.live)
+    }
+
+    fn is_layout(entry: &Entry, name: &str) -> bool {
+        matches!(&entry.command, Command::Layout(it) if it == name)
+    }
+
+    #[test]
+    fn the_exact_name_of_a_layout_comes_first() {
+        let mut bench = Bench::new("palette-exact");
+        // Also names that are words of actions, or the key of one.
+        for name in ["Freeze", "L", "Tëst Ünit"] {
+            bench.run(Command::SaveAs(name.to_owned()));
+        }
+        let names = BUILTIN.into_iter().chain(["Freeze", "L", "Tëst Ünit"]);
+        for name in names {
+            for query in [
+                name.to_owned(),
+                name.to_lowercase(),
+                format!(" {} ", name.to_uppercase()),
+            ] {
+                let all = found(&bench, &query);
+                let titles: Vec<_> = all.iter().take(3).map(|it| &it.title).collect();
+                assert!(is_layout(&all[0], name), "{query:?}: {titles:?}");
+            }
+        }
+        // A part of a name changes nothing for others.
+        let first = &found(&bench, "freez")[0];
+        assert!(matches!(first.command, Command::Action(Action::Freeze)));
+    }
+
+    #[test]
+    fn layouts_show_their_shortcut() {
+        let mut bench = Bench::new("palette-keys");
+        let keys: Vec<_> = (0..9)
+            .map(|it| bench.app.keys(Action::Layout(it)))
+            .collect();
+        assert!(keys.iter().all(|it| !it.is_empty()), "{keys:?}");
+        let all = found(&bench, "layout");
+        for (index, layout) in bench.app.document.layouts.iter().enumerate() {
+            let entry = all.iter().find(|it| is_layout(it, &layout.name)).unwrap();
+            match keys.get(index) {
+                Some(keys) => assert!(entry.detail.ends_with(&keys[..]), "{}", entry.detail),
+                // The tenth has none, and does not name another one.
+                None => assert!(!entry.detail.contains("Ctrl"), "{}", entry.detail),
+            }
+        }
+        // It stays where there is no room for the words beside it.
+        for width in [900.0, 300.0] {
+            bench.size = Some(vec2(width, 600.0));
+            bench
+                .app
+                .commands
+                .push(Command::Action(Action::CommandPalette));
+            for _ in 0..3 {
+                bench.pass(MAIN, Vec::new());
+            }
+            let typed = egui::Event::Text("Mix".to_owned());
+            bench.pass(MAIN, vec![typed]);
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let place = bench
+                .app
+                .document
+                .layouts
+                .iter()
+                .position(|it| it.name == "Mix");
+            let expected = &keys[place.unwrap()];
+            let shown = texts(&shapes).join("|");
+            assert!(
+                shown.contains(&expected[..]),
+                "{width}: {expected} in {shown}"
+            );
+            bench.app.overlay = None;
+            bench.settle();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -288,24 +399,34 @@ fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
         let found = Entry {
             title: entry.title.to_owned(),
             detail,
+            short: String::new(),
             command: Command::Action(action),
             ready: obstacle.is_none(),
         };
         Some((score, found))
     });
-    let layouts = app.document.layouts.iter().map(|layout| Entry {
-        title: format!("Layout: {}", layout.name),
-        detail: if layout.name == app.document.current().name {
-            "Current".to_owned()
+    let layouts = app.document.layouts.iter().enumerate();
+    let layouts = layouts.map(|(index, layout)| {
+        let about = if layout.name == app.document.current().name {
+            "Current"
+        } else if layout.builtin {
+            purpose(&layout.name)
         } else {
-            String::new()
-        },
-        command: Command::Layout(layout.name.clone()),
-        ready: true,
+            ""
+        };
+        let keys = app.layout_keys(index);
+        Entry {
+            title: format!("Layout: {}", layout.name),
+            detail: format!("{about}  {keys}").trim().to_owned(),
+            short: keys,
+            command: Command::Layout(layout.name.clone()),
+            ready: true,
+        }
     });
     let sources = live.sources.iter().map(|source| Entry {
         title: format!("Source: {}", source_name(&live.sources, source)),
         detail: kind_label(source.kind).to_owned(),
+        short: String::new(),
         command: Command::Source(source.id.clone()),
         ready: true,
     });
@@ -314,8 +435,14 @@ fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
         .chain(sources)
         .filter_map(|entry| Some((fuzzy(query, &entry.title)?, entry)));
     let mut scored: Vec<(usize, Entry)> = actions.chain(named).collect();
-    // Stable, so equal matches keep the order of the registry.
-    scored.sort_by_key(|(score, entry)| (!entry.ready, *score));
+    // Who types all of a name means that layout. Stable, so equal matches keep the order of the
+    // registry.
+    let wanted = query.trim().to_lowercase();
+    let is_named = |entry: &Entry| match &entry.command {
+        Command::Layout(name) => name.trim().to_lowercase() == wanted,
+        _ => false,
+    };
+    scored.sort_by_key(|(score, entry)| (!is_named(entry), !entry.ready, *score));
     scored.into_iter().map(|(_, entry)| entry).collect()
 }
 
@@ -386,7 +513,7 @@ pub struct Prompt {
     text: String,
     note: String,
     /// The layout that it is about, if it is about one.
-    pub layout: Option<String>,
+    pub layout: Option<LayoutId>,
     fresh: bool,
 }
 
@@ -409,7 +536,7 @@ impl Prompt {
         }
     }
 
-    pub fn about_layout(self, layout: Option<String>) -> Self {
+    pub fn about_layout(self, layout: Option<LayoutId>) -> Self {
         Self { layout, ..self }
     }
 
@@ -431,53 +558,60 @@ impl Prompt {
         let tokens = look.tokens;
         let screen = ctx.content_rect();
         let width = 380.0f32.min(screen.width() - 24.0);
-        let top = (screen.height() * 0.2).min(150.0);
+        let is_low = screen.height() < LOW;
+        let top = if is_low {
+            4.0
+        } else {
+            (screen.height() * 0.2).min(150.0)
+        };
         let mut done = false;
         let modal = dialog(look, "prompt", top).show(ctx, |ui| {
             ui.set_width(width);
             let margin = if width < 220.0 { 4.0 } else { 16.0 };
-            egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-                let title = RichText::new(self.then.title()).font(font::title());
-                ui.label(title.color(tokens.text));
-                if !self.note.is_empty() {
-                    let note = RichText::new(&self.note).font(font::label());
-                    ui.label(note.color(tokens.text_faint));
-                }
-                ui.add_space(8.0);
-                let id = Id::unique("prompt text");
-                let output = TextEdit::singleline(&mut self.text)
-                    .id(id)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(9, 7))
-                    .show(ui);
-                if std::mem::take(&mut self.fresh) {
-                    output.response.request_focus();
-                    // Select everything, so that typing replaces the suggestion.
-                    let mut state = output.state;
-                    let end = CCursor::new(self.text.chars().count());
-                    let all = CCursorRange::two(CCursor::new(0), end);
-                    state.cursor.set_char_range(Some(all));
-                    state.store(ui.ctx(), id);
-                }
-                ui.add_space(12.0);
+            scrolled_if(ui, is_low, screen.height() - top - 6.0, |ui| {
+                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                    let title = RichText::new(self.then.title()).font(font::title());
+                    ui.label(title.color(tokens.text));
+                    if !self.note.is_empty() {
+                        let note = RichText::new(&self.note).font(font::label());
+                        ui.label(note.color(tokens.text_faint));
+                    }
+                    ui.add_space(8.0);
+                    let id = Id::unique("prompt text");
+                    let output = TextEdit::singleline(&mut self.text)
+                        .id(id)
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(9, 7))
+                        .show(ui);
+                    if std::mem::take(&mut self.fresh) {
+                        output.response.request_focus();
+                        // Select everything, so that typing replaces the suggestion.
+                        let mut state = output.state;
+                        let end = CCursor::new(self.text.chars().count());
+                        let all = CCursorRange::two(CCursor::new(0), end);
+                        state.cursor.set_char_range(Some(all));
+                        state.store(ui.ctx(), id);
+                    }
+                    ui.add_space(12.0);
 
-                let command = self.then.with_text(&self.text);
-                let enter = ui.input(|input| input.key_pressed(Key::Enter));
-                let size = vec2(ui.available_width(), look.metrics.control + 2.0);
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                let layout = Layout::right_to_left(Align::Center);
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let mut row = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
-                let confirmed = row
-                    .add_enabled_ui(command.is_some(), |ui| {
-                        text_button(ui, look, self.then.confirm(), true).clicked()
-                    })
-                    .inner;
-                if command.is_some() && (confirmed || enter) {
-                    commands.extend(command);
-                    done = true;
-                }
-                done |= text_button(&mut row, look, "Cancel", false).clicked();
+                    let command = self.then.with_text(&self.text);
+                    let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                    let size = vec2(ui.available_width(), look.metrics.control + 2.0);
+                    let layout = Layout::right_to_left(Align::Center).with_main_wrap(true);
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    ui.allocate_ui_with_layout(size, layout, |row| {
+                        let confirmed = row
+                            .add_enabled_ui(command.is_some(), |ui| {
+                                text_button(ui, look, self.then.confirm(), true).clicked()
+                            })
+                            .inner;
+                        if command.is_some() && (confirmed || enter) {
+                            commands.extend(command);
+                            done = true;
+                        }
+                        done |= text_button(row, look, "Cancel", false).clicked();
+                    });
+                });
             });
         });
         !done && !modal.should_close()

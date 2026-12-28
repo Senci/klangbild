@@ -19,8 +19,8 @@ use crate::{
     settings::{Accent, Appearance, Choice as _, Palette, SCALE_RANGE, Settings, Windows},
     theme::{Tokens, font},
     widgets::{
-        Icon, Look, choose, hairline, icon_button, keycap, number, section, segmented, setting,
-        text_button, toggle,
+        BAR, Icon, Look, choose, hairline, icon_button, keycap, number, scrolled_if, section,
+        segmented, setting, text_button, toggle,
     },
 };
 
@@ -49,6 +49,9 @@ impl Default for Preferences {
     }
 }
 
+/// Below this height the sheet covers all of the window and scrolls as a whole.
+const LOW: f32 = 260.0;
+
 impl Preferences {
     pub fn is_recording(&self) -> bool {
         self.recording.is_some()
@@ -65,6 +68,9 @@ impl Preferences {
         live: &mut Live,
     ) -> bool {
         let tokens = look.tokens;
+        // A low window has no room for the toolbar as well.
+        let is_low = area.height() < LOW;
+        let area = if is_low { ctx.content_rect() } else { area };
         let width = 420.0f32.min(area.width());
         let sheet = area.with_min_x(area.right() - width);
         let mut open = true;
@@ -87,9 +93,9 @@ impl Preferences {
                 painter.vline(rect.left(), rect.y_range(), line);
 
                 let margin = if width < 360.0 { 10.0 } else { 18.0 };
-                let inner = rect.shrink2(vec2(margin, 10.0));
+                let inner = rect.shrink2(vec2(margin, if is_low { 2.0 } else { 10.0 }));
                 let mut ui = ui.new_child(UiBuilder::new().max_rect(inner));
-                open = self.contents(&mut ui, look, theme, app, live);
+                open = self.contents(&mut ui, look, theme, app, live, is_low);
             });
         open
     }
@@ -101,67 +107,79 @@ impl Preferences {
         theme: egui::Theme,
         app: &mut App,
         live: &mut Live,
+        is_low: bool,
     ) -> bool {
+        // There the parts above and below would leave no room for the settings.
+        let height = ui.available_height();
         let mut open = true;
-        ui.horizontal(|ui| {
-            let title = RichText::new("Settings").font(font::title());
-            ui.label(title.color(look.tokens.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                open = !icon_button(ui, look, Icon::Close, "Close settings", false).clicked();
+        scrolled_if(ui, is_low, height, |ui| {
+            ui.horizontal(|ui| {
+                let title = RichText::new("Settings").font(font::title());
+                ui.label(title.color(look.tokens.text));
+                // As high as the button, also where the height is not limited.
+                let size = vec2(ui.available_width(), look.metrics.control);
+                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                    open = !icon_button(ui, look, Icon::Close, "Close settings", false).clicked();
+                });
             });
-        });
-        ui.add_space(6.0);
-        let before = self.tab;
-        let tabs = [
-            (Tab::Appearance, "Appearance"),
-            (Tab::Windows, "Windows"),
-            (Tab::Analysis, "Analysis"),
-            (Tab::Shortcuts, "Shortcuts"),
-        ];
-        segmented(ui, look, &mut self.tab, &tabs);
-        if before != self.tab {
-            self.recording = None;
-        }
-        ui.add_space(2.0);
+            ui.add_space(6.0);
+            let before = self.tab;
+            let tabs = [
+                (Tab::Appearance, "Appearance"),
+                (Tab::Windows, "Windows"),
+                (Tab::Analysis, "Analysis"),
+                (Tab::Shortcuts, "Shortcuts"),
+            ];
+            segmented(ui, look, &mut self.tab, &tabs);
+            if before != self.tab {
+                self.recording = None;
+            }
+            ui.add_space(2.0);
 
-        let narrow = ui.available_width() < 250.0;
-        let rows = if narrow { 2.0 } else { 1.0 };
-        let footer = (look.metrics.control + 4.0) * rows + 16.0;
-        egui::ScrollArea::vertical()
-            .id_salt(self.tab)
-            .max_height((ui.available_height() - footer).max(40.0))
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                // Keeps controls clear of the scroll bar.
-                ui.set_max_width(ui.available_width() - 10.0);
-                match self.tab {
-                    Tab::Appearance => {
-                        let keys = app.keys(Action::PanelOptions);
-                        let settings = &mut app.document.settings.appearance;
-                        appearance(ui, look, theme, settings, &keys);
-                    }
-                    Tab::Windows => windows(ui, look, app),
-                    Tab::Analysis => analysis(ui, look, theme, app, live),
-                    Tab::Shortcuts => self.shortcuts(ui, look, app),
+            let tab = self.tab;
+            let narrow = ui.available_width() < 250.0;
+            let rows = if narrow { 2.0 } else { 1.0 };
+            let footer = (look.metrics.control + 4.0) * rows + 16.0;
+            let mut content = |ui: &mut Ui| match self.tab {
+                Tab::Appearance => {
+                    let keys = app.keys(Action::PanelOptions);
+                    let settings = &mut app.document.settings.appearance;
+                    appearance(ui, look, theme, settings, &keys);
+                }
+                Tab::Windows => windows(ui, look, app),
+                Tab::Analysis => analysis(ui, look, theme, app, live),
+                Tab::Shortcuts => self.shortcuts(ui, look, app),
+            };
+            if is_low {
+                content(ui);
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt(tab)
+                    .max_height((ui.available_height() - footer).max(40.0))
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - BAR);
+                        content(ui);
+                    });
+            }
+            hairline(ui, look);
+            ui.horizontal_wrapped(|ui| {
+                for action in [Action::Undo, Action::Redo] {
+                    ui.add_enabled_ui(app.can(action, MAIN), |ui| {
+                        if text_button(ui, look, action.entry().title, false).clicked() {
+                            app.commands.push(Command::Action(action));
+                        }
+                    });
+                }
+                if !narrow {
+                    let layout = Layout::right_to_left(Align::Center);
+                    ui.with_layout(layout, |ui| reset_all(ui, look, app));
                 }
             });
-        hairline(ui, look);
-        ui.horizontal(|ui| {
-            for action in [Action::Undo, Action::Redo] {
-                ui.add_enabled_ui(app.can(action, MAIN), |ui| {
-                    if text_button(ui, look, action.entry().title, false).clicked() {
-                        app.commands.push(Command::Action(action));
-                    }
-                });
-            }
-            if !narrow {
-                let layout = Layout::right_to_left(Align::Center);
-                ui.with_layout(layout, |ui| reset_all(ui, look, app));
+            if narrow {
+                reset_all(ui, look, app);
             }
         });
-        if narrow {
-            reset_all(ui, look, app);
-        }
         open
     }
 
@@ -514,6 +532,8 @@ fn analysis(ui: &mut Ui, look: &Look, theme: egui::Theme, app: &mut App, live: &
         clock,
         audit_path: &mut String::new(),
         takes_files: None,
+        layout: Default::default(),
+        job_for: None,
         link: Default::default(),
     };
     ui.add_space(8.0);

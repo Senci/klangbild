@@ -117,6 +117,15 @@ Every plot has a text for screen readers: what is shown, from when, and the read
 - The button of a notice acts on what the notice is about, whatever has the focus. A path form opens in the window that asked for it.
 - Only the same channel and method are compared; otherwise the panel says why not. A missing reference is named, and another can be chosen.
 
+## Layouts by task
+
+- Mix, Bass, Master, File audit and Tile are starting points to drag around, not modes. Master opens its meters in a second window; Tile is one bare graph. Overview stays the default.
+- They come after the user's own layouts and give way to one of the same name. The menu says what each is for. Switching never resets the source, the meters, a running capture or an audit.
+- In the palette the exact name of a layout comes first, with its shortcut.
+- A reference goes to the panel and layout that asked for it. "Save as" takes a running capture along; a duplicate does not.
+- In very small windows options, dialogs and notices scroll as a whole, so that every control can be reached.
+- One drag of a divider is one undo step, however many windows are open.
+
 ## Windows on Hyprland
 
 - A small window shows split panels with shares that fit, but keeps the ones the user set. They come back when there is room again. Only moving a divider, resetting a share or changing the arrangement changes them.

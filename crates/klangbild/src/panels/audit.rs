@@ -71,7 +71,12 @@ fn empty_view(ui: &mut Ui, area: Rect, cx: &mut PanelCx<'_>) {
         .auto_shrink(false)
         .show(ui, |ui| {
             let roomy = area.height() > 210.0;
-            let height = if roomy { 190.0 } else { 100.0 };
+            // Narrow, the lines wrap and the button is below the field.
+            let height = match (roomy, area.width() < 200.0) {
+                (true, _) => 190.0,
+                (false, true) => 170.0,
+                (false, false) => 100.0,
+            };
             ui.add_space(((area.height() - height) / 2.0).max(0.0));
             ui.vertical_centered(|ui| {
                 ui.set_max_width(area.width().min(340.0));

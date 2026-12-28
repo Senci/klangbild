@@ -21,7 +21,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{
     document::{keeps, put, read, take_away},
-    layout::PanelId,
+    layout::Owner,
     settings::{ChannelMode, Choice as _},
     widgets::number,
 };
@@ -268,7 +268,7 @@ impl Entry {
 pub struct Running {
     pub id: ProfileId,
     /// The panel that asked for it and gets the result.
-    pub panel: PanelId,
+    pub owner: Owner,
     /// The name of the file, or none for live audio.
     pub file: Option<String>,
     /// Told by the engine, or `None` before it says anything.
@@ -313,11 +313,11 @@ pub struct References {
     pub running: Option<Running>,
     newest: ProfileId,
     /// The last job, if it failed: for which panel and why.
-    pub failed: Option<(PanelId, String)>,
+    pub failed: Option<(Owner, String)>,
     /// The names of those that were deleted, because panels and layouts may still ask for them.
     gone: HashMap<String, String>,
-    /// A result that its panel does not have yet.
-    finished: Option<(PanelId, String)>,
+    /// A result that its panel does not have yet, or why there is none.
+    finished: Option<(Owner, Result<String, String>)>,
 }
 
 impl References {
@@ -432,7 +432,7 @@ impl References {
     }
 
     /// Notes a new job in place of the one before it.
-    pub fn start(&mut self, panel: PanelId, file: Option<&Path>) -> ProfileId {
+    pub fn start(&mut self, owner: Owner, file: Option<&Path>) -> ProfileId {
         self.newest.0 += 1;
         self.failed = None;
         let name = |path: &Path| {
@@ -441,7 +441,7 @@ impl References {
         };
         self.running = Some(Running {
             id: self.newest,
-            panel,
+            owner,
             file: file.map(name),
             state: None,
         });
@@ -461,7 +461,7 @@ impl References {
     /// Gives up on a job whose engine is gone.
     pub fn interrupt(&mut self) {
         if let Some(running) = self.running.take() {
-            self.failed = Some((running.panel, "the source has ended".to_owned()));
+            self.fail(running.owner, "the source has ended".to_owned());
         }
     }
 
@@ -471,7 +471,7 @@ impl References {
         let Some(running) = self.running.as_mut().filter(|it| it.id == id) else {
             return false;
         };
-        let panel = running.panel;
+        let owner = running.owner;
         match state {
             ProfileState::Running {
                 frames,
@@ -496,19 +496,24 @@ impl References {
                     profile: profile.into(),
                     file: None,
                 };
-                self.finished = Some((panel, entry.id.clone()));
+                self.finished = Some((owner, Ok(entry.id.clone())));
                 self.entries.push(entry);
             }
             ProfileState::Failed(why) => {
                 self.running = None;
-                self.failed = Some((panel, why));
+                self.fail(owner, why);
             }
         }
         true
     }
 
-    /// The panel that is to show a new capture, and its ID.
-    pub fn take_finished(&mut self) -> Option<(PanelId, String)> {
+    fn fail(&mut self, owner: Owner, why: String) {
+        self.finished = Some((owner, Err(why.clone())));
+        self.failed = Some((owner, why));
+    }
+
+    /// The panel that is to show a new capture, and its ID or why there is none.
+    pub fn take_finished(&mut self) -> Option<(Owner, Result<String, String>)> {
         self.finished.take()
     }
 
@@ -670,7 +675,7 @@ mod tests {
         action::Action,
         app::tests::Bench,
         command::Command,
-        layout::View,
+        layout::{PanelId, View},
         panels::compare::tests::{measured, profile},
     };
 
