@@ -62,14 +62,31 @@ pub struct Waveform {
 pub struct WaveColumn {
     /// Left, right, mid and side. The running RMS is the last one in the column.
     pub levels: Option<[WaveLevel; 4]>,
+    /// Inclusive native sample bounds of one block containing each lane's absolute peak.
+    /// Valid with `levels`. On ties use the first contributing block.
+    pub peak_frames: [[u64; 2]; 4],
     /// Without rows. It tells about gaps, as in every other picture.
     pub time: Column,
 }
 
 impl WaveColumn {
     fn add(&mut self, block: &WaveBlock) {
-        let levels = self.levels.get_or_insert(block.levels);
-        for (level, new) in levels.iter_mut().zip(block.levels) {
+        let first = block.start.frame;
+        let bounds = [first, first + u64::from(block.frames.saturating_sub(1))];
+        let Some(levels) = &mut self.levels else {
+            self.levels = Some(block.levels);
+            self.peak_frames = [bounds; 4];
+            return;
+        };
+        let peak = |level: WaveLevel| level.max.max(-level.min);
+        for ((level, new), frames) in levels
+            .iter_mut()
+            .zip(block.levels)
+            .zip(&mut self.peak_frames)
+        {
+            if peak(new) > peak(*level) {
+                *frames = bounds;
+            }
             level.min = level.min.min(new.min);
             level.max = level.max.max(new.max);
             level.rms_dbfs = new.rms_dbfs;
@@ -144,7 +161,10 @@ impl Waveform {
         let mut blocks = self.batches.range(skip..).flat_map(Batch::placed);
         let mut next = blocks.find(|(_, to, _)| *to > first);
         let columns = gaps.into_iter().enumerate().map(|(x, time)| {
-            let mut column = WaveColumn { levels: None, time };
+            let mut column = WaveColumn {
+                time,
+                ..WaveColumn::default()
+            };
             let mut samples = strip.samples(x);
             if samples.is_empty() {
                 // Magnified so much that no sample begins in it.

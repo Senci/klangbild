@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use eframe::egui::{Context, Id, LayerId, Order, Rect, Vec2, pos2, vec2};
-use egui_dock::DockState;
+use egui_dock::{DockState, Surface, SurfaceIndex};
 
 use crate::{
     layout::{
@@ -27,10 +27,12 @@ const NO_WINDOW: Refused = "This window is closed";
 pub struct Window {
     pub number: u32,
     pub dock: DockState<Panel>,
+    /// What is saved, independent of the current window bounds.
     places: Places,
+    /// What actually fitted, for laying out the splits in the next pass.
+    shown_places: Places,
     fits: Fits,
-    /// Whether the floating groups were drawn at their real size already.
-    placed: bool,
+    bounds: Option<(Rect, f32)>,
     /// Size asked for when the window opens. It stays constant, so that a resize by the
     /// compositor is never undone.
     pub requested: Vec2,
@@ -51,8 +53,9 @@ impl Window {
             number: layout.number,
             dock,
             places,
+            shown_places: Places::new(),
             fits: Fits::default(),
-            placed: false,
+            bounds: None,
             requested: size,
             size,
             bare: layout.bare,
@@ -69,25 +72,38 @@ impl Window {
     /// stay, unless a divider is dragged.
     pub fn draw(&mut self, ctx: &Context, area: Rect, draw: impl FnOnce(&mut DockState<Panel>)) {
         let may_drop = ctx.input(|input| input.pointer.any_released());
-        self.fits = Fits::draw(&mut self.dock, area, &self.places, may_drop, draw);
-        self.note_places(ctx);
+        let bounds = Some((area, ctx.pixels_per_point()));
+        let refit = self.bounds != bounds;
+        if refit {
+            self.bounds = bounds;
+            for (surface, [x, y, w, h]) in &self.places {
+                if let Some(state) = self.dock.get_window_state_mut(*surface) {
+                    state.set_position(pos2(*x, *y)).set_size(vec2(*w, *h));
+                }
+            }
+        }
+        self.fits = Fits::draw(&mut self.dock, area, &self.shown_places, may_drop, draw);
+        self.note_places(ctx, refit);
     }
 
-    /// Notes where the floating groups are. Called right after the dock was drawn into `ui`.
-    fn note_places(&mut self, ctx: &Context) {
-        if !std::mem::replace(&mut self.placed, true) {
-            // egui does not know the size of a new window at first and can move it away from an
-            // edge, so it is placed once more.
+    /// Fits are transient. Only a new group or a gesture on the window itself sets its request.
+    fn note_places(&mut self, ctx: &Context, refit: bool) {
+        if refit {
+            // egui can constrain the position using the old size in the first pass.
             for (surface, [x, y, ..]) in &self.places {
                 if let Some(state) = self.dock.get_window_state_mut(*surface) {
                     state.set_position(pos2(*x, *y));
                     ctx.request_repaint();
                 }
             }
-            return;
         }
+        let gesture = ctx.dragged_id().or_else(|| ctx.drag_stopped_id());
         let mut places = Places::new();
-        for (surface, _) in self.dock.iter_surfaces_indexed() {
+        let mut shown = Places::new();
+        for (surface, node) in self.dock.iter_surfaces_indexed() {
+            if !matches!(node, Surface::Window(..)) {
+                continue;
+            }
             // The dock draws them as egui windows with this ID.
             let id = Id::unique(format!("window {surface:?}"));
             let drawn = ctx.memory(|memory| {
@@ -97,12 +113,29 @@ impl Window {
                 memory.area_rect(id).filter(|_| visible)
             });
             let drawn = drawn.filter(|rect| rect.is_finite() && rect.is_positive());
-            let place = drawn.map(|rect| [rect.left(), rect.top(), rect.width(), rect.height()]);
-            if let Some(place) = place.or(self.places.get(&surface).copied()) {
-                places.insert(surface, place);
+            let fitted = drawn.map(|rect| [rect.left(), rect.top(), rect.width(), rect.height()]);
+            let previous = self.shown_places.get(&surface);
+            let asked = self.places.get(&surface).copied();
+            if let Some(mut asked) = asked.or(fitted) {
+                if !refit && let (Some(drag), Some(before), Some(now)) = (gesture, previous, fitted)
+                {
+                    for (i, editable) in floating_edit(surface, drag).into_iter().enumerate() {
+                        if editable && before[i] != now[i] {
+                            asked[i] = now[i];
+                        }
+                    }
+                }
+                places.insert(surface, asked);
+            }
+            if let Some(now) = fitted.or(previous.copied()).or(asked) {
+                if previous.is_none_or(|before| before[2..] != now[2..]) {
+                    ctx.request_repaint();
+                }
+                shown.insert(surface, now);
             }
         }
         self.places = places;
+        self.shown_places = shown;
     }
 
     /// The panel that keyboard actions apply to.
@@ -150,11 +183,28 @@ impl Window {
 
     fn show(&mut self, space: &Space, focus: Option<PanelId>) {
         (self.dock, self.places) = space.to_dock(focus);
+        self.shown_places.clear();
         self.fits = Fits::default();
-        self.placed = false;
+        self.bounds = None;
         let exists = |id| space.group(id).is_some();
         self.maximized = self.maximized.filter(|id| exists(*id));
     }
+}
+
+/// A split, tab or control dragged inside the floating group is not a geometry edit.
+/// IDs are those of egui's Area move and Window edge handles, as used by egui_dock.
+fn floating_edit(surface: SurfaceIndex, gesture: Id) -> [bool; 4] {
+    let id = Id::unique(format!("window {surface:?}"));
+    if gesture == id.with("move") {
+        return [true, true, false, false];
+    }
+    let edge = Id::unique(LayerId::new(Order::Middle, id)).with("edge_drag");
+    let on = |edges: &[&str]| edges.iter().any(|side| edge.with(side) == gesture);
+    let left = on(&["left", "left_top", "left_bottom"]);
+    let top = on(&["top", "left_top", "right_top"]);
+    let right = on(&["right", "right_top", "right_bottom"]);
+    let bottom = on(&["bottom", "left_bottom", "right_bottom"]);
+    [left, top, left || right, top || bottom]
 }
 
 #[derive(Default)]
@@ -837,7 +887,9 @@ mod tests {
     }
 
     #[test]
-    fn floating_groups_keep_the_place_where_they_are_painted() {
+    fn floating_groups_fit_without_overwriting_requested_geometry() {
+        use eframe::egui::{Event, Modifiers, PointerButton, Pos2};
+
         struct Blank;
         impl TabViewer for Blank {
             type Tab = Panel;
@@ -859,38 +911,79 @@ mod tests {
         let mut workspace = Workspace::default();
         workspace.apply(&layout);
         let ctx = Context::default();
-        let paint = |workspace: &mut Workspace, width: f32| {
+        let frame = |workspace: &mut Workspace, width: f32, events| {
             let window = &mut workspace.windows[0];
-            for _ in 0..3 {
-                let screen = Rect::from_min_size(Default::default(), vec2(width, 700.0));
-                let input = RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                };
-                let output = ctx.run_ui(input, |ui| {
-                    window.draw(&ctx, screen, |dock| {
-                        DockArea::new(dock)
-                            .window_bounds(screen)
-                            .show_inside(ui, &mut Blank);
-                    });
+            let screen = Rect::from_min_size(Default::default(), vec2(width, 700.0));
+            let input = RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                window.draw(&ctx, screen, |dock| {
+                    DockArea::new(dock)
+                        .window_bounds(screen)
+                        .show_inside(ui, &mut Blank);
                 });
-                output.drop_without_applying_deltas();
-            }
-            window.space().floating[0].rect
+            });
+            output.drop_without_applying_deltas();
+            ctx.memory(|memory| {
+                let id = Id::unique("window SurfaceIndex(1)");
+                let rect = memory.area_rect(id).expect("floating group drawn");
+                [rect.left(), rect.top(), rect.width(), rect.height()]
+            })
         };
+        let paint = |workspace: &mut Workspace, width: f32| {
+            frame(workspace, width, Vec::new());
+            frame(workspace, width, Vec::new());
+            frame(workspace, width, Vec::new())
+        };
+        let drag = |workspace: &mut Workspace, width, from: Pos2, to: Pos2| {
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(workspace, width, vec![Event::PointerMoved(from)]);
+            frame(workspace, width, vec![button(from, true)]);
+            frame(workspace, width, vec![Event::PointerMoved(to)]);
+            frame(workspace, width, vec![button(to, false)]);
+            paint(workspace, width)
+        };
+        let saved = |workspace: &Workspace| workspace.capture().windows[0].space.floating[0].rect;
         let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1.5);
         let wide = paint(&mut workspace, 1400.0);
         assert!(near(wide, [900.0, 40.0, 360.0, 210.0]), "{wide:?}");
-        // A smaller window pushes the group to the left, and that is where it is saved.
+        // A smaller window can move and shrink the fitted group, not the saved request.
         let narrow = paint(&mut workspace, 1000.0);
         assert!(narrow[0] < 700.0 && narrow[2..] == wide[2..], "{narrow:?}");
-        // Drawing, editing and restarting do not make it creep.
-        for _ in 0..5 {
-            workspace.edit(MAIN, Space::equalize).unwrap();
-            workspace = restarted(&workspace);
-            let again = paint(&mut workspace, 1000.0);
-            assert!(near(again, narrow), "{again:?} {narrow:?}");
-        }
+        paint(&mut workspace, 280.0);
+        assert_eq!(saved(&workspace), layout.windows[0].space.floating[0].rect);
+        let restored = paint(&mut workspace, 1400.0);
+        assert!(near(restored, wide), "{restored:?} {wide:?}");
+        workspace.edit(MAIN, Space::equalize).unwrap();
+        workspace = restarted(&workspace);
+        let again = paint(&mut workspace, 1400.0);
+        assert!(near(again, wide), "{again:?} {wide:?}");
+
+        // Moving vertically while horizontally constrained must not save the fitted x.
+        let [x, y, w, h] = paint(&mut workspace, 1000.0);
+        let from = pos2(x + w * 0.5, y + h * 0.5);
+        drag(&mut workspace, 1000.0, from, from + vec2(0.0, 60.0));
+        assert_eq!(saved(&workspace), [900.0, 100.0, 360.0, 210.0]);
+
+        // A deliberate edge resize persists, unlike a fit caused by the containing window.
+        let [x, y, w, h] = paint(&mut workspace, 1400.0);
+        let from = pos2(x + w, y + h * 0.5);
+        drag(&mut workspace, 1400.0, from, from + vec2(50.0, 0.0));
+        let edited = saved(&workspace);
+        assert!(near(edited, [900.0, 100.0, 410.0, 210.0]), "{edited:?}");
+        paint(&mut workspace, 280.0);
+        workspace = restarted(&workspace);
+        assert_eq!(saved(&workspace), edited);
+        let again = paint(&mut workspace, 1400.0);
+        assert!(near(again, edited), "{again:?} {edited:?}");
     }
 
     #[test]

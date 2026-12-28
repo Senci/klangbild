@@ -316,8 +316,8 @@ pub struct References {
     pub failed: Option<(Owner, String)>,
     /// The names of those that were deleted, because panels and layouts may still ask for them.
     gone: HashMap<String, String>,
-    /// A result that its panel does not have yet, or why there is none.
-    finished: Option<(Owner, Result<String, String>)>,
+    /// Results waiting for the current edit to finish, in arrival order.
+    finished: std::collections::VecDeque<(Owner, Result<String, String>)>,
 }
 
 impl References {
@@ -496,7 +496,7 @@ impl References {
                     profile: profile.into(),
                     file: None,
                 };
-                self.finished = Some((owner, Ok(entry.id.clone())));
+                self.finished.push_back((owner, Ok(entry.id.clone())));
                 self.entries.push(entry);
             }
             ProfileState::Failed(why) => {
@@ -508,13 +508,13 @@ impl References {
     }
 
     fn fail(&mut self, owner: Owner, why: String) {
-        self.finished = Some((owner, Err(why.clone())));
+        self.finished.push_back((owner, Err(why.clone())));
         self.failed = Some((owner, why));
     }
 
     /// The panel that is to show a new capture, and its ID or why there is none.
     pub fn take_finished(&mut self) -> Option<(Owner, Result<String, String>)> {
-        self.finished.take()
+        self.finished.pop_front()
     }
 
     fn free_name(&self, wanted: &str, own: &str) -> Option<String> {

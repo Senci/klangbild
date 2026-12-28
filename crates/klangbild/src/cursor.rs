@@ -793,7 +793,11 @@ pub mod tests {
                                 continue;
                             };
                             let shown = &reading[start.len()..];
-                            let shown = shown.split(' ').next().unwrap().replace('\u{2212}', "-");
+                            let shown = shown
+                                .split_whitespace()
+                                .next()
+                                .unwrap()
+                                .replace('\u{2212}', "-");
                             let shown = match shown.parse::<f32>() {
                                 Ok(level) => 10f32.powf(level / 20.0),
                                 // Silence.
@@ -3278,6 +3282,72 @@ pub mod tests {
             moments.push(moment);
         }
         panic!("it never ends: {moments:?}");
+    }
+
+    #[test]
+    fn waveform_peak_window_is_not_the_cursor_time() {
+        let mut bench = Bench::new("wave-peak-window");
+        bench.ctx.enable_accesskit();
+        let mut wave = tabs("waveform");
+        wave["tabs"][0]["settings"] = json!({ "seconds": 1.0, "channel": "left" });
+        bench.size = Some(vec2(440.0, 500.0));
+        bench.scale = 1.25;
+        let main = split("column", tabs("spectrogram"), wave.clone());
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": main }, { "number": 2, "root": wave }
+        ] }));
+        bench.feed(vec![named("Synth", 1, Channels::Stereo)]);
+        bench.feed(steady(1, 0..47_616, levels([0.125; 4], -20.0)));
+        bench.feed(vec![EngineEvent::Wave {
+            sample_rate: 48_000,
+            blocks: (47_616..48_000)
+                .step_by(32)
+                .map(|frame| WaveBlock {
+                    start: Stamp { epoch: 1, frame },
+                    frames: 32,
+                    gap_before: false,
+                    levels: levels([if frame == 47_968 { 0.75 } else { 0.125 }; 4], -20.0),
+                })
+                .collect(),
+        }]);
+        bench.act(Action::Freeze);
+        bench.rest();
+        let id = panel(&bench, MAIN, 1);
+        bench.app.workspace.focus(MAIN, id);
+        let area = plot(&bench.pass(MAIN, Vec::new()).0, 0);
+        let pointer = pos2(area.right() - 0.4, 375.0);
+        bench.pass(MAIN, vec![Event::PointerMoved(pointer)]);
+        let expected = "Peak window 0.999333 to 0.999980 s";
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let shown = texts(&shapes).join(" ");
+        assert!(shown.contains(expected), "{shown}");
+        assert!(shown.contains("Cursor"), "{shown}");
+        assert!(
+            heard(&mut bench, MAIN, "Left · Waveform")
+                .1
+                .contains(expected)
+        );
+        // A linked window projects the cursor, but uses its own pixel and visible blocks.
+        bench.size = Some(vec2(330.0, 420.0));
+        bench.scale = 1.125;
+        let (_, spoken, shown) = heard(&mut bench, 2, "Left · Waveform");
+        assert!(
+            shown.join(" ").replace('\u{a0}', " ").contains(expected),
+            "{shown:?}"
+        );
+        assert!(spoken.contains(expected), "{spoken}");
+        bench.size = Some(vec2(440.0, 500.0));
+        bench.scale = 1.25;
+        let mut frames = walk(&mut bench, Key::ArrowRight);
+        assert_eq!(frames.pop().unwrap().frame, 47_999);
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        assert!(texts(&shapes).join(" ").contains(expected));
+        assert_eq!(bench.app.cursor.unwrap().panel, id);
+        assert!(
+            heard(&mut bench, MAIN, "Left · Waveform")
+                .1
+                .contains(expected)
+        );
     }
 
     #[test]
