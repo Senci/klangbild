@@ -122,6 +122,12 @@ fn each_task_has_what_the_design_asks_for() {
         panic!("one bare window")
     };
     assert_eq!((list(tile), *size), (vec![graph], [260.0, 160.0]));
+    let curves = |view: &View| match view {
+        View::Spectrum(it) => [it.live, it.mean, it.max],
+        _ => [false; 3],
+    };
+    assert_eq!(curves(&tile[0]), [false, true, true]);
+    assert_eq!(curves(&mix[0]), [true; 3]);
 }
 
 /// Keeps what it is sent.
@@ -187,6 +193,8 @@ fn going_through_all_layouts_asks_for_other_pictures_and_nothing_else() {
 fn a_capture_goes_on_while_another_layout_is_shown() {
     for is_modified in [false, true] {
         let mut bench = Bench::new(&format!("tasks-capture-{is_modified}"));
+        // As large as it was built, so that not even its size makes a draft of it.
+        bench.size = Some(vec2(1000.0, 760.0));
         bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
         bench.run(layout("Master"));
         let id = panel(&bench, MAIN, 0);
@@ -195,6 +203,8 @@ fn a_capture_goes_on_while_another_layout_is_shown() {
             bench.settle();
         }
         let job = bench.feed_lock().live.references.start(id, None);
+        let master = bench.app.document.current().clone();
+        assert_eq!(master.working() == builtin("Master").unwrap(), !is_modified);
         bench.run(layout("Overview"));
         assert!(bench.feed_lock().live.references.running.is_some());
 
@@ -301,6 +311,13 @@ fn a_layout_without_controls_says_how_to_get_them_back() {
     bench.settle();
     assert!(has_controls(&mut bench));
 
+    // It is said once, when they go away.
+    bench.act(Action::ResetLayout);
+    bench.app.notice = None;
+    bench.run(layout("Tile"));
+    assert!(!has_controls(&mut bench));
+    assert_eq!(bench.notice(), "");
+    bench.act(Action::BareMode);
     // Others say nothing.
     bench.app.notice = None;
     for name in ["Mix", "Tile"] {
@@ -412,17 +429,18 @@ fn seen(shapes: &[ClippedShape]) -> Vec<(Rect, String)> {
 fn every_layout_is_usable_in_small_windows() {
     // The first ones are 640 x 480 pixels at the scales 1, 1.25 and 2.
     let sizes = [
-        [640.0, 480.0],
-        [512.0, 384.0],
-        [320.0, 240.0],
-        [1440.0, 900.0],
+        ([640.0, 480.0], 1.0),
+        ([512.0, 384.0], 1.25),
+        ([320.0, 240.0], 2.0),
+        ([1440.0, 900.0], 1.0),
     ];
     for name in ["Mix", "Bass", "Master", "File audit"] {
-        for size in sizes {
+        for (size, scale) in sizes {
             for headers in [Headers::Shown, Headers::Hover, Headers::Hidden] {
                 let mut bench = Bench::new("tasks-small");
                 bench.app.document.settings.appearance.headers = headers;
                 bench.size = Some(vec2(size[0], size[1]));
+                bench.scale = scale;
                 bench.run(layout(name));
                 let saved = bench.app.workspace.capture().arrangement();
                 signal(&mut bench);
@@ -446,7 +464,11 @@ fn every_layout_is_usable_in_small_windows() {
                     "Mix" => assert!(whole("L") && whole("R"), "{case}: {all:?}"),
                     "Master" => assert!(whole("Use the next 30 s"), "{case}: {all:?}"),
                     "File audit" => {
-                        assert!(has("Audit an audio file") && whole("Browse"), "{case}");
+                        assert!(has("Audit an audio file"), "{case}");
+                        // With all of the button around it, and the margin of the panel.
+                        let browse = all.iter().find(|(_, text)| text == "Browse");
+                        let is_whole = browse.is_some_and(|it| it.0.bottom() + 14.0 <= size[1]);
+                        assert!(is_whole, "{case}: {all:?}");
                         assert!(whole("Analyse a file"), "{case}: {all:?}");
                     }
                     _ => {}

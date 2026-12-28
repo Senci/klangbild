@@ -177,13 +177,7 @@ impl Document {
     /// Records the arrangement on screen as the draft of the current layout.
     pub fn record(&mut self, layout: Layout) {
         let current = self.current_mut();
-        if layout == current.saved {
-            // The same, but with the panels that are on screen now.
-            current.saved = layout;
-            current.draft = None;
-        } else {
-            current.draft = Some(layout);
-        }
+        current.draft = (layout != current.saved).then_some(layout);
     }
 
     /// Changes a panel of a layout that is not on screen, and returns the name of that layout.

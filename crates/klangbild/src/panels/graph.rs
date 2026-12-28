@@ -2731,4 +2731,41 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_short_fft_takes_no_average_over_from_the_source_before() {
+        let mut bench = Bench::new("graph-short");
+        bench.app.document.settings.appearance.headers = Headers::Hidden;
+        bench.arrange(alone(graph(json!({}))));
+        let id = panel(&bench, MAIN, 0);
+        for (epoch, level) in [(1, -20.0), (2, -50.0)] {
+            bench.feed(vec![named("Deck", epoch, Channels::Stereo)]);
+            let rows = (0..200).map(|index| {
+                let centre = 512 + index * 512;
+                EngineEvent::Spectrum(row_with(epoch, centre, 513, &[Projection::Stereo], |_| {
+                    level
+                }))
+            });
+            bench.feed(rows.collect());
+        }
+        bench.act(Action::Freeze);
+        // The first row of a source is only half a window, and just one hop, after its beginning.
+        for (frame, is_ready) in [(300, false), (511, false), (1100, false), (60_000, true)] {
+            let moment = at(&bench, 2, frame);
+            put(&mut bench, id, moment, Some(1500.0));
+            bench.pass(MAIN, Vec::new());
+            let text = said(&bench.pass(MAIN, Vec::new()).0);
+            assert!(text.contains("\u{2212}50.0 dBFS"), "{frame}: {text}");
+            assert_eq!(
+                text.contains("mean \u{2212}50.0 dB"),
+                is_ready,
+                "{frame}: {text}"
+            );
+            assert_eq!(
+                text.contains("mean not ready"),
+                !is_ready,
+                "{frame}: {text}"
+            );
+        }
+    }
 }
