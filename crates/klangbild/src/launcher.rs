@@ -27,6 +27,8 @@ struct Entry {
     title: String,
     /// Shown on the right: its shortcut, or what kind of thing it is.
     detail: String,
+    /// What of that is left where there is no room for all.
+    short: String,
     command: Command,
     /// Whether it would do something now. If not, the detail says why.
     ready: bool,
@@ -190,8 +192,14 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
         let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
         galley.size().x
     };
-    let fits = width(&entry.title, font::body()) + width(&entry.detail, font::label()) <= room;
-    let detail = if fits {
+    let title = width(&entry.title, font::body());
+    let fits = |detail: &str| title + width(detail, font::label()) <= room;
+    let text = if fits(&entry.detail) || entry.short.is_empty() {
+        &entry.detail
+    } else {
+        &entry.short
+    };
+    let detail = if fits(text) {
         room
     } else if entry.ready {
         0.0
@@ -203,7 +211,7 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
         rect.right_center() - vec2(10.0, 0.0),
         Align2::RIGHT_CENTER,
         detail,
-        if detail > 0.0 { &entry.detail } else { "" },
+        if detail > 0.0 { text } else { "" },
         font::label(),
         tokens.text_faint,
     );
@@ -225,6 +233,95 @@ fn row(ui: &mut Ui, look: &Look, entry: &Entry, selected: bool) -> egui::Respons
         color,
     );
     response
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::{
+        app::tests::Bench,
+        cursor::tests::texts,
+        layout::{BUILTIN, MAIN},
+    };
+
+    fn found(bench: &Bench, query: &str) -> Vec<Entry> {
+        let feed = bench.feed_lock();
+        search(query, &bench.app, MAIN, &feed.live)
+    }
+
+    fn is_layout(entry: &Entry, name: &str) -> bool {
+        matches!(&entry.command, Command::Layout(it) if it == name)
+    }
+
+    #[test]
+    fn the_exact_name_of_a_layout_comes_first() {
+        let mut bench = Bench::new("palette-exact");
+        // Also names that are words of actions, or the key of one.
+        for name in ["Freeze", "L", "Tëst Ünit"] {
+            bench.run(Command::SaveAs(name.to_owned()));
+        }
+        let names = BUILTIN.into_iter().chain(["Freeze", "L", "Tëst Ünit"]);
+        for name in names {
+            for query in [
+                name.to_owned(),
+                name.to_lowercase(),
+                format!(" {} ", name.to_uppercase()),
+            ] {
+                let all = found(&bench, &query);
+                let titles: Vec<_> = all.iter().take(3).map(|it| &it.title).collect();
+                assert!(is_layout(&all[0], name), "{query:?}: {titles:?}");
+            }
+        }
+        // A part of a name changes nothing for others.
+        let first = &found(&bench, "freez")[0];
+        assert!(matches!(first.command, Command::Action(Action::Freeze)));
+    }
+
+    #[test]
+    fn layouts_show_their_shortcut() {
+        let mut bench = Bench::new("palette-keys");
+        let keys: Vec<_> = (0..9)
+            .map(|it| bench.app.keys(Action::Layout(it)))
+            .collect();
+        assert!(keys.iter().all(|it| !it.is_empty()), "{keys:?}");
+        let all = found(&bench, "layout");
+        for (index, layout) in bench.app.document.layouts.iter().enumerate() {
+            let entry = all.iter().find(|it| is_layout(it, &layout.name)).unwrap();
+            match keys.get(index) {
+                Some(keys) => assert!(entry.detail.ends_with(&keys[..]), "{}", entry.detail),
+                // The tenth has none, and does not name another one.
+                None => assert!(!entry.detail.contains("Ctrl"), "{}", entry.detail),
+            }
+        }
+        // It stays where there is no room for the words beside it.
+        for width in [900.0, 300.0] {
+            bench.size = Some(vec2(width, 600.0));
+            bench
+                .app
+                .commands
+                .push(Command::Action(Action::CommandPalette));
+            for _ in 0..3 {
+                bench.pass(MAIN, Vec::new());
+            }
+            let typed = egui::Event::Text("Mix".to_owned());
+            bench.pass(MAIN, vec![typed]);
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let place = bench
+                .app
+                .document
+                .layouts
+                .iter()
+                .position(|it| it.name == "Mix");
+            let expected = &keys[place.unwrap()];
+            let shown = texts(&shapes).join("|");
+            assert!(
+                shown.contains(&expected[..]),
+                "{width}: {expected} in {shown}"
+            );
+            bench.app.overlay = None;
+            bench.settle();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -302,26 +399,34 @@ fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
         let found = Entry {
             title: entry.title.to_owned(),
             detail,
+            short: String::new(),
             command: Command::Action(action),
             ready: obstacle.is_none(),
         };
         Some((score, found))
     });
-    let layouts = app.document.layouts.iter().map(|layout| Entry {
-        title: format!("Layout: {}", layout.name),
-        detail: if layout.name == app.document.current().name {
-            "Current".to_owned()
+    let layouts = app.document.layouts.iter().enumerate();
+    let layouts = layouts.map(|(index, layout)| {
+        let about = if layout.name == app.document.current().name {
+            "Current"
         } else if layout.builtin {
-            purpose(&layout.name).to_owned()
+            purpose(&layout.name)
         } else {
-            String::new()
-        },
-        command: Command::Layout(layout.name.clone()),
-        ready: true,
+            ""
+        };
+        let keys = app.layout_keys(index);
+        Entry {
+            title: format!("Layout: {}", layout.name),
+            detail: format!("{about}  {keys}").trim().to_owned(),
+            short: keys,
+            command: Command::Layout(layout.name.clone()),
+            ready: true,
+        }
     });
     let sources = live.sources.iter().map(|source| Entry {
         title: format!("Source: {}", source_name(&live.sources, source)),
         detail: kind_label(source.kind).to_owned(),
+        short: String::new(),
         command: Command::Source(source.id.clone()),
         ready: true,
     });
@@ -330,8 +435,14 @@ fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
         .chain(sources)
         .filter_map(|entry| Some((fuzzy(query, &entry.title)?, entry)));
     let mut scored: Vec<(usize, Entry)> = actions.chain(named).collect();
-    // Stable, so equal matches keep the order of the registry.
-    scored.sort_by_key(|(score, entry)| (!entry.ready, *score));
+    // Who types all of a name means that layout. Stable, so equal matches keep the order of the
+    // registry.
+    let wanted = query.trim().to_lowercase();
+    let is_named = |entry: &Entry| match &entry.command {
+        Command::Layout(name) => name.trim().to_lowercase() == wanted,
+        _ => false,
+    };
+    scored.sort_by_key(|(score, entry)| (!is_named(entry), !entry.ready, *score));
     scored.into_iter().map(|(_, entry)| entry).collect()
 }
 

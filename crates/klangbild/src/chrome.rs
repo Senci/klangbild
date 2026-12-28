@@ -610,11 +610,7 @@ fn layout_items(app: &mut App, ui: &mut Ui, look: &Look) {
                 heading(ui, look, title);
                 for index in group {
                     let layout = &layouts[index];
-                    let keys = if index < 9 {
-                        app.keys(Action::Layout(index))
-                    } else {
-                        String::new()
-                    };
+                    let keys = app.layout_keys(index);
                     let changed = if layout.is_modified() { " *" } else { "" };
                     let check = (layout.name == current).then_some(Icon::Check);
                     let label = format!("{}{changed}", layout.name);
@@ -657,6 +653,15 @@ impl App {
     /// The shortcut of an action as text, or nothing.
     pub fn keys(&self, action: Action) -> String {
         self.keymap.text(action)
+    }
+
+    /// The shortcut of a layout by its place in the list. Only the first ones have one.
+    pub fn layout_keys(&self, index: usize) -> String {
+        if index < 9 {
+            self.keys(Action::Layout(index))
+        } else {
+            String::new()
+        }
     }
 
     /// Whether an action would do anything right now.
