@@ -16,7 +16,7 @@ use crate::{
 
 /// Powers of all levels that a ring can store. `10^(level / 10)` for each bin of so many rows would
 /// take longer than everything else in a frame.
-static POWERS: LazyLock<Vec<f32>> = LazyLock::new(|| {
+pub static POWERS: LazyLock<Vec<f32>> = LazyLock::new(|| {
     let power = |stored| 10f32.powf(dequantize(stored as f32) / 10.0);
     (0..=u32::from(u16::MAX)).map(power).collect()
 });
@@ -519,5 +519,28 @@ mod tests {
         let partition = Partition::new(axis, 100, 1025, RATE);
         let names = [2, 43, 64, 437].map(|bin| partition.name(bin));
         assert_eq!(names, ["47 Hz", "1.01 kHz", "1.5 kHz", "10.24 kHz"]);
+    }
+
+    #[test]
+    fn both_limits_belong_to_the_range_of_a_graph() {
+        use crate::settings::Scale;
+        let (mut lost, mut checked) = ([0; 2], 0);
+        for size in [1024, 2048, 4096, 8192] {
+            let step = 48_000.0 / size as f32;
+            for scale in [Scale::Log, Scale::Linear] {
+                for low in (1..size / 8).step_by(3) {
+                    for high in [low * 2, low * 3 + 1, size / 2] {
+                        let axis = FrequencyAxis::new(scale, low as f32 * step, high as f32 * step);
+                        for columns in [31, 480, 1333] {
+                            let partition = Partition::new(axis, columns, size / 2 + 1, 48_000);
+                            lost[0] += usize::from(partition.inside(0).start != low);
+                            lost[1] += usize::from(partition.inside(columns - 1).end != high + 1);
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(lost, [0, 0], "of {checked}");
     }
 }

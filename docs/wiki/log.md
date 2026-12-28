@@ -275,3 +275,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Opus 5.6 fixed them, one undo step per drag, and layout names in the palette.
 - The lead ran 10 of Astra's cases on the final code, with one call adapted to its new signature, and repeated the wrong-layout case, the palette and the smallest window in the real app with a copy of real settings.
 - These last fixes have not been read by a second model.
+
+## 2026-12-28 | release | Contrast, tilt and exact readings
+
+- Opus 5.6 built contrast and tilt. Astra 6.3 passed the colours, the split shares and the last layout fixes, but blocked the release: picture and pointer could disagree by one pixel, squeezed pictures named the wrong note or time, and tones exactly at the ends of the range faded. The last two were in released versions.
+- The lead had reported no remaining level error after a check that only looked for the loudest pixel nearby. That was wrong; the check now looks at every pixel.
+- Opus 5.6 fixed all three. In the lead's check, 36 combinations of tone, range, size and scale each have exactly one pixel that reads the tone, with its level, frequency and note. Astra's cases for the pointer pass unchanged; those for the shader need the old interface and were not run.
+- The new table and readings have not been read by a second model.

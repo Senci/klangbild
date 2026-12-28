@@ -16,7 +16,8 @@ sources:
 
 ## Next
 
-- [ ] Second reading of the split share fix and of the last fixes to the task layouts, together with the next feature
+- [ ] Second reading of the shared pixel table and the pointer's new readings, together with the next feature
+- [ ] The waveform's reading gives the time of the pixel, not of the peak: up to half a pixel column off, about 0.11 s at 40 s and 180 px
 - [ ] A reference that arrives during a drag splits that drag into two undo steps
 - [ ] An older version that saves newer settings turns changed built-in layouts into own ones; it makes a backup first
 - [ ] A small window moves floating groups for good
@@ -29,7 +30,7 @@ sources:
 
 Order and acceptance checks: [product design](../research/product-design.md).
 
-- [ ] Contrast and tilt controls, attack detection, local beat grid
+- [ ] Attack detection, local beat grid
 
 ## Later
 
@@ -40,6 +41,8 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Contrast and tilt for the colours of spectrogram, Mel, bass and the Mid + Side blend
+- [x] The pointer names the bin and the row that a level comes from
 - [x] Layouts by task: Mix, Bass, Master, File audit and Tile
 - [x] References: compare the input with a captured or analysed track, per third octave
 - [x] Musical note, octave and cents for the crosshair frequency

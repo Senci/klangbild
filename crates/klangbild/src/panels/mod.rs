@@ -3,6 +3,7 @@
 mod audit;
 #[cfg(test)]
 pub mod bass;
+mod colours;
 pub mod compare;
 mod graph;
 mod history;
@@ -149,6 +150,7 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
     let Some(cursor) = cursor.filter(|it| it.reaches(panel.id, panel.linked)) else {
         return Mark::default();
     };
+    let cursor = &cursor.seen_from(panel.id);
     match &panel.view {
         View::Spectrogram(view) => spectrum::mark(view, Layer::Stft, signal, cursor),
         View::Mel(view) => spectrum::mark(view, Layer::Mel, signal, cursor),
@@ -300,7 +302,7 @@ pub fn step(
         View::Bass(view) => Some(spectrum::step(&view.0, Layer::Bass, signal, from, side)),
         View::Spectrum(view) => {
             let own = cursor.filter(|it| it.reaches(panel.id, panel.linked));
-            let set = own.and_then(|it| it.moment);
+            let set = own.and_then(|it| it.seen_from(panel.id).moment);
             Some(graph::step(view, signal, from, set, side))
         }
         View::Waveform(view) => Some((waveform::step(view, signal, from, side), None)),
@@ -525,13 +527,12 @@ pub fn held_sources(drawn: &[&Panel], live: &Live, cursor: Option<&Cursor>) -> (
     (text, current)
 }
 
-/// Names the channel in a picture, if it is not the usual one and no header does it.
-fn name_channel(ui: &Ui, plot: Rect, name: Option<&str>, cx: &PanelCx<'_>) {
-    if let Some(name) = name.filter(|_| !cx.titled) {
-        let at = plot.min + vec2(6.0, 6.0);
-        let name = Readout::new(name);
-        tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, plot);
-    }
+/// Names the channel in a picture, if it is not the usual one and no header does it. Returns where.
+fn name_channel(ui: &Ui, plot: Rect, name: Option<&str>, cx: &PanelCx<'_>) -> Option<Rect> {
+    let name = name.filter(|_| !cx.titled)?;
+    let at = plot.min + vec2(6.0, 6.0);
+    let name = Readout::new(name);
+    Some(tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, plot))
 }
 
 /// Why channel selection is unavailable for this view.
@@ -674,6 +675,8 @@ struct Readout(Vec<Item>);
 #[derive(Clone, Debug, PartialEq)]
 struct Item {
     text: String,
+    /// The same in fewer letters, for where there is too little room.
+    short: Option<String>,
     /// What says more about it, and goes first if there is too little room.
     details: Vec<String>,
     room: Room,
@@ -712,6 +715,7 @@ impl Readout {
     fn push(&mut self, text: impl Into<String>, room: Room) {
         self.0.push(Item {
             text: text.into(),
+            short: None,
             details: Vec::new(),
             room,
         });
@@ -721,6 +725,13 @@ impl Readout {
     fn detail(&mut self, text: impl Into<String>) {
         if let Some(last) = self.0.last_mut() {
             last.details.push(text.into());
+        }
+    }
+
+    /// Gives what was added last a shorter form.
+    fn short(&mut self, text: impl Into<String>) {
+        if let Some(last) = self.0.last_mut() {
+            last.short = Some(text.into());
         }
     }
 
@@ -756,6 +767,14 @@ impl Readout {
             self.0.iter_mut().for_each(|item| item.details.clear());
             return true;
         }
+        if self.0.iter().any(|item| item.short.is_some()) {
+            for item in &mut self.0 {
+                if let Some(short) = item.short.take() {
+                    item.text = short;
+                }
+            }
+            return true;
+        }
         let least = self.0.iter().map(|item| item.room).max();
         let least = least.filter(|room| *room != Room::Kept);
         let at = least.and_then(|room| self.0.iter().position(|item| item.room == room));
@@ -769,7 +788,27 @@ impl Readout {
 ///
 /// If that is higher than the picture, it says less. What is still too long after that ends with an
 /// ellipsis, which can only be the name of a source.
-fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, readout: &Readout, bounds: Rect) {
+fn tag(
+    ui: &Ui,
+    look: &Look,
+    at: egui::Pos2,
+    anchor: Align2,
+    readout: &Readout,
+    bounds: Rect,
+) -> Rect {
+    tag_beside(ui, look, at, anchor, readout, bounds, None)
+}
+
+/// The same, but it makes way for something that has to stay in sight, if there is room for both.
+fn tag_beside(
+    ui: &Ui,
+    look: &Look,
+    at: egui::Pos2,
+    anchor: Align2,
+    readout: &Readout,
+    bounds: Rect,
+    other: Option<Rect>,
+) -> Rect {
     let room = bounds.size() - vec2(22.0, 16.0);
     let mut readout = readout.clone();
     let mut galley = wrapped(ui, look, &readout, room.x, usize::MAX);
@@ -781,7 +820,28 @@ fn tag(ui: &Ui, look: &Look, at: egui::Pos2, anchor: Align2, readout: &Readout, 
         let lines = (room.y / line).max(1.0) as usize;
         galley = wrapped(ui, look, &readout, room.x, lines);
     }
-    boxed(ui, look, at, anchor, galley, bounds);
+    let Some(other) = other else {
+        return boxed(ui, look, at, anchor, galley, bounds);
+    };
+    let beside = bounds.with_min_x(other.right() - 2.0);
+    let below = bounds.with_min_y(other.bottom() - 2.0);
+    let free = |text: egui::Vec2| {
+        [bounds, beside, below].into_iter().find(|bounds| {
+            let place = place_box(at, anchor, text, *bounds);
+            !place.intersects(other) && bounds.contains_rect(place)
+        })
+    };
+    let mut fits = free(galley.size());
+    // Rather say less than cover it, but if that does not help either, say all.
+    let mut less = readout;
+    while fits.is_none() && less.shorten() {
+        let shorter = wrapped(ui, look, &less, room.x, usize::MAX);
+        fits = free(shorter.size());
+        if fits.is_some() {
+            galley = shorter;
+        }
+    }
+    boxed(ui, look, at, anchor, galley, fits.unwrap_or(bounds))
 }
 
 fn wrapped(
@@ -842,21 +902,12 @@ fn label(ui: &Ui, look: &Look, area: Rect, corner: Align2, text: &str) {
     boxed(ui, look, at, corner, galley, area);
 }
 
-fn boxed(
-    ui: &Ui,
-    look: &Look,
-    at: egui::Pos2,
-    anchor: Align2,
-    galley: std::sync::Arc<egui::Galley>,
-    bounds: Rect,
-) {
-    let tokens = look.tokens;
-    let size = galley.size() + vec2(14.0, 8.0);
-    let mut rect = anchor.anchor_size(at, size);
-    // Keep it inside the panel.
+/// Where a label with a text of this size goes. It stays inside of the bounds.
+fn place_box(at: egui::Pos2, anchor: Align2, text: egui::Vec2, bounds: Rect) -> Rect {
+    let rect = anchor.anchor_size(at, text + vec2(14.0, 8.0));
     let push =
         |low: f32, high: f32, min: f32, max: f32| (min - low).max(0.0) - (high - max).max(0.0);
-    rect = rect.translate(vec2(
+    rect.translate(vec2(
         push(
             rect.left(),
             rect.right(),
@@ -869,7 +920,19 @@ fn boxed(
             bounds.top() + 4.0,
             bounds.bottom() - 4.0,
         ),
-    ));
+    ))
+}
+
+fn boxed(
+    ui: &Ui,
+    look: &Look,
+    at: egui::Pos2,
+    anchor: Align2,
+    galley: std::sync::Arc<egui::Galley>,
+    bounds: Rect,
+) -> Rect {
+    let tokens = look.tokens;
+    let rect = place_box(at, anchor, galley.size(), bounds);
     ui.painter().rect(
         rect,
         5.0,
@@ -880,6 +943,7 @@ fn boxed(
     // Centred text begins left of its origin.
     let at = rect.min + vec2(7.0, 4.0) - galley.rect.min.to_vec2();
     ui.painter().galley(at, galley, Color32::PLACEHOLDER);
+    rect
 }
 
 /// Physical size of a rectangle, matching the viewport egui gives to paint callbacks.
@@ -1256,6 +1320,8 @@ pub mod tests {
         let mut blended = linear.clone();
         blended.mid_side = true;
         views.push(View::Spectrogram(blended));
+        (linear.tilt, linear.contrast) = (3.0, 0.5);
+        views.push(View::Spectrogram(linear.clone()));
         linear.seconds = 1.0;
         views.push(View::Mel(linear));
 

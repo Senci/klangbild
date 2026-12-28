@@ -1613,6 +1613,9 @@ impl App {
                 let Some(panel) = panel else { return };
                 let to = panels::step(panel, live, self.cursor.as_ref(), side);
                 let Some((moment, hz)) = to else { return };
+                // What is found there is known once the panel is drawn. Until then the others keep
+                // what they have, so that they move once and not twice.
+                let before = self.cursor.filter(|cursor| cursor.panel == panel.id);
                 self.cursor = Some(Cursor {
                     moment,
                     hz,
@@ -1620,6 +1623,7 @@ impl App {
                     window: number,
                     linked: panel.linked,
                     by_key: true,
+                    found: before.map(Cursor::kept).unwrap_or_default(),
                 });
                 self.redraw_marks(ctx, live);
             }

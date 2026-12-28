@@ -263,6 +263,7 @@ impl Viewer<'_> {
         link.mark = scene.mark;
         link.note = panels::note(panel, self.cx.live, &scene, told);
         link.scene = scene;
+        link.look_again(id);
         panels::show(&mut content, rect, panel, &mut self.cx);
         // The panel under the pointer has just moved the cursor.
         let link = &self.cx.link;

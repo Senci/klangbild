@@ -1669,6 +1669,7 @@ mod tests {
                 }),
                 hz: Some([1500.0; 2]),
                 by_key: true,
+                found: Default::default(),
             });
         }
 

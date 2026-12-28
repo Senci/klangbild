@@ -90,7 +90,7 @@ fn said(shapes: &[ClippedShape]) -> Vec<String> {
         .into_iter()
         .map(|it| it.replace('\u{a0}', " "));
     let mut texts = texts.map(|it| it.replace("   ", "\n"));
-    let found = texts.find(|it| it.contains("Hz\n"));
+    let found = texts.find(|it| it.contains("Hz\n") || it.contains("cents)\n"));
     found.map_or_else(Vec::new, |it| it.split('\n').map(str::to_owned).collect())
 }
 
@@ -113,6 +113,7 @@ fn put(bench: &mut Bench, panel: PanelId, moment: Moment, hz: f32) {
         window: MAIN,
         linked: true,
         by_key: true,
+        found: Default::default(),
     });
 }
 
@@ -289,13 +290,24 @@ fn the_pointer_reads_what_its_column_has_everywhere() {
                             Some(low + (high - low) * place.fract())
                         });
                         let time = number_in(parts.last().unwrap());
-                        let wanted = -(end as f64 - (from + to) / 2.0) / 48_000.0;
+                        // Beside the first and the last row the level is that of the row.
+                        let nearest = place.clamp(0.0, (count - 1) as f64);
+                        let is_held = loudest.is_none() && expected.is_some() && place != nearest;
+                        let wanted = if is_held {
+                            HALF as f64 + nearest * HOP as f64
+                        } else {
+                            (from + to) / 2.0
+                        };
+                        let wanted = -(end as f64 - wanted) / 48_000.0;
                         assert!(
                             (time - wanted).abs() < 0.0062 + span / pixels as f64 / 48_000.0,
                             "{case} {wanted}"
                         );
                         let is_right = match expected {
-                            Some(level) => (number_in(&parts[1]) - level).abs() < 0.07,
+                            Some(level) => {
+                                let read = parts.iter().find(|it| it.contains("dBFS"));
+                                read.is_some_and(|it| (number_in(it) - level).abs() < 0.07)
+                            }
                             None => parts[1] == "not analysed before the freeze",
                         };
                         if !is_right {
@@ -815,7 +827,7 @@ fn channels_sources_and_mono_follow_the_same_rules() {
             } else {
                 second
             };
-            assert!(value.1.starts_with(name.unwrap_or("1")), "{value:?}");
+            assert!(value.1.starts_with(name.unwrap_or("between ")), "{value:?}");
         }
         bench.act(Action::HideCursor);
     }
@@ -1442,10 +1454,22 @@ fn beyond_the_last_bin_the_reading_names_that_bin() {
                 bench.pass(MAIN, vec![Event::PointerMoved(to)]);
                 let read = said(&bench.pass(MAIN, Vec::new()).0);
                 let hz = bench.app.cursor.unwrap().hz.unwrap()[0];
-                let is_beyond = hz > centre;
+                // The bin itself is in one pixel, and all above that is beyond it.
+                let hz_at = |pixel: f32| {
+                    let up = 1.0 - pixel / plot.height();
+                    if scale == "log" {
+                        20.0 * 15f32.powf(up)
+                    } else {
+                        20.0 + 280.0 * up
+                    }
+                };
+                assert!((hz_at(pixel as f32 + 0.5) - hz).abs() < 0.01);
+                let is_beyond = hz_at(pixel as f32 + 1.0) > centre;
+                let is_own = !is_beyond && hz_at(pixel as f32) >= centre;
                 let name = format!("nearest bin {last}");
                 assert_eq!(read[0] == name, is_beyond, "{rate} {scale} {hz}: {read:?}");
-                if is_beyond {
+                assert_eq!(read[0] == last, is_own, "{rate} {scale} {hz}: {read:?}");
+                if is_beyond || is_own {
                     let level = number_in(&read[1]) as f32;
                     assert!((level - rises("bass", centre)).abs() < 0.06, "{read:?}");
                 }
@@ -1866,13 +1890,33 @@ fn a_bass_reading_has_the_note_of_the_frequency_that_it_names() {
             let (shapes, _) = bench.pass(MAIN, Vec::new());
             let plot = picture(&shapes, 0);
             let last = f64::from(rate) * (bass_bins(rate) - 1) as f64 / BASS_FFT_SIZE as f64;
-            let mut seen = [0; 2];
-            for y in (0..plot.height() as usize).step_by(5) {
+            let mut seen = [0; 3];
+            for y in 0..plot.height() as usize {
                 // Beside the tip at the bottom of a new window.
                 let to = pos2(plot.left() + 200.0, plot.top() + y as f32 + 0.5);
                 bench.pass(MAIN, vec![Event::PointerMoved(to)]);
                 let (shapes, _) = bench.pass(MAIN, Vec::new());
                 let read = said(&shapes);
+                let step = f64::from(rate) / BASS_FFT_SIZE as f64;
+                // Between two bins only the cursor has a note, and it says that it is the cursor's.
+                if let Some(range) = read[0].strip_prefix("between ") {
+                    let hz = f64::from(bench.app.cursor.unwrap().hz.unwrap()[0]);
+                    let (range, cursor) = range.split_once(", Cursor ").unwrap();
+                    let (low, high) = range.split_once(" and ").unwrap();
+                    let bin = (hz / step).floor();
+                    assert!((number_in(low) - bin * step).abs() < 0.06, "{hz} {read:?}");
+                    assert!(
+                        (number_in(high) - (bin + 1.0) * step).abs() < 0.06,
+                        "{hz} {read:?}"
+                    );
+                    let (cursor, note) = cursor.split_once(" (").unwrap();
+                    assert!((number_in(cursor) - hz).abs() < 0.06, "{hz} {read:?}");
+                    let (found, expected) = (key_in(note), key(hz));
+                    let apart = (100 * (found.0 - expected.0) + found.1 - expected.1).abs();
+                    assert!(apart <= 1 && read.len() == 3, "{hz} {read:?}");
+                    seen[2] += 1;
+                    continue;
+                }
                 let [name, _, note, _] = &read[..] else {
                     panic!(
                         "{rate} {scale} {y} of {plot:?}: {read:?} {:?}",
@@ -1880,9 +1924,24 @@ fn a_bass_reading_has_the_note_of_the_frequency_that_it_names() {
                     );
                 };
                 let hz = f64::from(bench.app.cursor.unwrap().hz.unwrap()[0]);
-                let is_beyond = hz > last;
-                assert_eq!(name.starts_with("nearest bin"), is_beyond, "{read:?}");
-                let named = if is_beyond { last } else { hz };
+                let is_beyond = name.starts_with("nearest bin");
+                assert!(!is_beyond || hz > last, "{read:?}");
+                // The bin that is in this pixel, which is half a pixel away at most.
+                let named = if is_beyond {
+                    last
+                } else {
+                    (hz / step).round() * step
+                };
+                let half = if scale == "log" {
+                    hz * 15f64.ln()
+                } else {
+                    280.0
+                } / f64::from(plot.height())
+                    / 2.0;
+                assert!(
+                    is_beyond || (named - hz).abs() < half * 1.01,
+                    "{hz} {read:?}"
+                );
                 let (found, expected) = (key_in(note), key(named));
                 let apart = (100 * (found.0 - expected.0) + found.1 - expected.1).abs();
                 assert!(apart <= 1, "{rate} {named}: {read:?} {expected:?}");
@@ -1894,7 +1953,11 @@ fn a_bass_reading_has_the_note_of_the_frequency_that_it_names() {
                 assert!(spoken, "{read:?} {:?}", bench.spoken);
                 seen[usize::from(is_beyond)] += 1;
             }
-            assert!(seen[0] > 100 && (seen[1] > 0 || rate < 100_000), "{seen:?}");
+            // On a slope the pixel of a bin can show a level on the way to the next one.
+            assert!(
+                seen[0] > 8 && seen[2] > 100 && (seen[1] > 0 || rate < 100_000),
+                "{seen:?}"
+            );
         }
     }
 }
@@ -1934,7 +1997,9 @@ fn a_cursor_from_elsewhere_is_told_with_its_note_in_a_bass_view() {
     );
     let own = value(&bench, "Bass: ");
     assert!(
-        own.starts_with("100.4 Hz, \u{2212}23.0 dBFS, G2 +42 cents"),
+        own.starts_with(
+            "between 99.6 and 102.5 Hz, Cursor 100.4 Hz (G2 +42 cents), \u{2212}23.0 dBFS"
+        ),
         "{own}"
     );
 }

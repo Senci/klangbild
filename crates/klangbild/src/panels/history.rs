@@ -339,7 +339,7 @@ pub fn tell_size(ui: &Ui, plot: Rect, cx: &PanelCx<'_>) {
 pub const CLEARED: &str = "cleared by another FFT size";
 
 /// Says in the picture which part of it is from which channel and source, as far as nothing else
-/// does.
+/// does. Returns where it does that at the top left.
 pub fn name_parts(
     ui: &Ui,
     plot: Rect,
@@ -348,7 +348,7 @@ pub fn name_parts(
     parts: &[Part<'_>],
     ruler: bool,
     cx: &PanelCx<'_>,
-) {
+) -> Option<Rect> {
     let area = |part: &Part<'_>| {
         let [from, to] = [part.from, part.to].map(|at| axis.x(plot, at));
         Rect::from_x_y_ranges(from.max(plot.left())..=to.min(plot.right()), plot.y_range())
@@ -361,11 +361,12 @@ pub fn name_parts(
             _ => kinds.push((area(part), part.is_mono)),
         }
     }
+    let mut named = None;
     if let [(_, mono)] = kinds[..] {
-        name_channel(ui, plot, name(mono), cx);
+        named = name_channel(ui, plot, name(mono), cx);
     } else if kinds.is_empty() {
         let mono = cx.live.seen(cx.link.linked).is_mono();
-        name_channel(ui, plot, name(mono), cx);
+        named = name_channel(ui, plot, name(mono), cx);
     } else {
         let fits = |(place, _): &(Rect, bool)| place.width() >= 56.0;
         if cx.titled || kinds.iter().all(fits) {
@@ -373,7 +374,8 @@ pub fn name_parts(
                 if let Some(name) = name(*mono) {
                     let at = place.min + vec2(6.0, 6.0);
                     let name = Readout::new(name);
-                    tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, *place);
+                    let shown = tag(ui, &cx.look, at, Align2::LEFT_TOP, &name, *place);
+                    named = named.or(Some(shown));
                 }
             }
         } else {
@@ -381,11 +383,11 @@ pub fn name_parts(
                 stereo: true,
                 mono: true,
             };
-            name_channel(ui, plot, both.name(name).as_deref(), cx);
+            named = name_channel(ui, plot, both.name(name).as_deref(), cx);
         }
     }
     if ruler {
-        return;
+        return named;
     }
     for part in parts
         .iter()
@@ -393,6 +395,7 @@ pub fn name_parts(
     {
         label(ui, &cx.look, area(part), Align2::RIGHT_BOTTOM, part.name);
     }
+    named
 }
 
 /// How long ago something was, or which source it is from if nobody knows that.

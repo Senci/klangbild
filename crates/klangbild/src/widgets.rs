@@ -886,6 +886,18 @@ pub fn hertz_apart(hz: f32, step: f32) -> String {
     format!("{text} {unit}")
 }
 
+/// The range between two frequencies that are `step` Hz from each other: "1.01 and 1.03 kHz".
+pub fn hertz_between([low, high]: [f32; 2], step: f32) -> String {
+    let [low, high] = [low, high].map(|hz| hertz_apart(hz, step));
+    let (value, unit) = low.split_once(' ').unwrap_or((&low, ""));
+    let low = if high.ends_with(&format!(" {unit}")) {
+        value
+    } else {
+        &low
+    };
+    format!("{low} and {high}")
+}
+
 /// Short axis label: 500, 2k, 10k.
 pub fn hertz_short(hz: f32) -> String {
     if hz >= 1000.0 {

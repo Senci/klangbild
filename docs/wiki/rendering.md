@@ -26,7 +26,9 @@ Implemented in `crates/klangbild`. Open points are in [status](status.md).
 - **Card out of memory:** the panel says so and tries again; the app goes on. This is noted per panel, because panels that share a history have textures of their own.
 - **Late pictures:** a pass names the rows it needs. Rows overwritten before the upload are drawn as expired, never as other data.
 - **Wheel:** `wheel.rs` smooths each window by itself, because egui's smoothing cannot be cancelled.
-- **Hover:** the pointer repeats the shader's steps, so it reads what is drawn. Change both together; a test compares them on Vulkan.
+- **Pixels and bins:** `render/scan.rs` works out once, in double precision, which bins each line of pixels shows. Shader, pointer and blend take it from there, because two calculations of the same formula round differently. Every bin is in one line only; one exactly between two lines is in the upper one, and both ends of the range are included. A line never shows less than its own bins. Of equal levels the earliest row wins, then the lowest bin. The table is rebuilt only when range, scale, height, FFT size or rate change.
+- **Contrast and tilt:** they change the place in the palette, never a level. Neutral values leave every pixel as it was.
+- **Tests of picture and pointer** compare the same pixel, not the loudest of its neighbours: that hid swapped pixels.
 - **Palettes:** quiet levels recede into the background in both themes; the default range is -90 to 0 dBFS.
 - **Repaint:** only windows that show something that changed. A frozen or idle window requests no frames.
 - **Bounded frames:** ticks and bars per frame are capped, whatever the panel size. Every new panel joins the test that paints all panels at many sizes.

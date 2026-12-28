@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     axis::{FREQUENCIES, FrequencyAxis, round_values, stft_bin},
-    cursor::{Cursor, Mark, When},
+    cursor::{Cursor, Found, Mark, When},
     layout::{Panel, PanelId, Side},
     live::{Layer, Live, Missing, Peak, Signal},
     settings::{ChannelMode, Choice as _, Graph},
@@ -530,7 +530,8 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         // There is no time under the pointer. A moment that the keyboard has set stays, but only
         // where it belongs.
         let keeps = |it: &Cursor| it.panel == id || (it.by_key && it.reaches(id, linked));
-        let moment = cx.link.cursor.filter(keeps).and_then(|it| it.moment);
+        let moment = cx.link.cursor.filter(keeps);
+        let moment = moment.and_then(|it| it.seen_from(id).moment);
         let hz = axis.hz((pixel as f32 + 0.5) / width as f32);
         cx.link.point(id, moment, Some([hz, hz]));
     }
@@ -562,23 +563,38 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_TOP);
         return;
     }
+    let is_known = why.is_none() && !traces.is_empty();
+    let told = read.filter(|_| is_known).map(|pixel| {
+        let column = edges.column(pixel);
+        (column, reading(&partition, &traces, column))
+    });
+    // Linked views go to the bin that is read here. A column is much wider than what is pointed at,
+    // and its strongest bin can change all the time, so there they keep to the pointer.
+    if let Some((column, found)) = &told
+        && !bars
+        && !partition.inside(*column).is_empty()
+        && let Some((bin, _)) = found.at
+    {
+        cx.link.found(Found {
+            moment: None,
+            hz: Some(partition.hz(bin)),
+        });
+    }
     let Some(pixel) = read.filter(|_| view.readout || pointer.is_none()) else {
         cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_TOP);
         return;
     };
     ui.painter().vline(centre(pixel), plot.y_range(), line);
-    if why.is_some() || traces.is_empty() {
+    let Some((column, found)) = told else {
         cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_TOP);
         return;
-    }
-    let column = edges.column(pixel);
+    };
     if bars {
         // Which of them it is about. The dot is at the bin inside that is its peak.
         let [left, right] = ends(column);
         let area = Rect::from_x_y_ranges(left..=right, plot.y_range());
         painter.rect_filled(area, 0.0, tokens.text.gamma_multiply(CHOSEN));
     }
-    let found = reading(&partition, &traces, column);
     if let Some((bin, level)) = found.at {
         let at = pos2(x(partition.position(bin)), y(level));
         if plot.expand(1.0).contains(at) {
@@ -724,7 +740,9 @@ pub fn grid(
     let color = tokens.text_faint;
     let line = Stroke::new(1.0, tokens.grid);
     let small = font::small();
-    let levels = round_values(view.min_db, view.max_db, plot.height(), 28.0);
+    // Whole numbers, because there is no room for others.
+    let spacing = (plot.height() / (view.max_db - view.min_db)).max(28.0);
+    let levels = round_values(view.min_db, view.max_db, plot.height(), spacing);
     let decimals = levels.decimals();
     for level in levels.values {
         let share = (level - view.min_db) / (view.max_db - view.min_db);
@@ -1044,6 +1062,7 @@ mod tests {
             window: MAIN,
             linked: true,
             by_key: true,
+            found: Default::default(),
         });
     }
 
@@ -1406,6 +1425,11 @@ mod tests {
         let expected = above.bottom() - (level + 90.0) / 96.0 * above.height();
         assert!((height(&shapes) - expected).abs() < 0.2 && height(&shapes) > newest + 5.0);
         let line = lines(&shapes, above).0;
+        // It marks the bin that is read there, which is in the pixel that is pointed at.
+        let found = cursor.found.hz.unwrap();
+        assert_eq!(found % (48_000.0 / 2048.0), 0.0);
+        assert!((found / hz - 1.0).abs() < 0.5 * 666f32.ln() / below.height() + 1e-4);
+        let hz = found;
         let x = above.left() + (hz / 30.0).ln() / (20_000f32 / 30.0).ln() * above.width();
         assert!(
             line.len() == 1 && (line[0] - x).abs() <= 0.5,
@@ -2759,6 +2783,97 @@ mod tests {
                 !is_ready,
                 "{frame}: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn linked_views_go_to_the_bin_that_the_graph_reads() {
+        let (mut bench, [graph, picture]) = rising("graph-found");
+        draw_until_calm(&mut bench);
+        bench.act(Action::Freeze);
+        bench.rest();
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let above = area(&shapes);
+        let marked = |bench: &Bench| {
+            let mut panels = bench.app.workspace.panels();
+            let panel = panels.find(|it| it.id == picture).unwrap();
+            let feed = bench.feed_lock();
+            crate::panels::mark(panel, &feed.live, bench.app.cursor.as_ref())
+                .hz
+                .unwrap()[0]
+        };
+        let bin = 48_000.0 / 2048.0;
+        let mut kinds = [0; 2];
+        for x in 0..above.width() as usize {
+            let point = pos2(above.left() + x as f32 + 0.5, above.center().y);
+            bench.pass(MAIN, vec![Event::PointerMoved(point)]);
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let own = bench.app.cursor.unwrap().hz.unwrap()[0];
+            let hz = marked(&bench);
+            // It stays inside of the pixel, and is a bin if there is one.
+            let half = 666f32.ln() / above.width() / 2.0;
+            assert!((hz / own).ln().abs() <= half + 1e-4, "{own} {hz}");
+            let is_near = said(&shapes).contains("nearest bin");
+            assert_eq!(
+                hz == own || hz % bin != 0.0,
+                is_near,
+                "{own} {hz} {}",
+                said(&shapes)
+            );
+            kinds[usize::from(is_near)] += 1;
+        }
+        assert!(kinds.iter().all(|it| *it > 100), "{kinds:?}");
+        // With the keyboard as well.
+        bench.pass(MAIN, vec![Event::PointerGone]);
+        bench.app.workspace.focus(MAIN, graph);
+        // The first key only brings the cursor there.
+        bench.pass(MAIN, press(Key::ArrowUp));
+        bench.pass(MAIN, Vec::new());
+        for _ in 0..3 {
+            let before = marked(&bench);
+            bench.pass(MAIN, press(Key::ArrowRight));
+            bench.pass(MAIN, Vec::new());
+            assert_eq!(marked(&bench), before);
+            bench.pass(MAIN, press(Key::ArrowUp));
+            bench.pass(MAIN, Vec::new());
+            let own = bench.app.cursor.unwrap().hz.unwrap()[0];
+            assert!(marked(&bench) > before && (marked(&bench) / own - 1.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn levels_beside_a_narrow_range_are_whole_and_not_cut_off() {
+        for range in [[-110.0, -100.0], [-20.0, -10.0], [-95.0, -80.0]] {
+            let mut bench = Bench::new("graph-narrow");
+            let settings = json!({ "min_db": range[0], "max_db": range[1] });
+            bench.arrange(json!({ "windows": [{ "number": 1, "root":
+                { "tabs": [{ "kind": "spectrum", "settings": settings }], "active": 0 } }] }));
+            bench.size = Some([800.0, 900.0].into());
+            bench.pass(MAIN, Vec::new());
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let labels: Vec<_> = shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => {
+                        let place = text.galley.rect.translate(text.pos.to_vec2());
+                        let number = text
+                            .galley
+                            .text()
+                            .replace('\u{2212}', "-")
+                            .parse::<f32>()
+                            .ok()?;
+                        (place.right() < 40.0).then_some((number, place, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(labels.len() >= 8, "{labels:?}");
+            for (level, place, clip) in labels {
+                assert!(
+                    level.fract() == 0.0 && clip.contains_rect(place),
+                    "{level} {place:?} {clip:?}"
+                );
+            }
         }
     }
 }

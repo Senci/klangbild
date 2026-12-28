@@ -22,7 +22,20 @@ pub fn read<T: Checked>(input: &Value, issues: &mut Vec<String>) -> T {
     }
 
     let mut root = defaults;
-    overlay::<T>(&mut root, "", input, issues);
+    let mut left = Vec::new();
+    overlay::<T>(&mut root, "", input, &mut left);
+    // Limits belong together: one can be out of range only because the other one still has its
+    // default. So what was left out is tried again as long as that helps.
+    while !left.is_empty() {
+        let mut still = Vec::new();
+        overlay::<T>(&mut root, "", input, &mut still);
+        let helped = still.len() < left.len();
+        left = still;
+        if !helped {
+            break;
+        }
+    }
+    issues.append(&mut left);
     parse(&root).unwrap_or_default()
 }
 
