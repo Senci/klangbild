@@ -1200,6 +1200,12 @@ pub mod tests {
         bench.settle();
     }
 
+    /// What a panel shows of its input.
+    pub fn past(panel: &crate::layout::Panel, live: &Live, cursor: Option<&Cursor>) -> Past {
+        let scene = super::super::Scene::new(panel, live, cursor);
+        scene.compared.unwrap().input.clone().unwrap()
+    }
+
     fn graph(bench: &Bench, id: PanelId) -> Graph {
         let mut panels = bench.app.workspace.panels();
         let panel = panels.find(|it| it.id == id).unwrap();

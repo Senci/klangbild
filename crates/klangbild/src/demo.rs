@@ -1591,4 +1591,181 @@ mod tests {
             assert_eq!((past.seconds * 48_000.0) as u64, profile.frames);
         }
     }
+
+    /// A tone of 1500 Hz with another amplitude from time to time, played into a comparison.
+    struct Played {
+        bench: crate::app::tests::Bench,
+        panel: crate::layout::PanelId,
+        analyzer: Analyzer,
+        samples: Vec<f32>,
+    }
+
+    /// The band that the tone is in.
+    const TONE: usize = 17;
+
+    impl Played {
+        fn new(name: &str) -> Self {
+            use crate::cursor::tests::{named, panel};
+            let mut bench = crate::app::tests::Bench::new(name);
+            bench.ctx.enable_accesskit();
+            let settings = serde_json::json!({ "compare": true });
+            bench.arrange(serde_json::json!({ "windows": [{ "number": 1, "root": {
+                "tabs": [{ "kind": "spectrum", "settings": settings }], "active": 0
+            } }] }));
+            bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+            let panel = panel(&bench, crate::layout::MAIN, 0);
+            let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), false);
+            analyzer.observe(&bench.feed_lock().observed().unwrap().clone());
+            Self {
+                bench,
+                panel,
+                analyzer,
+                samples: Vec::new(),
+            }
+        }
+
+        /// Plays up to a frame. Returns what the engine says instead of telling it.
+        fn events(&mut self, until: usize, amplitude: impl Fn(usize) -> f32) -> Vec<Event> {
+            let mut events = Vec::new();
+            while self.samples.len() < until {
+                let from = self.samples.len();
+                let frames: [_; BLOCK] = std::array::from_fn(|index| {
+                    let at = from + index;
+                    let phase = (at % 32) as f32 * TAU / 32.0;
+                    [amplitude(at) * phase.sin(); 2]
+                });
+                self.samples.extend(frames.iter().map(|it| it[0]));
+                events.extend(self.analyzer.process(&frames, 0));
+            }
+            events
+        }
+
+        fn play(&mut self, until: usize, amplitude: impl Fn(usize) -> f32) {
+            let events = self.events(until, amplitude);
+            self.bench.feed(events);
+        }
+
+        /// Switches the comparison, as the user does.
+        fn switch(&mut self) {
+            let compare = crate::action::Action::Compare;
+            self.bench
+                .run(crate::command::Command::On(self.panel, compare));
+            let demand = self.bench.feed_lock().observed().unwrap().clone();
+            self.analyzer.observe(&demand);
+        }
+
+        fn point(&mut self, frame: Option<usize>) {
+            let era = crate::time::Era {
+                engine: 0,
+                epoch: 1,
+            };
+            self.bench.app.cursor = Some(crate::cursor::Cursor {
+                panel: self.panel,
+                window: crate::layout::MAIN,
+                linked: true,
+                moment: frame.map(|frame| crate::time::Moment {
+                    era,
+                    frame: frame as u64,
+                }),
+                hz: Some([1500.0; 2]),
+                by_key: true,
+            });
+        }
+
+        /// What the panel says at a moment, and what screen readers hear.
+        fn read(&mut self, frame: Option<usize>) -> String {
+            self.point(frame);
+            self.bench.pass(crate::layout::MAIN, Vec::new());
+            let (shapes, _) = self.bench.pass(crate::layout::MAIN, Vec::new());
+            let mut all: Vec<_> = crate::cursor::tests::texts(&shapes)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let spoken = self.bench.spoken.iter();
+            all.extend(spoken.flat_map(|it| [it.0.clone(), it.1.clone()]));
+            all.join("|").replace('\u{a0}', " ")
+        }
+
+        /// The level of the tone from its samples in a time in which it does not change.
+        fn steady(&self, range: std::ops::Range<usize>) -> f64 {
+            let squares = self.samples[range.clone()].iter();
+            let sum: f64 = squares.map(|it| f64::from(*it).powi(2)).sum();
+            10.0 * (sum / range.len() as f64).log10()
+        }
+
+        /// The level and the time that the panel has at a moment.
+        fn past(&self, frame: Option<usize>) -> (f64, f64) {
+            let feed = self.bench.feed_lock();
+            let panels: Vec<_> = self.bench.app.workspace.panels().collect();
+            let panel = panels.iter().find(|it| it.id == self.panel).unwrap();
+            let cursor = self.bench.app.cursor.filter(|_| frame.is_some());
+            let past = crate::panels::compare::tests::past(panel, &feed.live, cursor.as_ref());
+            (10.0 * past.mean[TONE].log10(), past.seconds)
+        }
+    }
+
+    fn close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 0.02,
+            "{actual} is not {expected}"
+        );
+    }
+
+    #[test]
+    fn a_compared_time_is_one_run_without_a_hole() {
+        const S: usize = RATE;
+        for how in ["switched", "queue", "both"] {
+            let mut played = Played::new("one-run");
+            played.play(5 * S, |_| 0.5);
+            let first = played.samples.len();
+            if how == "queue" {
+                // Full, but nothing was lost of the audio, so nobody calls it a loss.
+                let mut events = played.events(15 * S, |_| 0.5);
+                let quiet = played.samples.len();
+                events.extend(played.events(quiet + 8192, |_| 0.005));
+                events.retain(|event| !matches!(event, Event::Bands(_)));
+                played.bench.feed(events);
+            } else {
+                played.switch();
+                played.play(15 * S, |_| 0.5);
+                played.switch();
+            }
+            let border = (15 * S).next_multiple_of(BLOCK);
+            // Not enough of the new run yet, whatever there was before it.
+            played.play(border + S / 2, |_| 0.005);
+            let shown = played.read(None);
+            let told = shown.contains(" of 20 steps") && !shown.contains("input \u{2212}");
+            assert!(told, "{how}: {shown}");
+            if how == "both" {
+                let mut events = played.events(border + 3 * S, |_| 0.005);
+                events.retain(|event| !matches!(event, Event::Bands(_)));
+                played.bench.feed(events);
+            }
+            let start = played.samples.len();
+            played.play(start + 5 * S, |_| 0.005);
+            let shown = played.read(None);
+            assert!(shown.contains("input \u{2212}49.0 dB"), "{how}: {shown}");
+            let (level, seconds) = played.past(None);
+            close(level, played.steady(border..played.samples.len()));
+            // As long as the run, which lost less than a window and a step at both ends.
+            let since = if how == "both" { start } else { border };
+            let whole = (played.samples.len() - since) as f64 / S as f64;
+            let slack = if how == "switched" { 0.05 } else { 0.18 };
+            assert!((whole - seconds).abs() < slack, "{how}: {whole} {seconds}");
+
+            // What was measured before is still there to look back at.
+            played.bench.act(crate::action::Action::Freeze);
+            let shown = played.read(Some(first));
+            assert!(shown.contains("input \u{2212}9.0 dB"), "{how}: {shown}");
+            let (level, seconds) = played.past(Some(first));
+            close(level, played.steady(0..first));
+            assert!(seconds > 4.9 && seconds <= 5.01, "{how}: {seconds}");
+            // And in between there is nothing.
+            let shown = played.read(Some(10 * S));
+            assert!(
+                shown.contains("was not compared at this moment"),
+                "{how}: {shown}"
+            );
+        }
+    }
 }

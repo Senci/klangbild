@@ -818,8 +818,9 @@ impl Signal {
         })
     }
 
-    /// The mean of what was up to a position, at most as long as a reference takes and only since the
-    /// last loss or change of source. It has the rows that a reference would have of these samples.
+    /// The mean of what was up to a position, at most as long as a reference takes. It is one unbroken
+    /// run and has the rows that a reference would have of these samples. Rows can be missing for more
+    /// reasons than a loss, and nobody tells all of them, so only their places decide.
     pub fn past(&self, projection: Projection, at: f64) -> Result<Past, NoPast> {
         let few = NoPast::Few {
             rows: 0,
@@ -858,7 +859,11 @@ impl Signal {
         let start = end - f64::from(PROFILE_SECONDS) * f64::from(self.sample_rate());
         let mut sum = BandSum::default();
         let mut first = newest.0;
+        let hop = PROFILE_HOP as f64;
         for (centre, era, row) in self.bands.iter().take(after).rev() {
+            if sum.rows > 0 && first - centre != hop {
+                break;
+            }
             let own = |wanted: Projection| row.bands.iter().find(|it| it.0 == wanted);
             let mono = || own(Projection::Stereo).filter(|_| row.bands.len() == 1);
             let is_mono = self.timeline.is_mono_at(*centre) == Some(true);
@@ -869,9 +874,6 @@ impl Signal {
             };
             sum.add(powers);
             first = *centre;
-            if row.gap_before {
-                break;
-            }
         }
         if sum.rows == 0 {
             return Err(NoPast::Channel);
