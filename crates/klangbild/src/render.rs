@@ -32,10 +32,10 @@ const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
 mod mid_side;
 mod scan;
-pub use mid_side::colour as mid_side_colour;
+pub use mid_side::{PairReading, colour as mid_side_colour};
 #[cfg(test)]
 pub use scan::BUILT;
-pub use scan::{Bins, Scan};
+pub use scan::{Bins, Scan, Source};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -1329,7 +1329,7 @@ pub mod tests {
     fn read(paint: &HistoryPaint, x: f32, y: f32) -> Peak {
         let ring = paint.ring.lock().unwrap();
         let pixel = [x as usize, y as usize];
-        paint.scan.read(&ring, &paint.columns, pixel)
+        paint.scan.read(&ring, &paint.columns, pixel).peak
     }
 
     /// A quiet history with one loud value, or with one lost row.
@@ -2269,7 +2269,7 @@ pub mod tests {
                             .read_pair(&ring, &side, &paint.columns, [8, y])
                             .peak
                     } else {
-                        paint.scan.read(&ring, &paint.columns, [8, y])
+                        paint.scan.read(&ring, &paint.columns, [8, y]).peak
                     };
                     peak.level.unwrap()
                 };
@@ -2461,7 +2461,7 @@ pub mod tests {
                     let read = paint.scan.read_pair(&own, &side, &paint.columns, at);
                     (read.peak.level.unwrap(), read.side_fraction, pixel)
                 } else {
-                    let read = paint.scan.read(&own, &paint.columns, at);
+                    let read = paint.scan.read(&own, &paint.columns, at).peak;
                     (read.level.unwrap(), None, pixel)
                 }
             };
@@ -2510,7 +2510,7 @@ pub mod tests {
                     .read(&ring, &paint.columns, [at % WIDTH, at / WIDTH])
             };
             let is_missing: Vec<_> = (0..WIDTH * HEIGHT)
-                .map(|at| read(at).level.is_none())
+                .map(|at| read(at).peak.level.is_none())
                 .collect();
             drop(ring);
             (screen.draw_rgb(&paint), is_missing)

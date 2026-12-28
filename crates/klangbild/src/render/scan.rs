@@ -42,6 +42,16 @@ impl Bins {
         mel_limits(self.rate).map(|hz| mel(f64::from(hz)))
     }
 
+    /// The frequency of a bin, or the middle of a Mel band.
+    pub fn hz(&self, bin: usize) -> f64 {
+        if let FrequencyAxis::Mel { .. } = self.axis {
+            let [low, high] = self.corners();
+            from_mel(low + (high - low) * (bin + 1) as f64 / (MEL_BANDS + 1) as f64)
+        } else {
+            bin as f64 * f64::from(self.rate) / self.fft as f64
+        }
+    }
+
     /// Where a frequency is among the bins. It is a whole number in the middle of one.
     pub fn place(&self, hz: f64) -> f64 {
         if let FrequencyAxis::Mel { .. } = self.axis {
@@ -94,6 +104,43 @@ pub struct Line {
 thread_local! {
     /// How many tables this thread has made.
     pub static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where the level of a pixel comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Source {
+    /// The bin that has it, twice, or the two that it lies between.
+    pub bins: [usize; 2],
+    /// Whether that is one bin whose middle is in the pixel.
+    pub is_own: bool,
+    /// The row that has it, counted from the first one of the column. `None` is between two rows.
+    pub row: Option<u32>,
+}
+
+impl Source {
+    pub fn new(bins: [usize; 2], line: Line, row: u32) -> Self {
+        Self {
+            bins,
+            is_own: bins[0] == bins[1] && line.own().contains(&bins[0]),
+            row: Some(row),
+        }
+    }
+
+    /// For a level between that of this row and of another one.
+    pub fn toward(self, bins: [usize; 2], line: Line) -> Self {
+        let bins = [self.bins[0].min(bins[0]), self.bins[1].max(bins[1])];
+        Self {
+            row: None,
+            ..Self::new(bins, line, 0)
+        }
+    }
+}
+
+/// What the pointer reads at a pixel.
+pub struct Reading {
+    pub peak: Peak,
+    /// `None` if there is no level.
+    pub source: Option<Source>,
 }
 
 /// All lines of a picture, from the top.
@@ -164,24 +211,37 @@ impl Scan {
         self.lines[y.min(self.lines.len() - 1)]
     }
 
-    /// What a pixel shows, counted from the top left. The same steps as in the shader.
-    pub fn read(&self, ring: &Ring, columns: &[Column], [x, y]: [usize; 2]) -> Peak {
+    /// What a pixel shows, counted from the top left. The same steps as in the shader. Of several
+    /// bins and rows with the same level it is always from the earliest row, and there the lowest
+    /// bin.
+    pub fn read(&self, ring: &Ring, columns: &[Column], [x, y]: [usize; 2]) -> Reading {
         let line = self.line(y);
         let column = columns.get(x).copied().unwrap_or_default();
         let row = |after: u32| line.level(ring, (column.first + after) % SLOTS);
-        let mut level = (0..column.count).map(row).reduce(f32::max);
-        if column.toward != 0.0
-            && let Some(near) = level.filter(|level| *level > 0.0)
-        {
-            let far = row(if column.toward > 0.0 { 1 } else { SLOTS - 1 });
-            if far > 0.0 {
-                level = Some(near + (far - near) * column.toward.abs());
+        let mut best: Option<(f32, Source)> = None;
+        for after in 0..column.count {
+            let (level, bins) = row(after);
+            if best.is_none_or(|(best, _)| level > best) {
+                best = Some((level, Source::new(bins, line, after)));
             }
         }
-        Peak {
-            level: level.filter(|level| *level > 0.0).map(dequantize),
-            gap: column.gap(),
-            unsupported: level == Some(0.0),
+        if column.toward != 0.0
+            && let Some((near, source)) = best.filter(|(level, _)| *level > 0.0)
+        {
+            let (far, bins) = row(if column.toward > 0.0 { 1 } else { SLOTS - 1 });
+            if far > 0.0 {
+                let level = near + (far - near) * column.toward.abs();
+                best = Some((level, source.toward(bins, line)));
+            }
+        }
+        let known = best.filter(|(level, _)| *level > 0.0);
+        Reading {
+            peak: Peak {
+                level: known.map(|(level, _)| dequantize(level)),
+                gap: column.gap(),
+                unsupported: best.is_some() && known.is_none(),
+            },
+            source: known.map(|(_, source)| source),
         }
     }
 }
@@ -191,23 +251,31 @@ impl Line {
         usize::from(self.first)..usize::from(self.first) + usize::from(self.count)
     }
 
-    /// As in the shader: 0 if there is no data for these bins.
-    fn level(self, ring: &Ring, slot: u32) -> f32 {
+    /// As in the shader: 0 if there is no data for these bins. Also the bin that has this level, or
+    /// the two that it is between.
+    fn level(self, ring: &Ring, slot: u32) -> (f32, [usize; 2]) {
         let level = |bin: usize| match ring.stored(slot, bin) {
             ..=UNSUPPORTED => 0.0,
             stored => f32::from(stored),
         };
         // A bin whose middle is in this line is in no other one, so it must not get darker here.
-        let own = self.own().map(level).fold(0.0, f32::max);
+        let base = self.base as usize;
+        let own = self.own().map(|bin| (level(bin), [bin; 2]));
+        let own = own.reduce(|best, own| if own.0 > best.0 { own } else { best });
         if self.part == 0.0 {
-            let base = level(self.base as usize);
-            return own.max(base);
+            return own.unwrap_or_else(|| (level(base), [base; 2]));
         }
-        let (a, b) = (level(self.base as usize), level(self.base as usize + 1));
+        let (a, b) = (level(base), level(base + 1));
         if a == 0.0 || b == 0.0 {
             // Nothing to blend with.
-            return if self.part < 0.5 { a } else { b };
+            return if self.part < 0.5 {
+                (a, [base; 2])
+            } else {
+                (b, [base + 1; 2])
+            };
         }
-        own.max(a + (b - a) * self.part)
+        let between = a + (b - a) * self.part;
+        own.filter(|own| own.0 >= between)
+            .unwrap_or((between, [base, base + 1]))
     }
 }

@@ -16,18 +16,21 @@ use super::{
 };
 use crate::{
     axis::{FREQUENCIES, FrequencyAxis, highest_start, lowest_end, mel_limits, shown_range},
-    cursor::{Cursor, Mark, When},
+    cursor::{Cursor, Found, Mark, When},
     layout::{PanelId, Side},
-    live::{Layer, STORED_DB, Signal},
-    render::{Bins, HistoryPaint, HistoryView, Scan, mid_side_colour, palette_row, premultiplied},
+    live::{Layer, Peak, STORED_DB, Signal},
+    render::{
+        Bins, HistoryPaint, HistoryView, PairReading, Scan, Source, mid_side_colour, palette_row,
+        premultiplied,
+    },
     settings::{
         Bass, ChannelMode, Choice as _, FFT_SIZES, LEAST_DB, LEVELS, Palette, Scale, Spectrum,
     },
     theme::font,
     time::{Column, Gap, Moment, Part},
     widgets::{
-        Look, choose, hertz, hertz_apart, hertz_short, musical_note, number, section, segmented,
-        setting, slider, toggle,
+        Look, choose, hertz, hertz_apart, hertz_between, hertz_short, musical_note, number,
+        section, segmented, setting, slider, toggle, with_note,
     },
     window::text_width,
 };
@@ -264,6 +267,7 @@ pub fn show(
     } else {
         view.channel.projection()
     };
+    let side = blend.then_some(klangbild_core::Projection::Side);
     let ring = cx.live.seen(cx.link.linked).ring(shown, layer);
     let (total, refused) = {
         let ring = ring.lock().expect("never poisoned");
@@ -297,7 +301,7 @@ pub fn show(
     let paint = HistoryPaint {
         panel,
         ring: Arc::clone(ring),
-        side: blend.then(|| Arc::clone(signal.ring(klangbild_core::Projection::Side, layer))),
+        side: side.map(|side| Arc::clone(signal.ring(side, layer))),
         total,
         columns: columns.clone(),
         scan: Arc::clone(&scan),
@@ -428,7 +432,20 @@ pub fn show(
     };
     let line = Stroke::new(1.0, tokens.text.gamma_multiply(0.35));
     let hovered = pointer.map(|pixel| (centre(pixel), pixel));
-    let Some((at, pixel)) = hovered.or(steered) else {
+    let read = hovered.or(steered).map(|(_, pixel)| {
+        let signal = cx.live.seen(cx.link.linked);
+        Reading::at(signal, layer, (shown, side), &scan, &columns, pixel)
+    });
+    if let Some(read) = &read {
+        // The time is that of the row.
+        position = read.row.or(position);
+        let timeline = &cx.live.seen(cx.link.linked).timeline;
+        cx.link.found(Found {
+            moment: read.row.and_then(|row| timeline.moment(row)),
+            hz: read.own_bin().map(|bin| bins.hz(bin) as f32),
+        });
+    }
+    let Some(((at, pixel), read)) = hovered.or(steered).zip(read) else {
         // The cursor is somewhere else.
         if let Some((_, x)) = marked {
             ui.painter().vline(centre([x, 0]).x, plot.y_range(), line);
@@ -457,45 +474,62 @@ pub fn show(
     let timeline = &signal.timeline;
     // On a border the level is of neither source, so there is no time to go with it either.
     let position = position.filter(|_| !columns[pixel[0]].is_border());
-    let ring = signal.ring(shown, layer).lock().expect("never poisoned");
-    // Above the middle of the last bin the picture goes on with that one.
-    let last = (ring.bins() - 1) as f32 * rate as f32 / fft as f32;
-    let is_beyond = layer != Layer::Mel && hz > last;
-    let pair = if blend {
-        let side = signal.ring(klangbild_core::Projection::Side, layer);
-        // Mono-only histories can be aliases. Never lock the same mutex twice.
-        Some(if Arc::ptr_eq(signal.ring(shown, layer), side) {
-            scan.read_pair(&ring, &ring, &columns, pixel)
-        } else {
-            scan.read_pair(
-                &ring,
-                &side.lock().expect("never poisoned"),
-                &columns,
-                pixel,
-            )
-        })
-    } else {
-        None
-    };
-    let peak = pair
-        .as_ref()
-        .map_or_else(|| scan.read(&ring, &columns, pixel), |pair| pair.peak);
-    drop(ring);
+    let Reading {
+        pair, peak, source, ..
+    } = read;
     // The channel at that moment, which can be of another source than the newest one. A border is
     // of none.
     let mono = position.and_then(|at| timeline.is_mono_at(at));
     let mut readout = Readout::default();
     readout.channel(mono.and_then(|mono| name(view, layer, mono)));
-    readout.add(match layer {
-        _ if is_beyond => format!("nearest bin {}", hertz_apart(last, 0.1)),
-        Layer::Bass => hertz_apart(hz, 0.1),
-        _ => hertz(hz),
-    });
-    let unit = if layer == Layer::Mel {
-        "dB in band"
-    } else {
-        "dBFS"
+    // The bin that has the level. What lies between two of them is no peak of its own, so there only
+    // the cursor has a note.
+    let is_mel = layer == Layer::Mel;
+    let step = match layer {
+        Layer::Bass => 0.1,
+        _ => rate as f32 / fft as f32,
     };
+    let name = |hz: f32| {
+        if is_mel {
+            hertz(hz)
+        } else {
+            hertz_apart(hz, step)
+        }
+    };
+    let mut note = musical_note(hz);
+    match source {
+        Some(Source {
+            bins: [low, high],
+            is_own,
+            ..
+        }) => {
+            let [low, high] = [low, high].map(|bin| bins.hz(bin) as f32);
+            if low == high {
+                let nearest = match (is_own, is_mel) {
+                    (true, _) => "",
+                    (false, true) => "nearest band ",
+                    (false, false) => "nearest bin ",
+                };
+                readout.add(format!("{nearest}{}", name(low)));
+                note = musical_note(low);
+            } else {
+                let step = if is_mel { 1.0 } else { step };
+                let range = hertz_between([low, high], step);
+                readout.add(format!("between {range}"));
+                readout.short(range.replace(" and ", "\u{2013}"));
+                let cursor = match layer {
+                    Layer::Bass => hertz_apart(hz, 0.1),
+                    _ => hertz(hz),
+                };
+                readout.detail(format!("Cursor {}", with_note(cursor, hz)));
+                note = None;
+            }
+        }
+        // There is nothing but the place.
+        None if layer == Layer::Bass => readout.add(hertz_apart(hz, 0.1)),
+        None => readout.add(hertz(hz)),
+    }
+    let unit = if is_mel { "dB in band" } else { "dBFS" };
     let is_cleared = layer != Layer::Bass && position.is_some_and(|at| timeline.is_cleared(at));
     readout.add(if is_cleared && peak.level.is_none() {
         CLEARED.to_owned()
@@ -537,7 +571,7 @@ pub fn show(
         readout.add(colours::shift_text(view.raised(hz)));
     }
     // Of the frequency that is named above.
-    if let Some(note) = musical_note(if is_beyond { last } else { hz }) {
+    if let Some(note) = note {
         readout.derived(note);
     }
     let age = position.and_then(|at| Age::new(cx.live, cx.link.linked, at));
@@ -551,6 +585,64 @@ pub fn show(
     };
     let offset = vec2(if left { -8.0 } else { 8.0 }, -8.0);
     tag_beside(ui, &cx.look, at + offset, anchor, &readout, plot, tilted);
+}
+
+/// What a pixel shows, and where that comes from.
+struct Reading {
+    pair: Option<PairReading>,
+    peak: Peak,
+    source: Option<Source>,
+    /// Place of the row that has the level. `None` if it is between two of them.
+    row: Option<f64>,
+}
+
+impl Reading {
+    /// `projection` is what the picture shows, and Side for a blend.
+    fn at(
+        signal: &Signal,
+        layer: Layer,
+        (projection, side): (
+            klangbild_core::Projection,
+            Option<klangbild_core::Projection>,
+        ),
+        scan: &Scan,
+        columns: &[Column],
+        pixel: [usize; 2],
+    ) -> Self {
+        let own = signal.ring(projection, layer);
+        let ring = own.lock().expect("never poisoned");
+        let (pair, peak, source) = if let Some(side) = side {
+            let side = signal.ring(side, layer);
+            // Mono-only histories can be aliases. Never lock the same mutex twice.
+            let pair = if Arc::ptr_eq(own, side) {
+                scan.read_pair(&ring, &ring, columns, pixel)
+            } else {
+                let side = side.lock().expect("never poisoned");
+                scan.read_pair(&ring, &side, columns, pixel)
+            };
+            let (peak, source) = (pair.peak, pair.source);
+            (Some(pair), peak, source)
+        } else {
+            let read = scan.read(&ring, columns, pixel);
+            (None, read.peak, read.source)
+        };
+        let after = source.and_then(|it| it.row);
+        let centre = |after| {
+            let timeline = &signal.timeline;
+            timeline.centre_in(layer.series(), columns[pixel[0]], after)
+        };
+        Self {
+            pair,
+            peak,
+            source,
+            row: after.and_then(centre),
+        }
+    }
+
+    /// The bin that has the level, if it is in the pixel.
+    fn own_bin(&self) -> Option<usize> {
+        self.source.filter(|it| it.is_own).map(|it| it.bins[0])
+    }
 }
 
 /// Which bins the lines of a picture show. It is kept until the range or the height changes.
@@ -929,6 +1021,7 @@ mod tests {
             window: 1,
             linked: true,
             by_key: false,
+            found: Default::default(),
         };
         let mut seen = 0;
         for layer in [Layer::Stft, Layer::Mel] {
@@ -957,7 +1050,7 @@ mod tests {
                     let strip = projection.time.strip(width);
                     let columns = signal.timeline.columns(layer.series(), &strip);
                     let column = strip.column(position).unwrap();
-                    let level = picture.read(&ring, &columns, [column, 100]).level;
+                    let level = picture.read(&ring, &columns, [column, 100]).peak.level;
                     assert!(level.unwrap() > -11.0, "{width} px, {seconds} s: {level:?}");
                     // The line that marks it is there as well.
                     let x = projection.time.x(plot, position) - plot.left();
@@ -1581,6 +1674,370 @@ mod tests {
                 let found = own(FrequencyAxis::Mel { min, max }, 2048, MEL_BANDS, height);
                 assert_eq!(found, [low, high], "Mel {height}");
             }
+        }
+    }
+
+    use crate::{
+        app::tests::Bench,
+        cursor::tests::{heard, lines, named, panel, plot},
+        layout::MAIN,
+    };
+    use eframe::egui::{Event as Input, Pos2};
+    use serde_json::json;
+
+    /// A frozen picture of one kind, and a linked Mel view in another window.
+    struct Still {
+        bench: Bench,
+        seconds: f64,
+        name: &'static str,
+        /// Centre of each row.
+        rows: Vec<u64>,
+    }
+
+    impl Still {
+        /// `level` is that of a bin in a row. In a blend it is that of Mid, and Side is silent.
+        fn new(
+            kind: &str,
+            setup: Setup,
+            seconds: f64,
+            level: impl Fn(usize, usize) -> f32,
+        ) -> Self {
+            let (min_hz, max_hz) = (setup.axis.hz(0.0), setup.axis.hz(1.0));
+            let is_linear = matches!(setup.axis, FrequencyAxis::Linear { .. });
+            let mut settings = json!({
+                "min_hz": min_hz.round(), "max_hz": max_hz.round(), "seconds": seconds,
+                "scale": if is_linear { "linear" } else { "log" },
+            });
+            let name = match kind {
+                "blend" if is_linear => "Mid + Side \u{b7} Spectrogram (linear)",
+                "blend" => "Mid + Side \u{b7} Spectrogram",
+                "mel" => "Mel",
+                "bass" => "Bass",
+                _ if is_linear => "Spectrogram (linear)",
+                _ => "Spectrogram",
+            };
+            if kind == "blend" {
+                settings["mid_side"] = json!(true);
+            }
+            let kind = if kind == "blend" { "spectrogram" } else { kind };
+            // Each one has a folder of its own.
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut bench = Bench::new(&format!("found-{number}"));
+            bench.ctx.enable_accesskit();
+            bench.app.document.settings.appearance.headers = crate::settings::Headers::Hidden;
+            let root = json!({ "tabs": [{ "kind": kind, "settings": settings }], "active": 0 });
+            let same = json!({ "min_hz": 20.0, "seconds": seconds });
+            let linked = json!({ "tabs": [{ "kind": "mel", "settings": same }], "active": 0 });
+            bench.arrange(json!({ "windows": [
+                { "number": 1, "root": root }, { "number": 2, "root": linked },
+            ] }));
+            bench.pass(MAIN, Vec::new());
+            let mut events = vec![named("Deck", 1, klangbild_core::Channels::Stereo)];
+            let is_bass = setup.layer == Layer::Bass;
+            let hop = if is_bass { 2048 } else { 512 };
+            let mut rows = Vec::new();
+            for index in 0..(1.1 * seconds * 48_000.0) as u64 / hop {
+                let centre = setup.fft as u64 / 2 + index * hop;
+                rows.push(centre);
+                let row_at = index as usize;
+                let levels = |by: f32| -> Arc<[f32]> {
+                    (0..setup.bins())
+                        .map(|bin| level(bin, row_at) + by)
+                        .collect()
+                };
+                use klangbild_core::Projection::{Mid, Side, Stereo};
+                let kinds = [(Stereo, 0.0), (Mid, 0.0), (Side, -200.0)];
+                let mut event = if is_bass {
+                    crate::panels::bass::bass(1, index..index + 1, &kinds).remove(0)
+                } else {
+                    Event::Spectrum(crate::live::tests::row_of(1, centre, &kinds))
+                };
+                let Event::Spectrum(row) = &mut event else {
+                    unreachable!()
+                };
+                row.fft_size = setup.fft;
+                for (spectrum, (_, by)) in row.spectra.iter_mut().zip(kinds) {
+                    match setup.layer {
+                        Layer::Mel => spectrum.mel_db = levels(by),
+                        _ => spectrum.stft_db = levels(by),
+                    }
+                }
+                events.push(event);
+            }
+            bench.feed(events);
+            for _ in 0..80 {
+                bench.pass(MAIN, Vec::new());
+            }
+            bench.act(crate::action::Action::Freeze);
+            bench.settle();
+            bench.app.notice = None;
+            Self {
+                bench,
+                seconds,
+                name,
+                rows,
+            }
+        }
+
+        /// Where the picture is, and how many pixels it has.
+        fn plot(&mut self) -> (Rect, [usize; 2]) {
+            // It would lie on the picture.
+            self.bench.app.notice = None;
+            let plot = plot(&self.bench.pass(MAIN, Vec::new()).0, 0);
+            let size = plot.size() * self.bench.scale;
+            (plot, [size.x.round() as usize, size.y.round() as usize])
+        }
+
+        fn strip(&self, width: usize) -> crate::time::Strip {
+            let feed = self.bench.feed_lock();
+            let edge = feed.live.seen(true).edge;
+            crate::time::Strip::new(edge, self.seconds * 48_000.0, width)
+        }
+
+        fn point(&mut self, plot: Rect, [x, y]: [usize; 2]) -> Pos2 {
+            let to = plot.min + vec2(x as f32 + 0.5, y as f32 + 0.5) / self.bench.scale;
+            self.bench.pass(MAIN, vec![Input::PointerMoved(to)]);
+            to
+        }
+
+        /// What the linked panel in the other window marks.
+        fn linked(&self) -> (f64, f32) {
+            let id = panel(&self.bench, 2, 0);
+            let mut panels = self.bench.app.workspace.panels();
+            let other = panels.find(|it| it.id == id).unwrap();
+            let feed = self.bench.feed_lock();
+            let mark = crate::panels::mark(other, &feed.live, self.bench.app.cursor.as_ref());
+            drop(feed);
+            let When::At(position) = mark.time else {
+                panic!("{mark:?} {:?}", self.bench.app.cursor)
+            };
+            (position, mark.hz.unwrap()[0])
+        }
+    }
+
+    /// What a peak has to be called: its frequency, note and cents.
+    fn names(setup: &Setup, bin: usize) -> [String; 2] {
+        let hz = setup.hz(bin) as f32;
+        let step = RATE as f32 / setup.fft as f32;
+        let frequency = match setup.layer {
+            Layer::Mel => hertz(hz),
+            Layer::Bass => hertz_apart(hz, 0.1),
+            Layer::Stft => hertz_apart(hz, step),
+        };
+        [frequency, musical_note(hz).unwrap()]
+    }
+
+    #[test]
+    fn a_peak_has_its_own_frequency_note_and_time_at_every_size() {
+        let (log, linear, usual) = (Scale::Log, Scale::Linear, [30.0, 20_000.0]);
+        let bass = klangbild_core::BASS_FFT_SIZE;
+        let mut faults = Vec::new();
+        let mut checked = 0;
+        for (kind, setup, bin) in [
+            (
+                "spectrogram",
+                Setup::new(Layer::Stft, linear, 2048, usual),
+                4,
+            ),
+            ("spectrogram", Setup::new(Layer::Stft, log, 2048, usual), 4),
+            (
+                "spectrogram",
+                Setup::new(Layer::Stft, log, 2048, usual),
+                413,
+            ),
+            ("blend", Setup::new(Layer::Stft, linear, 2048, usual), 4),
+            ("mel", Setup::new(Layer::Mel, log, 2048, usual), 26),
+            (
+                "bass",
+                Setup::new(Layer::Bass, log, bass, [20.0, 300.0]),
+                32,
+            ),
+        ] {
+            if [4, 32].contains(&bin) {
+                assert_eq!(names(&setup, bin)[1], "F#2 +23 cents");
+            }
+            for seconds in [4.0, 12.0, 40.0] {
+                let hop = if kind == "bass" { 2048.0 } else { 512.0 };
+                let loud = (0.7 * seconds * 48_000.0 / hop) as usize;
+                let level = |at: usize, row: usize| {
+                    if (at, row) == (bin, loud) {
+                        -10.0
+                    } else {
+                        -90.0
+                    }
+                };
+                let mut still = Still::new(kind, setup, seconds, level);
+                for scale in [1.0, 1.25, 2.0] {
+                    still.bench.scale = scale;
+                    for size in [
+                        [180.0, 96.0],
+                        [320.0, 240.0],
+                        [800.0, 255.0],
+                        [1440.0, 900.0],
+                    ] {
+                        still.bench.size = Some(size.into());
+                        still.bench.settle();
+                        let (plot, [width, height]) = still.plot();
+                        let centre = still.rows[loud] as f64;
+                        let x = still.strip(width).column(centre).unwrap();
+                        let y = setup.pixel(setup.hz(bin), height).unwrap();
+                        still.point(plot, [x, y]);
+                        let (_, said, _) = heard(&mut still.bench, MAIN, still.name);
+                        assert!(
+                            still.bench.app.cursor.is_some(),
+                            "{kind} {seconds} {scale} {size:?} {plot:?} {width}x{height} {x},{y}"
+                        );
+                        let [frequency, note] = names(&setup, bin);
+                        let edge = still.strip(width).centre(width - 1);
+                        let edge = edge + still.seconds * 24_000.0 / width as f64;
+                        let age = number(((centre - edge) / 48_000.0) as f32, 2);
+                        let what = format!(
+                            "{kind} {bin} {seconds} s {scale} {size:?} {frequency} {note} {age}: {said}"
+                        );
+                        let parts: Vec<_> = said.split(", ").collect();
+                        let level = if kind == "blend" {
+                            "\u{2212}13.0"
+                        } else {
+                            "\u{2212}10.0"
+                        };
+                        let is_right = parts.contains(&&frequency[..])
+                            && parts.contains(&&note[..])
+                            && parts.contains(&&format!("{age} s")[..])
+                            && parts.iter().any(|it| it.starts_with(level));
+                        let (time, hz) = still.linked();
+                        let off = (f64::from(hz) / setup.hz(bin) - 1.0).abs();
+                        if !is_right || time != centre || off > 1e-6 {
+                            faults.push(format!(
+                                "{what} | linked {hz} Hz, {} samples off",
+                                time - centre
+                            ));
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            faults.is_empty(),
+            "{} of {checked}: {:#?}",
+            faults.len(),
+            &faults[..faults.len().min(6)]
+        );
+    }
+
+    #[test]
+    fn nothing_jumps_while_the_pointer_moves_slowly() {
+        let setup = Setup::new(Layer::Stft, Scale::Log, 2048, [30.0, 20_000.0]);
+        let level =
+            |bin: usize, row: usize| -80.0 + ((bin * 31 + row * 17 + bin * row) % 67) as f32;
+        let mut still = Still::new("spectrogram", setup, 40.0, level);
+        still.bench.size = Some(vec2(420.0, 300.0));
+        still.bench.settle();
+        let (plot, [width, height]) = still.plot();
+        let strip = still.strip(width);
+        let mut moved = 0;
+        let mut look = |still: &mut Still, [x, y]: [usize; 2]| {
+            let to = still.point(plot, [x, y]);
+            let (shapes, _) = still.bench.pass(MAIN, Vec::new());
+            // The crosshair is where the pointer is.
+            let (vertical, horizontal) = lines(&shapes, plot);
+            assert_eq!((vertical.len(), horizontal.len()), (1, 1));
+            assert!((vertical[0] - to.x).abs() < 0.51 && (horizontal[0] - to.y).abs() < 0.51);
+            // A linked marker stays inside of what the pointed pixel stands for.
+            let (time, hz) = still.linked();
+            let samples = strip.samples(x);
+            assert!(samples.contains(&(time as i64)), "{time} in {samples:?}");
+            let [low, high] = [y + 1, y].map(|y| setup.axis.hz(1.0 - y as f32 / height as f32));
+            assert!(
+                (low * 0.9999..=high * 1.0001).contains(&hz),
+                "{hz} in {low} to {high}"
+            );
+            let middle = setup.axis.hz(1.0 - (y as f32 + 0.5) / height as f32);
+            moved += usize::from((hz / middle - 1.0).abs() > 1e-4);
+            // Without a move nothing changes.
+            still.bench.pass(MAIN, Vec::new());
+            assert_eq!(still.linked(), (time, hz));
+            hz
+        };
+        let mut last = f32::MAX;
+        for y in 20..height - 20 {
+            let hz = look(&mut still, [200, y]);
+            assert!(hz < last, "always on, never back: {last} {hz}");
+            last = hz;
+        }
+        for x in 100..200 {
+            look(&mut still, [x, 60]);
+        }
+        assert!(moved > 100, "it goes to bins: {moved}");
+    }
+
+    #[test]
+    fn a_level_between_two_bins_is_not_called_a_peak() {
+        let setup = Setup::new(
+            Layer::Bass,
+            Scale::Linear,
+            klangbild_core::BASS_FFT_SIZE,
+            [30.0, 60.0],
+        );
+        let level = |bin: usize, _: usize| if bin == 14 { -10.0 } else { -40.0 };
+        let mut still = Still::new("bass", setup, 12.0, level);
+        still.bench.size = Some(vec2(800.0, 600.0));
+        still.bench.settle();
+        let (plot, [_, height]) = still.plot();
+        let [low, peak] = [13, 14].map(|bin| setup.pixel(setup.hz(bin), height).unwrap());
+        assert!(low > peak + 20);
+        let mut told = |y: usize| {
+            still.point(plot, [300, y]);
+            let (_, said, _) = heard(&mut still.bench, MAIN, "Bass (linear)");
+            let hz = still.bench.app.cursor.unwrap().hz.unwrap()[0];
+            (said, hz, still.linked().1)
+        };
+        let (said, _, linked) = told(peak);
+        assert!(
+            said.starts_with("41 Hz, \u{2212}10.0 dBFS, E1 -8 cents"),
+            "{said}"
+        );
+        assert_eq!(linked, 14.0 * 48_000.0 / 16_384.0);
+        for y in [peak + 1, (low + peak) / 2, low - 1] {
+            let (said, hz, linked) = told(y);
+            let own = crate::widgets::with_note(hertz_apart(hz, 0.1), hz);
+            let start = format!("between 38.1 and 41 Hz, Cursor {own}, ");
+            assert!(said.starts_with(&start), "{start}: {said}");
+            // The note is only that of the cursor, which says so.
+            assert_eq!(said.matches("cents").count(), 1, "{said}");
+            assert_eq!(linked, hz);
+        }
+    }
+
+    #[test]
+    fn a_key_moves_the_linked_views_once() {
+        let setup = Setup::new(Layer::Stft, Scale::Log, 2048, [30.0, 20_000.0]);
+        let level = |bin: usize, row: usize| -80.0 + ((bin * 31 + row * 17) % 67) as f32;
+        let mut still = Still::new("spectrogram", setup, 40.0, level);
+        let id = panel(&still.bench, MAIN, 0);
+        still.bench.app.workspace.focus(MAIN, id);
+        for side in ["left", "up", "up", "left", "up", "up"] {
+            let key = if side == "up" {
+                eframe::egui::Key::ArrowUp
+            } else {
+                eframe::egui::Key::ArrowLeft
+            };
+            let had_found = still
+                .bench
+                .app
+                .cursor
+                .is_some_and(|it| it.found != Found::default());
+            let before = had_found.then(|| still.linked());
+            still.bench.pass(MAIN, crate::cursor::tests::press(key));
+            // Not known yet, so nothing has moved.
+            if let Some(before) = before {
+                assert_eq!(still.linked(), before);
+            }
+            still.bench.pass(MAIN, Vec::new());
+            let after = still.linked();
+            still.bench.pass(MAIN, Vec::new());
+            assert_eq!(still.linked(), after);
         }
     }
 }

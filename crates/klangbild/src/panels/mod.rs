@@ -150,6 +150,7 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
     let Some(cursor) = cursor.filter(|it| it.reaches(panel.id, panel.linked)) else {
         return Mark::default();
     };
+    let cursor = &cursor.seen_from(panel.id);
     match &panel.view {
         View::Spectrogram(view) => spectrum::mark(view, Layer::Stft, signal, cursor),
         View::Mel(view) => spectrum::mark(view, Layer::Mel, signal, cursor),
@@ -301,7 +302,7 @@ pub fn step(
         View::Bass(view) => Some(spectrum::step(&view.0, Layer::Bass, signal, from, side)),
         View::Spectrum(view) => {
             let own = cursor.filter(|it| it.reaches(panel.id, panel.linked));
-            let set = own.and_then(|it| it.moment);
+            let set = own.and_then(|it| it.seen_from(panel.id).moment);
             Some(graph::step(view, signal, from, set, side))
         }
         View::Waveform(view) => Some((waveform::step(view, signal, from, side), None)),
@@ -674,6 +675,8 @@ struct Readout(Vec<Item>);
 #[derive(Clone, Debug, PartialEq)]
 struct Item {
     text: String,
+    /// The same in fewer letters, for where there is too little room.
+    short: Option<String>,
     /// What says more about it, and goes first if there is too little room.
     details: Vec<String>,
     room: Room,
@@ -712,6 +715,7 @@ impl Readout {
     fn push(&mut self, text: impl Into<String>, room: Room) {
         self.0.push(Item {
             text: text.into(),
+            short: None,
             details: Vec::new(),
             room,
         });
@@ -721,6 +725,13 @@ impl Readout {
     fn detail(&mut self, text: impl Into<String>) {
         if let Some(last) = self.0.last_mut() {
             last.details.push(text.into());
+        }
+    }
+
+    /// Gives what was added last a shorter form.
+    fn short(&mut self, text: impl Into<String>) {
+        if let Some(last) = self.0.last_mut() {
+            last.short = Some(text.into());
         }
     }
 
@@ -754,6 +765,14 @@ impl Readout {
     fn shorten(&mut self) -> bool {
         if self.0.iter().any(|item| !item.details.is_empty()) {
             self.0.iter_mut().for_each(|item| item.details.clear());
+            return true;
+        }
+        if self.0.iter().any(|item| item.short.is_some()) {
+            for item in &mut self.0 {
+                if let Some(short) = item.short.take() {
+                    item.text = short;
+                }
+            }
             return true;
         }
         let least = self.0.iter().map(|item| item.room).max();
@@ -801,20 +820,28 @@ fn tag_beside(
         let lines = (room.y / line).max(1.0) as usize;
         galley = wrapped(ui, look, &readout, room.x, lines);
     }
-    let covers = |bounds: Rect| {
-        let place = place_box(at, anchor, galley.size(), bounds);
-        other.is_some_and(|other| place.intersects(other)) || !bounds.contains_rect(place)
+    let Some(other) = other else {
+        return boxed(ui, look, at, anchor, galley, bounds);
     };
-    let mut free = bounds;
-    if let Some(other) = other.filter(|_| covers(bounds)) {
-        let beside = bounds.with_min_x(other.right() - 2.0);
-        let below = bounds.with_min_y(other.bottom() - 2.0);
-        free = [beside, below]
-            .into_iter()
-            .find(|it| !covers(*it))
-            .unwrap_or(bounds);
+    let beside = bounds.with_min_x(other.right() - 2.0);
+    let below = bounds.with_min_y(other.bottom() - 2.0);
+    let free = |text: egui::Vec2| {
+        [bounds, beside, below].into_iter().find(|bounds| {
+            let place = place_box(at, anchor, text, *bounds);
+            !place.intersects(other) && bounds.contains_rect(place)
+        })
+    };
+    let mut fits = free(galley.size());
+    // Rather say less than cover it, but if that does not help either, say all.
+    let mut less = readout;
+    while fits.is_none() && less.shorten() {
+        let shorter = wrapped(ui, look, &less, room.x, usize::MAX);
+        fits = free(shorter.size());
+        if fits.is_some() {
+            galley = shorter;
+        }
     }
-    boxed(ui, look, at, anchor, galley, free)
+    boxed(ui, look, at, anchor, galley, fits.unwrap_or(bounds))
 }
 
 fn wrapped(

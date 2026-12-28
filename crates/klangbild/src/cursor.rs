@@ -24,9 +24,43 @@ pub struct Cursor {
     pub linked: bool,
     /// Set with the keyboard. It then stays with its moment until it is hidden or the pointer moves.
     pub by_key: bool,
+    pub found: Found,
+}
+
+/// What the view reads where the cursor is, as far as that is one bin or one row. The bin is inside
+/// of the pixel that is pointed at. So is the row, except beside a gap or at an end, where a row is
+/// as wide as its hop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Found {
+    pub moment: Option<Moment>,
+    pub hz: Option<f32>,
 }
 
 impl Cursor {
+    /// The cursor as a panel has it. The one that it was set in keeps the place itself, so nothing
+    /// moves under the pointer. All others go to what was found there.
+    pub fn seen_from(self, panel: PanelId) -> Self {
+        if self.panel == panel {
+            return self;
+        }
+        Self {
+            moment: self.found.moment.or(self.moment),
+            hz: self.found.hz.map(|hz| [hz, hz]).or(self.hz),
+            ..self
+        }
+    }
+
+    /// What other panels show of this one, for the time until it is known what a new one finds.
+    pub fn kept(self) -> Found {
+        if self.found == Found::default() {
+            return self.found;
+        }
+        Found {
+            moment: self.found.moment.or(self.moment),
+            hz: self.found.hz.or(self.hz.map(|[low, _]| low)),
+        }
+    }
+
     pub fn reaches(&self, panel: PanelId, linked: bool) -> bool {
         self.panel == panel || (self.linked && linked)
     }
@@ -102,8 +136,16 @@ impl Link {
             window: self.window,
             linked: self.linked,
             by_key: false,
+            found: Found::default(),
         });
         self.cursor = self.hovered;
+    }
+
+    /// Notes what is read at the cursor, which the pointer or the keyboard has set in the panel that
+    /// is being drawn.
+    pub fn found(&mut self, found: Found) {
+        self.cursor = self.cursor.map(|cursor| Cursor { found, ..cursor });
+        self.hovered = self.cursor;
     }
 
     /// Whether the keyboard moves the cursor in this panel.
@@ -1024,7 +1066,10 @@ pub mod tests {
         assert!(higher.hz.unwrap()[0] > start.hz.unwrap()[0]);
         assert!(bench.rest());
         assert_eq!(
-            bench.app.cursor,
+            bench.app.cursor.map(|now| Cursor {
+                found: higher.found,
+                ..now
+            }),
             Some(higher),
             "a resting pointer does not take over"
         );
@@ -1626,7 +1671,10 @@ pub mod tests {
         bench.pass(window, vec![Event::PointerMoved(at(area, x, y))]);
         let (shapes, _) = bench.pass(window, Vec::new());
         let mut texts = texts(&shapes).into_iter();
-        let text = texts.find(|text| text.contains("Hz   ") || text.contains("Hz\n"));
+        let text = texts.find(|text| {
+            let ends = ["Hz   ", "Hz\n", "cents)   ", "cents)\n"];
+            ends.iter().any(|end| text.contains(end))
+        });
         let text = text.unwrap_or_default().replace('\n', "   ");
         bench.pass(window, vec![Event::PointerGone]);
         text
@@ -2186,6 +2234,7 @@ pub mod tests {
             window: MAIN,
             linked: true,
             by_key: true,
+            found: Default::default(),
         });
         bench.pass(MAIN, Vec::new());
         for name in ["Meters", "Stereo field"] {
@@ -2262,6 +2311,7 @@ pub mod tests {
                 window: MAIN,
                 linked: true,
                 by_key: true,
+                found: Default::default(),
             });
             bench.pass(MAIN, Vec::new());
             heard(&mut bench, MAIN, name).1
@@ -2803,6 +2853,7 @@ pub mod tests {
                 window: MAIN,
                 linked: true,
                 by_key: true,
+                found: Default::default(),
             });
             if !bench.feed_lock().live.is_frozen() {
                 bench.act(Action::Freeze);
@@ -3326,6 +3377,7 @@ pub mod tests {
                 window: MAIN,
                 linked: true,
                 by_key: true,
+                found: Default::default(),
             });
             bench.pass(MAIN, Vec::new());
             let (shapes, _) = bench.pass(MAIN, Vec::new());

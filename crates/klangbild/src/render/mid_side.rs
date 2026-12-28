@@ -1,6 +1,6 @@
 //! Paired-bin Mid + Side sampling. Keep the shader's `*_pair` functions in step with this.
 
-use super::{SLOTS, Scan, scan::Line};
+use super::{SLOTS, Scan, Source, scan::Line};
 use crate::{
     live::{Peak, Ring, STORED_DB, UNSUPPORTED},
     slice::POWERS,
@@ -13,6 +13,7 @@ pub struct PairReading {
     pub components: Option<[f32; 2]>,
     /// Undefined at the storage floor. Mono callers must not present this as stereo balance.
     pub side_fraction: Option<f32>,
+    pub source: Option<Source>,
 }
 
 fn db(power: f32) -> f32 {
@@ -46,28 +47,34 @@ fn bin_pair(mid: &Ring, side: &Ring, slot: u32, bin: usize) -> [f32; 2] {
 }
 
 /// As [`Line::level`], for pairs.
-fn row_pair(mid: &Ring, side: &Ring, slot: u32, line: Line) -> [f32; 2] {
+fn row_pair(mid: &Ring, side: &Ring, slot: u32, line: Line) -> ([f32; 2], [usize; 2]) {
     let pair = |bin| bin_pair(mid, side, slot, bin);
-    let mut own = [-1.0; 2];
-    for candidate in line.own().map(pair) {
-        if is_louder(candidate, own) {
-            own = candidate;
+    let base = line.base as usize;
+    let mut own = ([-1.0; 2], [base; 2]);
+    for bin in line.own() {
+        let candidate = pair(bin);
+        if is_louder(candidate, own.0) {
+            own = (candidate, [bin; 2]);
         }
     }
     if line.part == 0.0 {
         return if line.count == 0 {
-            pair(line.base as usize)
+            (pair(base), [base; 2])
         } else {
             own
         };
     }
-    let (a, b) = (pair(line.base as usize), pair(line.base as usize + 1));
+    let (a, b) = (pair(base), pair(base + 1));
     if a[0] < 0.0 || b[0] < 0.0 {
-        return if line.part < 0.5 { a } else { b };
+        return if line.part < 0.5 {
+            (a, [base; 2])
+        } else {
+            (b, [base + 1; 2])
+        };
     }
     let between = mix(a, b, line.part);
-    if is_louder(between, own) {
-        between
+    if is_louder(between, own.0) {
+        (between, [base, base + 1])
     } else {
         own
     }
@@ -84,16 +91,18 @@ impl Scan {
         let column = columns.get(x).copied().unwrap_or_default();
         let line = self.line(y);
         let row = |after: u32| row_pair(mid, side, (column.first + after) % SLOTS, line);
-        let mut pair = [-1.0; 2];
+        let (mut pair, mut source) = ([-1.0; 2], None);
         for after in 0..column.count {
-            let candidate = row(after);
+            let (candidate, bins) = row(after);
             if is_louder(candidate, pair) {
                 pair = candidate;
+                source = Some(Source::new(bins, line, after));
             }
         }
         if column.toward != 0.0 && pair[0] >= 0.0 {
-            let other = row(if column.toward > 0.0 { 1 } else { SLOTS - 1 });
+            let (other, bins) = row(if column.toward > 0.0 { 1 } else { SLOTS - 1 });
             if other[0] >= 0.0 {
+                source = source.map(|it| it.toward(bins, line));
                 pair = mix(pair, other, column.toward.abs());
             }
         }
@@ -105,6 +114,7 @@ impl Scan {
                 unsupported: false,
             },
             components: known.then(|| pair.map(db)),
+            source,
             side_fraction: (known && sum(pair) > 0.0).then(|| pair[1] / sum(pair)),
         }
     }

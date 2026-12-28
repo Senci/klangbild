@@ -530,7 +530,8 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         // There is no time under the pointer. A moment that the keyboard has set stays, but only
         // where it belongs.
         let keeps = |it: &Cursor| it.panel == id || (it.by_key && it.reaches(id, linked));
-        let moment = cx.link.cursor.filter(keeps).and_then(|it| it.moment);
+        let moment = cx.link.cursor.filter(keeps);
+        let moment = moment.and_then(|it| it.seen_from(id).moment);
         let hz = axis.hz((pixel as f32 + 0.5) / width as f32);
         cx.link.point(id, moment, Some([hz, hz]));
     }
@@ -1044,6 +1045,7 @@ mod tests {
             window: MAIN,
             linked: true,
             by_key: true,
+            found: Default::default(),
         });
     }
 
@@ -1406,6 +1408,11 @@ mod tests {
         let expected = above.bottom() - (level + 90.0) / 96.0 * above.height();
         assert!((height(&shapes) - expected).abs() < 0.2 && height(&shapes) > newest + 5.0);
         let line = lines(&shapes, above).0;
+        // It marks the bin that is read there, which is in the pixel that is pointed at.
+        let found = cursor.found.hz.unwrap();
+        assert_eq!(found % (48_000.0 / 2048.0), 0.0);
+        assert!((found / hz - 1.0).abs() < 0.5 * 666f32.ln() / below.height() + 1e-4);
+        let hz = found;
         let x = above.left() + (hz / 30.0).ln() / (20_000f32 / 30.0).ln() * above.width();
         assert!(
             line.len() == 1 && (line[0] - x).abs() <= 0.5,

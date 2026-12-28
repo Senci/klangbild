@@ -435,7 +435,8 @@ pub fn show(
     if let Some((_, pixel)) = pointer {
         // As in the usual graph: there is no time under the pointer.
         let keeps = |it: &Cursor| it.panel == id || (it.by_key && it.reaches(id, linked));
-        let moment = cx.link.cursor.filter(keeps).and_then(|it| it.moment);
+        let moment = cx.link.cursor.filter(keeps);
+        let moment = moment.and_then(|it| it.seen_from(id).moment);
         let hz = axis.hz((pixel as f32 + 0.5) / width);
         cx.link.point(id, moment, Some([hz, hz]));
     }
@@ -1385,6 +1386,7 @@ pub mod tests {
             }),
             hz: hz.map(|hz| [hz; 2]),
             by_key: true,
+            found: Default::default(),
         });
     }
 
@@ -2034,7 +2036,8 @@ pub mod tests {
             own.unwrap().1.clone()
         };
         assert!(
-            value(&bench, "Spectrum (compare): ").starts_with("Cursor 1 kHz"),
+            // The bin that the spectrogram reads there.
+            value(&bench, "Spectrum (compare): ").starts_with("Cursor 1.01 kHz"),
             "{:?}",
             bench.spoken
         );

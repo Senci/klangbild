@@ -896,6 +896,18 @@ impl Timeline {
         (samples.contains(&at) && !column.is_border()).then_some(at as f64)
     }
 
+    /// Centre of a row that a column shows, counted from the first one there.
+    pub fn centre_in(&self, series: Series, column: Column, after: u32) -> Option<f64> {
+        let track = self.track(series);
+        let slots = HISTORY as u64;
+        let last = track.total.checked_sub(1)?;
+        let slot = u64::from(column.first + after) % slots;
+        let row = last.checked_sub((last % slots + slots - slot) % slots)?;
+        let holds = |run: &&Run| (run.row..run.row + run.rows).contains(&row);
+        let run = track.runs.iter().rev().find(holds)?;
+        Some((run.start + (row - run.row) as i64 * track.hop) as f64)
+    }
+
     /// The row of the main series that stands for a position, or `None` in a gap. The next one would
     /// be of another moment.
     pub fn row_at(&self, position: f64) -> Option<Row> {
