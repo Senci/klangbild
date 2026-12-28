@@ -3039,6 +3039,21 @@ pub mod tests {
         bench.feed(vec![named("Player", 2, Channels::Stereo)]);
         let signal = levels([0.5, 0.25, 0.5, 0.2], -20.0);
         bench.feed(steady(2, 0..102_400, signal));
+        // Wave events alone never dismiss the silent-source overlay on a slow test run.
+        bench.feed(vec![EngineEvent::Meters(Meters {
+            end: Stamp {
+                epoch: 2,
+                frame: 102_400,
+            },
+            channels: signal[..2]
+                .iter()
+                .map(|lane| klangbild_core::ChannelMeter {
+                    peak_dbfs: 20.0 * lane.max.log10(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })]);
         let shapes = draw_until_calm(&mut bench);
         assert!(count(&shapes, first) > 100 && count(&shapes, second) > 100);
         let said = texts(&shapes);

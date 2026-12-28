@@ -282,3 +282,11 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - The lead had reported no remaining level error after a check that only looked for the loudest pixel nearby. That was wrong; the check now looks at every pixel.
 - Opus 5.6 fixed all three. In the lead's check, 36 combinations of tone, range, size and scale each have exactly one pixel that reads the tone, with its level, frequency and note. Astra's cases for the pointer pass unchanged; those for the shader need the old interface and were not run.
 - The new table and readings have not been read by a second model.
+
+## 2026-12-28 | build | Local time and comparison
+
+- Sol added source-stamped attack estimates in the worker, then an optional local grid, tap tempo and comparisons of hits or consecutive beat spans. These are display tools, not transport sync.
+- Waveforms bound peaks separately from the cursor. Floating groups retain their requested size and position. A reference no longer splits a drag. MP3 audits check packet counts and meter resets leave stereo history intact.
+- Astra independently checked these earlier fixes and the pixel table from the previous entry. It found three issues in comparison: an interruption could stay latched, missing waveform data could pair nonadjacent beats, and overlapping hits trapped the cursor. Sol added regression tests and corrected all three.
+- The lead exercised two synthetic hits in a private PipeWire graph on an isolated screen and returned to seconds. The Linux notice inventory matched 315 registry packages. Real desktop use and binary redistribution remain separate checks.
+- Astra passed the scoped fixes. The lead reran all 14 independent probes unchanged, checked navigation over overlapping hits in the app, and supplied the missing audible meter event in a waveform test whose silent-source overlay appeared under load. The same deliberate pause reproduced the failure before the fixture change and passed afterwards.
