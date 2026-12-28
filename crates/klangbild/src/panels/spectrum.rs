@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{Align2, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
-use klangbild_core::{MEL_BANDS, Series};
+use klangbild_core::{BASS_TOP_HZ, MEL_BANDS, Series};
 
 use super::{
     PanelCx, Readout, faint, hint,
@@ -443,7 +443,7 @@ impl Price {
     fn explain(&self) -> String {
         let [late, blur] = self.times();
         format!(
-            "One level every {} Hz, up to 300 Hz. For that, each one is taken from a window \
+            "One level every {} Hz, up to {BASS_TOP_HZ} Hz. For that, each one is taken from a window \
              of {blur}. So the picture is {late} behind the input, and what starts or stops is \
              blurred over the window.",
             number(self.step, 1)
@@ -650,7 +650,8 @@ pub fn fft_setting(ui: &mut Ui, cx: &mut PanelCx<'_>) {
     let default = crate::settings::Analysis::default().fft_size;
     let value = &mut cx.settings.analysis.fft_size;
     setting(ui, &look, "FFT size", value, &default, |ui, value| {
-        let names = ["1024", "2048", "4096", "8192"];
+        let names = FFT_SIZES.map(|size| size.to_string());
+        let names = names.iter().map(String::as_str);
         let options: Vec<_> = FFT_SIZES.into_iter().zip(names).collect();
         segmented(ui, &look, value, &options);
     });

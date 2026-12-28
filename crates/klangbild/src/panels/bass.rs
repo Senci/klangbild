@@ -1623,6 +1623,16 @@ fn another_fft_size_says_where_older_rows_end_and_why() {
     );
     assert_eq!(has(&[pictures, second].concat(), "no longer kept"), 0);
 
+    // While it runs, the next rows have the size that is set.
+    bench.app.cursor = None;
+    bench.app.document.settings.analysis.fft_size = 1024;
+    let running = now(&mut bench).concat();
+    assert_eq!(
+        has(&running, "FFT 8192") + has(&running, "FFT size 8192,"),
+        0,
+        "{running:?}"
+    );
+
     // Without any spectra before, nothing was cleared.
     let mut bench = Bench::new("fft-change-none");
     bench.arrange(alone(tabs("waveform")));
