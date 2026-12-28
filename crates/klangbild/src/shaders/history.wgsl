@@ -68,7 +68,10 @@ fn row_level(row: u32, low: f32, high: f32) -> f32 {
             let nearest = select(b, a, fract(centre) < 0.5);
             return select(f32(nearest), 0.0, nearest <= 1u);
         }
-        return mix(f32(a), f32(b), fract(centre));
+        // A bin whose place is in this pixel is not in another one, so it must not get darker here.
+        let level = mix(f32(a), f32(b), fract(centre));
+        let own = i32(ceil(low));
+        return select(level, max(level, f32(select(b, a, own == base))), f32(own) < high);
     }
 
     // Several bins share this pixel: keep the loudest of all of them, so that narrow tones never
@@ -101,7 +104,10 @@ fn row_pair(row: u32, low: f32, high: f32) -> vec2f {
         let a = bin_pair(row, base);
         let b = bin_pair(row, base + 1);
         if a.x < 0.0 || b.x < 0.0 { return select(b, a, fract(centre) < 0.5); }
-        return mix(a, b, fract(centre));
+        let between = mix(a, b, fract(centre));
+        let own = i32(ceil(low));
+        let bin = select(b, a, own == base);
+        return select(between, bin, f32(own) < high && pair_sum(bin) > pair_sum(between));
     }
     let last_bin = i32(textureDimensions(history).x) - 1;
     let first = clamp(i32(ceil(low)), 0, last_bin);

@@ -102,11 +102,14 @@ fn row_level(ring: &Ring, slot: u32, low: f32, high: f32) -> f32 {
         let part = centre - centre.floor();
         let base = centre.floor() as i64;
         let (a, b) = (level(stored(base)), level(stored(base + 1)));
-        return if a == 0.0 || b == 0.0 {
-            if part < 0.5 { a } else { b }
-        } else {
-            a + (b - a) * part
-        };
+        if a == 0.0 || b == 0.0 {
+            return if part < 0.5 { a } else { b };
+        }
+        let level = a + (b - a) * part;
+        // A bin whose place is in this pixel is not in another one, so it must not get darker here.
+        let own = low.ceil();
+        let bin = if own as i64 == base { a } else { b };
+        return if own < high { level.max(bin) } else { level };
     }
     let first = (low.ceil() as i64).clamp(0, last);
     let end = (high.ceil() as i64 - 1).clamp(first, last);
@@ -1125,6 +1128,55 @@ mod tests {
                 .iter()
                 .map(|rgb| rgb.iter().map(|v| u32::from(*v)).sum())
                 .collect()
+        }
+
+        /// What one drawing takes on the card, in milliseconds: the least of some attempts.
+        fn time(&mut self, paint: &HistoryPaint, size: [u32; 2], times: u32) -> f64 {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                size: extent(size[0], size[1]),
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                ..texture_defaults()
+            });
+            let target = texture.create_view(&Default::default());
+            let mut least = f64::MAX;
+            for _ in 0..6 {
+                let screen = ScreenDescriptor {
+                    size_in_pixels: size,
+                    pixels_per_point: 1.0,
+                };
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                let resources = &mut self.resources;
+                paint.prepare(&self.device, &self.queue, &screen, &mut encoder, resources);
+                let area = Rect::from_min_size(Default::default(), size.map(|it| it as f32).into());
+                for _ in 0..times {
+                    let mut pass = encoder
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &target,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: Default::default(),
+                            })],
+                            ..Default::default()
+                        })
+                        .forget_lifetime();
+                    let info = PaintCallbackInfo {
+                        viewport: area,
+                        clip_rect: area,
+                        pixels_per_point: 1.0,
+                        screen_size_px: size,
+                    };
+                    paint.paint(info, &mut pass, resources);
+                }
+                let wait = wgpu::PollType::wait_indefinitely;
+                self.device.poll(wait()).unwrap();
+                let start = std::time::Instant::now();
+                self.queue.submit([encoder.finish()]);
+                self.device.poll(wait()).unwrap();
+                least = least.min(start.elapsed().as_secs_f64() * 1000.0 / f64::from(times));
+            }
+            least
         }
 
         fn draw_rgb(&mut self, paint: &HistoryPaint) -> Vec<[u8; 3]> {
@@ -2179,6 +2231,163 @@ mod tests {
             let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
             if let Err(error) = validator.validate(&module) {
                 panic!("{name}: {}", error.emit_to_string(source));
+            }
+        }
+    }
+
+    /// Bins with nothing in them but one loud one, in every row.
+    fn one_bin(bin: usize) -> History {
+        let mut history = History::new(BINS);
+        for _ in 0..WIDTH {
+            let mut levels = [-80.0; BINS];
+            levels[bin] = -5.0;
+            history.push(&levels);
+        }
+        history
+    }
+
+    #[test]
+    fn a_loud_bin_is_as_bright_as_it_is_at_every_zoom() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let history = one_bin(30);
+        let silent = History::new(BINS);
+        for _ in 0..WIDTH {
+            silent.ring.lock().unwrap().push(&[-110.0; BINS]);
+        }
+        let mut faults = Vec::new();
+        for blend in [0.0, 1.0] {
+            let draw = |screen: &mut Screen, history: &History, axis| {
+                let mut paint = history.picture(1.0, 0.0, HistoryView { axis, ..view() });
+                paint.view.blend[0] = blend;
+                paint.side = (blend == 1.0).then(|| Arc::clone(&silent.ring));
+                let pixels = screen.draw(&paint);
+                // The pointer reads the same.
+                let ring = paint.ring.lock().unwrap();
+                let read = |y| {
+                    let peak = if blend == 1.0 {
+                        let side = silent.ring.lock().unwrap();
+                        paint
+                            .view
+                            .read_pair(&ring, &side, &paint.columns, [8, y])
+                            .peak
+                    } else {
+                        paint.view.read(&ring, &paint.columns, [8, y])
+                    };
+                    peak.level.unwrap()
+                };
+                let level = (0..HEIGHT).map(read).fold(f32::MIN, f32::max);
+                let brightest = (0..HEIGHT).map(|y| pixels[y * WIDTH + 8]).max();
+                (brightest.unwrap(), level)
+            };
+            // So large that a pixel is on the bin itself.
+            let (bright, level) = draw(&mut screen, &history, [29.98, 30.02]);
+            for bins_per_px in [0.05, 0.3, 0.5, 0.75, 0.95, 0.999, 1.0, 1.01, 1.7, 3.0] {
+                for phase in 0..20 {
+                    let low = 30.0 - bins_per_px * (3.0 + phase as f32 / 20.0);
+                    let axis = [low, low + bins_per_px * HEIGHT as f32];
+                    let (brightest, read) = draw(&mut screen, &history, axis);
+                    if brightest + 2 < bright || (read - level).abs() > 0.1 {
+                        faults.push((blend, bins_per_px, phase, brightest, bright, read));
+                    }
+                }
+            }
+        }
+        let worst = faults.iter().min_by(|a, b| a.5.total_cmp(&b.5));
+        assert!(
+            faults.is_empty(),
+            "{} of 400: worst {worst:?}",
+            faults.len()
+        );
+    }
+
+    /// `cargo test --release -p klangbild drawing_takes -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn drawing_takes() {
+        const TIMES: u32 = 200;
+        let mut screen = Screen::new().unwrap();
+        println!("{:?}", screen.device.adapter_info().name);
+        for bins in [1025, 4097] {
+            let (mut mid, mut side) = (History::new(bins), History::new(bins));
+            for row in 0..HISTORY {
+                let levels = |by: usize| {
+                    let level = |bin: usize| -90.0 + ((row * 7 + bin * by) % 80) as f32;
+                    (0..bins).map(level).collect::<Vec<_>>()
+                };
+                mid.push(&levels(13));
+                side.push(&levels(29));
+            }
+            for (size, seconds) in [
+                ([1440_u32, 900], 12.0),
+                ([1440, 900], 40.0),
+                ([180, 96], 12.0),
+            ] {
+                for blend in [0.0, 1.0] {
+                    let view = HistoryView {
+                        size: size.map(|it| it as f32),
+                        axis: [30_f32.ln(), 20_000_f32.ln()],
+                        bin_scale: (bins - 1) as f32 / 24_000.0,
+                        logarithmic: 1,
+                        blend: [blend, 0.0],
+                        ..view()
+                    };
+                    let strip =
+                        Strip::new(mid.timeline.end(), seconds * 48_000.0, size[0] as usize);
+                    let paint = HistoryPaint {
+                        columns: mid.timeline.columns(Series::Main, &strip),
+                        side: (blend == 1.0).then(|| Arc::clone(&side.ring)),
+                        ..mid.picture(1.0, 0.0, view)
+                    };
+                    let took = screen.time(&paint, size, TIMES);
+                    println!("{bins} bins, {size:?}, {seconds} s, blend {blend}: {took:.3} ms");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_loud_hop_is_as_bright_as_it_is_at_every_zoom() {
+        let Some(mut screen) = Screen::new() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let rows = 40 * WIDTH;
+        let (quiet, silent) = (history(rows, usize::MAX, None), {
+            let mut silent = History::new(BINS);
+            (0..rows).for_each(|_| silent.push(&[-110.0; BINS]));
+            silent
+        });
+        for blend in [0.0, 1.0] {
+            for per_px in [0.04, 0.3, 0.7, 0.99, 1.0, 1.3, 5.0, 23.0, 39.9] {
+                for phase in 0..12 {
+                    let back = (per_px * 7.0) as usize + phase;
+                    let special = history(rows, rows - 1 - back, Some(33));
+                    // Its centre is some pixels away from the edge.
+                    let lag = (back as f64 + 0.5 - per_px * 7.3).max(0.0);
+                    let mut draw = |history: &History| {
+                        let mut paint = history.picture(per_px, lag, view());
+                        paint.view.blend[0] = blend;
+                        paint.side = (blend == 1.0).then(|| Arc::clone(&silent.ring));
+                        screen.draw(&paint).into_iter().max().unwrap()
+                    };
+                    // The same one, but in every row.
+                    let mut all = History::new(BINS);
+                    for _ in 0..rows {
+                        let mut levels = [-80.0; BINS];
+                        levels[33] = -5.0;
+                        all.push(&levels);
+                    }
+                    let (bright, dark) = (draw(&all), draw(&quiet));
+                    let found = draw(&special);
+                    assert!(bright > dark + 100, "{bright} {dark}");
+                    assert!(
+                        found + 2 >= bright,
+                        "{blend} {per_px} {phase}: {found} of {bright}"
+                    );
+                }
             }
         }
     }

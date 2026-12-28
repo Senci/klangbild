@@ -1041,4 +1041,93 @@ mod tests {
         assert!((band(1505.69) - 26.0).abs() < 0.01);
         assert_eq!(band(1500.0).round(), 26.0);
     }
+
+    #[test]
+    fn a_loud_bin_is_there_at_every_size_and_range() {
+        use crate::{live::Ring, time::Column};
+        const RATE: u32 = 48_000;
+        let mut faults = std::collections::BTreeMap::new();
+        for (name, layer, scale, fft) in [
+            ("log", Layer::Stft, Scale::Log, 2048),
+            ("linear", Layer::Stft, Scale::Linear, 1024),
+            ("Mel", Layer::Mel, Scale::Log, 2048),
+            (
+                "bass",
+                Layer::Bass,
+                Scale::Log,
+                klangbild_core::BASS_FFT_SIZE,
+            ),
+        ] {
+            let bins = match layer {
+                Layer::Mel => MEL_BANDS,
+                Layer::Bass => klangbild_core::bass_bins(RATE),
+                Layer::Stft => fft / 2 + 1,
+            };
+            // Each row has its loud bin somewhere else, and a column of its own.
+            let mut ring = Ring::new(bins, 0);
+            for loud in 0..bins {
+                let mut levels = vec![-90.0; bins];
+                levels[loud] = -10.0;
+                ring.push(&levels);
+            }
+            let columns: Vec<_> = (0..bins as u32)
+                .map(|first| Column {
+                    first,
+                    count: 1,
+                    ..Column::default()
+                })
+                .collect();
+            for (min_hz, max_hz) in [(30.0, 20_000.0), (20.0, 300.0), (400.0, 4000.0)] {
+                let view = Spectrum {
+                    scale,
+                    min_hz,
+                    max_hz,
+                    ..Spectrum::default()
+                };
+                let axis = match layer {
+                    Layer::Mel => FrequencyAxis::Mel {
+                        min: min_hz,
+                        max: max_hz,
+                    },
+                    _ => frequency_axis(scale, min_hz, max_hz, RATE),
+                };
+                let projection = Projection {
+                    axis,
+                    time: TimeAxis {
+                        edge: 0.0,
+                        span: 1.0,
+                    },
+                };
+                for height in [40, 68, 96, 133, 180, 260, 420, 640, 900, 1800] {
+                    let size = [bins as f32, height as f32];
+                    let picture = projection.picture(&view, size, fft, RATE);
+                    for x in 0..bins {
+                        // Where it is, from the axis of the shader.
+                        let value = (x as f32 - picture.bin_offset) / picture.bin_scale;
+                        let value = if picture.logarithmic == 1 {
+                            value.ln()
+                        } else {
+                            value
+                        };
+                        let [from, to] = picture.axis;
+                        let y = (1.0 - (value - from) / (to - from)) * height as f32;
+                        if !(1.0..height as f32 - 1.0).contains(&y) {
+                            continue;
+                        }
+                        let near = (y as usize).saturating_sub(1)..(y as usize + 2).min(height);
+                        let levels = near.map(|y| picture.read(&ring, &columns, [x, y]));
+                        let level = levels.filter_map(|it| it.level).fold(f32::MIN, f32::max);
+                        if (level + 10.0).abs() > 0.1 {
+                            let entry = faults.entry(name).or_insert((0, 0.0_f32));
+                            *entry = (entry.0 + 1, entry.1.min(level));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            faults.is_empty(),
+            "how many, and the worst for -10 dB: {faults:?}"
+        );
+    }
 }

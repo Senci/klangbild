@@ -47,10 +47,17 @@ fn row_pair(mid: &Ring, side: &Ring, slot: u32, low: f32, high: f32) -> [f32; 2]
         let base = centre.floor() as i64;
         let (a, b) = (pair(base), pair(base + 1));
         let part = centre - centre.floor();
-        return if a[0] < 0.0 || b[0] < 0.0 {
-            if part < 0.5 { a } else { b }
+        if a[0] < 0.0 || b[0] < 0.0 {
+            return if part < 0.5 { a } else { b };
+        }
+        let between = mix(a, b, part);
+        // As in `row_level`: a bin does not get darker in its own pixel.
+        let own = low.ceil();
+        let bin = if own as i64 == base { a } else { b };
+        return if own < high && sum(bin) > sum(between) {
+            bin
         } else {
-            mix(a, b, part)
+            between
         };
     }
     let last = mid.bins().min(side.bins()) as i64 - 1;
