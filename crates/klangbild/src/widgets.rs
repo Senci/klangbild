@@ -692,9 +692,12 @@ pub fn number(value: f32, decimals: usize) -> String {
     }
 }
 
-/// A level in decibels or LUFS. Far below anything audible it is silence, not a number.
+/// Far below anything audible, a level is silence and not a number.
+pub const SILENT_DB: f32 = -120.0;
+
+/// A level in decibels or LUFS.
 pub fn level(value: f32) -> String {
-    let silent = value < -120.0;
+    let silent = value < SILENT_DB;
     number(if silent { f32::NEG_INFINITY } else { value }, 1)
 }
 

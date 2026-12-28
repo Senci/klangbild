@@ -26,8 +26,8 @@ use crate::{
     settings::{ChannelMode, Choice as _, Graph, OFFSET_RANGE},
     theme::font,
     widgets::{
-        Icon, Look, hertz, menu_item, number, section, segmented, setting, slider, text_button,
-        toggle,
+        Icon, Look, SILENT_DB, hertz, menu_item, number, section, segmented, setting, slider,
+        text_button, toggle,
     },
 };
 
@@ -81,9 +81,11 @@ impl Pair {
     }
 }
 
-/// In decibels, if there is any.
+/// In decibels, if there is any. What rounding leaves of silence is none, or it would look like a
+/// huge difference to it.
 fn level(power: f64) -> Option<f64> {
-    (power > 0.0).then(|| 10.0 * power.log10())
+    let level = 10.0 * power.log10();
+    (level >= f64::from(SILENT_DB)).then_some(level)
 }
 
 impl Compared {
@@ -545,7 +547,7 @@ fn reading(
     let pair = compared.pair(band);
     let text = |rate: Option<u32>, level: Option<f64>| match (rate, level) {
         (Some(rate), _) if bins(rate) == 0 => "no data".to_owned(),
-        (_, Some(level)) => format!("{} dB", crate::widgets::level(level as f32)),
+        (_, Some(level)) => format!("{} dB", number(level as f32, 1)),
         _ => "silent".to_owned(),
     };
     if input.is_some() {
@@ -2559,5 +2561,56 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_silent_band_has_neither_a_level_nor_a_difference() {
+        // Rounding leaves something like this in a band without any signal.
+        let nothing = |band: usize| if band == 12 { -150.0 } else { -40.0 };
+        for (silent, offset) in [("reference", 0.0), ("reference", 24.0), ("input", 0.0)] {
+            for difference in [false, true] {
+                let settings = json!({ "difference": difference, "offset_db": offset });
+                let (mut bench, id) = with_reference(settings);
+                bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+                let is_input = silent == "input";
+                let heard = move |_, band| if is_input { nothing(band) } else { -40.0 };
+                bench.feed(powers(1, 0, 747, &[Projection::Stereo], heard));
+                let stored = move |band| if is_input { -40.0 } else { nothing(band) };
+                measured(&mut bench, id, profile(F, Projection::Stereo, stored));
+                put(&mut bench, id, None, Some(centre(12)));
+                let mut shown = all_text(&mut bench, MAIN);
+                shown.extend(bench.spoken.iter().map(|it| it.1.clone()));
+                let shown = shown.join("|").replace('\u{a0}', " ");
+                assert!(shown.contains(&format!("{silent} silent")), "{shown}");
+                assert!(shown.contains("difference unavailable"), "{shown}");
+                assert!(!shown.contains('\u{221e}'), "{shown}");
+                assert!(!shown.contains("beyond the axis"), "{shown}");
+                put(&mut bench, id, None, Some(centre(13)));
+                let shown = all_text(&mut bench, MAIN).join("|");
+                assert!(!shown.contains("silent"), "{shown}");
+            }
+        }
+        // A quiet one that is moved down is still a number.
+        let (mut bench, id) = with_reference(json!({ "offset_db": -24.0 }));
+        bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+        bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, _| -40.0));
+        measured(
+            &mut bench,
+            id,
+            profile(F, Projection::Stereo, |band| {
+                if band == 12 { -110.0 } else { -40.0 }
+            }),
+        );
+        bench.app.notice = None;
+        put(&mut bench, id, None, Some(centre(12)));
+        let shown = all_text(&mut bench, MAIN).join("|");
+        assert!(
+            (number_after(&shown, "reference") + 134.0).abs() < 0.051,
+            "{shown}"
+        );
+        assert!(
+            (number_after(&shown, "difference") - 94.0).abs() < 0.051,
+            "{shown}"
+        );
     }
 }
