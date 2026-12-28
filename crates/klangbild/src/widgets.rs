@@ -1,8 +1,8 @@
 //! Small building blocks shared by panels, menus and settings.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Role, Sense, Shape,
-    Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Response, Role,
+    Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use crate::{
@@ -300,9 +300,13 @@ pub fn link_button(
 /// A button with text; `primary` marks the one suggested action.
 pub fn text_button(ui: &mut Ui, look: &Look, text: &str, primary: bool) -> Response {
     let tokens = &look.tokens;
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font::strong(), Color32::PLACEHOLDER);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        font::strong(),
+        Color32::PLACEHOLDER,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((ui.max_rect().width() - 24.0).max(1.0));
+    let galley = ui.painter().layout_job(job);
     let size = vec2(galley.size().x + 24.0, look.metrics.control + 2.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
@@ -546,6 +550,28 @@ pub fn parse_number(text: &str) -> Option<f64> {
     Some(if kilo { number * 1000.0 } else { number })
 }
 
+/// One line of a legend: a mark and what it means, which wraps beside it.
+pub fn explained(ui: &mut Ui, look: &Look, width: f32, text: &str, mark: impl FnOnce(&Ui, Rect)) {
+    const GAP: f32 = 8.0;
+    let room = (ui.available_width() - width - GAP).max(1.0);
+    let color = look.tokens.text_muted;
+    let text = ui
+        .painter()
+        .layout(text.to_owned(), font::label(), color, room);
+    let size = vec2(width + GAP + text.size().x, text.size().y.max(12.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.text()));
+    // The mark belongs to the first line.
+    let line = text.rows.first().map_or(12.0, |row| row.height());
+    let place = Rect::from_center_size(
+        pos2(rect.left() + width / 2.0, rect.top() + line / 2.0),
+        vec2(width, 12.0),
+    );
+    mark(ui, place);
+    let at = pos2(rect.left() + width + GAP, rect.top());
+    ui.painter().galley(at, text, color);
+}
+
 /// Heading of a group of settings.
 pub fn section(ui: &mut Ui, look: &Look, title: &str, note: &str) {
     ui.add_space(10.0);
@@ -565,6 +591,42 @@ pub fn section(ui: &mut Ui, look: &Look, title: &str, note: &str) {
         );
     }
     ui.add_space(2.0);
+}
+
+/// What a scroll bar takes from the content. A press this close to it would move the bar as well and
+/// scroll the target away, so controls keep more distance than egui looks around the pointer.
+const BAR: f32 = 16.0;
+
+/// The inside of a popup with settings. All of it scrolls, because in a small window nothing beside
+/// the scrolled part would leave room for it.
+pub fn popup_body(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
+    // What the frame of a popup takes, with its line.
+    const FRAME: f32 = 16.0;
+    let room = ui.ctx().content_rect().size() - vec2(FRAME, FRAME);
+    let width = width.min(room.x);
+    ui.set_width(width);
+    egui::ScrollArea::vertical()
+        .max_height(room.y)
+        .min_scrolled_height(0.0)
+        .show(ui, |ui| {
+            let margin = if width < 280.0 { 2.0 } else { 8.0 };
+            let place = Margin {
+                left: margin as i8,
+                right: BAR as i8,
+                top: margin as i8,
+                bottom: margin as i8,
+            };
+            egui::Frame::new().inner_margin(place).show(ui, |ui| {
+                ui.set_width(width - margin - BAR);
+                keep_clear_of_bars(ui);
+                content(ui);
+            });
+        });
+}
+
+/// Scrolled parts inside leave room for their bar as soon as they have one.
+pub fn keep_clear_of_bars(ui: &mut Ui) {
+    ui.spacing_mut().scroll.floating_allocated_width = BAR;
 }
 
 /// The inside of a menu: never wider or taller than the window, scrolling if necessary.

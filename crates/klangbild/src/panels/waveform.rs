@@ -2,7 +2,7 @@
 
 use std::f32::consts::SQRT_2;
 
-use eframe::egui::{Align2, Color32, Mesh, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
+use eframe::egui::{Align2, Color32, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use klangbild_core::{Reading, WaveLevel};
 
 use super::{
@@ -21,7 +21,7 @@ use crate::{
     theme::font,
     time::{Gap, Moment, Part},
     wave::WaveColumn,
-    widgets::{Look, choose, number, section, setting, slider, toggle},
+    widgets::{Look, choose, explained, number, section, setting, slider, toggle},
 };
 
 /// How far a lane reaches beyond full scale, so that peaks above it still differ.
@@ -696,12 +696,9 @@ pub fn legend(ui: &mut Ui, look: &Look) {
         (mark(Clip::Full), "A sample at full scale"),
         (mark(Clip::Over), "A sample above full scale"),
     ] {
-        ui.horizontal(|ui| {
-            let (place, _) = ui.allocate_exact_size(vec2(14.0, 12.0), Sense::hover());
+        explained(ui, look, 14.0, text, |ui, place| {
             let piece = Rect::from_center_size(place.center(), vec2(12.0, height));
             ui.painter().rect_filled(piece, 0.0, color);
-            let text = RichText::new(text).font(font::label());
-            ui.label(text.color(tokens.text_muted));
         });
     }
     // A menu would spread the words over the whole line.

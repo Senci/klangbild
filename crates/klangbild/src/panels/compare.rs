@@ -26,8 +26,8 @@ use crate::{
     settings::{ChannelMode, Choice as _, Graph, OFFSET_RANGE},
     theme::font,
     widgets::{
-        Icon, Look, SILENT_DB, hertz, menu_item, number, section, segmented, setting, slider,
-        text_button, toggle,
+        Icon, Look, SILENT_DB, explained, hertz, menu_item, number, section, segmented, setting,
+        slider, text_button, toggle,
     },
 };
 
@@ -1035,13 +1035,9 @@ pub fn legend(ui: &mut Ui, look: &Look) {
         ),
         (Line::Max, "The loudest step of the reference in each band"),
     ] {
-        ui.horizontal(|ui| {
-            let (place, _) = ui.allocate_exact_size(vec2(18.0, 12.0), Sense::hover());
+        explained(ui, look, 18.0, text, |ui, place| {
             let ends = vec![place.left_center(), place.right_center()];
             ui.painter().add(line.draw(ends, look));
-            let text = RichText::new(text).font(font::label());
-            let text = text.color(look.tokens.text_muted);
-            ui.add(eframe::egui::Label::new(text).wrap());
         });
     }
     faint(
@@ -1074,10 +1070,15 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
     let act = |action| Command::On(id, action);
     let height = (cx.live.references.all().len() + 1) as f32 * (look.metrics.control + 1.0);
     let chosen = view.reference.as_ref().map(|it| it.id.clone());
+    // In a small window all of it has to fit at once, or its end is out of reach.
+    let height = height
+        .min(190.0)
+        .min(ui.ctx().content_rect().height() * 0.6);
     section(ui, &look, "Reference", "");
     eframe::egui::ScrollArea::vertical()
         .id_salt("references")
-        .max_height(height.min(190.0))
+        .max_height(height)
+        .min_scrolled_height(height)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let icon = |on: bool| on.then_some(Icon::Check);

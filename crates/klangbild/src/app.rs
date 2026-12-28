@@ -256,7 +256,7 @@ pub fn window_title(number: u32) -> String {
     }
 }
 
-fn viewport_id(number: u32) -> ViewportId {
+pub fn viewport_id(number: u32) -> ViewportId {
     if number == MAIN {
         ViewportId::ROOT
     } else {
@@ -2437,6 +2437,8 @@ pub mod tests {
         asked: Arc<Mutex<HashSet<ViewportId>>>,
         /// Windows that the user or the compositor wants to close.
         pub closing: Vec<u32>,
+        /// The same as they get it.
+        pub nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
         /// What the last pass told screen readers, if they are switched on: names and values.
         pub spoken: Vec<(String, String)>,
     }
@@ -2477,6 +2479,7 @@ pub mod tests {
                 scale: 1.0,
                 asked: Arc::default(),
                 spoken: Vec::new(),
+                nodes: Vec::new(),
                 closing: Vec::new(),
             };
             let asked = Arc::clone(&bench.asked);
@@ -2552,6 +2555,7 @@ pub mod tests {
             let update = output.platform_output.accesskit_update.as_ref();
             let nodes = update.into_iter().flat_map(|update| &update.nodes);
             let text = |text: Option<&str>| text.unwrap_or_default().to_owned();
+            self.nodes = nodes.clone().cloned().collect();
             self.spoken = nodes
                 .map(|(_, node)| (text(node.label()), text(node.value())))
                 .collect();

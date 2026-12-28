@@ -3,8 +3,7 @@
 use std::rc::Rc;
 
 use eframe::egui::{
-    Align2, Color32, CursorIcon, Rect, RichText, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2,
-    vec2,
+    Align2, Color32, CursorIcon, Rect, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2, vec2,
 };
 
 use klangbild_core::Series;
@@ -23,7 +22,7 @@ use crate::{
     slice::{Edges, Partition, Strongest},
     theme::font,
     time::{Gap, Moment, Part, Place, Strip},
-    widgets::{Look, hertz_short, number, section, segmented, setting, toggle},
+    widgets::{Look, explained, hertz_short, number, section, segmented, setting, toggle},
 };
 
 /// Seconds of the mean and of the maximum.
@@ -839,15 +838,9 @@ pub fn legend(ui: &mut Ui, look: &Look, view: &Graph) {
     }
     section(ui, look, "What it shows", "");
     for curve in Curve::ALL {
-        ui.horizontal(|ui| {
-            let (place, _) = ui.allocate_exact_size(vec2(18.0, 12.0), Sense::hover());
-            let ends = [
-                pos2(place.left(), place.center().y),
-                pos2(place.right(), place.center().y),
-            ];
+        explained(ui, look, 18.0, curve.about(), |ui, place| {
+            let ends = [place.left_center(), place.right_center()];
             ui.painter().add(curve.draw(ends, look));
-            let text = RichText::new(curve.about()).font(font::label());
-            ui.label(text.color(look.tokens.text_muted));
         });
     }
     ui.add_space(6.0);

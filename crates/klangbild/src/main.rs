@@ -14,6 +14,8 @@ mod layout;
 mod lenient;
 mod live;
 mod panels;
+#[cfg(test)]
+mod popups;
 mod preferences;
 mod reference;
 mod render;
