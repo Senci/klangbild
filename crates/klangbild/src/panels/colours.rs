@@ -758,4 +758,32 @@ mod tests {
         let shown = texts(&shapes).join(" ").replace('\n', " ");
         assert!(shown.contains("Positive tilt lifts colours above 1 kHz and lowers those below, negative tilt does the reverse."), "{shown}");
     }
+
+    #[test]
+    fn the_shift_of_a_colour_is_that_of_the_pixel_and_not_of_the_bin() {
+        let mut bench = bench("shift", panel_of("spectrogram", 3.0, 1.0));
+        bench.ctx.enable_accesskit();
+        bench.app.document.settings.appearance.headers = Headers::Hidden;
+        bench.size = Some([900.0, 160.0].into());
+        let area = plot(&frame(&mut bench), 0);
+        let view = Spectrum {
+            tilt: 3.0,
+            ..Spectrum::default()
+        };
+        let mut apart = 0;
+        for y in 2..area.height() as usize - 2 {
+            let to = pos2(
+                area.left() + 0.8 * area.width(),
+                area.top() + y as f32 + 0.5,
+            );
+            bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+            let (_, said, _) = heard(&mut bench, MAIN, "Spectrogram");
+            let cursor = bench.app.cursor.unwrap();
+            let own = shift_text(view.raised(cursor.hz.unwrap()[0]));
+            assert!(said.split(", ").any(|part| part == own), "{own}: {said}");
+            let found = cursor.found.hz.map(|hz| shift_text(view.raised(hz)));
+            apart += usize::from(found.is_some_and(|found| found != own));
+        }
+        assert!(apart > 5, "{apart}");
+    }
 }
