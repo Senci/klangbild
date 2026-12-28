@@ -182,34 +182,35 @@ impl Compared {
 
     /// Over which time the input is, in words, and what that ends with if it is not now.
     fn time(&self, end: Option<&str>) -> String {
-        let length = self.length();
-        match end {
-            None => format!("last {length}"),
-            Some(end) => format!("{length} before {end}"),
+        match (self.length(), end) {
+            (None, _) => "not ready".to_owned(),
+            (Some(length), None) => format!("last {length}"),
+            (Some(length), Some(end)) => format!("{length} before {end}"),
         }
     }
 
-    fn length(&self) -> String {
-        let seconds = match &self.input {
-            Ok(past) => past.seconds,
-            Err(_) => f64::from(PROFILE_SECONDS),
-        };
+    /// How long that is, once there is a level.
+    fn length(&self) -> Option<String> {
+        let seconds = self.input.as_ref().ok()?.seconds;
         let seconds = number(seconds as f32, usize::from(seconds < 9.95));
-        format!("{seconds} s")
+        Some(format!("{seconds} s"))
     }
 
     /// What is compared with what, for screen readers.
     pub fn describe(&self, end: Option<&str>) -> String {
-        let time = self.time(end);
+        let time = match &self.input {
+            Ok(_) => format!("mean of the {}", self.time(end)),
+            Err(_) => "input not ready".to_owned(),
+        };
         match &self.reference {
-            Against::Nothing => format!("mean of the {time}, no reference chosen"),
-            Against::Missing(why) => format!("mean of the {time}. {why}"),
+            Against::Nothing => format!("{time}, no reference chosen"),
+            Against::Missing(why) => format!("{time}. {why}"),
             Against::Known {
                 unequal: Some(why), ..
-            } => format!("mean of the {time}. {why}"),
+            } => format!("{time}. {why}"),
             Against::Known { .. } => {
                 let name = self.reference_name().unwrap_or_default();
-                format!("mean of the {time}, compared with {name}")
+                format!("{time}, compared with {name}")
             }
         }
     }
@@ -618,13 +619,14 @@ fn brief(
     let channel = channel.map_or(String::new(), |it| format!("{it} \u{b7} "));
     let input = format!("{channel}Input, {}", compared.time(end));
     // How long is worth more than up to when, which a frozen picture says anyway.
-    let short = format!("{channel}Input, {}", compared.length());
+    let length = compared.length().unwrap_or_else(|| "not ready".to_owned());
+    let short = format!("{channel}Input, {length}");
     let is_low = area.height() < 50.0;
     let ways = [
         format!("{input} {name}"),
         format!("{input}\n{name}"),
         format!("{short}\n{name}"),
-        format!("Input {} {name}", compared.length()),
+        format!("Input {length} {name}"),
     ];
     let layout = |text: &String| {
         let (text, color) = (text.clone(), Color32::PLACEHOLDER);
@@ -2467,5 +2469,28 @@ pub mod tests {
         bench.app.edit_graph(id, |view| view.difference = false);
         let shown = all_text(&mut bench, MAIN).join("|");
         assert!(!shown.contains("beyond the axis"), "{shown}");
+    }
+
+    #[test]
+    fn no_time_is_named_before_anything_was_measured() {
+        for size in [None, Some(vec2(200.0, 200.0))] {
+            let (mut bench, id) = with_reference(json!({}));
+            bench.size = size;
+            bench.feed(main_rows(1, 1, &[Projection::Stereo]));
+            bench.feed(powers(1, 0, 12, &[Projection::Stereo], |_, band| {
+                input(band)
+            }));
+            measured(&mut bench, id, profile(F, Projection::Stereo, other));
+            bench.app.notice = None;
+            let mut shown = all_text(&mut bench, MAIN);
+            shown.extend(bench.spoken.iter().map(|it| it.0.clone()));
+            let shown = shown.join("|");
+            assert!(shown.contains("Input, not ready"), "{shown}");
+            assert!(shown.contains("input not ready, compared with"), "{shown}");
+            assert!(
+                !shown.contains("last 30 s") && !shown.contains("mean of"),
+                "{shown}"
+            );
+        }
     }
 }
