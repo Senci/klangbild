@@ -19,7 +19,7 @@ use crate::{
     theme::font,
     widgets::{
         Icon, Look, elided, hairline, hertz, icon_button, menu_body, menu_item, menu_item_about,
-        text_button,
+        scrolled_if, text_button,
     },
     workspace::Window,
 };
@@ -124,31 +124,40 @@ pub fn notices(app: &mut App, ui: &mut Ui, number: u32, look: &Look) {
         .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -14.0))
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            // Even an empty scroll area takes room and covers what is below it.
-            if !app.problems.is_empty() {
-                problems(app, ui, look);
-            }
-            if let Some(notice) = &app.notice {
-                let offer = notice.offer.as_ref();
-                match message(ui, look, &notice.text, offer.map(Offer::label)) {
-                    Some(Answer::Act) => {
-                        app.commands.extend(offer.map(Offer::command));
-                        app.notice = None;
+            let screen = ui.ctx().content_rect().size();
+            let is_small = is_small(screen);
+            scrolled_if(ui, is_small, screen.y - 24.0, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                // Even an empty scroll area takes room and covers what is below it.
+                if !app.problems.is_empty() {
+                    problems(app, ui, look);
+                }
+                if let Some(notice) = &app.notice {
+                    let offer = notice.offer.as_ref();
+                    match message(ui, look, &notice.text, offer.map(Offer::label)) {
+                        Some(Answer::Act) => {
+                            app.commands.extend(offer.map(Offer::command));
+                            app.notice = None;
+                        }
+                        Some(Answer::Dismiss) => app.notice = None,
+                        None => {}
                     }
-                    Some(Answer::Dismiss) => app.notice = None,
-                    None => {}
                 }
-            }
-            if let Some(question) = &app.question {
-                match message(ui, look, &question.text, Some("Quit anyway")) {
-                    // It has to stay, because it is what the user agrees to.
-                    Some(Answer::Act) => app.commands.push(Command::Action(Action::Quit)),
-                    Some(Answer::Dismiss) => app.question = None,
-                    None => {}
+                if let Some(question) = &app.question {
+                    match message(ui, look, &question.text, Some("Quit anyway")) {
+                        // It has to stay, because it is what the user agrees to.
+                        Some(Answer::Act) => app.commands.push(Command::Action(Action::Quit)),
+                        Some(Answer::Dismiss) => app.question = None,
+                        None => {}
+                    }
                 }
-            }
+            });
         });
+}
+
+/// Whether a message needs its buttons below its text, and to be scrolled.
+fn is_small(screen: egui::Vec2) -> bool {
+    screen.x < 260.0 || screen.y < 200.0
 }
 
 fn problems(app: &mut App, ui: &mut Ui, look: &Look) {
@@ -185,24 +194,40 @@ fn message(ui: &mut Ui, look: &Look, text: &str, button: Option<&str>) -> Option
         .corner_radius(9.0)
         .shadow(ui.visuals().popup_shadow)
         .inner_margin(egui::Margin::symmetric(12, 6));
+    let is_small = is_small(screen.size());
+    let beside = match button {
+        _ if is_small => 60.0,
+        Some(_) => 170.0,
+        None => 90.0,
+    };
+    let width = (screen.width() - beside).clamp(60.0, 460.0);
     let mut answer = None;
+    let mut buttons = |ui: &mut Ui| {
+        if let Some(label) = button
+            && text_button(ui, look, label, false).clicked()
+        {
+            answer = Some(Answer::Act);
+        }
+        if icon_button(ui, look, Icon::Close, "Dismiss", false).clicked() {
+            answer = Some(Answer::Dismiss);
+        }
+    };
     frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            let beside = if button.is_some() { 170.0 } else { 90.0 };
-            let width = (screen.width() - beside).clamp(60.0, 460.0);
-            let galley = ui
-                .painter()
-                .layout(text.to_owned(), font::body(), tokens.text, width);
+        let galley = ui
+            .painter()
+            .layout(text.to_owned(), font::body(), tokens.text, width);
+        if is_small {
+            ui.set_width(width);
             ui.label(galley);
-            if let Some(label) = button {
+            ui.horizontal(buttons);
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(galley);
+            if button.is_some() {
                 ui.add_space(4.0);
-                if text_button(ui, look, label, false).clicked() {
-                    answer = Some(Answer::Act);
-                }
             }
-            if icon_button(ui, look, Icon::Close, "Dismiss", false).clicked() {
-                answer = Some(Answer::Dismiss);
-            }
+            buttons(ui);
         });
     });
     answer

@@ -595,7 +595,7 @@ pub fn section(ui: &mut Ui, look: &Look, title: &str, note: &str) {
 
 /// What a scroll bar takes from the content. A press this close to it would move the bar as well and
 /// scroll the target away, so controls keep more distance than egui looks around the pointer.
-const BAR: f32 = 16.0;
+pub const BAR: f32 = 16.0;
 
 /// The inside of a popup with settings. All of it scrolls, because in a small window nothing beside
 /// the scrolled part would leave room for it.
@@ -618,15 +618,41 @@ pub fn popup_body(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
             };
             egui::Frame::new().inner_margin(place).show(ui, |ui| {
                 ui.set_width(width - margin - BAR);
-                keep_clear_of_bars(ui);
                 content(ui);
             });
         });
 }
 
-/// Scrolled parts inside leave room for their bar as soon as they have one.
-pub fn keep_clear_of_bars(ui: &mut Ui) {
-    ui.spacing_mut().scroll.floating_allocated_width = BAR;
+/// Scrolls what is higher than this, and only then keeps it clear of the bar. egui would move the
+/// content bit by bit when the bar appears, away from a pointer that is about to press.
+pub fn scrolled(ui: &mut Ui, id: &str, height: f32, content: impl FnOnce(&mut Ui)) {
+    let known = ui.scope_id().with((id, "overflows"));
+    let overflows: bool = ui.data(|data| data.get_temp(known).unwrap_or_default());
+    let shown = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(height)
+        // Inside of something that scrolls, or in an area, there seems to be less room.
+        .min_scrolled_height(height)
+        .show(ui, |ui| {
+            if overflows {
+                ui.set_max_width(ui.available_width() - BAR);
+            }
+            content(ui);
+        });
+    let now = shown.content_size.y > height + 0.5;
+    if now != overflows {
+        ui.data_mut(|data| data.insert_temp(known, now));
+        ui.ctx().request_discard("a scroll bar needs room");
+    }
+}
+
+/// Shows something as it is, or scrolled in a window that is too small for it.
+pub fn scrolled_if(ui: &mut Ui, is_small: bool, height: f32, content: impl FnOnce(&mut Ui)) {
+    if !is_small {
+        content(ui);
+        return;
+    }
+    scrolled(ui, "small", height, content);
 }
 
 /// The inside of a menu: never wider or taller than the window, scrolling if necessary.
@@ -634,9 +660,7 @@ pub fn menu_body(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
     let screen = ui.ctx().content_rect().size();
     ui.set_width(width.min(screen.x - 24.0));
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical()
-        .max_height((screen.y - 24.0).max(60.0))
-        .show(ui, content);
+    scrolled(ui, "menu", screen.y - 24.0, content);
 }
 
 /// One line of a menu, with an optional check mark and shortcut.

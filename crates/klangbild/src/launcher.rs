@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{
     self, Align, Align2, Color32, Context, Id, Key, Layout, Margin, Modal, RichText, Sense, Stroke,
-    TextEdit, Ui, UiBuilder,
+    TextEdit, Ui,
     text::{CCursor, CCursorRange},
     vec2,
 };
@@ -19,7 +19,7 @@ use crate::{
     live::{Live, source_name},
     settings::Choice as _,
     theme::font,
-    widgets::{Look, elided, text_button},
+    widgets::{Look, elided, scrolled, scrolled_if, text_button},
     workspace::Window,
 };
 
@@ -59,7 +59,12 @@ impl Launcher {
     ) -> bool {
         let screen = ctx.content_rect();
         let width = 520.0f32.min(screen.width() - 24.0);
-        let top = (screen.height() * 0.12).min(90.0);
+        let is_low = screen.height() < LOW;
+        let top = if is_low {
+            4.0
+        } else {
+            (screen.height() * 0.12).min(90.0)
+        };
         let mut run = None;
         let modal = dialog(look, "command palette", top).show(ctx, |ui| {
             ui.set_width(width);
@@ -77,7 +82,10 @@ impl Launcher {
                 .id(Id::unique("command palette query"))
                 .hint_text("Search actions, layouts and sources")
                 .font(font::title())
-                .frame(egui::Frame::new().inner_margin(Margin::symmetric(16, 13)))
+                .frame(
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(16, if is_low { 5 } else { 13 })),
+                )
                 .desired_width(width);
             let response = ui.add(field);
             response.request_focus();
@@ -96,12 +104,15 @@ impl Launcher {
             }
             self.selected = self.selected.min(entries.len().saturating_sub(1));
 
-            let height = (screen.height() - top - 90.0).clamp(80.0, 380.0);
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    egui::Frame::new().inner_margin(6.0).show(ui, |ui| {
+            let height = if is_low {
+                screen.height() - top - rect.height() - 6.0
+            } else {
+                (screen.height() - top - 90.0).clamp(80.0, 380.0)
+            };
+            scrolled(ui, "entries", height, |ui| {
+                egui::Frame::new()
+                    .inner_margin(if is_low { 1.0 } else { 6.0 })
+                    .show(ui, |ui| {
                         if entries.is_empty() {
                             ui.add_space(10.0);
                             ui.vertical_centered(|ui| {
@@ -127,13 +138,16 @@ impl Launcher {
                         }
                         self.follow = false;
                     });
-                });
+            });
         });
         let done = run.is_some();
         app.commands.extend(run);
         !done && !modal.should_close()
     }
 }
+
+/// Below this height of a window a dialog uses all of it and scrolls.
+const LOW: f32 = 260.0;
 
 /// A dialog near the top of the window.
 fn dialog(look: &Look, name: &str, top: f32) -> Modal {
@@ -433,53 +447,60 @@ impl Prompt {
         let tokens = look.tokens;
         let screen = ctx.content_rect();
         let width = 380.0f32.min(screen.width() - 24.0);
-        let top = (screen.height() * 0.2).min(150.0);
+        let is_low = screen.height() < LOW;
+        let top = if is_low {
+            4.0
+        } else {
+            (screen.height() * 0.2).min(150.0)
+        };
         let mut done = false;
         let modal = dialog(look, "prompt", top).show(ctx, |ui| {
             ui.set_width(width);
             let margin = if width < 220.0 { 4.0 } else { 16.0 };
-            egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-                let title = RichText::new(self.then.title()).font(font::title());
-                ui.label(title.color(tokens.text));
-                if !self.note.is_empty() {
-                    let note = RichText::new(&self.note).font(font::label());
-                    ui.label(note.color(tokens.text_faint));
-                }
-                ui.add_space(8.0);
-                let id = Id::unique("prompt text");
-                let output = TextEdit::singleline(&mut self.text)
-                    .id(id)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(9, 7))
-                    .show(ui);
-                if std::mem::take(&mut self.fresh) {
-                    output.response.request_focus();
-                    // Select everything, so that typing replaces the suggestion.
-                    let mut state = output.state;
-                    let end = CCursor::new(self.text.chars().count());
-                    let all = CCursorRange::two(CCursor::new(0), end);
-                    state.cursor.set_char_range(Some(all));
-                    state.store(ui.ctx(), id);
-                }
-                ui.add_space(12.0);
+            scrolled_if(ui, is_low, screen.height() - top - 6.0, |ui| {
+                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                    let title = RichText::new(self.then.title()).font(font::title());
+                    ui.label(title.color(tokens.text));
+                    if !self.note.is_empty() {
+                        let note = RichText::new(&self.note).font(font::label());
+                        ui.label(note.color(tokens.text_faint));
+                    }
+                    ui.add_space(8.0);
+                    let id = Id::unique("prompt text");
+                    let output = TextEdit::singleline(&mut self.text)
+                        .id(id)
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(9, 7))
+                        .show(ui);
+                    if std::mem::take(&mut self.fresh) {
+                        output.response.request_focus();
+                        // Select everything, so that typing replaces the suggestion.
+                        let mut state = output.state;
+                        let end = CCursor::new(self.text.chars().count());
+                        let all = CCursorRange::two(CCursor::new(0), end);
+                        state.cursor.set_char_range(Some(all));
+                        state.store(ui.ctx(), id);
+                    }
+                    ui.add_space(12.0);
 
-                let command = self.then.with_text(&self.text);
-                let enter = ui.input(|input| input.key_pressed(Key::Enter));
-                let size = vec2(ui.available_width(), look.metrics.control + 2.0);
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                let layout = Layout::right_to_left(Align::Center);
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let mut row = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
-                let confirmed = row
-                    .add_enabled_ui(command.is_some(), |ui| {
-                        text_button(ui, look, self.then.confirm(), true).clicked()
-                    })
-                    .inner;
-                if command.is_some() && (confirmed || enter) {
-                    commands.extend(command);
-                    done = true;
-                }
-                done |= text_button(&mut row, look, "Cancel", false).clicked();
+                    let command = self.then.with_text(&self.text);
+                    let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                    let size = vec2(ui.available_width(), look.metrics.control + 2.0);
+                    let layout = Layout::right_to_left(Align::Center).with_main_wrap(true);
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    ui.allocate_ui_with_layout(size, layout, |row| {
+                        let confirmed = row
+                            .add_enabled_ui(command.is_some(), |ui| {
+                                text_button(ui, look, self.then.confirm(), true).clicked()
+                            })
+                            .inner;
+                        if command.is_some() && (confirmed || enter) {
+                            commands.extend(command);
+                            done = true;
+                        }
+                        done |= text_button(row, look, "Cancel", false).clicked();
+                    });
+                });
             });
         });
         !done && !modal.should_close()

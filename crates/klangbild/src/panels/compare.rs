@@ -26,8 +26,8 @@ use crate::{
     settings::{ChannelMode, Choice as _, Graph, OFFSET_RANGE},
     theme::font,
     widgets::{
-        Icon, Look, SILENT_DB, explained, hertz, menu_item, number, section, segmented, setting,
-        slider, text_button, toggle,
+        Icon, Look, SILENT_DB, explained, hertz, menu_item, number, scrolled, section, segmented,
+        setting, slider, text_button, toggle,
     },
 };
 
@@ -1075,26 +1075,22 @@ pub fn options(ui: &mut Ui, id: PanelId, view: &mut Graph, cx: &mut PanelCx<'_>)
         .min(190.0)
         .min(ui.ctx().content_rect().height() * 0.6);
     section(ui, &look, "Reference", "");
-    eframe::egui::ScrollArea::vertical()
-        .id_salt("references")
-        .max_height(height)
-        .min_scrolled_height(height)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let icon = |on: bool| on.then_some(Icon::Check);
-            if menu_item(ui, &look, icon(chosen.is_none()), "None", "").clicked() {
-                view.reference = None;
-            }
-            for entry in cx.live.references.all() {
-                let is_on = chosen.as_ref() == Some(&entry.id);
-                let about = entry.about();
-                ui.push_id(&entry.id, |ui| {
-                    if menu_item(ui, &look, icon(is_on), &entry.label(), &about).clicked() {
-                        view.reference = Some(entry.reference());
-                    }
-                });
-            }
-        });
+    scrolled(ui, "references", height, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let icon = |on: bool| on.then_some(Icon::Check);
+        if menu_item(ui, &look, icon(chosen.is_none()), "None", "").clicked() {
+            view.reference = None;
+        }
+        for entry in cx.live.references.all() {
+            let is_on = chosen.as_ref() == Some(&entry.id);
+            let about = entry.about();
+            ui.push_id(&entry.id, |ui| {
+                if menu_item(ui, &look, icon(is_on), &entry.label(), &about).clicked() {
+                    view.reference = Some(entry.reference());
+                }
+            });
+        }
+    });
     let entry = chosen.as_ref().and_then(|it| cx.live.references.find(it));
     let missing = chosen.is_some() && entry.is_none();
     if missing {

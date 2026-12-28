@@ -14,6 +14,7 @@ use serde_json::json;
 use crate::{
     action::Action,
     app::{tests::Bench, viewport_id},
+    chrome::{Notice, Offer},
     command::Command,
     cursor::tests::{named, panel, press, tabs},
     layout::{Kind, MAIN, PanelId, View},
@@ -359,6 +360,85 @@ fn the_outermost_choices_take_real_clicks() {
             }
         }
     }
+}
+
+/// Opens something else than options in a window with a spectrum. Returns whether it is there.
+fn open(bench: &mut Bench, what: &str) -> bool {
+    let by_name = |bench: &mut Bench, name: &str| {
+        let mut all = targets(bench, false).into_iter();
+        let found = all.rfind(|it| it.name.starts_with(name));
+        if let Some(it) = &found {
+            click(bench, it.seen.center());
+        }
+        found.is_some()
+    };
+    let ask = |bench: &mut Bench, command: Command| {
+        // Nothing settles while a question has the keyboard.
+        bench.app.commands.push(command);
+        true
+    };
+    let id = panel(bench, MAIN, 0);
+    let there = match what {
+        "panel menu" => by_name(bench, "Panel menu"),
+        "help" => by_name(bench, "Gestures and keys"),
+        "layouts" => by_name(bench, "Layout"),
+        "sources" => by_name(bench, "Source"),
+        "add" => by_name(bench, "Add panel"),
+        "palette" => ask(bench, Command::Action(Action::CommandPalette)),
+        "settings" => ask(bench, Command::Action(Action::Settings)),
+        "save as" => ask(bench, Command::Action(Action::SaveLayoutAs)),
+        "path" => {
+            let then = crate::launcher::Then::Reference(id);
+            let prompt = crate::launcher::Prompt::path(then, "Overview");
+            bench.app.overlay = Some((MAIN, crate::app::Overlay::Prompt(prompt)));
+            true
+        }
+        "notice" => {
+            let text = "The reference for \u{201c}A layout with a long name\u{201d} is ready. Its \
+                        file does not say how long it should be. It is kept once it has a name";
+            bench.app.notice = Some(Notice::offering(text, Offer::Unlock));
+            bench.app.workspace.locked = true;
+            true
+        }
+        _ => unreachable!(),
+    };
+    for _ in 0..4 {
+        bench.pass(MAIN, Vec::new());
+    }
+    there
+}
+
+#[test]
+fn nothing_else_that_opens_reaches_past_a_small_window() {
+    let mut faults = BTreeMap::new();
+    for what in [
+        "panel menu",
+        "help",
+        "layouts",
+        "sources",
+        "add",
+        "palette",
+        "settings",
+        "save as",
+        "path",
+        "notice",
+    ] {
+        let mut opened = 0;
+        for (size, scale) in SIZES.into_iter().chain([([320.0, 180.0], 1.0)]) {
+            let mut bench = bench("other", "spectrum", size, scale, Headers::Shown);
+            if !open(&mut bench, what) {
+                continue;
+            }
+            opened += 1;
+            let (missing, count) = missing(&mut bench, 10.0);
+            // The help has only text.
+            if !missing.is_empty() || (count == 0 && what != "help") {
+                faults.insert(format!("{what} {size:?} {scale}"), (count, missing));
+            }
+        }
+        assert!(opened > 0, "{what} was never there");
+    }
+    assert!(faults.is_empty(), "{} cases: {faults:#?}", faults.len());
 }
 
 #[test]
