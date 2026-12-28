@@ -826,40 +826,27 @@ impl Signal {
             rows: 0,
             active_rows: 0,
         };
-        let half = PROFILE_FFT_SIZE as f64 / 2.0;
-        let after = self.bands.partition_point(|it| it.0 <= at);
-        // The newest one is as old as half of its samples and what is not complete yet.
-        let is_near = |it: &&(f64, Era, Arc<BandRow>)| at - it.0 <= half + 2.0 * PROFILE_HOP as f64;
-        let Some(newest) = after
-            .checked_sub(1)
-            .map(|it| &self.bands[it])
-            .filter(is_near)
-        else {
+        let (half, hop) = (PROFILE_FFT_SIZE as f64 / 2.0, PROFILE_HOP as f64);
+        // Rows stand at the middle of their samples, but all of these have to be there by then.
+        let after = self.bands.partition_point(|it| it.0 + half <= at);
+        let newest = after.checked_sub(1).map(|it| &self.bands[it]);
+        // Another one would be complete by now if nothing was missing.
+        let Some(newest) = newest.filter(|it| at - (it.0 + half) <= hop) else {
             // It only began, or nobody had asked for it at that time.
             let is_new = after == self.bands.len() && !self.is_held;
-            return Err(if is_new { few } else { NoPast::Channel });
+            return Err(if is_new || self.is_young(at) {
+                few
+            } else {
+                NoPast::Channel
+            });
         };
-        let era = self.timeline.moment(at).map(|it| it.era);
-        // The main series has rows again before this one if samples were lost in between.
-        let begun = self.timeline.row_at(at).map(|row| {
-            let hop = self.timeline.hop(Series::Main);
-            let window = self.timeline.window(Series::Main) as f64;
-            row.centre - row.before as f64 * hop - window / 2.0
-        });
-        let is_cleared = |from: f64| {
-            self.timeline
-                .resized()
-                .is_some_and(|it| (it - from).abs() < 1.0)
-        };
-        let is_after_loss = begun.is_some_and(|from| from >= newest.0 + half && !is_cleared(from));
-        if era != Some(newest.1) || is_after_loss {
+        if self.timeline.moment(at).map(|it| it.era) != Some(newest.1) {
             return Err(few);
         }
         let end = newest.0 + half;
         let start = end - f64::from(PROFILE_SECONDS) * f64::from(self.sample_rate());
         let mut sum = BandSum::default();
         let mut first = newest.0;
-        let hop = PROFILE_HOP as f64;
         for (centre, era, row) in self.bands.iter().take(after).rev() {
             if sum.rows > 0 && first - centre != hop {
                 break;
@@ -889,6 +876,32 @@ impl Signal {
             seconds: (end - first + half) / f64::from(self.sample_rate()),
             sample_rate: self.sample_rate(),
         })
+    }
+
+    /// Whether a source began or samples were lost so shortly before a position that there can be no
+    /// whole window up to there.
+    fn is_young(&self, at: f64) -> bool {
+        let window = self.timeline.window(Series::Main) as f64;
+        let begun = self.timeline.row_at(at - window / 2.0).map(|row| {
+            let hop = self.timeline.hop(Series::Main);
+            row.centre - row.before as f64 * hop - window / 2.0
+        });
+        // Rows that were dropped because of their size say nothing about the audio.
+        let is_cleared = |from: f64| {
+            let resized = self.timeline.resized();
+            resized.is_some_and(|it| (it - from).abs() <= window)
+        };
+        begun.is_some_and(|from| at - from < PROFILE_FFT_SIZE as f64 && !is_cleared(from))
+    }
+
+    /// Up to where the audio is known that a view shows if nobody asks for another moment: all of it,
+    /// or in a held picture that up to its right edge. An earlier source never stands in for one of
+    /// which nothing has arrived.
+    pub fn heard_until(&self) -> Option<f64> {
+        if self.is_held {
+            return self.timeline.known_until(self.edge);
+        }
+        self.timeline.era().map(|_| self.timeline.end())
     }
 
     /// Returns whether the row belongs to the current source.

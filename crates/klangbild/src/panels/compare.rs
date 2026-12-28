@@ -12,7 +12,8 @@ use klangbild_core::{
 };
 
 use super::{
-    PanelCx, Readout, audit::invite_drop, faint, graph, hint, link, notice, pixel_at, pixels, tag,
+    PanelCx, Readout, audit::invite_drop, faint, graph, hint, history::Age, link, notice, pixel_at,
+    pixels, tag,
 };
 use crate::{
     action::Action,
@@ -431,7 +432,8 @@ pub fn show(
     readout
         .0
         .extend(reading(compared, band, view.reference_max).0);
-    readout.age(shown.age().filter(|_| !is_now));
+    let is_end = |age: &&Age| matches!(age, Age::Seconds(seconds) if *seconds < 0.005);
+    readout.age(shown.age().filter(|age| !is_now && !is_end(age)));
     // On screen its line is enough.
     let cursor = crate::widgets::cursor_frequency(hz);
     cx.link.reading = Some(format!("{}. Cursor {cursor}", readout.spoken()));
@@ -1442,18 +1444,18 @@ pub mod tests {
         bench.feed(main_rows(1, 80, &[Projection::Stereo]));
         // Its power rises, so that every window has another mean.
         let level = |index: u64, band: usize| input(band) - 20.0 + 0.01 * index as f64;
-        bench.feed(powers(1, 0, 1871, &[Projection::Stereo], level));
+        bench.feed(powers(1, 0, 1872, &[Projection::Stereo], level));
         bench.act(Action::Freeze);
         let expected = |frame: Option<u64>| {
             let half = PROFILE_FFT_SIZE as u64 / 2;
             let (window, hop) = (30 * u64::from(F), PROFILE_HOP as u64);
-            let centres = (0..1871).map(|it| (it, half + it * hop));
-            let last = centres
+            let ends = (0..1872).map(|it| (it, 2 * half + it * hop));
+            let last = ends
                 .clone()
                 .rfind(|it| frame.is_none_or(|frame| it.1 <= frame))
                 .unwrap()
                 .1;
-            let inside = centres.filter(|it| it.1 <= last && it.1 - half + window >= last + half);
+            let inside = ends.filter(|it| it.1 <= last && it.1 - 2 * half + window >= last);
             let powers: Vec<_> = inside
                 .map(|it| 10f64.powf(level(it.0, 12) / 10.0))
                 .collect();

@@ -158,7 +158,8 @@ enum State {
     Gone(&'static str),
 }
 
-/// The moment that a graph shows. It is worked out once for each frame, as a part of the [`Scene`],
+/// The moment that a graph shows: that of a spectrum, or for a comparison the end of the audio that is
+/// compared. It is worked out once for each frame, as a part of the [`Scene`],
 /// and nothing else decides about it.
 ///
 /// [`Scene`]: super::Scene
@@ -174,10 +175,15 @@ pub struct Shown {
 }
 
 impl Shown {
-    pub fn new(linked: bool, live: &Live, mark: Mark) -> Self {
+    pub fn new(view: &Graph, linked: bool, live: &Live, mark: Mark) -> Self {
         let signal = live.seen(linked);
         let frozen = live.holds(linked);
-        let (state, at) = match (mark.time, signal.row_now()) {
+        let now = if view.compare {
+            signal.heard_until()
+        } else {
+            signal.row_now()
+        };
+        let (state, at) = match (mark.time, now) {
             (When::At(position), _) => (State::Chosen, Some(position)),
             (When::Absent(why), _) => (State::Gone(why), None),
             (_, None) => (State::Waiting, None),
@@ -199,9 +205,17 @@ impl Shown {
 
     /// Its source.
     pub fn parts<'a>(&self, signal: &'a Signal) -> Vec<Part<'a>> {
-        let row = self.at.map(|at| Strip::new(at.floor() + 1.0, 1.0, 1));
-        row.map(|row| signal.timeline.parts(&row))
-            .unwrap_or_default()
+        let Some(at) = self.at else {
+            return Vec::new();
+        };
+        // The end of a source is not a part of it any more.
+        let parts = |edge| signal.timeline.parts(&Strip::new(edge, 1.0, 1));
+        let there = parts(at.floor() + 1.0);
+        if there.is_empty() {
+            parts(at.floor())
+        } else {
+            there
+        }
     }
 
     pub fn at(&self) -> Option<f64> {

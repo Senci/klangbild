@@ -571,6 +571,14 @@ impl Timeline {
         self.pieces.back().map_or(0, |piece| piece.to) as f64
     }
 
+    /// The last position at or before another one up to which the input is known. On a border that is
+    /// the end of the source before it.
+    pub fn known_until(&self, position: f64) -> Option<f64> {
+        let mut pieces = self.pieces.iter().rev();
+        let piece = pieces.find(|piece| (piece.from as f64) < position)?;
+        Some(position.min(piece.to as f64))
+    }
+
     /// First position that is still kept.
     pub fn oldest(&self) -> i64 {
         let first = self.pieces.front().map_or(0, |piece| piece.from);

@@ -1693,6 +1693,42 @@ mod tests {
             10.0 * (sum / range.len() as f64).log10()
         }
 
+        /// The mean of all whole windows from one frame up to another, by the definition of the
+        /// transform and from nothing but the samples.
+        fn windows(&self, from: usize, to: usize) -> f64 {
+            const N: usize = 8192;
+            let turn = std::f64::consts::TAU / N as f64;
+            let window: Vec<f64> = (0..N)
+                .map(|n| 0.5 - 0.5 * (turn * n as f64).cos())
+                .collect();
+            let squares: f64 = window.iter().map(|it| it * it).sum();
+            // 1269.9 to 1600 Hz. An attack is in all of them.
+            let bins = 217..=273;
+            let waves: Vec<Vec<(f64, f64)>> = bins
+                .map(|bin| {
+                    (0..N)
+                        .map(|n| (turn * (bin * n % N) as f64).sin_cos())
+                        .collect()
+                })
+                .collect();
+            let mut powers = Vec::new();
+            let mut start = from;
+            while start + N <= to {
+                let part = &self.samples[start..start + N];
+                let power = waves.iter().map(|wave| {
+                    let mut sum = (0.0, 0.0);
+                    for ((sample, window), (sin, cos)) in part.iter().zip(&window).zip(wave) {
+                        sum.0 += f64::from(*sample) * window * cos;
+                        sum.1 += f64::from(*sample) * window * sin;
+                    }
+                    2.0 * (sum.0 * sum.0 + sum.1 * sum.1) / (N as f64 * squares)
+                });
+                powers.push(power.sum::<f64>());
+                start += 2048;
+            }
+            10.0 * (powers.iter().sum::<f64>() / powers.len() as f64).log10()
+        }
+
         /// The level and the time that the panel has at a moment.
         fn past(&self, frame: Option<usize>) -> (f64, f64) {
             let feed = self.bench.feed_lock();
@@ -1766,6 +1802,71 @@ mod tests {
                 shown.contains("was not compared at this moment"),
                 "{how}: {shown}"
             );
+        }
+    }
+
+    #[test]
+    fn nothing_after_the_chosen_moment_is_in_what_is_before_it() {
+        const S: usize = RATE;
+        // Somewhere between all grids.
+        let attack = 98_401 + 3 * S;
+        let mut played = Played::new("attack");
+        let loud = move |at: usize| if at < attack { 0.005 } else { 0.5 };
+        played.play(attack + 2 * S, loud);
+        let end = played.samples.len();
+        let before = |played: &Played, moment: usize| played.steady(0..moment);
+        // It runs. Its end is the end of the audio, up to which the last whole window reaches.
+        let (level, seconds) = played.past(None);
+        close(level, played.windows(0, end));
+        assert!(end as f64 / S as f64 - seconds < 2048.0 / S as f64);
+
+        for frozen in [false, true] {
+            if frozen {
+                played.bench.act(crate::action::Action::Freeze);
+                let (level, _) = played.past(None);
+                close(level, played.windows(0, end));
+                let shown = played.read(None);
+                assert!(shown.contains("7.0 s before the freeze"), "{shown}");
+                assert!(!shown.contains(" 0.00 s"), "{shown}");
+            }
+            for moment in [
+                attack - 9000,
+                attack - 4096,
+                attack - 97,
+                attack - 1,
+                attack,
+            ] {
+                let shown = played.read(Some(moment));
+                assert!(shown.contains("input \u{2212}49.0 dB"), "{moment}: {shown}");
+                let (level, seconds) = played.past(Some(moment));
+                close(level, before(&played, moment));
+                let named = format!(
+                    "{} s before the cursor",
+                    crate::widgets::number(seconds as f32, 1)
+                );
+                assert!(shown.contains(&named), "{named}: {shown}");
+                let whole = moment as f64 / S as f64;
+                assert!(
+                    (0.0..2048.5 / S as f64).contains(&(whole - seconds)),
+                    "{whole} {seconds}"
+                );
+            }
+            // After it, whole windows count that end there at the latest.
+            for later in [500, 3000, 9000, 40_000] {
+                let moment = attack + later;
+                played.point(Some(moment));
+                close(played.past(Some(moment)).0, played.windows(0, moment));
+            }
+        }
+        // The same for a frozen picture whose right edge is moved to before the attack.
+        for edge in [attack - 2000, attack - 1] {
+            let mut feed = played.bench.feed_lock();
+            feed.live.look_at(edge as f64, 1000.0);
+            drop(feed);
+            let shown = played.read(None);
+            assert!(shown.contains("input \u{2212}49.0 dB"), "{edge}: {shown}");
+            assert!(shown.contains("s before this moment"), "{edge}: {shown}");
+            close(played.past(None).0, before(&played, edge));
         }
     }
 }

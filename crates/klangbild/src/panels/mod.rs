@@ -76,8 +76,8 @@ impl Scene {
     pub fn new(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Self {
         let signal = live.seen(panel.linked);
         let mark = mark(panel, live, cursor);
-        let spectrum = match panel.view {
-            View::Spectrum(_) => Some(graph::Shown::new(panel.linked, live, mark)),
+        let spectrum = match &panel.view {
+            View::Spectrum(view) => Some(graph::Shown::new(view, panel.linked, live, mark)),
             _ => None,
         };
         let kinds = Kinds::of(&sources(&panel.view, signal, spectrum.as_ref()), signal);
