@@ -15,7 +15,7 @@ use crate::{
     appearance::parse_path,
     chrome::kind_label,
     command::Command,
-    layout::PanelId,
+    layout::{PanelId, purpose},
     live::{Live, source_name},
     settings::Choice as _,
     theme::font,
@@ -297,6 +297,8 @@ fn search(query: &str, app: &App, number: u32, live: &Live) -> Vec<Entry> {
         title: format!("Layout: {}", layout.name),
         detail: if layout.name == app.document.current().name {
             "Current".to_owned()
+        } else if layout.builtin {
+            purpose(&layout.name).to_owned()
         } else {
             String::new()
         },

@@ -16,8 +16,8 @@ use serde_json::Value;
 use crate::{
     lenient,
     settings::{
-        Bass, ChannelMode, Choice as _, Graph, Meters, Scale, Scope, Spectrum, Stereo, Wave,
-        choices,
+        Bass, ChannelMode, Choice as _, Graph, MeterItem, Meters, Scale, Scope, Spectrum, Stereo,
+        Wave, choices,
     },
 };
 
@@ -317,6 +317,15 @@ impl Node {
 
     pub fn contains(&self, id: PanelId) -> bool {
         self.panels().iter().any(|panel| panel.id == id)
+    }
+
+    fn panel_mut(&mut self, id: PanelId) -> Option<&mut Panel> {
+        match self {
+            Self::Split { first, second, .. } => {
+                first.panel_mut(id).or_else(|| second.panel_mut(id))
+            }
+            Self::Tabs { tabs, .. } => tabs.iter_mut().find(|panel| panel.id == id),
+        }
     }
 
     /// The tab group that holds the panel.
@@ -935,6 +944,11 @@ impl Layout {
             .collect()
     }
 
+    pub fn panel_mut(&mut self, id: PanelId) -> Option<&mut Panel> {
+        let mut nodes = self.windows.iter_mut().flat_map(|it| it.space.nodes_mut());
+        nodes.find_map(|node| node.panel_mut(id))
+    }
+
     /// The parts that count as a change: not the selected tabs, window sizes or float positions.
     pub fn arrangement(&self) -> Self {
         fn reset(node: &mut Node) {
@@ -1043,18 +1057,42 @@ pub fn free_number(windows: &[WindowLayout]) -> u32 {
         .expect("fewer windows than numbers")
 }
 
-/// Built-in layouts in menu order.
-pub const BUILTIN: [&str; 6] = [
+/// All built-in layouts, in the order in which they came.
+pub const BUILTIN: [&str; 10] = [
     "Overview",
     "Spectrum",
     "Stereo",
     "Metering",
     "Two windows",
-    LATER,
+    LATER[0],
+    LATER[1],
+    LATER[2],
+    LATER[3],
+    LATER[4],
 ];
-/// The one that came later. It is listed after those of the user, so that these keep their places
-/// and shortcuts, and is left out if one of them has its name.
-pub const LATER: &str = "Bass";
+/// Those that came after the first version. They are listed after those of the user, so that these
+/// keep their places and shortcuts, and each is left out if one of them has its name. New ones go to
+/// the end.
+pub const LATER: [&str; 5] = ["Bass", "Mix", "Master", "File audit", "Tile"];
+/// Those that are made for a task, in the order of the menu.
+pub const TASKS: [&str; 5] = ["Mix", "Bass", "Master", "File audit", "Tile"];
+
+/// What a built-in layout is for, in a few words.
+pub fn purpose(name: &str) -> &'static str {
+    match name {
+        "Mix" => "balance, now and over time",
+        "Bass" => "what the low end does",
+        "Master" => "reference, width and loudness",
+        "File audit" => "check a finished file",
+        "Tile" => "one graph in a small window",
+        "Overview" => "a bit of everything",
+        "Spectrum" => "three frequency scales",
+        "Stereo" => "width and phase",
+        "Metering" => "live levels and a file",
+        "Two windows" => "meters beside the picture",
+        _ => "",
+    }
+}
 
 pub fn builtin(name: &str) -> Option<Layout> {
     let tabs = |kinds: &[Kind]| {
@@ -1073,6 +1111,14 @@ pub fn builtin(name: &str) -> Option<Layout> {
         },
     };
     let main = |root| vec![window(MAIN, [1280.0, 800.0], root)];
+    // It says itself what to do as long as it has no reference.
+    let comparison = || {
+        let graph = Graph {
+            compare: true,
+            ..Graph::default()
+        };
+        Node::tabs(vec![Panel::new(View::Spectrum(graph))])
+    };
 
     let windows = match name {
         "Overview" => main(row(
@@ -1105,7 +1151,43 @@ pub fn builtin(name: &str) -> Option<Layout> {
             tabs(&[Kind::Stereo]),
             column(0.45, tabs(&[Kind::Scope]), tabs(&[Kind::Spectrogram])),
         )),
-        LATER => main(column(
+        // Balance: the curve of this moment over what led to it, and the level at a glance.
+        "Mix" => {
+            let levels = Meters {
+                items: vec![MeterItem::Levels],
+                ..Meters::default()
+            };
+            let levels = Node::tabs(vec![Panel::new(View::Meters(levels))]);
+            let past = tabs(&[Kind::Spectrogram, Kind::Waveform]);
+            main(column(
+                0.38,
+                tabs(&[Kind::Spectrum]),
+                // Enough for both channels in a window of 480 points.
+                column(0.72, past, levels),
+            ))
+        }
+        "Master" => vec![
+            window(
+                MAIN,
+                [1000.0, 760.0],
+                column(0.6, comparison(), tabs(&[Kind::Stereo])),
+            ),
+            window(2, [280.0, 640.0], tabs(&[Kind::Meters])),
+        ],
+        "File audit" => main(row(0.58, tabs(&[Kind::Audit]), comparison())),
+        // Without the curve of this moment, which would cover the others in so little space.
+        "Tile" => {
+            let graph = Graph {
+                live: false,
+                ..Graph::default()
+            };
+            let graph = Node::tabs(vec![Panel::new(View::Spectrum(graph))]);
+            vec![WindowLayout {
+                bare: true,
+                ..window(MAIN, [260.0, 160.0], graph)
+            }]
+        }
+        "Bass" => main(column(
             0.3,
             tabs(&[Kind::Waveform]),
             column(0.5, tabs(&[Kind::Spectrogram]), tabs(&[Kind::Bass])),

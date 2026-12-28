@@ -12,13 +12,14 @@ use crate::{
     action::Action,
     app::{App, Overlay},
     command::Command,
-    layout::{Kind, MAIN, View},
+    layout::{Kind, MAIN, TASKS, View, purpose},
     live::{Live, source_name},
     panels,
     settings::Choice as _,
     theme::font,
     widgets::{
-        Icon, Look, elided, hairline, hertz, icon_button, menu_body, menu_item, text_button,
+        Icon, Look, elided, hairline, hertz, icon_button, menu_body, menu_item, menu_item_about,
+        text_button,
     },
     workspace::Window,
 };
@@ -560,27 +561,47 @@ fn item(app: &mut App, ui: &mut Ui, look: &Look, action: Action) {
 }
 
 fn layout_menu(app: &mut App, ui: &mut Ui, look: &Look) {
-    menu_body(ui, 270.0, |ui| layout_items(app, ui, look));
+    menu_body(ui, 380.0, |ui| layout_items(app, ui, look));
 }
 
 fn layout_items(app: &mut App, ui: &mut Ui, look: &Look) {
     let current = app.document.current().name.clone();
+    let layouts = &app.document.layouts;
+    let place = |name: &str| layouts.iter().position(|it| it.builtin && it.name == name);
+    let tasks: Vec<_> = TASKS.into_iter().filter_map(place).collect();
+    let is_general = |index: &usize| layouts[*index].builtin && !tasks.contains(index);
+    let general: Vec<_> = (0..layouts.len()).filter(is_general).collect();
+    let own: Vec<_> = (0..layouts.len())
+        .filter(|it| !layouts[*it].builtin)
+        .collect();
     let mut chosen = None;
     egui::ScrollArea::vertical()
-        .max_height(270.0)
+        .max_height(420.0)
         .show(ui, |ui| {
-            for (index, layout) in app.document.layouts.iter().enumerate() {
-                let keys = if index < 9 {
-                    app.keys(Action::Layout(index))
-                } else {
-                    String::new()
-                };
-                let changed = if layout.is_modified() { " *" } else { "" };
-                let check = (layout.name == current).then_some(Icon::Check);
-                let label = format!("{}{changed}", layout.name);
-                if menu_item(ui, look, check, &label, &keys).clicked() {
-                    chosen = Some(layout.name.clone());
-                    ui.close();
+            for (title, group) in [("Yours", own), ("For a task", tasks), ("General", general)] {
+                if group.is_empty() {
+                    continue;
+                }
+                heading(ui, look, title);
+                for index in group {
+                    let layout = &layouts[index];
+                    let keys = if index < 9 {
+                        app.keys(Action::Layout(index))
+                    } else {
+                        String::new()
+                    };
+                    let changed = if layout.is_modified() { " *" } else { "" };
+                    let check = (layout.name == current).then_some(Icon::Check);
+                    let label = format!("{}{changed}", layout.name);
+                    let about = if layout.builtin {
+                        purpose(&layout.name)
+                    } else {
+                        ""
+                    };
+                    if menu_item_about(ui, look, check, &label, about, &keys).clicked() {
+                        chosen = Some(layout.name.clone());
+                        ui.close();
+                    }
                 }
             }
         });

@@ -27,7 +27,7 @@ use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 use crate::axis::{mel_range, mel_to_hz};
 
 const RATE: usize = 48_000;
-const BLOCK: usize = 256;
+pub const BLOCK: usize = 256;
 /// Length of the programme, and the silence at its end that is dropped as a gap.
 const PROGRAMME: f32 = 48.0;
 const GAP: f32 = 0.35;
@@ -573,7 +573,7 @@ fn square(projection: Projection, left: Complex<f32>, right: Complex<f32>) -> f3
     }
 }
 
-struct Analyzer {
+pub struct Analyzer {
     epoch: u64,
     config: AnalysisConfig,
     wanted: Vec<Projection>,
@@ -604,7 +604,7 @@ struct Analyzer {
 }
 
 impl Analyzer {
-    fn new(epoch: u64, config: AnalysisConfig, mono: bool) -> Self {
+    pub fn new(epoch: u64, config: AnalysisConfig, mono: bool) -> Self {
         let mut analyzer = Self {
             epoch,
             config,
@@ -664,7 +664,7 @@ impl Analyzer {
     }
 
     /// The same rules as in the engine.
-    fn observe(&mut self, demand: &Demand) {
+    pub fn observe(&mut self, demand: &Demand) {
         self.wave = demand.wave.then(|| self.wave.unwrap_or_default());
         let mono = self.mono;
         let asked = |spectra: &[Projection]| -> Vec<_> {
@@ -723,7 +723,7 @@ impl Analyzer {
         &self.recent[self.recent.len().saturating_sub(count)..]
     }
 
-    fn process(&mut self, samples: &[[f32; 2]], skipped: u64) -> Vec<Event> {
+    pub fn process(&mut self, samples: &[[f32; 2]], skipped: u64) -> Vec<Event> {
         self.measure(samples);
         let mut events = Vec::new();
         events.extend(self.wave(samples.len()));

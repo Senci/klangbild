@@ -585,6 +585,20 @@ pub fn menu_item(
     label: &str,
     shortcut: &str,
 ) -> Response {
+    menu_item_about(ui, look, icon, label, "", shortcut)
+}
+
+/// The same with a few words beside the label, as far as there is room.
+pub fn menu_item_about(
+    ui: &mut Ui,
+    look: &Look,
+    icon: Option<Icon>,
+    label: &str,
+    about: &str,
+    shortcut: &str,
+) -> Response {
+    // Where they begin, so that they are below each other.
+    const COLUMN: f32 = 96.0;
     let tokens = &look.tokens;
     let enabled = ui.is_enabled();
     let layout = |text: &str, font: FontId, width: f32| {
@@ -607,7 +621,13 @@ pub fn menu_item(
     };
     let size = vec2(width, look.metrics.control + 1.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    response.widget_info(|| {
+        let name = match about {
+            "" => label.to_owned(),
+            about => format!("{label}: {about}"),
+        };
+        WidgetInfo::labeled(Role::Button, enabled, name)
+    });
     if enabled && (response.hovered() || response.has_focus()) {
         ui.painter().rect_filled(rect, 5.0, tokens.control_hover);
     }
@@ -628,6 +648,23 @@ pub fn menu_item(
     let y = |height: f32| rect.center().y - height / 2.0;
     let text_at = pos2(rect.left() + 30.0, y(text.size().y));
     let keys_at = pos2(rect.right() - 9.0 - keys.size().x, y(keys.size().y));
+    let about_at = pos2(
+        text_at.x + COLUMN.max(text.size().x + 12.0),
+        rect.center().y,
+    );
+    let left = keys_at.x - gap.min(12.0) - about_at.x;
+    if !about.is_empty() && left > 40.0 {
+        let color = tokens.text_faint;
+        elided(
+            ui.painter(),
+            about_at,
+            Align2::LEFT_CENTER,
+            left,
+            about,
+            font::label(),
+            color,
+        );
+    }
     ui.painter().galley(text_at, text, color);
     ui.painter().galley(keys_at, keys, tokens.text_faint);
     focus_ring(ui, &response, rect, 5, tokens);

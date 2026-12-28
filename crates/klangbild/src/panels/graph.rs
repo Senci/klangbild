@@ -920,7 +920,7 @@ mod tests {
             click, cursor_color, draw_until_calm, heard, levels, lines, named, observed, panel,
             place, press, rows, split, steady, tabs, texts,
         },
-        layout::{BUILTIN, Kind, MAIN, View, builtin},
+        layout::{BUILTIN, Kind, LATER, MAIN, View, builtin},
         lenient,
         live::tests::{row, running},
         settings::Headers,
@@ -1839,8 +1839,8 @@ mod tests {
     }
 
     #[test]
-    fn it_is_easy_to_find_and_in_no_layout() {
-        for name in BUILTIN {
+    fn it_is_easy_to_find_and_in_no_older_layout() {
+        for name in BUILTIN.into_iter().filter(|name| !LATER.contains(name)) {
             let layout = serde_json::to_string(&builtin(name).unwrap()).unwrap();
             assert!(!layout.contains("\"spectrum\""), "{name}");
         }

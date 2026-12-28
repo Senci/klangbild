@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    layout::{BUILTIN, LATER, Layout, NESTED_TOO_DEEPLY, Panel, builtin},
+    layout::{BUILTIN, LATER, Layout, NESTED_TOO_DEEPLY, Panel, PanelId, builtin},
     lenient,
     live::Viewpoint,
     settings::Settings,
@@ -43,13 +43,29 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 /// A named layout. Changes collect in `draft` until they are saved or reset, so switching away
 /// never loses them.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NamedLayout {
     pub name: String,
     pub builtin: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    saved: Option<Layout>,
+    /// For a built-in one, what it was built as. It is made once, so that its panels stay the same ones
+    /// while another layout is shown.
+    saved: Layout,
     draft: Option<Layout>,
+}
+
+/// What a built-in layout was built as is not written, because a later version may build it better.
+impl Serialize for NamedLayout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("builtin", &self.builtin)?;
+        if !self.builtin {
+            map.serialize_entry("saved", &self.saved)?;
+        }
+        map.serialize_entry("draft", &self.draft)?;
+        map.end()
+    }
 }
 
 impl NamedLayout {
@@ -57,31 +73,28 @@ impl NamedLayout {
         Self {
             name: name.to_owned(),
             builtin: true,
-            saved: None,
+            saved: builtin(name).expect("the name of a built-in layout"),
             draft: None,
         }
     }
 
     pub fn saved(&self) -> Layout {
-        match &self.saved {
-            Some(layout) => layout.clone(),
-            None => builtin(&self.name).expect("only built-in layouts have no saved copy"),
-        }
+        self.saved.clone()
     }
 
     pub fn working(&self) -> Layout {
         self.draft.clone().unwrap_or_else(|| self.saved())
     }
 
-    /// Whether it is the built-in one that comes after those of the user.
+    /// Whether it is a built-in one that comes after those of the user.
     fn is_later(&self) -> bool {
-        self.builtin && self.name == LATER
+        self.builtin && LATER.contains(&&*self.name)
     }
 
     pub fn is_modified(&self) -> bool {
         self.draft
             .as_ref()
-            .is_some_and(|draft| draft.arrangement() != self.saved().arrangement())
+            .is_some_and(|draft| draft.arrangement() != self.saved.arrangement())
     }
 }
 
@@ -99,7 +112,7 @@ pub struct Document {
     source: Source,
 }
 
-/// All layouts but the later one as it was built in. A file that was as large as it may be can still
+/// All layouts but the later ones that are as they were built in. A file that was as large as it may be can still
 /// be saved then.
 fn changed_layouts<S: serde::Serializer>(
     layouts: &[NamedLayout],
@@ -164,7 +177,26 @@ impl Document {
     /// Records the arrangement on screen as the draft of the current layout.
     pub fn record(&mut self, layout: Layout) {
         let current = self.current_mut();
-        current.draft = (layout != current.saved()).then_some(layout);
+        if layout == current.saved {
+            // The same, but with the panels that are on screen now.
+            current.saved = layout;
+            current.draft = None;
+        } else {
+            current.draft = Some(layout);
+        }
+    }
+
+    /// Changes a panel of a layout that is not on screen, and returns the name of that layout.
+    pub fn edit_panel(&mut self, id: PanelId, change: impl FnOnce(&mut Panel)) -> Option<String> {
+        for layout in &mut self.layouts {
+            let mut draft = layout.working();
+            if let Some(panel) = draft.panel_mut(id) {
+                change(panel);
+                layout.draft = Some(draft);
+                return Some(layout.name.clone());
+            }
+        }
+        None
     }
 
     /// Makes another layout current and returns what to show.
@@ -181,7 +213,7 @@ impl Document {
             return false;
         }
         if let Some(draft) = current.draft.take() {
-            current.saved = Some(draft);
+            current.saved = draft;
         }
         true
     }
@@ -195,7 +227,7 @@ impl Document {
     /// Whether a saved layout has this name and content.
     pub fn holds(&self, name: &str, layout: &Layout) -> bool {
         let mut layouts = self.layouts.iter();
-        layouts.any(|other| other.name == name && other.saved.as_ref() == Some(layout))
+        layouts.any(|other| !other.builtin && other.name == name && other.saved == *layout)
     }
 
     /// Like [`Self::add`], unless the result could not be saved.
@@ -216,7 +248,7 @@ impl Document {
         self.insert(NamedLayout {
             name: name.clone(),
             builtin: false,
-            saved: Some(layout),
+            saved: layout,
             draft: None,
         });
         self.current = name.clone();
@@ -285,10 +317,10 @@ impl Document {
         let entries = || value["layouts"].as_array().into_iter().flatten();
         let is_builtin = |entry: &Value| entry["builtin"] == true;
         // The user had the name first.
-        let mut later = entries().filter(|entry| entry["name"] == LATER);
-        if later.clone().next().is_some() && !later.any(is_builtin) {
-            document.layouts.retain(|layout| !layout.is_later());
-        }
+        document.layouts.retain(|layout| {
+            let mut same = entries().filter(|entry| entry["name"] == *layout.name);
+            !layout.is_later() || same.clone().next().is_none() || same.any(is_builtin)
+        });
         for entry in entries() {
             let Some(name) = entry.get("name").and_then(Value::as_str) else {
                 issues.push("a layout without a name".to_owned());
@@ -318,7 +350,7 @@ impl Document {
                 document.insert(NamedLayout {
                     name,
                     builtin: false,
-                    saved: Some(saved),
+                    saved,
                     draft,
                 });
             }
@@ -341,7 +373,7 @@ impl Document {
         document.closed.clear();
         for layout in &mut document.layouts {
             let changed = layout.is_modified();
-            layout.saved = layout.saved.as_ref().map(Layout::arrangement);
+            layout.saved = layout.saved.arrangement();
             layout.draft = layout
                 .draft
                 .as_ref()
@@ -1985,7 +2017,11 @@ mod tests {
         };
         assert_eq!(refused, TOO_LARGE);
         // As the version before the later layout would have written it, to the byte.
-        assert!(!document.to_json().contains(LATER));
+        assert!(
+            LATER
+                .iter()
+                .all(|name| !document.to_json().contains(&format!("\"{name}\"")))
+        );
 
         // The largest accepted state survives.
         let folder = Folder::new("largest");
@@ -2485,7 +2521,7 @@ mod tests {
             json!({ "name": name, "builtin": false, "saved": layout, "draft": null })
         };
         let file = |current: &str, more: Vec<Value>| {
-            let known = BUILTIN.iter().filter(|name| **name != LATER);
+            let known = BUILTIN.iter().filter(|name| !LATER.contains(name));
             let known = known.map(|name| json!({ "name": name, "builtin": true, "draft": null }));
             let settings = serde_json::to_value(Settings::default()).unwrap();
             json!({
@@ -2507,20 +2543,26 @@ mod tests {
         // A file of an earlier version: every place and shortcut stays, and nothing is written.
         let old = file("Mix", vec![own("Mix", Kind::Mel), own("Live", Kind::Scope)]);
         let mut document = read(&old);
-        assert_eq!(names(&document), ["Mix", "Live", "Bass"]);
+        assert_eq!(
+            names(&document),
+            ["Mix", "Live", "Bass", "Master", "File audit", "Tile"]
+        );
         assert_eq!(document.current().name, "Mix");
         assert_eq!(
             serde_json::from_str::<Value>(&document.to_json()).unwrap(),
             old
         );
         document.add("New", builtin("Stereo").unwrap());
-        assert_eq!(names(&document), ["Mix", "Live", "New", "Bass"]);
+        let later = ["Bass", "Master", "File audit", "Tile"];
+        assert_eq!(names(&document)[..3], ["Mix", "Live", "New"]);
+        assert_eq!(names(&document)[3..], later);
         assert_eq!(
             names(&read(&serde_json::from_str(&document.to_json()).unwrap())),
             names(&document)
         );
         assert!(document.delete().is_some());
-        assert_eq!(names(&document), ["Mix", "Live", "Bass"]);
+        assert_eq!(names(&document)[..2], ["Mix", "Live"]);
+        assert_eq!(names(&document)[2..], later);
 
         // One that already has the name keeps it, with everything in it.
         let old = file(
@@ -2528,7 +2570,10 @@ mod tests {
             vec![own("Bass", Kind::Meters), own("Mix", Kind::Mel)],
         );
         let mut document = read(&old);
-        assert_eq!(names(&document), ["Bass", "Mix"]);
+        assert_eq!(
+            names(&document),
+            ["Bass", "Mix", "Master", "File audit", "Tile"]
+        );
         assert!(!document.current().builtin);
         let kinds = document.current().working().panels()[0].view.kind();
         assert_eq!(kinds, Kind::Meters);
@@ -2539,12 +2584,12 @@ mod tests {
         // Under another name, it makes room for the built-in one at the next start.
         document.rename("Low end");
         let next = read(&serde_json::from_str(&document.to_json()).unwrap());
-        assert_eq!(names(&next), ["Low end", "Mix", "Bass"]);
+        assert_eq!(names(&next)[..3], ["Low end", "Mix", "Bass"]);
         assert_eq!(next.current().name, "Low end");
 
         // Changes to the built-in one are kept, and it can be the current one.
         let mut document = Document::default();
-        let mut layout = document.switch(LATER).unwrap();
+        let mut layout = document.switch("Bass").unwrap();
         assert_eq!(
             layout
                 .panels()
@@ -2554,14 +2599,14 @@ mod tests {
             [Kind::Waveform, Kind::Spectrogram, Kind::Bass]
         );
         let same = read(&serde_json::from_str(&document.to_json()).unwrap());
-        assert_eq!((same.current().name.as_str(), &same), (LATER, &document));
+        assert_eq!((same.current().name.as_str(), &same), ("Bass", &document));
         layout.locked = true;
         document.record(layout);
         document.add("Mix", builtin("Stereo").unwrap());
-        document.switch(LATER);
+        document.switch("Bass");
         let same = read(&serde_json::from_str(&document.to_json()).unwrap());
         assert_eq!(same, document);
         assert!(same.current().working().locked && same.current().builtin);
-        assert_eq!(names(&same), ["Mix", "Bass"]);
+        assert_eq!(names(&same)[..3], ["Mix 2", "Bass", "Mix"]);
     }
 }

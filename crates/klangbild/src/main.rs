@@ -19,6 +19,8 @@ mod reference;
 mod render;
 mod settings;
 mod slice;
+#[cfg(test)]
+mod tasks;
 mod theme;
 mod time;
 mod transfer;

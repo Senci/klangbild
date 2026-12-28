@@ -277,6 +277,13 @@ pub fn main_viewport(document: &Document) -> ViewportBuilder {
     viewport(MAIN, document.current().working().windows[0].size.into())
 }
 
+/// Nothing on screen says how to leave a window without controls.
+fn bare_notice(keymap: &Keymap) -> Notice {
+    let keys = keymap.chord(Action::BareMode);
+    let keys = keys.map_or("Esc".to_owned(), |keys| format!("{} or Esc", keys.label()));
+    Notice::brief(format!("Bare mode. {keys} brings the controls back."))
+}
+
 /// The main window. Detached windows run [`frame`] from viewports of their own.
 pub struct Main {
     app: Shared,
@@ -1327,8 +1334,13 @@ impl App {
             }
             Command::Layout(name) => {
                 self.record();
+                let is_bare = |app: &Self| app.workspace.window(MAIN).is_some_and(|it| it.bare);
+                let was_bare = is_bare(self);
                 if let Some(layout) = self.document.switch(&name) {
                     self.workspace.apply(&layout);
+                    if is_bare(self) && !was_bare {
+                        self.notice = Some(bare_notice(&self.keymap));
+                    }
                 }
             }
             Command::Share(id, axis, share) => {
@@ -1813,12 +1825,7 @@ impl App {
             }
             Action::BareMode => {
                 window.bare = !window.bare;
-                self.notice = window.bare.then(|| {
-                    let keys = self.keymap.chord(Action::BareMode);
-                    let keys =
-                        keys.map_or("Esc".to_owned(), |keys| format!("{} or Esc", keys.label()));
-                    Notice::brief(format!("Bare mode. {keys} brings the controls back."))
-                });
+                self.notice = window.bare.then(|| bare_notice(&self.keymap));
             }
             Action::CycleHeaders => {
                 let headers = &mut self.document.settings.appearance.headers;
@@ -2004,18 +2011,37 @@ impl App {
         };
         // One step to undo, which brings back the one before it.
         self.record();
-        self.edit_graph(panel, |view| {
+        let give = |view: &mut Graph| {
             view.compare = true;
             view.reference = Some(reference);
-        });
+        };
+        // Its layout may have been left meanwhile, but still gets what it waits for.
+        let elsewhere = if self.workspace.panel_mut(panel).is_some() {
+            self.edit_graph(panel, give);
+            None
+        } else {
+            let name = self.document.edit_panel(panel, |panel| {
+                if let View::Spectrum(view) = &mut panel.view {
+                    give(view);
+                }
+            });
+            self.changed();
+            name
+        };
+        let what = match elsewhere {
+            Some(name) => format!("The reference for \u{201c}{name}\u{201d} is ready"),
+            None => "The reference is ready".to_owned(),
+        };
         self.notice = Some(match obstacle {
             Some(why) => Notice::brief(why),
             None => {
                 let text = if end == ProfileEnd::OpenEnd {
-                    "The reference is ready, but its file does not say how long it should be. It is \
-                     kept once it has a name"
+                    format!(
+                        "{what}, but its file does not say how long it should be. It is kept once \
+                         it has a name"
+                    )
                 } else {
-                    "The reference is ready. It is kept once it has a name"
+                    format!("{what}. It is kept once it has a name")
                 };
                 Notice::offering(text, Offer::Name(id))
             }
@@ -4321,5 +4347,28 @@ pub mod tests {
         done(&mut bench);
         assert!(!bench.notice().contains("was not"), "{}", bench.notice());
         assert!(bench.quits(), "{}", bench.notice());
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_audit_layout_is_audited_unless_the_comparison_is_in_use() {
+        let mut bench = Bench::new("tasks-drop");
+        bench.run(Command::Layout("File audit".to_owned()));
+        assert_eq!(bench.app.takes_files(MAIN), None);
+        let comparison = bench.app.workspace.panels().nth(1).unwrap().id;
+        bench.app.workspace.focus(MAIN, comparison);
+        assert_eq!(bench.app.takes_files(MAIN), Some(comparison));
+        // Whatever was in use before the switch does not matter.
+        bench.run(Command::Layout("Mix".to_owned()));
+        bench.run(Command::Layout("File audit".to_owned()));
+        assert_eq!(bench.app.takes_files(MAIN), None);
+        let path = PathBuf::from("/nonexistent/a.wav");
+        bench.run(Command::In(MAIN, Box::new(Command::Audit(path))));
+        let audits = bench.app.workspace.panels();
+        assert_eq!(audits.filter(|it| it.view == View::Audit).count(), 1);
+        // It goes on in other layouts, and is still there afterwards.
+        bench.run(Command::Layout("Mix".to_owned()));
+        assert!(bench.feed_lock().live.audit.running.is_some());
+        bench.run(Command::Layout("File audit".to_owned()));
+        assert!(bench.feed_lock().live.audit.running.is_some());
     }
 }
