@@ -277,6 +277,8 @@ pub(crate) struct Track<'s> {
     /// Frames, if the file itself says how many. What a demuxer estimates from the size of the
     /// file is always right for one whose end is missing, and often wrong for others.
     pub expected: Option<u64>,
+    /// Coded MPEG packets, including packets wholly outside the trimmed programme.
+    mp3_packets: Option<u64>,
     is_wave: bool,
     /// Integer precision, if the file says so.
     bits: Option<u32>,
@@ -289,7 +291,7 @@ impl<'s> Track<'s> {
         cancelled: impl Fn() -> bool + Send + Sync + 's,
     ) -> Result<Self, String> {
         let file = open(path)?;
-        let is_counted = counts_mp3_frames(&file).unwrap_or(false);
+        let mp3_length = mp3_length(&file).ok().flatten();
         let source = Cancellable { file, cancelled };
         let mut hint = Hint::new();
         if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
@@ -308,8 +310,14 @@ impl<'s> Track<'s> {
             .ok_or("no audio track")?;
         let (id, declared) = (track.id, track.num_frames.filter(|&n| n > 0));
         let format = reader.format_info().short_name;
+        let mp3_packets = mp3_length.and_then(|(packets, samples)| {
+            let trim = u64::from(track.delay.unwrap_or(0)) + u64::from(track.padding.unwrap_or(0));
+            // Symphonia reports the programme length after removing encoder trim.
+            (format == "mp3" && declared?.checked_add(trim)? == packets * samples)
+                .then_some(packets)
+        });
         let expected = declared.filter(|_| match format {
-            "mp3" => is_counted,
+            "mp3" => mp3_packets.is_some(),
             "aac" => false,
             _ => true,
         });
@@ -338,6 +346,7 @@ impl<'s> Track<'s> {
             decoder,
             id,
             expected,
+            mp3_packets,
             is_wave: format == "wave",
             bits,
         })
@@ -372,8 +381,9 @@ impl<'s> Track<'s> {
     }
 }
 
-/// Whether an MP3 file begins with a header that says how many frames there are.
-fn counts_mp3_frames(file: &File) -> io::Result<bool> {
+/// A count in the first MPEG Layer III frame, not a byte-size estimate or a
+/// signature in audio payload. Return (coded packets, samples per packet).
+fn mp3_length(file: &File) -> io::Result<Option<(u64, u64)>> {
     let mut at = 0;
     let mut head = [0; 10];
     // Tags come first, and there can be several.
@@ -384,18 +394,41 @@ fn counts_mp3_frames(file: &File) -> io::Result<bool> {
         let footer = if head[5] & 0x10 != 0 { 10 } else { 0 };
         at += 10 + size + footer;
     }
-    let mut first = [0; 2048];
+    let mut first = [0; 54];
     let count = file.read_at(&mut first, at)?;
-    let first = &first[..count];
-    let has_flag = |place: usize| first.get(place + 7).is_some_and(|flags| flags & 1 != 0);
-    Ok(first
-        .windows(4)
-        .enumerate()
-        .any(|(place, name)| match name {
-            b"Xing" | b"Info" => has_flag(place),
-            b"VBRI" => true,
-            _ => false,
-        }))
+    Ok(mp3_header_length(&first[..count]))
+}
+
+fn mp3_header_length(first: &[u8]) -> Option<(u64, u64)> {
+    let &[sync, flags, _, mode] = first.first_chunk::<4>()?;
+    // Sync followed by MPEG version, Layer III and the protection bit.
+    if sync != 0xff || flags & 0xe6 != 0xe2 {
+        return None;
+    }
+    let mono = mode >> 6 == 3;
+    let (side_info, samples) = match ((flags >> 3) & 3, mono) {
+        (3, true) => (17, 1152),
+        (3, false) => (32, 1152),
+        (0 | 2, true) => (9, 576),
+        (0 | 2, false) => (17, 576),
+        _ => return None,
+    };
+    let xing = first.get(4 + side_info..)?;
+    let side_start = if flags & 1 == 0 { 6 } else { 4 };
+    let count = if matches!(xing.get(..4)?, b"Xing" | b"Info")
+        && xing.get(7)? & 1 != 0
+        && first
+            .get(side_start..4 + side_info)?
+            .iter()
+            .all(|&b| b == 0)
+    {
+        xing.get(8..12)?
+    } else if first.get(36..42) == Some(b"VBRI\0\x01") {
+        first.get(50..54)?
+    } else {
+        return None;
+    };
+    Some((u32::from_be_bytes(count.try_into().ok()?).into(), samples))
 }
 
 /// Frames that a file may have less than it declares: lossy decoders may
@@ -424,6 +457,7 @@ pub(crate) fn audit(
     let mut failed = false;
     let mut lossless = false;
     let mut decoded = 0;
+    let mut packets = 0;
     loop {
         if cancelled() {
             return Ok(None);
@@ -455,6 +489,7 @@ pub(crate) fn audit(
                 break;
             }
         };
+        packets += 1;
         if buffer.frames() == 0 {
             continue;
         }
@@ -481,11 +516,17 @@ pub(crate) fn audit(
         return Ok(None);
     }
     let mut analysis = analysis.ok_or("no decodable audio")?;
-    let truncated = expected.is_some_and(|n| analysis.frames + tolerance(lossless) < n);
+    let short_mp3 = track.mp3_packets.is_some_and(|n| packets < n);
+    let allowance = if track.mp3_packets.is_some() {
+        0
+    } else {
+        tolerance(lossless)
+    };
+    let truncated = short_mp3 || expected.is_some_and(|n| analysis.frames + allowance < n);
     analysis.incomplete |= failed || truncated;
     analysis.open_end = !analysis.incomplete && expected.is_none();
     // Stricter than `truncated`: any missing frame could be the last one.
-    let clean_end = !failed && expected.is_none_or(|n| decoded >= n);
+    let clean_end = !failed && !short_mp3 && expected.is_none_or(|n| decoded >= n);
     Ok(Some(analysis.report(id, path, epoch, clean_end)))
 }
 

@@ -56,6 +56,7 @@ fn spectra(projections: &[Projection]) -> Demand {
         bass: Vec::new(),
         bands: Vec::new(),
         wave: false,
+        attacks: false,
     }
 }
 
@@ -1135,6 +1136,49 @@ fn nothing_is_analysed_across_a_gap() {
     let last = reset.meters.last().unwrap();
     assert!(matches!(last.loudness.integrated, Reading::Valid(_)));
     near(last.channels[0].max_peak_dbfs as f64, -12.04, 0.01);
+}
+
+#[test]
+fn meter_reset_preserves_the_next_stereo_publication() {
+    let (mut reset, mut control) = (
+        Analyzer::new(F, 2, 1, AnalysisConfig::default()),
+        Analyzer::new(F, 2, 1, AnalysisConfig::default()),
+    );
+    let tick = F as usize / 30;
+    let tone = sine(1500.0, 0.9, tick * 3);
+    let tone = stereo(&tone, &scaled(&tone, -1.0));
+    reset.ingest(&tone, &mut |_| ());
+    control.ingest(&tone, &mut |_| ());
+    reset.reset_meters();
+    let quiet = vec![0.0; tick * 2];
+    let receive = |analyzer: &mut Analyzer| {
+        let mut out = Out::default();
+        feed(analyzer, &mut out, &quiet);
+        out
+    };
+    let expected = receive(&mut control);
+    let actual = receive(&mut reset);
+    let (actual_stereo, expected_stereo) = (&actual.stereo[0], &expected.stereo[0]);
+    assert_eq!(actual_stereo.end, expected_stereo.end);
+    assert_eq!(expected_stereo.correlation, Reading::Valid(-1.0));
+    assert_eq!(actual_stereo.correlation, expected_stereo.correlation);
+    assert_eq!(actual_stereo.points, expected_stereo.points);
+    assert_eq!(actual_stereo.width, expected_stereo.width);
+    assert_eq!(
+        actual.meters[0].channels[0].max_peak_dbfs,
+        f32::NEG_INFINITY
+    );
+    assert_eq!(actual.meters[0].channels[0].peak_dbfs, f32::NEG_INFINITY);
+
+    reset.gap(1);
+    let after = receive(&mut reset);
+    assert_eq!(after.stereo[0].correlation, Reading::Pending);
+    assert!(
+        after.stereo[0]
+            .points
+            .iter()
+            .all(|&point| point == [0.0; 2])
+    );
 }
 
 #[test]

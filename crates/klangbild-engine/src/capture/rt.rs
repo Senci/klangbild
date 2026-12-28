@@ -19,6 +19,8 @@ pub(crate) struct Block {
     pub frames: u16,
     /// An unknown amount of audio is missing before this block.
     pub gap_before: bool,
+    /// Number of RT loss notices that precede this block, including coalesced gaps.
+    pub losses_before: u64,
     /// Mono uses the first slot of each pair.
     pub pcm: [[f32; 2]; BLOCK],
 }
@@ -52,6 +54,7 @@ impl RtWriter {
             frame: 0,
             frames: 0,
             gap_before: false,
+            losses_before: 0,
             pcm: [[0.0; 2]; BLOCK],
         };
         (
@@ -142,9 +145,13 @@ impl RtWriter {
         self.note_loss();
     }
 
-    fn note_loss(&self) {
+    fn note_loss(&mut self) {
         // Release pairs with the worker: the count it reads next includes this.
-        self.shared.losses.fetch_add(1, Ordering::Release);
+        self.block.losses_before = self
+            .shared
+            .losses
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
     }
 
     /// Hands the block over; if the ring is full, the newest data is dropped.

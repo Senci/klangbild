@@ -71,7 +71,11 @@ pub fn mark(milliseconds: f32, signal: &Signal, cursor: &Cursor) -> Mark {
         (Some(_), None) => When::Newest,
         (None, _) => When::Unmarked,
     };
-    Mark { time, hz: None }
+    Mark {
+        time,
+        hz: None,
+        pass: None,
+    }
 }
 
 /// The nearest sample on screen. Every view points at whole samples, so that two of them never

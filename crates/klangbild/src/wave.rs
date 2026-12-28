@@ -15,6 +15,7 @@ use klangbild_core::{WaveBlock, WaveLevel};
 
 use crate::{
     live::HISTORY,
+    local_time::Coverage,
     time::{Column, Covered, Strip, Timeline},
 };
 
@@ -62,14 +63,31 @@ pub struct Waveform {
 pub struct WaveColumn {
     /// Left, right, mid and side. The running RMS is the last one in the column.
     pub levels: Option<[WaveLevel; 4]>,
+    /// Inclusive native sample bounds of one block containing each lane's absolute peak.
+    /// Valid with `levels`. On ties use the first contributing block.
+    pub peak_frames: [[u64; 2]; 4],
     /// Without rows. It tells about gaps, as in every other picture.
     pub time: Column,
 }
 
 impl WaveColumn {
     fn add(&mut self, block: &WaveBlock) {
-        let levels = self.levels.get_or_insert(block.levels);
-        for (level, new) in levels.iter_mut().zip(block.levels) {
+        let first = block.start.frame;
+        let bounds = [first, first + u64::from(block.frames.saturating_sub(1))];
+        let Some(levels) = &mut self.levels else {
+            self.levels = Some(block.levels);
+            self.peak_frames = [bounds; 4];
+            return;
+        };
+        let peak = |level: WaveLevel| level.max.max(-level.min);
+        for ((level, new), frames) in levels
+            .iter_mut()
+            .zip(block.levels)
+            .zip(&mut self.peak_frames)
+        {
+            if peak(new) > peak(*level) {
+                *frames = bounds;
+            }
             level.min = level.min.min(new.min);
             level.max = level.max.max(new.max);
             level.rms_dbfs = new.rms_dbfs;
@@ -118,6 +136,28 @@ impl Waveform {
         }
     }
 
+    /// Whether a half-open range is entirely inside a single contiguous run. A later run proves
+    /// a hole; the end of the last run does not (its next publication could just be late).
+    pub fn coverage(&self, from: i64, to: i64) -> Coverage {
+        let next = self.covered.partition_point(|it| it.to <= from);
+        match self.covered.get(next) {
+            Some(it) if it.from > from => Coverage::Missing,
+            Some(it) if it.to >= to => Coverage::Ready,
+            Some(_) if next + 1 < self.covered.len() => Coverage::Missing,
+            _ => Coverage::Pending,
+        }
+    }
+
+    /// The real loss marked by the latest Wave run of the current source, not a publication hole.
+    pub fn last_loss(&self, from: i64) -> Option<i64> {
+        self.covered
+            .iter()
+            .rev()
+            .take_while(|it| it.from >= from)
+            .find(|it| it.lost)
+            .map(|it| it.from)
+    }
+
     /// The sample at a position if it is in a block, or else the next one in a direction that is.
     pub fn held_from(&self, position: f64, forward: bool) -> Option<f64> {
         let at = position.round() as i64;
@@ -144,9 +184,12 @@ impl Waveform {
         let mut blocks = self.batches.range(skip..).flat_map(Batch::placed);
         let mut next = blocks.find(|(_, to, _)| *to > first);
         let columns = gaps.into_iter().enumerate().map(|(x, time)| {
-            let mut column = WaveColumn { levels: None, time };
+            let mut column = WaveColumn {
+                time,
+                ..WaveColumn::default()
+            };
             let mut samples = strip.samples(x);
-            if samples.is_empty() {
+            if samples.is_empty() && strip.centre(x) < strip.end() as f64 {
                 // Magnified so much that no sample begins in it.
                 samples.start = strip.centre(x).floor() as i64;
                 samples.end = samples.start + 1;
@@ -155,7 +198,7 @@ impl Waveform {
                 && from < samples.end
             {
                 // On a border it could be of either source.
-                if to > samples.start && !time.is_border() {
+                if !samples.is_empty() && to > samples.start && !time.is_border() {
                     column.add(block);
                 }
                 if to > samples.end {
@@ -180,6 +223,32 @@ pub mod tests {
     use crate::time::{Era, Gap, Moment};
 
     const BLOCK: u64 = WAVE_BLOCK as u64;
+
+    #[test]
+    fn local_comparison_wave_coverage_needs_an_unbroken_retained_run() {
+        let mut wave = Waveform::default();
+        let block = |frame, gap_before| WaveBlock {
+            start: Stamp { epoch: 1, frame },
+            frames: WAVE_BLOCK as _,
+            gap_before,
+            levels: std::array::from_fn(|_| WaveLevel {
+                min: 0.0,
+                max: 0.0,
+                rms_dbfs: Reading::Pending,
+            }),
+        };
+        let n = BLOCK as i64;
+        wave.push(0, [block(0, false)].into());
+        assert_eq!(wave.coverage(0, n), Coverage::Ready);
+        assert_eq!(wave.coverage(0, n + 1), Coverage::Pending);
+        wave.push(0, [block(2 * BLOCK, false)].into());
+        assert_eq!(wave.coverage(0, 3 * n), Coverage::Missing); // evicted publication
+        wave.push(0, [block(3 * BLOCK, true)].into());
+        assert_eq!(wave.coverage(2 * n, 4 * n), Coverage::Missing); // zero-length audio discontinuity
+        assert_eq!(wave.coverage(3 * n, 4 * n), Coverage::Ready);
+        wave.forget(3 * n + 1);
+        assert_eq!(wave.coverage(3 * n, 4 * n), Coverage::Missing);
+    }
 
     /// A silent signal of two sources with single peaks, two losses and a part that was not
     /// analysed. Where everything has to be is worked out here from the samples alone.

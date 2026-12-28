@@ -107,6 +107,7 @@ fn moment(epoch: u64, frame: u64) -> Moment {
 
 fn put(bench: &mut Bench, panel: PanelId, moment: Moment, hz: f32) {
     bench.app.cursor = Some(Cursor {
+        pass: None,
         moment: Some(moment),
         hz: Some([hz, hz]),
         panel,

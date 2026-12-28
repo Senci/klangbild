@@ -7,7 +7,7 @@ use std::{
     f32::consts::{FRAC_1_SQRT_2, SQRT_2, TAU},
     sync::{
         Arc,
-        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -15,13 +15,14 @@ use std::{
 
 use ebur128::{EbuR128, Mode};
 use klangbild_core::{
-    AnalysisConfig, BASS_FFT_SIZE, BASS_HOP, BandPowers, BandRow, BandSum, ChannelMeter, Channels,
-    Command, Demand, Edge, Engine, Event, FLOOR_DB, Format, Loudness, MEL_BANDS, Meters,
-    PROFILE_FFT_SIZE, PROFILE_HOP, PROFILE_SECONDS, ProfileEnd, ProfileId, ProfileSource,
-    ProfileState, Projection, Reading, ScopeFrame, Series, SourceId, SourceInfo, SourceKind,
-    Spectrum, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WAVE_BLOCK, WIDTH_BAND_EDGES,
-    Waker, WaveBlock, WaveLevel, band_bins, bass_bins,
+    AnalysisConfig, AttackEvent, AttackKind, BASS_FFT_SIZE, BASS_HOP, BandPowers, BandRow, BandSum,
+    ChannelMeter, Channels, Command, Demand, Edge, Engine, Event, FLOOR_DB, Format, Loudness,
+    MEL_BANDS, Meters, PROFILE_FFT_SIZE, PROFILE_HOP, PROFILE_SECONDS, ProfileEnd, ProfileId,
+    ProfileSource, ProfileState, Projection, Reading, ScopeFrame, Series, SourceId, SourceInfo,
+    SourceKind, Spectrum, SpectrumRow, Stamp, Status, StereoFrame, TriggerMode, WAVE_BLOCK,
+    WIDTH_BAND_EDGES, Waker, WaveBlock, WaveLevel, band_bins, bass_bins,
 };
+use klangbild_engine::{EventQueue, attack::Detector};
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 
 use crate::axis::{mel_range, mel_to_hz};
@@ -55,20 +56,23 @@ const SOURCES: [(&str, SourceKind, &str); 4] = [
 
 pub struct Demo {
     /// Missing only at the end.
-    channels: Option<(Sender<Command>, Receiver<Event>)>,
+    commands: Option<Sender<Command>>,
+    events: Arc<EventQueue>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Demo {
     pub fn start(waker: Waker) -> Self {
         let (commands, receiver) = channel();
-        let (sender, events) = sync_channel(512);
+        let events = Arc::new(EventQueue::new(waker));
+        let output = Arc::clone(&events);
         let worker = std::thread::Builder::new()
             .name("demo-engine".to_owned())
-            .spawn(move || run(&receiver, &sender, &waker))
+            .spawn(move || run(&receiver, &output))
             .expect("threads can be created");
         Self {
-            channels: Some((commands, events)),
+            commands: Some(commands),
+            events,
             worker: Some(worker),
         }
     }
@@ -76,8 +80,8 @@ impl Demo {
 
 impl Drop for Demo {
     fn drop(&mut self) {
-        // Without the channels the worker neither waits nor sends any longer.
-        self.channels = None;
+        // Closing the command channel wakes the worker if it is waiting.
+        self.commands = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -86,14 +90,14 @@ impl Drop for Demo {
 
 impl Engine for Demo {
     fn send(&mut self, command: Command) {
-        if let Some((commands, _)) = &self.channels {
+        if let Some(commands) = &self.commands {
             // The worker lives as long as this sender.
             let _ = commands.send(command);
         }
     }
 
     fn poll(&mut self) -> Option<Event> {
-        self.channels.as_ref()?.1.try_recv().ok()
+        self.events.pop()
     }
 }
 
@@ -113,33 +117,18 @@ enum Job {
     },
 }
 
-fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) {
+fn run(commands: &Receiver<Command>, events: &EventQueue) {
     let sources = SOURCES.map(|(id, kind, label)| SourceInfo {
         id: SourceId(id.to_owned()),
         kind,
         label: label.to_owned(),
         is_default: id == SOURCES[0].0,
     });
-    // Only display events may be dropped when the interface is slow.
-    let send = |event: Event| {
-        let sent = match event {
-            Event::Profile {
-                state: ProfileState::Running { .. },
-                ..
-            } => events.try_send(event).is_ok(),
-            Event::Sources(_) | Event::Status(_) | Event::Audit(_) | Event::Profile { .. } => {
-                events.send(event).is_ok()
-            }
-            _ => events.try_send(event).is_ok(),
-        };
-        waker();
-        sent
-    };
+    let send = |event| events.push(event);
     send(Event::Sources(sources.to_vec()));
 
     let mut config = AnalysisConfig::default();
     let mut wanted = Demand::default();
-    let mut epoch = 0;
     let connect = |source: usize| {
         let delay = if source == 3 {
             send(Event::Status(Status::Connecting));
@@ -152,8 +141,8 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
             until: Instant::now() + delay,
         }
     };
-    let mut play = |source: usize, config: AnalysisConfig, wanted: &Demand| {
-        epoch += 1;
+    let play = |source: usize, config: AnalysisConfig, wanted: &Demand| {
+        let epoch = events.next_epoch();
         let channels = if source == 1 {
             Channels::Mono
         } else {
@@ -306,7 +295,7 @@ fn run(commands: &Receiver<Command>, events: &SyncSender<Event>, waker: &Waker) 
             continue;
         }
         if *source == 0 && seconds % PROGRAMME > PROGRAMME - GAP {
-            analyzer.gap(BLOCK);
+            analyzer.gap(BLOCK).into_iter().for_each(send);
             *skipped += BLOCK as u64;
         } else {
             let samples: Vec<[f32; 2]> = (*frame..*frame + BLOCK)
@@ -584,6 +573,8 @@ pub struct Analyzer {
     /// Only while somebody needs it.
     wave: Option<WaveState>,
     wave_loss: Loss,
+    attacks: Option<Detector>,
+    attack_skipping: bool,
     mono: bool,
     frame: u64,
     /// Most recent samples; long enough for every window.
@@ -595,7 +586,7 @@ pub struct Analyzer {
     window: Vec<f32>,
     /// First bin and weights of each Mel band.
     mel: Vec<(usize, Vec<f32>)>,
-    width: [[f32; 2]; WIDTH_BAND_EDGES.len()],
+    width: Option<[[f32; 2]; WIDTH_BAND_EDGES.len()]>,
     ebu: EbuR128,
     channels: [ChannelState; 2],
     /// RMS of finished 50 ms blocks.
@@ -614,6 +605,8 @@ impl Analyzer {
             bands: Bands::new(),
             wave: None,
             wave_loss: Loss::default(),
+            attacks: None,
+            attack_skipping: false,
             mono,
             frame: 0,
             recent: Vec::new(),
@@ -623,7 +616,7 @@ impl Analyzer {
             fft: RealFftPlanner::new().plan_fft_forward(config.fft_size),
             window: Vec::new(),
             mel: Vec::new(),
-            width: Default::default(),
+            width: None,
             ebu: Self::loudness_meter(mono),
             channels: Default::default(),
             quiet: Default::default(),
@@ -666,6 +659,12 @@ impl Analyzer {
     /// The same rules as in the engine.
     pub fn observe(&mut self, demand: &Demand) {
         self.wave = demand.wave.then(|| self.wave.unwrap_or_default());
+        if demand.attacks {
+            self.attacks
+                .get_or_insert_with(|| Detector::new(RATE as u32));
+        } else {
+            self.attacks = None;
+        }
         let mono = self.mono;
         let asked = |spectra: &[Projection]| -> Vec<_> {
             let has = |projection: &Projection| match mono {
@@ -693,9 +692,18 @@ impl Analyzer {
         self.ebu = Self::loudness_meter(self.mono);
     }
 
-    fn gap(&mut self, frames: usize) {
+    fn gap(&mut self, frames: usize) -> Option<Event> {
+        let at = self.stamp(0);
+        let mut notice = None;
+        if let Some(detector) = &mut self.attacks {
+            detector.clear();
+            if !std::mem::replace(&mut self.attack_skipping, true) {
+                notice = Some(Event::Attack(AttackEvent::new(at, AttackKind::LossPending)));
+            }
+        }
         self.frame += frames as u64;
         self.recent.clear();
+        self.width = None;
         self.gap_before = true;
         self.bass_loss.note(self.bass.is_some());
         self.wave_loss.note(self.wave.is_some());
@@ -709,6 +717,7 @@ impl Analyzer {
         }
         self.wave = self.wave.map(|_| WaveState::default());
         self.since_hop = 0;
+        notice
     }
 
     fn stamp(&self, back: usize) -> Stamp {
@@ -724,8 +733,23 @@ impl Analyzer {
     }
 
     pub fn process(&mut self, samples: &[[f32; 2]], skipped: u64) -> Vec<Event> {
-        self.measure(samples);
         let mut events = Vec::new();
+        let start = self.stamp(0);
+        // A loss already announced still needs a resume, even with estimates disabled.
+        if !samples.is_empty() && std::mem::take(&mut self.attack_skipping) {
+            events.push(Event::Attack(AttackEvent::new(start, AttackKind::Resumed)));
+        }
+        if let Some(detector) = &mut self.attacks {
+            let channels = if self.mono { 1 } else { 2 };
+            for (index, frame) in samples.iter().enumerate() {
+                let at = Stamp {
+                    frame: start.frame + index as u64,
+                    ..start
+                };
+                events.extend(detector.push(at, &frame[..channels]).map(Event::Attack));
+            }
+        }
+        self.measure(samples);
         events.extend(self.wave(samples.len()));
         self.since_hop += samples.len();
         if self.since_hop >= self.config.hop && self.recent.len() >= self.config.fft_size {
@@ -972,7 +996,8 @@ impl Analyzer {
         let measured = self.wanted.iter().map(measure).collect();
 
         // Smoothed mid and side power per band.
-        for (band, [mid, side]) in self.width.iter_mut().enumerate() {
+        let width = self.width.get_or_insert_with(Default::default);
+        for (band, [mid, side]) in width.iter_mut().enumerate() {
             let bin = |hz: f32| (hz * size as f32 / RATE as f32).ceil() as usize;
             let from = bin(WIDTH_BAND_EDGES[band]);
             let to = WIDTH_BAND_EDGES
@@ -1112,7 +1137,9 @@ impl Analyzer {
             lr += l * r;
         }
         let defined = !self.mono && ll / count > 1e-10 && rr / count > 1e-10;
-        let correlation = if defined {
+        let correlation = if !self.mono && window.len() < RATE / 10 {
+            Reading::Pending
+        } else if defined {
             Reading::Valid((lr / (ll * rr).sqrt()).clamp(-1.0, 1.0) as f32)
         } else {
             Reading::Unavailable
@@ -1121,13 +1148,17 @@ impl Analyzer {
             end: self.stamp(0),
             points,
             correlation,
-            width: self.width.map(|[mid, side]| {
-                if self.mono || mid + side < 1e-8 {
-                    Reading::Unavailable
-                } else {
-                    Reading::Valid(side / (mid + side))
-                }
-            }),
+            width: self
+                .width
+                .map_or([Reading::Pending; WIDTH_BAND_EDGES.len()], |width| {
+                    width.map(|[mid, side]| {
+                        if self.mono || mid + side < 1e-8 {
+                            Reading::Unavailable
+                        } else {
+                            Reading::Valid(side / (mid + side))
+                        }
+                    })
+                }),
         }
     }
 
@@ -1212,6 +1243,542 @@ mod tests {
     }
 
     #[test]
+    fn local_hit_comparison_draws_two_real_synthetic_passes_and_rolls_back() {
+        use crate::{
+            action::Action,
+            app::tests::Bench,
+            cursor::tests::{named, tabs},
+            local_time::Mode,
+            time::Strip,
+        };
+        use eframe::egui::{self, Shape};
+        use serde_json::json;
+
+        let mut bench = Bench::new("two-hits");
+        bench.ctx.enable_accesskit();
+        bench.arrange(json!({"windows": [{"number": 1, "root": tabs("meters")}]}));
+        bench.feed(vec![named("Fixture", 1, Channels::Stereo)]);
+        let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), false);
+        let default = bench.feed_lock().observed().unwrap().clone();
+        assert!(!default.attacks && !default.wave);
+        analyzer.observe(&default);
+        let mut elapsed = 0;
+        let mut dry = Analyzer::new(1, AnalysisConfig::default(), false);
+        let mut feed = |bench: &mut Bench, analyzer: &mut Analyzer, end: usize| {
+            while elapsed < end {
+                let to = (elapsed + 512).min(end);
+                let pcm: Vec<_> = (elapsed..to)
+                    .map(|frame| {
+                        let hit = match frame {
+                            4800..5040 => Some((4800, 0.5, 1500.0)),
+                            16_800..17_040 => Some((16_800, 0.75, 6000.0)),
+                            _ => None,
+                        };
+                        let v = hit.map_or(0.0, |(start, gain, hz)| {
+                            gain * (TAU * hz * (frame - start) as f32 / RATE as f32).cos()
+                        });
+                        [v, -v]
+                    })
+                    .collect();
+                let events = analyzer.process(&pcm, 0);
+                let baseline = dry.process(&pcm, 0);
+                let meters = |events: Vec<Event>| -> Vec<_> {
+                    events
+                        .into_iter()
+                        .filter_map(|ev| match ev {
+                            Event::Meters(meters) => Some(format!("{meters:?}")),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                assert_eq!(
+                    meters(events.clone()),
+                    meters(baseline),
+                    "meters at {elapsed}"
+                );
+                bench.feed(events);
+                elapsed = to;
+            }
+        };
+        feed(&mut bench, &mut analyzer, 2400);
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        let demand = bench.feed_lock().observed().unwrap().clone();
+        assert!(demand.attacks && demand.wave && demand.spectra.contains(&Projection::Stereo));
+        analyzer.observe(&demand);
+        feed(&mut bench, &mut analyzer, 16_000);
+        assert_eq!(
+            bench
+                .feed_lock()
+                .live
+                .now()
+                .local
+                .passes()
+                .map(|p| p.map(|p| p.trigger)),
+            [None, Some(4800)]
+        );
+        feed(&mut bench, &mut analyzer, 30_000);
+        let expected = [(3360, 15_360, 4800), (15_360, 27_360, 16_800)];
+        let verify = |bench: &Bench| {
+            let feed = bench.feed_lock();
+            let signal = feed.live.view();
+            for (p, expected) in signal.local.passes().into_iter().zip(expected) {
+                let p = p.expect("both passes are real");
+                assert_eq!((p.start.frame, p.end, p.trigger), expected);
+                let [from, to] = signal.pass_positions(p).unwrap();
+                let strip = Strip::new(to as f64, (to - from) as f64, 250);
+                let waveform = signal.wave.columns(&signal.timeline, &strip);
+                let peak = waveform
+                    .iter()
+                    .position(|col| {
+                        col.levels.is_some_and(|levels| {
+                            levels[0].max >= if p.trigger == 4800 { 0.5 } else { 0.75 }
+                        })
+                    })
+                    .unwrap();
+                assert!((29..=31).contains(&peak), "trigger pixel {peak}");
+            }
+        };
+        verify(&bench);
+        // Two separate viewports and an unrelated unlinked view; compare at fractional scale.
+        bench.arrange(json!({"windows": [
+            {"number": 1, "root": tabs("waveform")},
+            {"number": 2, "root": tabs("waveform")},
+            {"number": 3, "root": {"tabs": [{"kind": "waveform", "linked": false}], "active":0}}
+        ]}));
+        bench.scale = 1.25;
+        for (window, width) in [(1, 770.0), (2, 188.0)] {
+            bench.size = Some(egui::vec2(width, 360.0));
+            let (shapes, _) = bench.pass(window, Vec::new());
+            let strips: Vec<_> = shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Callback(callback) => Some(callback.rect),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(strips.len(), 2, "window {window}");
+            assert_eq!(strips[0].x_range(), strips[1].x_range());
+            assert!(strips[0].bottom() <= strips[1].top());
+            assert!(shapes.iter().any(|it| matches!(it.shape, Shape::Path(_))));
+            assert!(
+                bench
+                    .spoken
+                    .iter()
+                    .any(|(name, _)| name.contains("previous 0.070 to 0.320 seconds")
+                        && name.contains("current 0.320 to 0.570 seconds")),
+                "window {window}: {:?}",
+                bench.spoken
+            );
+            let at = egui::pos2(
+                strips[0].left() + strips[0].width() * 0.18,
+                strips[0].center().y,
+            );
+            bench.pass(window, vec![egui::Event::PointerMoved(at)]);
+            assert!(
+                bench
+                    .spoken
+                    .iter()
+                    .any(|(_, value)| value.contains("Previous")
+                        && value.contains("s from source start")),
+                "window {window}: {:?}",
+                bench.spoken
+            );
+        }
+        let (unlinked, _) = bench.pass(3, Vec::new());
+        assert!(
+            !unlinked
+                .iter()
+                .any(|it| matches!(it.shape, Shape::Callback(_)))
+        );
+        bench.act(Action::Freeze);
+        bench.feed(analyzer.gap(512).into_iter().collect());
+        assert_eq!(bench.feed_lock().live.now().local.passes(), [None; 2]);
+        verify(&bench); // early loss without resumed PCM cannot alter either held pass
+        let mut next = named("Fixture", 2, Channels::Mono);
+        if let Event::Status(Status::Running { format, .. }) = &mut next {
+            format.sample_rate = 44_100;
+        }
+        bench.feed(vec![next]);
+        bench.feed(vec![Event::Attack(AttackEvent::new(
+            Stamp {
+                epoch: 1,
+                frame: 33_600,
+            },
+            AttackKind::Estimate,
+        ))]);
+        assert_eq!(bench.feed_lock().live.now().sample_rate(), 44_100);
+        assert_eq!(bench.feed_lock().live.now().local.passes(), [None; 2]);
+        verify(&bench); // a new format and a late estimate cannot change either held pass
+        bench.act(Action::LocalBeats(false));
+        assert_eq!(bench.feed_lock().live.view().local.mode(), Mode::Off);
+        assert!(!bench.feed_lock().observed().unwrap().attacks);
+        let (normal, _) = bench.pass(2, Vec::new());
+        assert!(
+            !normal
+                .iter()
+                .any(|it| matches!(it.shape, Shape::Callback(_)))
+        );
+    }
+
+    fn comparison_bench(name: &str) -> (crate::app::tests::Bench, Analyzer) {
+        use crate::{
+            app::tests::Bench,
+            cursor::tests::{named, tabs},
+        };
+
+        let mut bench = Bench::new(name);
+        bench.arrange(serde_json::json!({"windows": [{"number": 1, "root": tabs("waveform")}]}));
+        bench.feed(vec![named("Test", 1, Channels::Stereo)]);
+        let mut analyzer = Analyzer::new(1, AnalysisConfig::default(), false);
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        (bench, analyzer)
+    }
+
+    #[test]
+    fn demo_comparison_recovers_when_input_resumes_in_seconds_mode() {
+        use crate::{action::Action, local_time::Mode};
+
+        let (mut bench, mut analyzer) = comparison_bench("loss-in-seconds");
+        bench.act(Action::LocalBeats(true));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for _ in 0..10 {
+            bench.feed(analyzer.process(&[[0.0; 2]; 480], 0));
+        }
+        bench.act(Action::BeatAtAttack);
+        bench.feed(analyzer.process(&[[0.6; 2]; 480], 0));
+        let era = bench.feed_lock().live.now().timeline.era();
+        assert!(bench.feed_lock().live.now().local.grid(era).is_some());
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        bench.feed(analyzer.gap(512).into_iter().collect());
+        assert!(bench.feed_lock().live.now().local.grid(era).is_none());
+        bench.act(Action::LocalBeats(false));
+        let demand = bench.feed_lock().observed().unwrap().clone();
+        assert!(!demand.attacks);
+        analyzer.observe(&demand);
+        assert!(only_attacks(analyzer.process(&[], 512)).is_empty());
+
+        // Turning analysis back on before PCM arrives must not unblock an arm.
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        assert!(
+            bench
+                .feed_lock()
+                .live
+                .now()
+                .local
+                .status()
+                .starts_with("Audio interrupted")
+        );
+        bench.act(Action::LocalBeats(false));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for _ in 0..12 {
+            bench.feed(analyzer.process(&[[0.0; 2]; 480], 512));
+        }
+        bench.act(Action::LocalBeats(true));
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for i in 0..50 {
+            let pcm = if i == 8 { [0.6, -0.6] } else { [0.0; 2] };
+            bench.feed(analyzer.process(&[pcm; 480], 512));
+        }
+        let feed = bench.feed_lock();
+        let local = &feed.live.now().local;
+        let (grid, passes, status) = (local.grid(era), local.passes(), local.status());
+        drop(feed);
+        assert!(grid.is_none(), "must set a new phase");
+        assert_eq!(
+            passes.map(|p| p.map(|p| p.trigger)),
+            [None, Some(15_392)],
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn missing_wave_publication_breaks_beat_pair_but_not_grid() {
+        use crate::{action::Action, local_time::Mode};
+
+        let (mut bench, mut analyzer) = comparison_bench("beat-delivery-hole");
+        bench.app.document.settings.analysis.local_beats = 0.25;
+        bench.act(Action::LocalBeats(true));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for _ in 0..10 {
+            bench.feed(analyzer.process(&[[0.0; 2]; 480], 0));
+        }
+        bench.act(Action::BeatAtAttack);
+        bench.feed(analyzer.process(&[[0.6; 2]; 480], 0));
+        bench.act(Action::CompareTime(Mode::Beats));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+
+        for i in 11..74 {
+            let mut events = analyzer.process(&[[0.0; 2]; 480], 0);
+            if i == 40 {
+                let count = events.len();
+                events.retain(|e| !matches!(e, Event::Wave { .. }));
+                assert_eq!(count - events.len(), 1);
+            }
+            bench.feed(events);
+            if i == 61 || i == 73 {
+                let feed = bench.feed_lock();
+                let signal = feed.live.now();
+                let grid = signal.local.grid(signal.timeline.era());
+                let passes = signal.local.passes();
+                drop(feed);
+                assert_eq!(grid.unwrap().anchor.frame, 4800);
+                let expected = if i == 61 {
+                    [None, Some((22_800, 28_800))]
+                } else {
+                    [Some((22_800, 28_800)), Some((28_800, 34_800))]
+                };
+                assert_eq!(passes.map(|p| p.map(|p| (p.start.frame, p.end))), expected);
+            }
+        }
+    }
+
+    fn overlapping_hits(name: &str) -> crate::app::tests::Bench {
+        use crate::{action::Action, local_time::Mode};
+
+        let (mut bench, mut analyzer) = comparison_bench(name);
+        bench.ctx.enable_accesskit();
+        for _ in 0..10 {
+            bench.feed(analyzer.process(&[[0.0; 2]; 240], 0));
+        }
+        bench.act(Action::CompareTime(Mode::HitRepeat));
+        analyzer.observe(bench.feed_lock().observed().unwrap());
+        for i in 10..120 {
+            let v = match i {
+                20 => 0.6,
+                65 => 0.8,
+                _ => 0.0,
+            };
+            bench.feed(analyzer.process(&[[v, -v]; 240], 0));
+        }
+        let passes = bench.feed_lock().live.now().local.passes();
+        assert_eq!(
+            passes.map(|p| p.map(|p| p.trigger)),
+            [Some(4800), Some(15_600)]
+        );
+        assert!(passes[1].unwrap().start.frame < passes[0].unwrap().end);
+        let panel = bench.app.workspace.panels().next().unwrap().id;
+        bench.app.workspace.focus(1, panel);
+        bench
+    }
+
+    #[test]
+    fn overlap_keys_keep_pass_in_both_directions_and_switch_at_equal_offsets() {
+        use crate::{
+            action::Action,
+            layout::Side::{Above, Below, Left, Right},
+        };
+
+        let mut bench = overlapping_hits("overlap-keys");
+        let checks = [
+            (Left, 15_480, "Current"),
+            (Left, 15_360, "Current"),
+            (Left, 15_240, "Current"),
+            (Right, 15_360, "Current"),
+            (Right, 15_480, "Current"),
+            (Right, 15_600, "Current"),
+            (Above, 4800, "Previous"),
+            (Right, 4920, "Previous"),
+            (Below, 15_720, "Current"),
+            (Left, 15_600, "Current"),
+        ];
+        for (key, frame, name) in checks {
+            bench.act(Action::Cursor(key));
+            bench.pass(1, Vec::new());
+            assert_eq!(bench.app.cursor.unwrap().moment.unwrap().frame, frame);
+            assert!(
+                bench
+                    .spoken
+                    .iter()
+                    .any(|(_, value)| value.starts_with(name)),
+                "{frame}: {:?}",
+                bench.spoken
+            );
+        }
+    }
+
+    #[test]
+    fn overlap_pointer_marks_only_its_strip_and_keeps_that_pass_on_key_handoff() {
+        use crate::{
+            action::Action,
+            cursor::tests::plot,
+            layout::Side::{Left, Right},
+        };
+        use eframe::egui::{Event::PointerMoved, Rect, Shape, epaint::ClippedShape, pos2};
+
+        let marks = |shapes: &[ClippedShape], strip: Rect| {
+            shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        shape.shape,
+                        Shape::LineSegment { points: [a, b], .. }
+                            if a.x == b.x && strip.x_range().contains(a.x)
+                                && a.y == strip.top() && b.y == strip.bottom()
+                    )
+                })
+                .count()
+        };
+
+        let mut bench = overlapping_hits("overlap-pointer");
+        let (shapes, _) = bench.pass(1, Vec::new());
+        let previous = plot(&shapes, 0);
+        let current = plot(&shapes, 1);
+        bench.pass(
+            1,
+            vec![PointerMoved(pos2(
+                previous.left() + previous.width() * 0.96,
+                previous.center().y,
+            ))],
+        );
+        let (shapes, _) = bench.pass(1, Vec::new());
+        let frame = bench.app.cursor.unwrap().moment.unwrap().frame;
+        assert!((14_160..15_240).contains(&frame), "pointer frame {frame}");
+        assert!(
+            bench
+                .spoken
+                .iter()
+                .any(|(_, value)| value.starts_with("Previous"))
+        );
+        assert_eq!(marks(&shapes, previous), 1);
+        assert_eq!(marks(&shapes, current), 0);
+
+        for (key, at) in [(Right, frame + 120), (Left, frame)] {
+            bench.act(Action::Cursor(key));
+            let (shapes, _) = bench.pass(1, Vec::new());
+            assert_eq!(bench.app.cursor.unwrap().moment.unwrap().frame, at);
+            assert!(
+                bench
+                    .spoken
+                    .iter()
+                    .any(|(_, value)| value.starts_with("Previous"))
+            );
+            assert_eq!(marks(&shapes, previous), 1);
+            assert_eq!(marks(&shapes, current), 0);
+        }
+    }
+
+    fn only_attacks(events: Vec<Event>) -> Vec<(klangbild_core::AttackKind, u64)> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Attack(attack) => Some((attack.kind, attack.at.frame)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn demo_attack_uses_native_block_starts_and_preserves_partial_state_across_reset() {
+        use klangbild_core::AttackKind::Estimate;
+        for mono in [false, true] {
+            let mut analyzer = Analyzer::new(9, AnalysisConfig::default(), mono);
+            analyzer.observe(&Demand {
+                attacks: true,
+                ..Demand::default()
+            });
+            assert!(only_attacks(analyzer.process(&[[0.0; 2]; 240], 0)).is_empty());
+            assert!(only_attacks(analyzer.process(&[[0.5, -0.5]; 239], 0)).is_empty());
+            analyzer.reset_meters();
+            assert_eq!(
+                only_attacks(analyzer.process(&[[0.5, -0.5]], 0)),
+                [(Estimate, 240)]
+            );
+        }
+    }
+
+    #[test]
+    fn demo_attack_restarts_at_the_end_of_consecutive_skips() {
+        use klangbild_core::AttackKind::{Estimate, LossPending, Resumed};
+        let mut analyzer = Analyzer::new(9, AnalysisConfig::default(), false);
+        analyzer.observe(&Demand {
+            attacks: true,
+            ..Demand::default()
+        });
+        assert_eq!(only_attacks(analyzer.process(&[[0.0; 2]; 240], 0)), []);
+        assert_eq!(
+            only_attacks(analyzer.process(&[[0.5; 2]; 240], 0)),
+            [(Estimate, 240)]
+        );
+        assert_eq!(
+            only_attacks(analyzer.gap(BLOCK).into_iter().collect()),
+            [(LossPending, 480)]
+        );
+        assert!(analyzer.gap(BLOCK).is_none());
+        assert_eq!(
+            only_attacks(analyzer.process(&[[0.5; 2]; 240], 512)),
+            [(Resumed, 992)]
+        );
+        assert!(only_attacks(analyzer.process(&[[0.0; 2]; 240], 512)).is_empty());
+        assert_eq!(
+            only_attacks(analyzer.process(&[[0.5; 2]; 240], 512)),
+            [(Estimate, 1472)]
+        );
+    }
+
+    #[test]
+    fn demo_attack_demand_does_not_change_other_publications() {
+        let replay = |attacks| {
+            let mut analyzer = Analyzer::new(9, AnalysisConfig::default(), false);
+            analyzer.observe(&Demand {
+                attacks,
+                wave: true,
+                ..Demand::default()
+            });
+            (0..60)
+                .flat_map(|i| {
+                    let value = if i % 30 == 2 { [0.5, -0.5] } else { [0.0; 2] };
+                    analyzer.process(&[value; BLOCK], 0)
+                })
+                .filter(|e| !matches!(e, Event::Attack(_)))
+                .map(|e| format!("{e:?}"))
+                .collect::<Vec<_>>()
+        };
+        let ordinary = replay(false);
+        assert!(ordinary.iter().any(|e| e.starts_with("Meters")));
+        assert_eq!(ordinary, replay(true));
+    }
+
+    #[test]
+    fn meter_reset_preserves_demo_stereo_history() {
+        let mut analyzer = analyzed(0.1, |t| {
+            let tone = 0.9 * (TAU * 1500.0 * t).sin();
+            [tone, -tone]
+        });
+        analyzer.spectrum();
+        let before = analyzer.stereo();
+        assert!(!before.points.is_empty());
+        assert_eq!(before.correlation, Reading::Valid(-1.0));
+        assert!(before.width.contains(&Reading::Valid(1.0)));
+        analyzer.reset_meters();
+        let after = analyzer.stereo();
+        assert_eq!(after.end, before.end);
+        assert_eq!(after.points, before.points);
+        assert_eq!(after.correlation, before.correlation);
+        assert_eq!(after.width, before.width);
+        assert_eq!(
+            analyzer.meters(0).channels[0].max_peak_dbfs,
+            f32::NEG_INFINITY
+        );
+    }
+
+    #[test]
+    fn demo_gap_clears_the_stereo_field() {
+        let mut analyzer = analyzed(0.1, |t| {
+            let tone = 0.9 * (TAU * 1500.0 * t).sin();
+            [tone, -tone]
+        });
+        analyzer.spectrum();
+        assert!(analyzer.stereo().width.contains(&Reading::Valid(1.0)));
+        let _ = analyzer.gap(BLOCK);
+        let after = analyzer.stereo();
+        assert!(after.points.is_empty());
+        assert_eq!(after.correlation, Reading::Pending);
+        assert_eq!(after.width, [Reading::Pending; WIDTH_BAND_EDGES.len()]);
+    }
+
+    #[test]
     fn the_demo_computes_what_is_asked_for() {
         use Projection::{Left, Mid, Right, Side, Stereo};
         let mut analyzer = analyzed(0.5, |t| [0.5 * (TAU * 1500.0 * t).sin(), 0.0]);
@@ -1257,6 +1824,7 @@ mod tests {
                     bass: Vec::new(),
                     bands: Vec::new(),
                     wave,
+                    attacks: false,
                 });
                 let mut blocks = Vec::new();
                 for start in (from..to).step_by(BLOCK) {
@@ -1308,7 +1876,7 @@ mod tests {
             }
             // Something loud right before the gap.
             analyzer.process(&[[0.9; 2]; BLOCK], 0);
-            analyzer.gap(BLOCK);
+            let _ = analyzer.gap(BLOCK);
             let Event::Wave { blocks, .. } = &analyzer.process(&[[0.1; 2]; BLOCK], 0)[0] else {
                 panic!("it is asked for");
             };
@@ -1454,7 +2022,7 @@ mod tests {
                 }
             }
             // A gap starts it over. Another channel does not.
-            analyzer.gap(BLOCK);
+            let _ = analyzer.gap(BLOCK);
             let from = 40_960 + 24_576 + BLOCK;
             assert!(play(&mut analyzer, from, from + 10_240).is_empty());
             analyzer.observe(&bass(&[Projection::Stereo]));
@@ -1503,7 +2071,7 @@ mod tests {
                 analyzer.observe(&none);
             }
             analyzer.reset_meters();
-            analyzer.gap(BLOCK);
+            let _ = analyzer.gap(BLOCK);
             analyzer.reset_meters();
             if off_after {
                 analyzer.observe(&none);
@@ -1660,6 +2228,7 @@ mod tests {
                 epoch: 1,
             };
             self.bench.app.cursor = Some(crate::cursor::Cursor {
+                pass: None,
                 panel: self.panel,
                 window: crate::layout::MAIN,
                 linked: true,

@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use klangbild_core::{Event, ProfileState, Series, Status, Waker};
+use klangbild_core::{AttackKind, Event, ProfileState, Series, Status, Waker};
 
 pub(crate) const MAX_ROWS: usize = 256;
 /// Rows of the bass, which last as long as the others at the usual hop.
@@ -19,6 +19,7 @@ const MAX_BANDS: usize = 64;
 /// Batches of wave blocks. They last at least as long as the rows.
 const MAX_WAVES: usize = 256;
 const MAX_STATUSES: usize = 64;
+const MAX_ATTACKS: usize = 64;
 
 #[derive(Default)]
 struct State {
@@ -27,7 +28,8 @@ struct State {
     woken: bool,
 }
 
-pub(crate) struct Events {
+/// Worker-to-interface event queue; also used by the synthetic engine.
+pub struct Events {
     // A mutex rather than one ring per kind: held only to move an event, never
     // by the audio thread, and coalescing needs to edit what is queued.
     state: Mutex<State>,
@@ -55,7 +57,10 @@ impl Events {
 
     /// Ends the current session: nothing tagged with an older epoch gets in.
     pub fn next_epoch(&self) -> u64 {
-        let _state = self.lock();
+        let mut state = self.lock();
+        state
+            .queue
+            .retain(|event| !matches!(event, Event::Attack(_)));
         self.epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
@@ -149,6 +154,27 @@ impl Events {
                 let kind = std::mem::discriminant(&event);
                 queue.retain(|e| std::mem::discriminant(e) != kind);
             }
+            Event::Attack(attack) => {
+                if attack.at.epoch != self.epoch() {
+                    return;
+                }
+                let same = |event: &Event| matches!(event, Event::Attack(_));
+                if queue.iter().filter(|e| same(e)).count() == MAX_ATTACKS
+                    && let Some(at) = queue.iter().position(same)
+                    && let Some(Event::Attack(old)) = queue.remove(at)
+                {
+                    let next = queue
+                        .iter_mut()
+                        .find_map(|e| match e {
+                            Event::Attack(next) => Some(next),
+                            _ => None,
+                        })
+                        .unwrap_or(attack);
+                    next.missed_before = true;
+                    next.audio_loss_before |=
+                        old.audio_loss_before || old.kind != AttackKind::Estimate;
+                }
+            }
             Event::Status(status) => {
                 if let Status::Auditing { .. } = status
                     && matches!(queue.back(), Some(Event::Status(Status::Auditing { .. })))
@@ -194,6 +220,77 @@ mod tests {
     };
 
     use super::*;
+
+    fn attack(epoch: u64, frame: u64, kind: klangbild_core::AttackKind) -> Event {
+        Event::Attack(klangbild_core::AttackEvent::new(
+            Stamp { epoch, frame },
+            kind,
+        ))
+    }
+
+    #[test]
+    fn attack_fifo_reports_eviction_to_the_first_reader() {
+        use klangbild_core::AttackKind::{Estimate, LossPending, Resumed};
+        for (first, audio_loss) in [(Estimate, false), (LossPending, true)] {
+            let events = Events::new(Arc::new(|| {}));
+            let epoch = events.next_epoch();
+            events.push_current(epoch, attack(epoch, 0, first));
+            if audio_loss {
+                events.push_current(epoch, attack(epoch, 1, Resumed));
+            }
+            for i in 2..=100 {
+                events.push_current(epoch, attack(epoch, i, Estimate));
+            }
+            for i in 0..MAX_ROWS as u64 + 100 {
+                events.push(row(i, false));
+            }
+            let read = std::iter::from_fn(|| events.pop())
+                .filter_map(|event| match event {
+                    Event::Attack(attack) => Some(attack),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(read.len(), 64);
+            assert_eq!(
+                read.iter().map(|e| e.at.frame).collect::<Vec<_>>(),
+                (37..=100).collect::<Vec<_>>()
+            );
+            assert!(read[0].missed_before);
+            assert_eq!(read[0].audio_loss_before, audio_loss);
+            assert!(
+                read[1..]
+                    .iter()
+                    .all(|e| !e.missed_before && !e.audio_loss_before)
+            );
+        }
+    }
+
+    #[test]
+    fn attack_fifo_discards_an_ended_epoch_including_unread_loss_marks() {
+        use klangbild_core::AttackKind::{Estimate, LossPending};
+        let events = Events::new(Arc::new(|| {}));
+        let old = events.next_epoch();
+        for i in 0..=100 {
+            events.push_current(old, attack(old, i, LossPending));
+        }
+        let now = events.next_epoch();
+        events.push_current(old, attack(old, 101, Estimate));
+        events.push_current(now, attack(now, 240, Estimate));
+        let Some(Event::Attack(e)) = events.pop() else {
+            panic!("expected current attack")
+        };
+        assert_eq!(
+            e,
+            klangbild_core::AttackEvent::new(
+                Stamp {
+                    epoch: now,
+                    frame: 240
+                },
+                Estimate
+            )
+        );
+        assert!(events.pop().is_none());
+    }
 
     fn audit(frames: u64) -> Event {
         Event::Audit(AuditReport {

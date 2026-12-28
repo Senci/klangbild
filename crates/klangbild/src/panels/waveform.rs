@@ -30,15 +30,16 @@ const REACH: f32 = 1.2;
 const FLOOR: f32 = -60.0;
 
 /// The sources in the picture, oldest first.
-pub fn parts<'a>(view: &Wave, signal: &'a Signal) -> Vec<Part<'a>> {
-    let axis = TimeAxis::new(view.seconds, signal);
+pub fn parts<'a>(view: &Wave, signal: &'a Signal, linked: bool) -> Vec<Part<'a>> {
+    let axis = TimeAxis::for_panel(view.seconds, signal, linked);
     signal.timeline.parts(&axis.strip(1.0))
 }
 
-pub fn mark(view: &Wave, signal: &Signal, cursor: &Cursor) -> Mark {
-    let axis = TimeAxis::new(view.seconds, signal);
+pub fn mark(view: &Wave, signal: &Signal, linked: bool, cursor: &Cursor) -> Mark {
+    let axis = TimeAxis::for_panel(view.seconds, signal, linked);
     let when = |moment| axis.when(&signal.timeline, moment);
     Mark {
+        pass: None,
         time: cursor.moment.map(when).unwrap_or_default(),
         hz: None,
     }
@@ -46,7 +47,7 @@ pub fn mark(view: &Wave, signal: &Signal, cursor: &Cursor) -> Mark {
 
 /// By the same steps as in a spectrogram, but over the samples that the waveform holds. It begins
 /// before the first row of a spectrum and ends after the last one. There is no frequency to change.
-pub fn step(view: &Wave, signal: &Signal, from: Mark, side: Side) -> Option<Moment> {
+pub fn step(view: &Wave, signal: &Signal, linked: bool, from: Mark, side: Side) -> Option<Moment> {
     let known = match from.time {
         When::At(position) => Some(position),
         _ => None,
@@ -59,7 +60,7 @@ pub fn step(view: &Wave, signal: &Signal, from: Mark, side: Side) -> Option<Mome
     let held = |position, forward| signal.wave.held_from(position, forward);
     let timeline = &signal.timeline;
     let hop = timeline.hop(klangbild_core::Series::Main);
-    TimeAxis::new(view.seconds, signal).step(timeline, hop, held, known, towards)
+    TimeAxis::for_panel(view.seconds, signal, linked).step(timeline, hop, held, known, towards)
 }
 
 /// One trace with a place of its own.
@@ -296,8 +297,9 @@ fn margin(lane: Rect) -> f32 {
 pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut PanelCx<'_>) {
     let tokens = cx.look.tokens;
     let (plot, labels, second_scale) = layout(ui, rect, view.labels);
-    let signal = cx.live.seen(cx.link.linked);
-    let axis = TimeAxis::new(view.seconds, signal);
+    let linked = cx.link.linked;
+    let signal = cx.live.seen(linked);
+    let axis = TimeAxis::for_panel(view.seconds, signal, linked);
     let strip = axis.strip(pixels(ui, plot)[0]);
     let columns = signal.wave.columns(&signal.timeline, &strip);
     let parts = signal.timeline.parts(&strip);
@@ -330,6 +332,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
     if labels {
         ruler(ui, plot, &axis, &parts, cx);
     }
+    super::history::local_grid(ui, plot, &axis, cx);
     tell_forgotten(ui, plot, &axis, cx);
     let unanalysed = columns.iter().map(missing);
     let unanalysed: Vec<_> = unanalysed
@@ -380,10 +383,10 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
         When::At(position) => strip.column(position).map(|x| (position, x)),
         _ => None,
     };
-    let steered = marked.filter(|_| cx.link.is_steered(panel) && pointer.is_none());
+    let read_mark = marked.filter(|_| view.readout || cx.link.is_steered(panel));
     let line = Stroke::new(1.0, tokens.text.gamma_multiply(0.35));
     let centre = |x: usize| plot.left() + (x as f32 + 0.5) / points;
-    let (x, y) = match (pointer, steered) {
+    let (x, y) = match (pointer, read_mark) {
         (Some((at, x)), _) => (x, at.y),
         (None, Some((moment, x))) => {
             position = Some(moment);
@@ -404,9 +407,10 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
     ui.painter().vline(centre(x), plot.y_range(), line);
     let timeline = &cx.live.seen(cx.link.linked).timeline;
     let mono = position.and_then(|at| timeline.is_mono_at(at));
-    let mut readout = read(&columns[x], &lanes, mono);
-    let age = position.and_then(|at| Age::new(cx.live, cx.link.linked, at));
-    readout.age(age.as_ref());
+    let mut readout = read(&columns[x], &lanes, mono, timeline.sample_rate());
+    if let Some(age) = position.and_then(|at| Age::new(cx.live, cx.link.linked, at)) {
+        readout.add(format!("Cursor {}", age.text()));
+    }
     cx.link.reading = Some(readout.spoken());
     let left = centre(x) > plot.center().x;
     let (anchor, offset) = if left {
@@ -419,7 +423,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: PanelId, view: &mut Wave, cx: &mut P
 }
 
 /// What a column shows, in words. `mono` is about the source there.
-fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>) -> Readout {
+fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>, rate: u32) -> Readout {
     let Some(levels) = &column.levels else {
         let gap = column.time.gap();
         return Readout::new(gap.map_or("no data", Gap::text));
@@ -443,6 +447,18 @@ fn read(column: &WaveColumn, lanes: &[Lane], mono: Option<bool>) -> Readout {
         };
         readout.add(format!("{} peak {peak} dBFS", lane.name));
         readout.detail(rms);
+        let [first, last] =
+            column.peak_frames[lane.level].map(|frame| u128::from(frame) * 1_000_000);
+        let rate = u128::from(rate.max(1));
+        // Round the endpoints outwards, not to the nearest number on either side.
+        let seconds = |us: u128| format!("{}.{:06}", us / 1_000_000, us % 1_000_000);
+        let (first, last) = (seconds(first / rate), seconds(last.div_ceil(rate)));
+        let name = if lanes.len() == 1 {
+            "Peak window".to_owned()
+        } else {
+            format!("{} peak window", lane.name)
+        };
+        readout.add(format!("{name} {first} to {last} s from source start"));
     }
     for text in inputs_at_full_scale(levels, lanes, mono == Some(true)) {
         readout.note(text);
@@ -530,6 +546,46 @@ fn label_lane(
 }
 
 /// Peaks, the running RMS inside them, and marks where samples reach full scale.
+pub(super) fn comparison(
+    ui: &Ui,
+    plot: Rect,
+    view: &Wave,
+    current: &[WaveColumn],
+    previous: Option<&[WaveColumn]>,
+    cx: &PanelCx<'_>,
+) {
+    let mono = cx.live.view().is_mono();
+    let scale = Scale::new(view, mono);
+    let lanes = lanes(plot, view, mono, cx);
+    let points = ui.ctx().pixels_per_point();
+    let px = |x: usize| plot.left() + (x as f32 + 0.5) / points;
+    for lane in &lanes {
+        guides(ui, plot, lane, scale, view.grid, cx);
+        let mesh = draw_lane(ui, plot, lane, scale, false, current, cx);
+        ui.painter().add(Shape::mesh(mesh));
+        let Some(previous) = previous else { continue };
+        let half = lane.rect.height() / 2.0 - margin(lane.rect);
+        if half <= 0.0 {
+            continue;
+        }
+        let y = |v| lane.rect.center().y - scale.place(v) * half;
+        for high in [false, true] {
+            let trace = previous
+                .iter()
+                .enumerate()
+                .filter_map(|(x, col)| {
+                    let level = col.levels?[lane.level];
+                    Some(pos2(px(x), y(if high { level.max } else { level.min })))
+                })
+                .collect::<Vec<_>>();
+            if trace.len() > 1 {
+                ui.painter()
+                    .add(Shape::line(trace, Stroke::new(1.0, cx.look.tokens.text)));
+            }
+        }
+    }
+}
+
 fn draw_lane(
     ui: &Ui,
     plot: Rect,
@@ -708,6 +764,7 @@ pub fn legend(ui: &mut Ui, look: &Look) {
             look,
             "Mid and side have no marks. Their reading names an input that is too high.",
         );
+        faint(ui, look, "The peak window bounds a peak in the source; the cursor is a separate time. The exact sample within a block is not kept.");
     });
     ui.add_space(6.0);
 }

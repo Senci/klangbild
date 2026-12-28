@@ -1,6 +1,7 @@
 //! Lists sources and prints meter readings, or audits a file.
 //!
 //!     probe                 list sources, meter the default output for 5 s
+//!     probe --attacks       meter the default output and report attack estimates
 //!     probe --list          list sources only; captures nothing
 //!     probe --source ID     meter one source from the list for 5 s
 //!     probe FILE            audit a file
@@ -13,7 +14,8 @@ use std::{
 };
 
 use klangbild_core::{
-    AuditId, Command, Engine, Event, Meters, Reading, SourceId, SourceInfo, Status, Waker,
+    AttackKind, AuditId, Command, Demand, Engine, Event, Meters, Reading, SourceId, SourceInfo,
+    Status, Waker,
 };
 
 fn main() {
@@ -38,6 +40,13 @@ fn main() {
 
     let follow = match args.as_slice() {
         [] => Command::FollowDefaultOutput,
+        [flag] if flag == "--attacks" => {
+            engine.send(Command::Observe(Demand {
+                attacks: true,
+                ..Demand::default()
+            }));
+            Command::FollowDefaultOutput
+        }
         [flag] if flag == "--list" => {
             list(&mut engine, &listen);
             return;
@@ -84,7 +93,7 @@ fn main() {
             std::process::exit(if finished { 0 } else { 1 });
         }
         _ => {
-            eprintln!("usage: probe [--list | --source ID | FILE]");
+            eprintln!("usage: probe [--attacks | --list | --source ID | FILE]");
             std::process::exit(2);
         }
     };
@@ -99,6 +108,19 @@ fn main() {
         match event {
             Event::Status(status) => println!("status: {status:?}"),
             Event::Meters(meters) => latest = Some(meters),
+            Event::Attack(attack) => {
+                let label = match attack.kind {
+                    AttackKind::Estimate => "Estimated attack",
+                    AttackKind::LossPending => "Audio interrupted (analysis watermark)",
+                    AttackKind::Gap => "Audio gap ended",
+                    AttackKind::Resumed => "Audio resumed",
+                };
+                let at = attack.at;
+                println!(
+                    "{label}: epoch {}, frame {}; publication gap: {}, lost audio notice: {}",
+                    at.epoch, at.frame, attack.missed_before, attack.audio_loss_before
+                );
+            }
             _ => {}
         }
         if printed.elapsed() >= Duration::from_secs(1)

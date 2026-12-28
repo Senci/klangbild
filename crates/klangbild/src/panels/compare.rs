@@ -1377,6 +1377,7 @@ pub mod tests {
     fn put(bench: &mut Bench, panel: PanelId, frame: Option<u64>, hz: Option<f32>) {
         let engine = 0;
         bench.app.cursor = Some(Cursor {
+            pass: None,
             panel,
             window: MAIN,
             linked: true,

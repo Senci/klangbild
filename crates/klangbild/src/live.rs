@@ -23,9 +23,10 @@ use klangbild_core::{
 
 use crate::{
     layout::{Owner, PanelId},
+    local_time::{Coverage, LocalTime, Mode, Pass, Preferences},
     reference::{References, Running},
     slice::Slice,
-    time::{Column, Era, Gap, Moment, Strip, Timeline},
+    time::{Column, Era, Gap, Moment, Place, Strip, Timeline},
     wave::Waveform,
     widgets::number,
 };
@@ -58,7 +59,7 @@ pub struct Ring {
     origin: Weak<Mutex<Ring>>,
     /// Panels whose picture of it did not fit on the graphics card. Others can still show it,
     /// because every picture also needs something of its own there.
-    pub refused: HashSet<PanelId>,
+    pub refused: HashSet<(PanelId, u8)>,
 }
 
 impl Ring {
@@ -488,6 +489,7 @@ pub struct Signal {
     bass: Spectra,
     /// On the same axis as the rows. Empty where no panel needed it.
     pub wave: Waveform,
+    pub local: LocalTime,
     /// Levels per third octave, oldest first, with their places on the same axis.
     bands: VecDeque<(f64, Era, Arc<BandRow>)>,
     /// Where the rows of all rings lie in time, and what the input was. It also knows a source of
@@ -519,6 +521,7 @@ impl Signal {
             main: Spectra::new(Series::Main, vec![Projection::Stereo], 1025, 0),
             bass: Spectra::new(Series::Bass, Vec::new(), bass_bins(48_000), 0),
             wave: Waveform::default(),
+            local: LocalTime::default(),
             bands: VecDeque::new(),
             timeline: Timeline::new(512, 2048, 48_000),
             engine: 0,
@@ -542,6 +545,7 @@ impl Signal {
             main: self.main.snapshot(),
             bass: self.bass.snapshot(),
             wave: self.wave.clone(),
+            local: self.local.clone(),
             bands: self.bands.clone(),
             timeline: self.timeline.held(),
             scope: self.scope.clone(),
@@ -626,7 +630,11 @@ impl Signal {
     }
 
     fn set_status(&mut self, status: Status) {
+        let was_running = self.is_running();
         self.status = status;
+        if was_running && !self.is_running() {
+            self.local.source_changed();
+        }
         let Status::Running {
             source,
             epoch,
@@ -644,6 +652,7 @@ impl Signal {
         if self.stream != stream {
             // Readings of another run would be misleading.
             self.stream = stream;
+            self.local.source_changed();
             self.meters = None;
             self.scope = None;
             self.stereo.clear();
@@ -1007,6 +1016,55 @@ impl Signal {
         true
     }
 
+    /// Disallow a range from another native sample clock or earlier than retained coverage.
+    fn advance_local(&mut self) {
+        let wave = &self.wave;
+        let time = &self.timeline;
+        self.local.advance(|pass| {
+            let Some([from, to]) = Self::positions(time, pass) else {
+                return Coverage::Missing;
+            };
+            if from < time.oldest() || (from as f64) < time.era_start() {
+                return Coverage::Missing;
+            }
+            wave.coverage(from, to)
+        });
+    }
+
+    fn positions(timeline: &Timeline, pass: Pass) -> Option<[i64; 2]> {
+        let offset = timeline.offset(pass.start.era)?;
+        let position = |frame| {
+            i64::try_from(frame)
+                .ok()
+                .and_then(|frame| frame.checked_add(offset))
+        };
+        Some([position(pass.start.frame)?, position(pass.end)?])
+    }
+
+    pub fn local_start(&self) -> i64 {
+        let from = self.timeline.era_start() as i64;
+        // If the app saw a dedicated loss/resume notice, the native floor is authoritative.
+        if self.local.floor() != 0
+            && let Some(offset) = self
+                .timeline
+                .era()
+                .and_then(|era| self.timeline.offset(era))
+        {
+            return from
+                .max(offset.saturating_add(i64::try_from(self.local.floor()).unwrap_or(i64::MAX)));
+        }
+        // Entering Local beat mode after a gap still cannot project through a loss we already know
+        // about. The FFT fallback knows only the centre of the first new window.
+        self.wave
+            .last_loss(from)
+            .max(self.timeline.last_loss())
+            .unwrap_or(from)
+    }
+
+    pub fn pass_positions(&self, pass: Pass) -> Option<[i64; 2]> {
+        Self::positions(&self.timeline, pass)
+    }
+
     /// Adds blocks of the waveform. Returns whether they belong to the current source.
     fn push_wave(&mut self, sample_rate: u32, blocks: Arc<[WaveBlock]>) -> bool {
         let Some(last) = blocks.last().copied() else {
@@ -1082,6 +1140,21 @@ struct Held {
 pub struct Viewpoint {
     hold: u32,
     pub edge: f64,
+}
+
+fn inside_source(signal: &Signal, at: Moment) -> bool {
+    let Place::At(at) = signal.timeline.find(at) else {
+        return false;
+    };
+    if !(signal.timeline.era_start()..signal.timeline.end()).contains(&at) {
+        return false;
+    }
+    if (at as i64) < signal.local_start() {
+        return false;
+    }
+    let strip = Strip::new(at + 1.0, 1.0, 1);
+    let column = signal.timeline.columns(Series::Main, &strip)[0];
+    !column.has(Gap::Lost) && !column.is_border()
 }
 
 pub struct Live {
@@ -1209,6 +1282,60 @@ impl Live {
         if linked { self.view() } else { &self.signal }
     }
 
+    pub fn configure_local(&mut self, preferences: Preferences) {
+        self.signal.local.configure(preferences);
+        // Turning the feature off always restores seconds, even in a held picture. Other edits
+        // must not reinterpret a held snapshot's phase or span.
+        if !preferences.enabled
+            && let Some(held) = &mut self.held
+        {
+            held.signal.local.configure(preferences);
+        }
+    }
+
+    pub fn stop_comparison(&mut self) {
+        self.signal.local.arm(Mode::Off, None, 0);
+        if let Some(held) = &mut self.held {
+            held.signal.local.arm(Mode::Off, None, 0);
+        }
+    }
+
+    pub fn arm_comparison(&mut self, mode: Mode) {
+        let signal = &mut self.signal;
+        let from = signal
+            .is_running()
+            .then(|| signal.timeline.watermark())
+            .flatten();
+        signal.local.arm(mode, from, signal.sample_rate());
+    }
+
+    pub fn anchor_next(&mut self) -> bool {
+        let signal = &mut self.signal;
+        signal.is_running()
+            && signal
+                .timeline
+                .watermark()
+                .is_some_and(|at| signal.local.next_attack(at))
+    }
+
+    pub fn anchor_cursor(&mut self, at: Moment) -> bool {
+        let signal = &mut self.signal;
+        let valid = signal.is_running()
+            && signal.timeline.era() == Some(at.era)
+            && inside_source(signal, at);
+        valid && signal.local.anchor(at, signal.sample_rate())
+    }
+
+    pub fn tap_local(&mut self, now: f64, displayed: Option<Moment>) -> Option<f64> {
+        let signal = &mut self.signal;
+        let at = displayed.filter(|at| {
+            signal.is_running()
+                && signal.timeline.era() == Some(at.era)
+                && inside_source(signal, *at)
+        })?;
+        signal.local.tap(now, at, signal.sample_rate())
+    }
+
     /// Whether a panel stands still.
     pub fn holds(&self, linked: bool) -> bool {
         linked && self.is_frozen()
@@ -1287,6 +1414,7 @@ impl Live {
         self.signal.scope = None;
         self.signal.stereo.clear();
         self.signal.engine += 1;
+        self.signal.local.source_changed();
         self.signal.end_source();
     }
 
@@ -1338,6 +1466,16 @@ impl Live {
             }
             // Only the file engine is asked for audits.
             Event::Audit(_) => return Parts::NONE,
+            Event::Attack(attack) => {
+                if !signal.is_running() || !signal.belongs(attack.at) {
+                    return Parts::NONE;
+                }
+                signal
+                    .local
+                    .attack(attack, signal.moment(attack.at), signal.sample_rate());
+                signal.advance_local();
+                return Parts::LOCAL;
+            }
             Event::Profile { id, state } => {
                 return match self.references.apply(id, state) {
                     true => Parts::PROFILE,
@@ -1351,7 +1489,10 @@ impl Live {
                 Parts::BANDS
             }
             Event::Spectrum(row) if signal.push_row(&row) => match row.series {
-                Series::Main => Parts::SPECTRA,
+                Series::Main => {
+                    signal.advance_local();
+                    Parts::SPECTRA
+                }
                 Series::Bass => Parts::BASS,
             },
             Event::Wave {
@@ -1361,6 +1502,7 @@ impl Live {
                 if !signal.push_wave(sample_rate, blocks) {
                     return Parts::NONE;
                 }
+                signal.advance_local();
                 Parts::WAVE
             }
             Event::Scope(frame) if signal.belongs(frame.start) => {
@@ -1403,6 +1545,7 @@ impl Parts {
     pub const BANDS: Self = Self(256);
     /// The job that measures a reference.
     pub const PROFILE: Self = Self(512);
+    pub const LOCAL: Self = Self(1024);
     /// For a window that was not drawn yet.
     pub const ALL: Self = Self(u16::MAX);
 
@@ -1521,7 +1664,8 @@ impl Feed {
     }
 
     /// Asks the engine for what the open panels need, if that is something else than before.
-    pub fn observe(&mut self, needed: Demand) {
+    pub fn observe(&mut self, mut needed: Demand) {
+        self.live.now().local.demand(&mut needed);
         if self.observed.as_ref() != Some(&needed) {
             self.live.want(&needed);
             self.observed = Some(needed.clone());
@@ -1561,7 +1705,7 @@ impl Feed {
     }
 
     /// Takes all pending events. Returns what changed on screen.
-    fn drain(&mut self) -> Parts {
+    pub(crate) fn drain(&mut self) -> Parts {
         let mut changed = Parts::NONE;
         if let Some(engine) = &mut self.engine {
             changed |= self.live.drain(engine.as_mut());
@@ -2817,6 +2961,7 @@ pub mod tests {
             bass: Vec::new(),
             spectra: needed.to_vec(),
             wave,
+            attacks: false,
         };
         let asked = |feed: &mut Feed, needed: &[Projection], wave| {
             feed.observe(demand(needed, wave));

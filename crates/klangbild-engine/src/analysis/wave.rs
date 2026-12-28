@@ -187,6 +187,7 @@ mod tests {
             bass: Vec::new(),
             bands: Vec::new(),
             wave: true,
+            attacks: false,
         });
         analyzer
     }
@@ -466,6 +467,7 @@ mod tests {
             bass: Vec::new(),
             bands: Vec::new(),
             wave,
+            attacks: false,
         };
         feed(&mut analyzer, &mut blocks, &tone);
         // Another wish besides changes nothing.
@@ -518,6 +520,7 @@ mod tests {
                     bass: Vec::new(),
                     bands: Vec::new(),
                     wave,
+                    attacks: false,
                 });
                 let (start, mut slowest) = (std::time::Instant::now(), 0.0f64);
                 for part in signal.chunks(512) {

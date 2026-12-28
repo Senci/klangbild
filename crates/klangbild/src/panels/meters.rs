@@ -119,6 +119,7 @@ pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
         moment.era == end.era && range.contains(&moment.frame)
     });
     Mark {
+        pass: None,
         time: match cursor.moment {
             Some(_) if !shown => When::Newest,
             _ => When::Unmarked,

@@ -39,6 +39,15 @@ Formulas, defaults and tolerances live in the [signal research](../research/sign
 - For files, momentary and short-term loudness are read at the last sample. A damaged ending never adds an invented peak.
 - Integrated loudness uses our own gate over `ebur128` blocks, so gaps do not join separate audio. It matched FFmpeg within 0.05 LU.
 - Clicking the live integrated loudness requests a meter reset. Loudness, peaks, clipping, DC, quiet-block RMS and the lost-sample count restart together; signal history and source do not. The request is asynchronous, so the previous reading can remain briefly; pending integrated loudness says "Warming up".
+- Resetting meters does not interrupt the goniometer, correlation or stereo width in live capture or demo. Their analysis starts over at a real input gap or source change rather than joining old and new samples.
+- Live and demo can estimate attacks on demand from the rise between complete 5 ms energy blocks. Call it an **estimated attack**, not a beat, an exact onset or a judgment of the sound. Meter reset does not interrupt this stream. Estimates can set the local grid’s phase or align a hit comparison.
 - LUFS is a candidate for validation at 48 kHz only. Below that it is provisional; above it is withheld for now.
+
+## Local time and comparison
+
+- Seconds and native sample stamps remain authoritative. The local quarter-note grid is a display projection, not transport, beat detection, tempo tracking or latency compensation.
+- Hit comparison asks for 30 ms before an estimated attack and 220 ms after it. A pass needs contiguous retained waveform coverage. The waveform is a block envelope (normally up to 32 native frames per extrema block), not raw samples or a sample-accurate peak location. Only one previous completed pass is shown.
+- The two spectrogram strips show the existing mono or stereo-mean Main history, with independent actual row times and the same log frequency/colour scales. A row’s FFT window can extend beyond a pass. No history is re-triggered or interpolated in time to fill missing support.
+- Beat comparison takes adjacent complete grid spans with no pre-roll. A missing waveform publication breaks the pair but keeps grid phase; comparison starts a new pair with the next complete span. Actual input loss or a format change invalidates phase. Range expiry, missing waveform coverage and late spectrum rows are displayed separately from silence. Held pictures keep the ranges and source clocks they held.
 
 Input: [capture](capture.md). Display: [rendering](rendering.md).

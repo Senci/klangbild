@@ -52,6 +52,10 @@ pub(crate) struct Live {
     dropped_base: u64,
     /// Losses already published.
     losses: u64,
+    /// Losses whose actual boundary has arrived on the ring.
+    placed_losses: u64,
+    /// Last counter-only loss published on the attack stream.
+    attack_notice: u64,
     /// A profile job that waits for the format of the stream.
     waiting: Option<(ProfileId, Projection)>,
     pcm: Vec<f32>,
@@ -66,6 +70,8 @@ impl Live {
             analyzer: None,
             dropped_base: 0,
             losses: 0,
+            placed_losses: 0,
+            attack_notice: 0,
             waiting: None,
             pcm: Vec::new(),
         }
@@ -136,11 +142,24 @@ impl Live {
             for frame in &block.pcm[..block.frames as usize] {
                 pcm.extend_from_slice(&frame[..channels]);
             }
+            let pending = self.attack_notice > self.placed_losses;
+            let new_boundary = block.losses_before != self.placed_losses;
+            self.placed_losses = block.losses_before;
+            let still_pending = self.attack_notice > self.placed_losses;
             let analyzer = self.analyzer(wishes);
-            if block.frame != analyzer.frame() || block.gap_before {
+            if new_boundary || block.frame != analyzer.frame() || block.gap_before {
                 analyzer.gap(block.frame.saturating_sub(analyzer.frame()));
+                if pending && !still_pending {
+                    analyzer.resume_attacks();
+                }
             }
-            analyzer.ingest(&pcm, &mut publish);
+            analyzer.ingest(&pcm, &mut |event| {
+                // A contiguous run that precedes the announced loss is still real PCM.
+                // Analyse it, but do not offer triggers there after the early notice.
+                if !still_pending || !matches!(event, Event::Attack(_)) {
+                    publish(event);
+                }
+            });
             self.pcm = pcm;
         }
         // Checked after the ring: the block that would carry the loss may never
@@ -149,6 +168,13 @@ impl Live {
         if losses != self.losses {
             self.losses = losses;
             self.analyzer(wishes).lost(&mut publish);
+        }
+        if losses > self.placed_losses
+            && losses > self.attack_notice
+            && let Some(notice) = self.analyzer(wishes).pending_attack_loss()
+        {
+            self.attack_notice = losses;
+            publish(notice);
         }
         available > 0
     }
@@ -357,6 +383,154 @@ mod tests {
         writer.chunk(&data, 0, data.len() as u32, 4, broken);
     }
 
+    fn attack_wishes() -> Wishes {
+        Wishes {
+            demand: Demand {
+                attacks: true,
+                ..Demand::default()
+            },
+            ..Wishes::default()
+        }
+    }
+
+    fn attack_events(live: &mut Live, events: &Events) -> Vec<(klangbild_core::AttackKind, u64)> {
+        live.drain(&attack_wishes(), events);
+        std::iter::from_fn(|| events.pop())
+            .filter_map(|e| match e {
+                Event::Attack(attack) => Some((attack.kind, attack.at.frame)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn attack_reports_counter_only_loss_then_places_the_boundary_once() {
+        use klangbild_core::AttackKind::{Estimate, LossPending, Resumed};
+        let (mut writer, mut live, events) = setup();
+        feed(&mut writer, 0.0, BLOCK);
+        assert!(attack_events(&mut live, &events).is_empty());
+        feed(&mut writer, 0.5, BLOCK);
+        corrupt(&mut writer, BLOCK);
+        assert_eq!(
+            attack_events(&mut live, &events),
+            [(Estimate, 240), (LossPending, 512)]
+        );
+        assert!(attack_events(&mut live, &events).is_empty());
+        // The first complete loud block after the gap must not retrigger.
+        feed(&mut writer, 0.5, BLOCK);
+        feed(&mut writer, 0.0, BLOCK);
+        feed(&mut writer, 0.5, BLOCK);
+        assert_eq!(
+            attack_events(&mut live, &events),
+            [(Resumed, 768), (Estimate, 1248)]
+        );
+        assert!(attack_events(&mut live, &events).is_empty());
+    }
+
+    #[test]
+    fn attack_does_not_double_announce_a_placed_loss_or_hide_the_next_trailing_loss() {
+        use klangbild_core::AttackKind::{Gap, LossPending, Resumed};
+        let (mut writer, mut live, events) = setup();
+        feed(&mut writer, 0.0, BLOCK);
+        writer.unreadable();
+        feed(&mut writer, 0.0, BLOCK);
+        assert_eq!(attack_events(&mut live, &events), [(Gap, 256)]);
+        writer.unreadable();
+        assert_eq!(attack_events(&mut live, &events), [(LossPending, 512)]);
+        feed(&mut writer, 0.0, BLOCK);
+        writer.unreadable();
+        assert_eq!(
+            attack_events(&mut live, &events),
+            [(Resumed, 512), (LossPending, 768)]
+        );
+    }
+
+    #[test]
+    fn announced_live_loss_resumes_once_even_with_attack_demand_off() {
+        use klangbild_core::AttackKind::{Estimate, LossPending, Resumed};
+        let (mut writer, mut live, events) = setup();
+        feed(&mut writer, 0.0, BLOCK);
+        assert!(attack_events(&mut live, &events).is_empty());
+        corrupt(&mut writer, BLOCK);
+        assert_eq!(attack_events(&mut live, &events), [(LossPending, 256)]);
+
+        let off = Wishes::default();
+        live.analyzer(&off).observe(&off.demand);
+        let drain_off = |live: &mut Live| {
+            live.drain(&off, &events);
+            std::iter::from_fn(|| events.pop())
+                .filter_map(|ev| match ev {
+                    Event::Attack(attack) => Some((attack.kind, attack.at.frame)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(drain_off(&mut live).is_empty(), "no PCM has arrived");
+        feed(&mut writer, 0.8, BLOCK);
+        assert_eq!(drain_off(&mut live), [(Resumed, 512)]);
+        assert!(drain_off(&mut live).is_empty());
+
+        live.analyzer(&attack_wishes())
+            .observe(&attack_wishes().demand);
+        feed(&mut writer, 0.0, BLOCK);
+        feed(&mut writer, 0.8, BLOCK);
+        assert_eq!(attack_events(&mut live, &events), [(Estimate, 1008)]);
+    }
+
+    #[test]
+    fn live_attack_demand_does_not_change_other_publications() {
+        let replay = |attacks| {
+            let (mut writer, mut live, events) = setup();
+            let wishes = Wishes {
+                demand: Demand {
+                    attacks,
+                    wave: true,
+                    ..Demand::default()
+                },
+                ..Wishes::default()
+            };
+            let mut read = Vec::new();
+            let mut received_attacks = 0;
+            for i in 0..50 {
+                feed(&mut writer, if i % 23 == 2 { 0.5 } else { 0.0 }, BLOCK);
+                live.drain(&wishes, &events);
+                for event in std::iter::from_fn(|| events.pop()) {
+                    if matches!(event, Event::Attack(_)) {
+                        received_attacks += 1;
+                    } else {
+                        read.push(format!("{event:?}"));
+                    }
+                }
+            }
+            (received_attacks, read)
+        };
+        let (off, ordinary) = replay(false);
+        let (on, with_attacks) = replay(true);
+        assert_eq!(off, 0);
+        assert!(on > 0);
+        assert!(ordinary.iter().any(|e| e.starts_with("Meters")));
+        assert_eq!(ordinary, with_attacks);
+    }
+
+    #[test]
+    fn attack_follows_ring_overflow_without_using_the_meter_reset_counter() {
+        use klangbild_core::AttackKind::{LossPending, Resumed};
+        let (mut writer, mut live, events) = setup();
+        for _ in 0..RING_BLOCKS + 2 {
+            feed(&mut writer, 0.0, BLOCK);
+        }
+        assert_eq!(
+            attack_events(&mut live, &events),
+            [(LossPending, (RING_BLOCKS * BLOCK) as u64)]
+        );
+        live.reset_meters();
+        feed(&mut writer, 0.0, BLOCK);
+        assert_eq!(
+            attack_events(&mut live, &events),
+            [(Resumed, ((RING_BLOCKS + 2) * BLOCK) as u64)]
+        );
+    }
+
     #[test]
     fn a_loss_shows_without_any_further_audio() {
         let (mut writer, mut live, events) = setup();
@@ -459,6 +633,7 @@ mod tests {
                 bass: vec![Projection::Side],
                 bands: Vec::new(),
                 wave: true,
+                attacks: false,
             },
             ..Wishes::default()
         };
@@ -519,6 +694,7 @@ mod tests {
                 bass: vec![Projection::Stereo],
                 bands: Vec::new(),
                 wave: true,
+                attacks: false,
             },
             ..Wishes::default()
         };

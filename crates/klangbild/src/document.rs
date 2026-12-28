@@ -2547,6 +2547,63 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_builtin_is_converted_with_an_exact_backup_and_keeps_custom_edits() {
+        // Model the older reader with a name this reader does not know. It shares the
+        // historical unknown-built-in branch: promote the draft to both saved and working.
+        let folder = Folder::new("unknown-builtin");
+        let mut document = Document::default();
+        let mut draft = builtin("Mix").unwrap();
+        draft.locked = true;
+        draft.windows[0].size = [721.0, 481.0];
+        document.add("Studio", draft.clone());
+        document.settings.appearance.scale = 1.25;
+        let mut value = serde_json::to_value(&document).unwrap();
+        value["current"] = json!("Future layout");
+        value["layouts"].as_array_mut().unwrap().push(json!({
+            "name": "Future layout", "builtin": true, "draft": draft,
+        }));
+        let original = value.to_string();
+        let file = folder.file();
+        fs::write(&file, &original).unwrap();
+        let loaded = load(&file);
+        assert!(!loaded.protected && loaded.notice.is_some());
+        let backup = folder.0.join("workspace.backup-1.json");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+        let converted = loaded.document.current();
+        assert_eq!(converted.name, "Future layout");
+        assert!(!converted.builtin);
+        assert_eq!(converted.saved(), draft);
+        assert_eq!(converted.working(), draft);
+        assert_eq!(loaded.document.settings.appearance.scale, 1.25);
+
+        let mut history = History::new(loaded.document.clone());
+        let mut saver = folder.saver(&loaded.document, false);
+        let mut changed = loaded.document.clone();
+        changed.settings.appearance.scale = 1.5;
+        saver.record(&mut history, &changed);
+        assert!(saver.finish());
+        assert_eq!(load(&file).document, changed);
+        assert_eq!(fs::read_to_string(backup).unwrap(), original);
+
+        // On upgrade a genuine personal layout called Mix must not be reclassified,
+        // even when its contents match a known built-in's edited draft.
+        let mut converted = value;
+        let last = converted["layouts"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        *last = json!({ "name": "Mix", "builtin": false, "saved": draft, "draft": draft });
+        converted["current"] = json!("Mix");
+        let mut issues = Vec::new();
+        let upgraded = Document::parse(&converted.to_string(), &mut issues).unwrap();
+        assert!(issues.is_empty());
+        assert!(!upgraded.current().builtin);
+        assert_eq!(upgraded.current().working(), draft);
+        assert_eq!(upgraded.settings.appearance.scale, 1.25);
+    }
+
+    #[test]
     fn a_layout_of_the_user_comes_before_a_later_built_in_one() {
         let own = |name: &str, kind| {
             let layout = Layout {

@@ -512,6 +512,7 @@ fn live_capture_in_an_isolated_graph() {
         bass: vec![Projection::Mid],
         bands: Vec::new(),
         wave: true,
+        attacks: false,
     }));
     let (_, rows) = ui.capture(Command::FollowDefaultOutput, "kb_a");
     let last = rows.last().unwrap();

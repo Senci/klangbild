@@ -67,6 +67,14 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 - Undo restores the span and the place, and ends a gliding wheel.
 - A key the user chose always wins over a new default.
 
+### Local beats and hit comparison
+
+Open **Local time and comparison** from the command palette (`Ctrl+K`), the linked panel options, or **Settings → Local time**. Turn on **Local beats** to add a quarter-note ruler without losing seconds. Enter 30–240 BPM or tap `T` four or more times; the accepted tempo anchors at the displayed moment. Point at the linked signal and use `Shift+T` to set beat one there, or choose **Set beat one at the next estimated attack**. Use 1, 2, 4, 8 beats or enter a custom span. The shortcuts can be rebound. An unlinked panel still uses its own seconds.
+
+With a linked **Waveform**, choose **Compare hits: arm one shot**, **Compare hits: arm repeat**, or **Compare consecutive beat spans**. One shot collects one new hit each time you arm it; repeat waits for the current 250 ms span to end before accepting the next estimate. Beat comparison needs beat one first. In the comparison the previous waveform is an outline; the two history strips are separate. Point at a strip to inspect its own source-relative time. The left/right arrows stay in the selected pass even where its audio overlaps the other pass. Up/down move to the same offset in the previous/current pass. The cursor mark and spoken reading follow that selection. Choose **Close time comparison** to keep the grid, or **Return to seconds** to leave both modes and get back your original seconds spans.
+
+Tempo, span, grouping and the grid switch can be saved; phase, pending attacks and comparison ranges are session-only. After interruption, wait for audio to resume, then set phase or re-arm as needed. This also works if you returned to seconds during the interruption. A source/format change also needs a fresh phase or arm. A held picture does not acquire new passes or phase. The usual wheel zoom changes seconds in seconds mode; in Local mode use the span setting or the linked time keys (`+`, `-`, `0`).
+
 ## Channels
 
 - Spectrogram options also offer **Mid + Side blend**, off by default and saved per panel. While it is on, channel selection is unavailable in options, the panel menu, palette and shortcuts; the controls explain that it resumes when the blend is off. Turning it off restores the unchanged channel choice and palette; Mel is unaffected. Its blue–neutral–amber legend explains balance and stereo-mean brightness. Tiny tiles omit the legend but retain the title and hover explanation. Mono is named as mono, never as measured equal Mid/Side. See [rendering](rendering.md) for pairing and missing-data behavior.
@@ -84,6 +92,7 @@ Settings are readable, versioned files. Unknown or invalid values fall back one 
 - Samples at full scale have a thin bar at the edge of the lane, samples above it a thick one. Mid and side have none, because they can pass 1 without clipping; their reading names an input that is too high, for example "Left input over full scale".
 - Lost audio is hatched and never joined over. Scale (linear or dB) and gain are options with undo.
 - The arrow keys reach both ends of what the waveform holds and skip gaps. Narrow readings wrap between peak and RMS, never between number and unit.
+- A peak reading gives a **peak window** in seconds from the source's start, not an exact instant. It bounds a sample with that peak in the blocks used to draw the column. **Cursor** is a separate time: linked panels follow it and read their own columns, even at different widths or scales. Screen readers hear the same distinction.
 - The help and the options explain peaks, RMS and marks.
 - The panel is added from the menu or the palette; no existing layout changes.
 
@@ -130,10 +139,12 @@ Every plot has a text for screen readers: what is shown, from when, and the read
 - A reference goes to the panel and layout that asked for it. "Save as" takes a running capture along; a duplicate does not.
 - In very small windows options, dialogs and notices scroll as a whole, so that every control can be reached.
 - One drag of a divider is one undo step, however many windows are open.
+- A reference that finishes during a drag is attached after the drag settles, as a separate undo step. Undoing the attachment leaves the measurement in the reference list.
 
 ## Windows on Hyprland
 
 - A small window shows split panels with shares that fit, but keeps the ones the user set. They come back when there is room again. Only moving a divider, resetting a share or changing the arrangement changes them.
+- Floating groups inside a window fit temporarily, too. Saving while the window is small keeps their requested rectangles. Deliberately moving or resizing a group saves the parts of its rectangle that were edited.
 - Detached panels are real top-level windows, so Hyprland can tile, float, group, pin and move them between workspaces and monitors.
 - Each window has a stable, distinct app ID or title for window rules, documented for users. Titles do not change with the signal.
 - A bare mode hides all chrome, so a tiled window shows only the signal.

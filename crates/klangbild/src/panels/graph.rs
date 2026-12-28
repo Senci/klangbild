@@ -303,6 +303,7 @@ pub fn mark(view: &Graph, signal: &Signal, cursor: &Cursor) -> Mark {
             Place::Earlier => When::Absent("The chosen moment is no longer kept"),
         });
     Mark {
+        pass: None,
         time: time.unwrap_or_default(),
         hz: spectrum::mark_hz(axis(view, signal), cursor.hz),
     }
@@ -1056,6 +1057,7 @@ mod tests {
     /// Puts the cursor of the keyboard into a panel.
     fn put(bench: &mut Bench, panel: PanelId, moment: Option<Moment>, hz: Option<f32>) {
         bench.app.cursor = Some(Cursor {
+            pass: None,
             moment,
             hz: hz.map(|hz| [hz, hz]),
             panel,

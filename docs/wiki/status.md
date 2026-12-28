@@ -16,21 +16,8 @@ sources:
 
 ## Next
 
-- [ ] Second reading of the shared pixel table and the pointer's new readings, together with the next feature
-- [ ] The waveform's reading gives the time of the pixel, not of the peak: up to half a pixel column off, about 0.11 s at 40 s and 180 px
-- [ ] A reference that arrives during a drag splits that drag into two undo steps
-- [ ] An older version that saves newer settings turns changed built-in layouts into own ones; it makes a backup first
-- [ ] A small window moves floating groups for good
-- [ ] An MP3 with a length header may lack up to 4096 samples unnoticed
-- [ ] A meter reset also empties the stereo field for about 0.1 s
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
-- [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
-
-## After the first working version
-
-Order and acceptance checks: [product design](../research/product-design.md).
-
-- [ ] Attack detection, local beat grid
+- [ ] Before distributing binaries, package notices and matching build inputs and verify a recipient can relink the KDE bindings; see [development](development.md#redistribute-the-linux-build)
 
 ## Later
 
@@ -41,6 +28,11 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Done
 
+- [x] Estimated attacks, a local beat grid and comparison of two hits or consecutive beat spans; see [controls](ux.md#local-beats-and-hit-comparison)
+- [x] Independent pixel and pointer checks; waveform readings separate cursor time from the window containing a peak
+- [x] Floating groups retain their requested geometry. A reference arriving during a drag has its own undo step.
+- [x] MP3 audits check declared packet counts. Resetting meters preserves stereo history.
+- [x] Linux third-party notices, including Symphonia's MPL 2.0 terms and source links
 - [x] Contrast and tilt for the colours of spectrogram, Mel, bass and the Mid + Side blend
 - [x] The pointer names the bin and the row that a level comes from
 - [x] Layouts by task: Mix, Bass, Master, File audit and Tile
@@ -69,6 +61,8 @@ Order and acceptance checks: [product design](../research/product-design.md).
 
 ## Known gaps
 
+- Attack estimates are not proof of beats. Accuracy on mixed music is unverified. Comparisons require retained history.
+- Older builds can save edited built-ins they do not recognize as personal layouts. See [settings across versions](development.md#settings-across-versions) for backup and recovery.
 - In a nested Hyprland the app drew 60 fps and stopped drawing when frozen or hidden. Frame time and load on a real desktop are **Unverified**.
 - Window input can be lost when a detached window redraws late, and there is no file drop on Wayland; see [rendering](rendering.md).
 - Capture is tested only in a private PipeWire graph at 48 kHz. Real devices, physical hot-plug and long sessions are **Unverified**.

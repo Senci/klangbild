@@ -12,6 +12,7 @@ pub mod scope;
 pub mod spectrum;
 mod spoken;
 mod stereo;
+mod temporal;
 mod waveform;
 
 use std::{rc::Rc, time::Instant};
@@ -25,6 +26,7 @@ use crate::{
     cursor::{Cursor, Link, Mark, When},
     layout::{LayoutId, Panel, PanelId, Side, View},
     live::{Layer, Live, Parts, Signal},
+    local_time::Pass,
     settings::{ChannelMode, Choice as _, Scale, Settings, Trigger},
     theme::font,
     time::{Moment, Part},
@@ -85,7 +87,10 @@ impl Scene {
             View::Spectrum(view) => Some(graph::Shown::new(view, panel.linked, live, mark)),
             _ => None,
         };
-        let kinds = Kinds::of(&sources(&panel.view, signal, spectrum.as_ref()), signal);
+        let kinds = Kinds::of(
+            &sources(&panel.view, signal, panel.linked, spectrum.as_ref()),
+            signal,
+        );
         let channel = match &panel.view {
             View::Spectrogram(view) => kinds.name(|mono| spectrum::name(view, Layer::Stft, mono)),
             view => {
@@ -135,6 +140,9 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         View::Mel(view) => spectrum::show(ui, rect, id, view, Layer::Mel, cx),
         View::Bass(view) => spectrum::show(ui, rect, id, &mut view.0, Layer::Bass, cx),
         View::Spectrum(_) => graph::show(ui, rect, panel, cx),
+        View::Waveform(view) if temporal::active(cx.live.view(), panel.linked) => {
+            temporal::show(ui, rect, id, view, cx)
+        }
         View::Waveform(view) => waveform::show(ui, rect, id, view, cx),
         View::Scope(view) => scope::show(ui, rect, id, view, cx),
         View::Stereo(view) => stereo::show(ui, rect, id, view, cx),
@@ -152,11 +160,14 @@ pub fn mark(panel: &Panel, live: &Live, cursor: Option<&Cursor>) -> Mark {
     };
     let cursor = &cursor.seen_from(panel.id);
     match &panel.view {
-        View::Spectrogram(view) => spectrum::mark(view, Layer::Stft, signal, cursor),
-        View::Mel(view) => spectrum::mark(view, Layer::Mel, signal, cursor),
-        View::Bass(view) => spectrum::mark(&view.0, Layer::Bass, signal, cursor),
+        View::Spectrogram(view) => spectrum::mark(view, Layer::Stft, signal, panel.linked, cursor),
+        View::Mel(view) => spectrum::mark(view, Layer::Mel, signal, panel.linked, cursor),
+        View::Bass(view) => spectrum::mark(&view.0, Layer::Bass, signal, panel.linked, cursor),
         View::Spectrum(view) => graph::mark(view, signal, cursor),
-        View::Waveform(view) => waveform::mark(view, signal, cursor),
+        View::Waveform(_) if temporal::active(signal, panel.linked) => {
+            temporal::mark(signal, cursor)
+        }
+        View::Waveform(view) => waveform::mark(view, signal, panel.linked, cursor),
         View::Scope(_) => scope::mark(live.scope_ms, signal, cursor),
         View::Stereo(_) => stereo::mark(signal, cursor),
         View::Meters(_) => meters::mark(signal, cursor),
@@ -286,29 +297,65 @@ pub fn gestures(view: &View, keymap: &Keymap) -> Vec<(String, &'static str)> {
     all
 }
 
+#[derive(Default)]
+pub struct CursorStep {
+    pub moment: Option<Moment>,
+    pub hz: Option<[f32; 2]>,
+    pub pass: Option<Pass>,
+}
+
 /// Moves the cursor by one step inside a panel, or sets it if it is not there yet. Returns what it
 /// points at.
-pub fn step(
-    panel: &Panel,
-    live: &Live,
-    cursor: Option<&Cursor>,
-    side: Side,
-) -> Option<(Option<Moment>, Option<[f32; 2]>)> {
-    let from = mark(panel, live, cursor);
+pub fn step(panel: &Panel, live: &Live, cursor: Option<&Cursor>, side: Side) -> Option<CursorStep> {
     let signal = live.seen(panel.linked);
+    if matches!(panel.view, View::Waveform(_)) && temporal::active(signal, panel.linked) {
+        let cursor = cursor
+            .filter(|it| it.reaches(panel.id, panel.linked))
+            .map(|it| it.seen_from(panel.id));
+        return Some(temporal::step(signal, cursor.as_ref(), side));
+    }
+    let from = mark(panel, live, cursor);
     match &panel.view {
-        View::Spectrogram(view) => Some(spectrum::step(view, Layer::Stft, signal, from, side)),
-        View::Mel(view) => Some(spectrum::step(view, Layer::Mel, signal, from, side)),
-        View::Bass(view) => Some(spectrum::step(&view.0, Layer::Bass, signal, from, side)),
+        View::Spectrogram(view) => Some(spectrum::step(
+            view,
+            Layer::Stft,
+            signal,
+            panel.linked,
+            from,
+            side,
+        )),
+        View::Mel(view) => Some(spectrum::step(
+            view,
+            Layer::Mel,
+            signal,
+            panel.linked,
+            from,
+            side,
+        )),
+        View::Bass(view) => Some(spectrum::step(
+            &view.0,
+            Layer::Bass,
+            signal,
+            panel.linked,
+            from,
+            side,
+        )),
         View::Spectrum(view) => {
             let own = cursor.filter(|it| it.reaches(panel.id, panel.linked));
             let set = own.and_then(|it| it.seen_from(panel.id).moment);
             Some(graph::step(view, signal, from, set, side))
         }
-        View::Waveform(view) => Some((waveform::step(view, signal, from, side), None)),
+        View::Waveform(view) => {
+            Some((waveform::step(view, signal, panel.linked, from, side), None))
+        }
         View::Scope(_) => scope::step(live.scope_ms, signal, from, side),
         _ => None,
     }
+    .map(|(moment, hz)| CursorStep {
+        moment,
+        hz,
+        pass: None,
+    })
 }
 
 /// Whether the keyboard can move the cursor in this view.
@@ -351,6 +398,12 @@ pub fn options(ui: &mut Ui, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     setting(ui, &look, "Linked", &mut linked, &true, |ui, value| {
         toggle(ui, &look, value, "Linked");
     });
+    if panel.linked
+        && panel.view.span().is_some()
+        && ui.button("Local time and comparison…").clicked()
+    {
+        cx.commands.push(Command::Action(Action::LocalSettings));
+    }
     if linked != panel.linked {
         cx.commands.push(Command::On(id, Action::LinkPanel));
     }
@@ -374,6 +427,7 @@ pub fn has_options(view: &View) -> bool {
 pub fn is_animated(panel: &Panel, live: &Live) -> bool {
     let scrolling = live.is_scrolling(panel.linked);
     match panel.view {
+        View::Waveform(_) if temporal::active(live.seen(panel.linked), panel.linked) => false,
         View::Spectrogram(_) | View::Mel(_) | View::Bass(_) | View::Waveform(_) => scrolling,
         // The light also has to fade.
         View::Stereo(_) => scrolling && live.seen(panel.linked).stereo_reading().is_some(),
@@ -419,6 +473,7 @@ pub fn demand<'a>(panels: impl Iterator<Item = &'a Panel>) -> Demand {
         bass: Vec::new(),
         bands: Vec::new(),
         wave: false,
+        attacks: false,
     };
     for panel in panels {
         match &panel.view {
@@ -485,13 +540,19 @@ impl Kinds {
 }
 
 /// The sources in a view with a history, oldest first.
-fn sources<'a>(view: &View, signal: &'a Signal, spectrum: Option<&graph::Shown>) -> Vec<Part<'a>> {
+fn sources<'a>(
+    view: &View,
+    signal: &'a Signal,
+    linked: bool,
+    spectrum: Option<&graph::Shown>,
+) -> Vec<Part<'a>> {
     match view {
-        View::Spectrogram(view) => spectrum::parts(view, Layer::Stft, signal),
-        View::Mel(view) => spectrum::parts(view, Layer::Mel, signal),
-        View::Bass(view) => spectrum::parts(&view.0, Layer::Bass, signal),
+        View::Spectrogram(view) => spectrum::parts(view, Layer::Stft, signal, linked),
+        View::Mel(view) => spectrum::parts(view, Layer::Mel, signal, linked),
+        View::Bass(view) => spectrum::parts(&view.0, Layer::Bass, signal, linked),
         View::Spectrum(_) => spectrum.map_or_else(Vec::new, |it| it.parts(signal)),
-        View::Waveform(view) => waveform::parts(view, signal),
+        View::Waveform(_) if temporal::active(signal, linked) => temporal::parts(signal),
+        View::Waveform(view) => waveform::parts(view, signal, linked),
         _ => Vec::new(),
     }
 }
@@ -505,7 +566,7 @@ pub fn held_sources(drawn: &[&Panel], live: &Live, cursor: Option<&Cursor>) -> (
     let (mut earlier, mut in_picture, mut at_end) = (Vec::new(), false, false);
     for panel in drawn.iter().filter(|panel| panel.linked) {
         let scene = Scene::new(panel, live, cursor);
-        for part in sources(&panel.view, signal, scene.spectrum.as_ref()) {
+        for part in sources(&panel.view, signal, panel.linked, scene.spectrum.as_ref()) {
             in_picture |= part.is_newest;
             if !part.is_newest && !earlier.contains(&part.name) {
                 earlier.push(part.name);
@@ -1112,6 +1173,26 @@ pub mod tests {
         let shapes = output.shapes.clone();
         output.drop_without_applying_deltas();
         shapes
+    }
+
+    #[test]
+    fn local_comparison_waits_in_the_waveform_at_narrow_sizes() {
+        let mut live = live(2);
+        live.arm_comparison(crate::local_time::Mode::HitRepeat);
+        for width in [95.0, 212.0, 720.0] {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 152.0));
+            let texts = painted(
+                &Context::default(),
+                rect,
+                &View::new(Kind::Waveform),
+                &mut live,
+                look(),
+            );
+            assert!(
+                texts.iter().any(|text| text.contains("Waiting")),
+                "{texts:?}"
+            );
+        }
     }
 
     #[test]

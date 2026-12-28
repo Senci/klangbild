@@ -14,8 +14,8 @@ pub(crate) mod wave;
 use std::ops::RangeInclusive;
 
 use klangbild_core::{
-    AnalysisConfig, Demand, Event, Meters, PROFILE_SECONDS, ProfileEnd, ProfileId, Projection,
-    Reading, Stamp, StereoFrame,
+    AnalysisConfig, AttackEvent, AttackKind, Demand, Event, Meters, PROFILE_SECONDS, ProfileEnd,
+    ProfileId, Projection, Reading, Stamp, StereoFrame,
 };
 
 use bands::{Bands, Capture};
@@ -144,6 +144,8 @@ impl Loss {
 
 /// Live analysis of one mono or FL/FR stream.
 pub(crate) struct Analyzer {
+    attacks: Option<crate::attack::Detector>,
+    attack_boundary: Option<AttackEvent>,
     rate: u32,
     channels: usize,
     epoch: u64,
@@ -151,6 +153,8 @@ pub(crate) struct Analyzer {
     frame: u64,
     config: AnalysisConfig,
     meter: Meter,
+    /// Contiguous stereo samples, independent of the meter reset boundary.
+    stereo_history: Option<[Ring; 2]>,
     spectrum: Spectrum,
     spectrum_loss: Loss,
     /// The spectra to compute, without repetition and in a fixed order.
@@ -185,8 +189,12 @@ impl Analyzer {
             channels,
             epoch,
             frame: 0,
+            attacks: None,
+            attack_boundary: None,
             config,
             meter: Meter::new(rate, channels, Span::Live),
+            stereo_history: (channels == 2)
+                .then(|| std::array::from_fn(|_| Ring::new((rate as usize).div_ceil(10)))),
             spectrum: Spectrum::new(rate, channels, &config),
             spectrum_loss: Loss::default(),
             wanted: vec![Projection::Stereo],
@@ -214,7 +222,15 @@ impl Analyzer {
     /// across the gap; cumulative readings become partial.
     pub fn gap(&mut self, lost: u64) {
         self.frame += lost;
+        let at = self.end();
+        if let Some(detector) = &mut self.attacks {
+            detector.clear();
+            self.attack_boundary = Some(AttackEvent::new(at, AttackKind::Gap));
+        }
         self.meter.gap();
+        if let Some(history) = &mut self.stereo_history {
+            history.iter_mut().for_each(Ring::clear);
+        }
         self.spectrum.gap();
         self.scope.gap();
         self.spectrum_loss.note(true);
@@ -241,6 +257,21 @@ impl Analyzer {
     pub fn lost(&mut self, out: &mut dyn FnMut(Event)) {
         self.meter.mark_incomplete();
         out(Event::Meters(self.meters()));
+    }
+
+    /// The clock position of a counter-only loss is not known yet.
+    pub fn pending_attack_loss(&self) -> Option<Event> {
+        self.attacks.as_ref()?;
+        Some(Event::Attack(AttackEvent::new(
+            self.end(),
+            AttackKind::LossPending,
+        )))
+    }
+
+    pub fn resume_attacks(&mut self) {
+        // The worker has placed an already published loss at the start of a real block.
+        // Complete that notice even if attack estimation was turned off in the meantime.
+        self.attack_boundary = Some(AttackEvent::new(self.end(), AttackKind::Resumed));
     }
 
     fn end(&self) -> Stamp {
@@ -320,11 +351,19 @@ impl Analyzer {
     /// Changes which spectra the next rows have, and whether there are a bass, band powers
     /// and a waveform. Everything else goes on.
     pub fn observe(&mut self, demand: &Demand) {
+        if demand.attacks {
+            self.attacks
+                .get_or_insert_with(|| crate::attack::Detector::new(self.rate));
+        } else {
+            self.attacks = None;
+            self.attack_boundary = None;
+        }
         let Demand {
             spectra,
             bass,
             bands,
             wave,
+            attacks: _,
         } = demand;
         if !wave {
             let old = self.wave.take();
@@ -357,6 +396,11 @@ impl Analyzer {
     /// Takes interleaved frames.
     pub fn ingest(&mut self, mut samples: &[f32], out: &mut dyn FnMut(Event)) {
         let ch = self.channels;
+        self.attack_boundary
+            .take()
+            .map(Event::Attack)
+            .into_iter()
+            .for_each(&mut *out);
         self.end_broken_capture(out);
         while samples.len() >= ch {
             let limit = (samples.len() / ch).min(self.until_tick);
@@ -367,6 +411,11 @@ impl Analyzer {
             if n == 0 {
                 // A non-finite frame is missing data, not signal.
                 self.gap(1);
+                self.attack_boundary
+                    .take()
+                    .map(Event::Attack)
+                    .into_iter()
+                    .for_each(&mut *out);
                 self.end_broken_capture(out);
                 self.unpublished_loss = true;
                 samples = &samples[ch..];
@@ -377,6 +426,10 @@ impl Analyzer {
             self.meter.push(run, None);
             for frame in run.chunks_exact(ch) {
                 let lr = [frame[0], frame[ch - 1]];
+                if let Some([left, right]) = &mut self.stereo_history {
+                    left.push(lr[0]);
+                    right.push(lr[1]);
+                }
                 let row = self
                     .spectrum
                     .push(frame, self.epoch, self.frame, &self.wanted);
@@ -405,6 +458,11 @@ impl Analyzer {
                 }
                 self.scope.push(self.frame, lr);
                 let at = self.end();
+                if let Some(detector) = &mut self.attacks
+                    && let Some(event) = detector.push(at, frame)
+                {
+                    out(Event::Attack(event));
+                }
                 if let Some(wave) = &mut self.wave
                     && let Some(event) = wave.push(at, lr, ch == 1, &mut self.wave_loss)
                 {
@@ -434,8 +492,7 @@ impl Analyzer {
         if let Some(scope) = self.scope.publish(self.epoch) {
             out(Event::Scope(scope));
         }
-        if self.channels == 2 {
-            let (left, right) = self.meter.stereo_history();
+        if let Some([left, right]) = &self.stereo_history {
             out(Event::Stereo(StereoFrame {
                 end,
                 points: stereo::goniometer(left, right, self.rate as usize / 20),
@@ -453,3 +510,5 @@ impl Analyzer {
 
 #[cfg(test)]
 mod acceptance;
+#[cfg(test)]
+mod attack_tests;
