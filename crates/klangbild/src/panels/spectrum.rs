@@ -424,11 +424,6 @@ pub fn show(
     let is_one_source = parts.iter().all(|it| it.is_newest);
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
-    let response = if blend {
-        response.on_hover_text(MID_SIDE_HELP)
-    } else {
-        response
-    };
     if stopped {
         return;
     }
