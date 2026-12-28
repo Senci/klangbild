@@ -199,8 +199,8 @@ pub fn settings(ui: &mut Ui, look: &Look, view: &mut Spectrum, default: &Spectru
     faint(
         ui,
         look,
-        "Low contrast shows quiet sound, tilt lifts the highs around 1 kHz. Both change only the \
-         colours, never the levels you read.",
+        "Less contrast shows more of the quiet sound. Tilt lifts what is above 1 kHz and lowers \
+         what is below it. Only the colours change, never the levels you read.",
     );
 }
 
