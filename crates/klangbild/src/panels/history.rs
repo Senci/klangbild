@@ -2,7 +2,7 @@
 //! sources on it, and the ways to move along it.
 
 use eframe::egui::{
-    Align2, Color32, Pos2, Rect, Response, Ui, emath::GuiRounding as _, pos2, vec2,
+    Align2, Color32, Pos2, Rect, Response, Stroke, Ui, emath::GuiRounding as _, pos2, vec2,
 };
 
 use super::{Kinds, PanelCx, Readout, faint, label, name_channel, pixel_at, pixels, tag};
@@ -11,7 +11,7 @@ use crate::{
     command::Command,
     cursor::When,
     layout::PanelId,
-    live::{Live, Signal},
+    live::{Layer, Live, Signal},
     settings::{ChannelMode, SPAN_RANGE},
     theme::font,
     time::{Moment, Part, Place, Strip, Timeline},
@@ -296,6 +296,47 @@ pub fn tell_forgotten(ui: &Ui, plot: Rect, axis: &TimeAxis, cx: &PanelCx<'_>) {
         );
     }
 }
+
+/// Says where the rows of another FFT size end, and why they are gone.
+pub fn tell_cleared(ui: &Ui, plot: Rect, axis: &TimeAxis, cx: &PanelCx<'_>) {
+    let signal = cx.live.seen(cx.link.linked);
+    let timeline = &signal.timeline;
+    let Some(end) = timeline.resized() else {
+        return;
+    };
+    let (from, to) = (axis.x(plot, timeline.oldest() as f64), axis.x(plot, end));
+    if to <= plot.left() || to >= plot.right() {
+        return;
+    }
+    let color = cx.look.tokens.text_faint;
+    ui.painter()
+        .vline(to, plot.y_range(), Stroke::new(1.0, color));
+    let from = from.max(plot.left());
+    let size = signal.fft_size(Layer::Stft);
+    if to - from > 76.0 {
+        elided(
+            ui.painter(),
+            pos2((from + to) / 2.0, plot.center().y),
+            Align2::CENTER_CENTER,
+            to - from - 16.0,
+            &format!("Cleared when the FFT size changed to {size}"),
+            font::small(),
+            color,
+        );
+    }
+}
+
+/// Names the FFT size of a picture that nothing is added to, if that is not the one that is set.
+pub fn tell_size(ui: &Ui, plot: Rect, cx: &PanelCx<'_>) {
+    let signal = cx.live.seen(cx.link.linked);
+    if let Some(size) = signal.other_size(cx.settings.analysis.fft_size) {
+        let text = format!("FFT {size}");
+        label(ui, &cx.look, plot, Align2::LEFT_BOTTOM, &text);
+    }
+}
+
+/// What a reading says there.
+pub const CLEARED: &str = "cleared by another FFT size";
 
 /// Says in the picture which part of it is from which channel and source, as far as nothing else
 /// does.

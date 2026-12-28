@@ -11,7 +11,7 @@ use klangbild_core::Series;
 
 use super::{
     OLD, PanelCx, Readout, hint,
-    history::{Age, layout},
+    history::{Age, CLEARED, layout, tell_size},
     name_channel, notice, pixel_at, pixels, spectrum, tag,
 };
 use crate::{
@@ -377,7 +377,11 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
     let (traces, why) = match traces {
         Some(Ok(traces)) => (traces, None),
         Some(Err(missing)) => {
-            let why = explain(missing, view.channel, shown.mono);
+            let is_cleared = shown.at.is_some_and(|at| signal.timeline.is_cleared(at));
+            let why = match missing {
+                Missing::Row(_) if is_cleared => capital(CLEARED),
+                _ => explain(missing, view.channel, shown.mono),
+            };
             (Vec::new(), Some(why))
         }
         None => match shown.state {
@@ -435,6 +439,7 @@ pub fn show(ui: &mut Ui, rect: Rect, panel: &mut Panel, cx: &mut PanelCx<'_>) {
         cx.link.reading = Some(text.clone());
     }
     name_channel(ui, plot, scene.channel.as_deref(), cx);
+    tell_size(ui, plot, cx);
 
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
@@ -526,11 +531,12 @@ fn explain(missing: Missing, channel: ChannelMode, mono: Option<bool>) -> String
     };
     match missing {
         Missing::Channel => format!("{name} was not analysed"),
-        Missing::Row(gap) => {
-            let text = gap.map_or("no data", Gap::text);
-            text[..1].to_uppercase() + &text[1..]
-        }
+        Missing::Row(gap) => capital(gap.map_or("no data", Gap::text)),
     }
+}
+
+fn capital(text: &str) -> String {
+    text[..1].to_uppercase() + &text[1..]
 }
 
 /// What a column shows, in words, and the bin that the first curve has there.

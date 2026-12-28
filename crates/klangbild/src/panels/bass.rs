@@ -296,7 +296,7 @@ fn the_pointer_reads_what_its_column_has_everywhere() {
                         );
                         let is_right = match expected {
                             Some(level) => (number_in(&parts[1]) - level).abs() < 0.07,
-                            None => parts[1] == "not analysed yet",
+                            None => parts[1] == "not analysed before the freeze",
                         };
                         if !is_right {
                             faults.entry(format!("{case} {expected:?}")).or_insert(0);
@@ -686,7 +686,7 @@ fn it_tells_the_price_of_its_detail_from_the_real_rate() {
                 bench.feed(vec![EngineEvent::Spectrum(row)]);
             }
             let (shapes, _) = bench.pass(MAIN, Vec::new());
-            let short = format!("{late} later, {blur} blur");
+            let short = format!("{late} behind input, {blur} window");
             assert!(
                 texts(&shapes).contains(&short.as_str()),
                 "{:?}",
@@ -697,11 +697,7 @@ fn it_tells_the_price_of_its_detail_from_the_real_rate() {
                 .iter()
                 .find(|it| it.0.starts_with("Bass: "))
                 .unwrap();
-            assert!(
-                told.0
-                    .ends_with(&format!("{late} later than the others, {blur} blur")),
-                "{told:?}"
-            );
+            assert!(told.0.ends_with(&short), "{told:?}");
             let id = panel(&bench, MAIN, 0);
             bench.app.workspace.focus(MAIN, id);
             bench.act(Action::PanelOptions);
@@ -742,7 +738,12 @@ fn what_is_missing_at_the_right_edge_is_named_when_there_is_room() {
         }
         let (shapes, _) = bench.pass(MAIN, Vec::new());
         let shown = texts(&shapes);
-        assert!(shown.contains(&"not analysed yet"), "{frozen}: {shown:?}");
+        let missing = if frozen {
+            "not analysed before the freeze"
+        } else {
+            "not analysed yet"
+        };
+        assert!(shown.contains(&missing), "{frozen}: {shown:?}");
         assert!(
             !shown
                 .iter()
@@ -753,7 +754,7 @@ fn what_is_missing_at_the_right_edge_is_named_when_there_is_room() {
         let to = pos2(area.right() - 3.0, area.center().y);
         bench.pass(MAIN, vec![Event::PointerMoved(to)]);
         let (shapes, _) = bench.pass(MAIN, Vec::new());
-        assert_eq!(said(&shapes)[1], "not analysed yet");
+        assert_eq!(said(&shapes)[1], missing);
     }
 }
 
@@ -1391,4 +1392,269 @@ fn looking_at_the_options_changes_nothing() {
         let note = shown.contains("At 48 kHz it shows ") && shown.contains(end);
         assert_eq!(note, !is_whole, "{kind} {settings}: {shown}");
     }
+}
+
+#[test]
+fn beyond_the_last_bin_the_reading_names_that_bin() {
+    for (rate, last) in [
+        (48_000, "298.8 Hz"),
+        (88_200, "296.1 Hz"),
+        (176_400, "290.7 Hz"),
+        (192_000, "293 Hz"),
+    ] {
+        for scale in ["linear", "log"] {
+            let mut bench = Bench::new("bass-last-bin");
+            let settings = json!({ "seconds": 4.0, "scale": scale });
+            let root = json!({ "tabs": [{ "kind": "bass", "settings": settings }], "active": 0 });
+            bench.arrange(alone(root));
+            bench.pass(MAIN, Vec::new());
+            bench.feed(rising("bass", rate, u64::from(rate) * 5 / HOP));
+            bench.act(Action::Freeze);
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let plot = picture(&shapes, 0);
+            let centre = (bass_bins(rate) - 1) as f32 * rate as f32 / 16_384.0;
+            let mut seen = [0; 2];
+            for pixel in 0..60 {
+                let to = pos2(plot.center().x, plot.top() + pixel as f32 + 0.5);
+                bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+                let read = said(&bench.pass(MAIN, Vec::new()).0);
+                let hz = bench.app.cursor.unwrap().hz.unwrap()[0];
+                let is_beyond = hz > centre;
+                let name = format!("nearest bin {last}");
+                assert_eq!(read[0] == name, is_beyond, "{rate} {scale} {hz}: {read:?}");
+                if is_beyond {
+                    let level = number_in(&read[1]) as f32;
+                    assert!((level - rises("bass", centre)).abs() < 0.06, "{read:?}");
+                }
+                seen[usize::from(is_beyond)] += 1;
+            }
+            assert!(seen.iter().all(|it| *it > 0), "{rate} {scale} {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn a_frozen_picture_does_not_promise_that_more_will_come() {
+    for (kind, word) in [
+        ("bass", "not analysed"),
+        ("spectrogram", "not analysed"),
+        ("waveform", ""),
+    ] {
+        for frozen in [false, true] {
+            let mut bench = Bench::new("bass-frozen-edge");
+            bench.ctx.enable_accesskit();
+            let settings = json!({ "seconds": 1.0 });
+            let root = json!({ "tabs": [{ "kind": kind, "settings": settings }], "active": 0 });
+            bench.arrange(alone(root));
+            bench.pass(MAIN, Vec::new());
+            bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+            bench.feed(both(1, 5, -60.0, -20.0));
+            bench.feed(vec![EngineEvent::Meters(klangbild_core::Meters {
+                end: Stamp {
+                    epoch: 1,
+                    frame: 5 * 48_000 + 1000,
+                },
+                ..Default::default()
+            })]);
+            if frozen {
+                bench.act(Action::Freeze);
+            }
+            for _ in 0..80 {
+                bench.pass(MAIN, Vec::new());
+            }
+            let (shapes, _) = bench.pass(MAIN, Vec::new());
+            let area = if kind == "waveform" {
+                None
+            } else {
+                Some(picture(&shapes, 0))
+            };
+            let right = area.map_or(1229.0, |it| it.right());
+            let to = pos2(right - 3.0, 400.0);
+            bench.pass(MAIN, vec![Event::PointerMoved(to)]);
+            let (again, _) = bench.pass(MAIN, Vec::new());
+            let mut all: Vec<_> = texts(&shapes).into_iter().map(str::to_owned).collect();
+            all.extend(texts(&again).into_iter().map(str::to_owned));
+            all.extend(bench.spoken.iter().map(|it| it.1.clone()));
+            let all = all.join("|").replace(['\u{a0}', '\n'], " ");
+            assert!(all.contains(word), "{kind} {frozen}: {all}");
+            assert_eq!(
+                all.contains("not analysed yet"),
+                !frozen && !word.is_empty(),
+                "{kind} {all}"
+            );
+            let before = all.matches("not analysed before the freeze").count();
+            let expected = match (kind, frozen) {
+                // In the picture, at the pointer, and for screen readers.
+                ("bass", true) => 3,
+                ("spectrogram", true) => 2,
+                _ => 0,
+            };
+            assert!(
+                before >= expected && (before > 0) == (expected > 0),
+                "{kind} {before}: {all}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_small_tile_still_tells_the_delay() {
+    for (width, height, expected) in [
+        (640.0, 300.0, Some("0.17 s behind input, 0.34 s window")),
+        (320.0, 180.0, Some("0.17 s behind input, 0.34 s window")),
+        (220.0, 150.0, Some("0.17 s behind input, 0.34 s window")),
+        (180.0, 105.0, Some("0.17 s behind input")),
+        (120.0, 90.0, Some("0.17 s behind input")),
+        (100.0, 90.0, Some("0.17 s behind")),
+        (70.0, 90.0, None),
+        (180.0, 50.0, None),
+    ] {
+        let mut bench = Bench::new("bass-small-price");
+        bench.app.document.settings.appearance.headers = Headers::Hidden;
+        bench.arrange(json!({ "windows": [
+            { "number": 1, "root": tabs("audit") },
+            { "number": 2, "root": tabs("bass") },
+        ] }));
+        bench.pass(2, Vec::new());
+        bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+        bench.feed(bass(1, 0..140, &[(Projection::Stereo, -20.0)]));
+        bench.act(Action::Freeze);
+        bench.size = Some(vec2(width, height));
+        bench.pass(2, Vec::new());
+        let find = |bench: &mut Bench| {
+            let (shapes, _) = bench.pass(2, Vec::new());
+            let shown = texts(&shapes).into_iter().find(|it| it.contains("behind"));
+            shown.map(str::to_owned)
+        };
+        assert_eq!(find(&mut bench).as_deref(), expected, "{width}x{height}");
+        // A reading needs the room of a small one.
+        let id = panel(&bench, 2, 0);
+        put(&mut bench, id, moment(1, HALF + 100 * HOP), 100.0);
+        bench.app.cursor.as_mut().unwrap().window = 2;
+        bench.pass(2, Vec::new());
+        assert_eq!(
+            find(&mut bench).is_some(),
+            height > 160.0,
+            "{width}x{height}"
+        );
+    }
+}
+
+#[test]
+fn another_fft_size_says_where_older_rows_end_and_why() {
+    let stereo = [(Projection::Stereo, -30.0)];
+    let cleared = "Cleared when the FFT size changed to 8192";
+    let mut bench = Bench::new("fft-change");
+    bench.ctx.enable_accesskit();
+    let graph = tabs("spectrum");
+    let pictures = split("column", tabs("spectrogram"), tabs("mel"));
+    bench.arrange(json!({ "windows": [
+        { "number": 1, "root": pictures },
+        { "number": 2, "root": split("column", graph, tabs("bass")) },
+    ] }));
+    for window in [MAIN, 2] {
+        bench.pass(window, Vec::new());
+    }
+    let now = |bench: &mut Bench| {
+        [MAIN, 2].map(|window| {
+            bench.pass(window, Vec::new());
+            let (shapes, _) = bench.pass(window, Vec::new());
+            let mut all: Vec<_> = texts(&shapes).into_iter().map(str::to_owned).collect();
+            all.extend(
+                bench
+                    .spoken
+                    .iter()
+                    .flat_map(|it| [it.0.clone(), it.1.clone()]),
+            );
+            all
+        })
+    };
+    let has = |all: &[String], word: &str| all.iter().filter(|it| it.contains(word)).count();
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    bench.feed(engine(0..245_760, 2048, &stereo, [false, true]));
+    bench.act(Action::Freeze);
+    let before = now(&mut bench);
+    assert_eq!(has(&before.concat(), "FFT"), 0, "{before:?}");
+
+    // The held picture stays, and tells what it was made with. Not so the bass.
+    bench.app.document.settings.analysis.fft_size = 8192;
+    bench.feed(engine(245_760..368_640, 8192, &stereo, [false, true]));
+    let [pictures, second] = now(&mut bench);
+    assert_eq!(
+        has(&pictures, "FFT size 2048"),
+        2,
+        "two names: {pictures:?}"
+    );
+    assert_eq!(pictures.iter().filter(|it| *it == "FFT 2048").count(), 2);
+    assert_eq!(has(&second, "FFT size 2048"), 1, "{second:?}");
+    assert_eq!(second.iter().filter(|it| *it == "FFT 2048").count(), 1);
+    assert_eq!(has(&pictures, "Cleared"), 0);
+    let id = panel(&bench, MAIN, 0);
+    bench.app.workspace.focus(MAIN, id);
+    bench.act(Action::PanelOptions);
+    let options = now(&mut bench)[0].join(" ");
+    assert!(
+        options.contains("The frozen picture was made with 2048"),
+        "{options}"
+    );
+    bench.act(Action::PanelOptions);
+
+    // Now it is the new one, and says what happened to the old part.
+    bench.act(Action::Freeze);
+    for _ in 0..80 {
+        now(&mut bench);
+    }
+    let [pictures, second] = now(&mut bench);
+    assert_eq!(has(&pictures, cleared), 2, "{pictures:?}");
+    assert_eq!(
+        (has(&second, "Cleared"), has(&pictures, "FFT 2048")),
+        (0, 0)
+    );
+    let old = moment(1, 200_000);
+    put(&mut bench, id, old, 100.0);
+    let [pictures, second] = now(&mut bench);
+    assert!(
+        has(&pictures, "cleared by another FFT size") >= 1,
+        "{pictures:?}"
+    );
+    assert!(
+        has(&second, "Cleared by another FFT size") >= 1,
+        "{second:?}"
+    );
+    assert_eq!(has(&[pictures, second].concat(), "no longer kept"), 0);
+
+    // Without any spectra before, nothing was cleared.
+    let mut bench = Bench::new("fft-change-none");
+    bench.arrange(alone(tabs("waveform")));
+    bench.pass(MAIN, Vec::new());
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    bench.feed(engine(0..245_760, 2048, &[], [true, false]));
+    bench.arrange(alone(tabs("spectrogram")));
+    bench.pass(MAIN, Vec::new());
+    bench.feed(engine(245_760..368_640, 8192, &stereo, [false, false]));
+    bench.act(Action::Freeze);
+    let (shapes, _) = bench.pass(MAIN, Vec::new());
+    let shown = texts(&shapes).join("|");
+    assert!(shown.contains("Stereo was not analysed"), "{shown}");
+    assert!(!shown.contains("Cleared"), "{shown}");
+}
+
+#[test]
+fn a_loss_is_still_one_after_another_fft_size() {
+    let stereo = [(Projection::Stereo, -30.0)];
+    let mut bench = Bench::new("fft-loss");
+    bench.arrange(alone(split("column", tabs("spectrogram"), tabs("bass"))));
+    bench.pass(MAIN, Vec::new());
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    bench.feed(engine(0..65_536, 8192, &stereo, [false, false]));
+    let mut after = engine(67_721..100_000, 2048, &stereo, [false, false]);
+    if let EngineEvent::Spectrum(row) = &mut after[0] {
+        row.gap_before = true;
+    }
+    bench.feed(after);
+    let feed = bench.feed_lock();
+    let timeline = &feed.live.now().timeline;
+    assert_eq!(timeline.gap_at(65_600.0), Some(Gap::Lost));
+    assert_eq!(timeline.gap_at(30_000.0), Some(Gap::Forgotten));
+    assert_eq!(timeline.gap_at(80_000.0), None);
 }

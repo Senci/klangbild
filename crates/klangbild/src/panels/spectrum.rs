@@ -8,7 +8,8 @@ use klangbild_core::{MEL_BANDS, Series};
 use super::{
     PanelCx, Readout, faint, hint,
     history::{
-        Age, TimeAxis, layout, longest, name_parts, navigate, ruler, span_setting, tell_forgotten,
+        Age, CLEARED, TimeAxis, layout, longest, name_parts, navigate, ruler, span_setting,
+        tell_cleared, tell_forgotten, tell_size,
     },
     label, notice, pixel_at, pixels, tag,
 };
@@ -30,6 +31,7 @@ use crate::{
         Look, choose, hertz, hertz_apart, hertz_short, number, section, segmented, setting, slider,
         toggle,
     },
+    window::text_width,
 };
 
 /// Where time and frequency lie in a picture.
@@ -270,12 +272,14 @@ pub fn show(
     if layer == Layer::Bass {
         tell_pending(ui, plot, &columns, cx);
         if labels {
-            let [late, blur] = Price::of(cx.live.seen(cx.link.linked)).texts();
-            let text = format!("{late} later, {blur} blur");
-            label(ui, &cx.look, plot, Align2::LEFT_BOTTOM, &text);
+            tell_price(ui, plot, cx);
         }
+    } else {
+        tell_cleared(ui, plot, &projection.time, cx);
+        tell_size(ui, plot, cx);
     }
 
+    let is_one_source = parts.iter().all(|it| it.is_newest);
     let stopped = notice(ui, plot, cx);
     let response = ui.interact(plot, ui.scope_id().with("plot"), Sense::hover());
     if stopped {
@@ -330,6 +334,11 @@ pub fn show(
             }
         }
         cx.link.caption(ui, &cx.look, plot, Align2::RIGHT_TOP);
+        // A small picture has room for this or for a reading. The names of earlier sources are at
+        // the same height.
+        if layer == Layer::Bass && !labels && is_one_source {
+            tell_price(ui, plot, cx);
+        }
         return;
     };
     if !view.readout && pointer.is_some() {
@@ -344,6 +353,9 @@ pub fn show(
     let position = position.filter(|_| !columns[pixel[0]].is_border());
     let ring = signal.ring(shown, layer).lock().expect("never poisoned");
     let peak = uniforms.read(&ring, &columns, pixel);
+    // Above the middle of the last bin the picture goes on with that one.
+    let last = (ring.bins() - 1) as f32 * rate as f32 / fft as f32;
+    let is_beyond = layer != Layer::Mel && hz > last;
     drop(ring);
     // The channel at that moment, which can be of another source than the newest one. A border is
     // of none.
@@ -351,6 +363,7 @@ pub fn show(
     let mut readout = Readout::default();
     readout.channel(mono.and_then(|mono| view.channel.name(mono)));
     readout.add(match layer {
+        _ if is_beyond => format!("nearest bin {}", hertz_apart(last, 0.1)),
         Layer::Bass => hertz_apart(hz, 0.1),
         _ => hertz(hz),
     });
@@ -359,7 +372,12 @@ pub fn show(
     } else {
         "dBFS"
     };
-    readout.add(peak.text(unit));
+    let is_cleared = layer != Layer::Bass && position.is_some_and(|at| timeline.is_cleared(at));
+    readout.add(if is_cleared && peak.level.is_none() {
+        CLEARED.to_owned()
+    } else {
+        peak.text(unit)
+    });
     if let Some(note) = peak.note() {
         readout.detail(note);
     }
@@ -407,33 +425,62 @@ impl Price {
         }
     }
 
-    /// How much later it comes and how much it is spread out.
-    pub fn texts(&self) -> [String; 2] {
+    /// How far it is behind the input and how much sound is in each level.
+    fn times(&self) -> [String; 2] {
         [self.late, self.blur].map(|time| format!("{} s", number(time as f32, 2)))
     }
 
+    /// Both, then only the first one, and then as short as it gets.
+    pub fn texts(&self) -> [String; 3] {
+        let [late, blur] = self.times();
+        [
+            format!("{late} behind input, {blur} window"),
+            format!("{late} behind input"),
+            format!("{late} behind"),
+        ]
+    }
+
     fn explain(&self) -> String {
-        let [late, blur] = self.texts();
+        let [late, blur] = self.times();
         format!(
-            "One level every {} Hz, up to 300 Hz. For that, each one needs {blur} of sound. So \
-             the picture comes {late} later than the others, and what starts or stops is blurred \
-             over {blur}.",
+            "One level every {} Hz, up to 300 Hz. For that, each one is taken from a window \
+             of {blur}. So the picture is {late} behind the input, and what starts or stops is \
+             blurred over the window.",
             number(self.step, 1)
         )
     }
 }
 
+/// Says what the detail costs, with as much of it as there is room for.
+fn tell_price(ui: &Ui, plot: Rect, cx: &PanelCx<'_>) {
+    if plot.height() < 60.0 {
+        return;
+    }
+    let texts = Price::of(cx.live.seen(cx.link.linked)).texts();
+    let fits =
+        |text: &&String| text_width(ui, (*text).clone(), font::small()) < plot.width() - 22.0;
+    if let Some(text) = texts.iter().find(fits) {
+        label(ui, &cx.look, plot, Align2::LEFT_BOTTOM, text);
+    }
+}
+
 /// Says what the empty part at the right edge is, if there is room.
 fn tell_pending(ui: &Ui, plot: Rect, columns: &[Column], cx: &PanelCx<'_>) {
-    let pending = |it: &Column| it.count == 0 && it.gap() == Some(Gap::Pending);
+    let linked = cx.link.linked;
+    let kind = if cx.live.holds(linked) {
+        Gap::Unfinished
+    } else {
+        Gap::Pending
+    };
+    let pending = |it: &Column| it.count == 0 && it.gap() == Some(kind);
     let (from, to) = longest(&columns.iter().map(pending).collect::<Vec<_>>());
     let scale = ui.ctx().pixels_per_point();
     let [from, to] = [from, to].map(|x| plot.left() + x as f32 / scale);
-    if to - from > 100.0 {
+    if to - from > text_width(ui, kind.text().to_owned(), font::small()) + 16.0 {
         ui.painter().text(
             pos2((from + to) / 2.0, plot.center().y),
             Align2::CENTER_CENTER,
-            Gap::Pending.text(),
+            kind.text(),
             font::small(),
             cx.look.tokens.text_faint,
         );
@@ -607,6 +654,19 @@ pub fn fft_setting(ui: &mut Ui, cx: &mut PanelCx<'_>) {
         let options: Vec<_> = FFT_SIZES.into_iter().zip(names).collect();
         segmented(ui, &look, value, &options);
     });
+    let shown = cx.live.seen(cx.link.linked);
+    if let Some(size) = shown.other_size(cx.settings.analysis.fft_size) {
+        let picture = if cx.live.holds(cx.link.linked) {
+            "frozen"
+        } else {
+            "last"
+        };
+        faint(
+            ui,
+            &look,
+            &format!("The {picture} picture was made with {size}."),
+        );
+    }
 }
 
 /// A palette to pick.

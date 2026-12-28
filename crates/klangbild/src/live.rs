@@ -315,6 +315,11 @@ impl Spectra {
         ring.bins
     }
 
+    /// Whether anything of it was ever analysed.
+    fn has_levels(&self) -> bool {
+        !self.mono.is_empty() || self.histories.iter().any(|it| !it.known.is_empty())
+    }
+
     fn history(&self, projection: Projection) -> Option<&History> {
         let mut histories = self.histories.iter();
         histories.find(|history| history.projection == projection)
@@ -513,7 +518,7 @@ impl Signal {
             main: self.main.snapshot(),
             bass: self.bass.snapshot(),
             wave: self.wave.clone(),
-            timeline: self.timeline.clone(),
+            timeline: self.timeline.held(),
             scope: self.scope.clone(),
             stereo: self.stereo.clone(),
             meters: self.meters.clone(),
@@ -677,6 +682,14 @@ impl Signal {
         self.timeline.window(layer.series())
     }
 
+    /// The FFT size behind a picture of the main series that nothing is added to, if that is not the
+    /// one that is set.
+    pub fn other_size(&self, set: usize) -> Option<usize> {
+        let size = self.fft_size(Layer::Stft);
+        let is_still = self.is_held || !self.is_running();
+        (is_still && self.main.has_levels() && size != set).then_some(size)
+    }
+
     /// The rows of a projection. One without a history has only those of mono sources, which every
     /// other one has as well. [`Self::columns`] shows nothing else of it.
     pub fn ring(&self, projection: Projection, layer: Layer) -> &Arc<Mutex<Ring>> {
@@ -783,9 +796,10 @@ impl Signal {
             // Rows of another size cannot be compared. The bass and the waveform have nothing to do
             // with that.
             let total = self.timeline.total(series);
+            let had_levels = self.main.has_levels();
             let wanted = std::mem::take(&mut self.main.wanted);
             self.main = Spectra::new(series, wanted, bins, total);
-            self.timeline.resize(size);
+            self.timeline.resize(size, had_levels);
         }
         let total = self.timeline.total(series);
         let moment = self.moment(row.centre);
@@ -1875,7 +1889,7 @@ pub mod tests {
         let gap =
             |frame: f64| timeline.columns(Series::Main, &Strip::new(frame + 1.0, 1.0, 1))[0].gap();
         assert_eq!(gap(50_300.0), None);
-        assert_eq!(gap(50_500.0), Some(Gap::Pending));
+        assert_eq!(gap(50_500.0), Some(Gap::Unfinished));
     }
 
     #[test]

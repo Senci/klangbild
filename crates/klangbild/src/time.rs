@@ -178,13 +178,16 @@ pub enum Gap {
     Border,
     /// Older than what is kept.
     Forgotten,
+    /// The same as [`Self::Pending`] in a held picture, where nothing comes any more.
+    Unfinished,
 }
 
 impl Gap {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Lost,
         Self::Unanalysed,
         Self::Pending,
+        Self::Unfinished,
         Self::Border,
         Self::Forgotten,
     ];
@@ -202,6 +205,7 @@ impl Gap {
             Self::Pending => "not analysed yet",
             Self::Border => "source changed",
             Self::Forgotten => "no longer kept",
+            Self::Unfinished => "not analysed before the freeze",
         }
     }
 }
@@ -307,6 +311,8 @@ pub struct Timeline {
     pieces: VecDeque<Piece>,
     /// Where the kept history begins, once something before it was dropped.
     kept_from: Option<i64>,
+    /// Whether this is of a held picture, so that nothing comes any more.
+    is_held: bool,
 }
 
 impl Timeline {
@@ -318,6 +324,7 @@ impl Timeline {
             bass: Track::new(BASS_HOP, BASS_FFT_SIZE, false),
             pieces: VecDeque::new(),
             kept_from: None,
+            is_held: false,
         }
     }
 
@@ -340,12 +347,23 @@ impl Timeline {
         self.bass.is_wanted = is_wanted;
     }
 
+    /// The same for a held picture.
+    pub fn held(&self) -> Self {
+        Self {
+            is_held: true,
+            ..self.clone()
+        }
+    }
+
     /// From now on, rows of the main series have so many samples behind them. Those that are there
-    /// cannot be compared with them and count as dropped. The time itself and everything else on
-    /// it stay.
-    pub fn resize(&mut self, window: usize) {
+    /// cannot be compared with them. They count as dropped if there was anything in them, and as
+    /// not analysed otherwise. The time itself and everything else on it stay.
+    pub fn resize(&mut self, window: usize, had_levels: bool) {
         let main = &mut self.main;
         main.window = main.hop.max(window as i64);
+        if !had_levels {
+            return;
+        }
         let last = main.runs.back().map(|run| main.cover(run).to);
         main.from = last.max(main.from);
     }
@@ -535,6 +553,17 @@ impl Timeline {
     /// Where older history was dropped, if it was.
     pub fn forgotten(&self) -> Option<f64> {
         self.kept_from.map(|from| from as f64)
+    }
+
+    /// Where the rows of the main series begin, if older ones were dropped because of their size.
+    pub fn resized(&self) -> Option<f64> {
+        let from = self.main.from.filter(|from| *from > self.oldest())?;
+        Some(from as f64)
+    }
+
+    /// Whether the main series has nothing at a position because of that.
+    pub fn is_cleared(&self, position: f64) -> bool {
+        position >= self.oldest() as f64 && self.resized().is_some_and(|from| position < from)
     }
 
     /// Position up to which the input is known.
@@ -728,7 +757,12 @@ impl Timeline {
                     gaps.push((at, split, Gap::Unanalysed));
                 }
                 if split < piece.to {
-                    gaps.push((split, piece.to, Gap::Pending));
+                    let kind = if self.is_held {
+                        Gap::Unfinished
+                    } else {
+                        Gap::Pending
+                    };
+                    gaps.push((split, piece.to, kind));
                 }
             }
         }

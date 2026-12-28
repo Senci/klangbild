@@ -149,7 +149,7 @@ fn title_width(ui: &Ui, panel: &Panel, scene: &Scene) -> f32 {
     text_width(ui, panels::title(panel, scene), font::strong())
 }
 
-fn text_width(ui: &Ui, text: String, font: egui::FontId) -> f32 {
+pub fn text_width(ui: &Ui, text: String, font: egui::FontId) -> f32 {
     let galley = ui
         .painter()
         .layout_no_wrap(text, font, egui::Color32::PLACEHOLDER);

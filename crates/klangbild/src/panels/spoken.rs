@@ -42,8 +42,17 @@ pub fn tell(ui: &Ui, panel: &Panel, cx: &PanelCx<'_>) {
     };
     let mut name = format!("{}: {time}", title(panel, &link.scene));
     if let View::Bass(_) = panel.view {
-        let [late, blur] = Price::of(cx.live.seen(panel.linked)).texts();
-        name += &format!(", {late} later than the others, {blur} blur");
+        let [price, ..] = Price::of(cx.live.seen(panel.linked)).texts();
+        name += &format!(", {price}");
+    }
+    let is_main = matches!(
+        panel.view,
+        View::Spectrogram(_) | View::Mel(_) | View::Spectrum(_)
+    );
+    let signal = cx.live.seen(panel.linked);
+    let other = signal.other_size(cx.settings.analysis.fft_size);
+    if let Some(size) = other.filter(|_| is_main) {
+        name += &format!(", FFT size {size}");
     }
     ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
         node.set_role(Role::Figure);
