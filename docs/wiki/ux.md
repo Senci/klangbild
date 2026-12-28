@@ -100,9 +100,11 @@ Every plot has a text for screen readers: what is shown, from when, and the read
 
 ## Bass
 
-- 20 to 300 Hz with 2.9 Hz per bin at 48 kHz, on the shared time axis. It separates notes that are one band in the spectrogram, and says what that costs: each row comes about 0.17 s later and covers 0.34 s.
-- The part at the right that cannot be analysed yet is shown as pending, live and frozen; it is no gap. Bass and spectrogram are never joined into one picture.
+- 20 to 300 Hz with 2.9 Hz per bin at 48 kHz, on the shared time axis. It separates notes that are one band in the spectrogram, and says what that costs: "0.17 s behind input, 0.34 s window". Readings name the note; above the last bin they name the nearest one.
+- The part at the right that cannot be analysed yet is shown as pending; in a frozen picture it says "not analysed before the freeze". It is no gap. Bass and spectrogram are never joined into one picture.
 - Cursor, freeze, zoom, own time, channels and names follow the rules of the other histories. The spectrum graph keeps reading the spectrogram's rows.
+- Every view with a frequency axis shows exactly the range that is set; if the source cannot show it, the options say what is shown.
+- After a change of the FFT size a line marks where the older rows were cleared, and a frozen picture names its own size.
 - The built-in layout "Bass" stacks waveform, spectrogram and bass. It comes after the user's layouts and gives way to one of the same name.
 
 ## Windows on Hyprland

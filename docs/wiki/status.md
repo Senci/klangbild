@@ -12,11 +12,13 @@ sources:
 
 ## Now
 
-- [ ] Independent review of the bass view and of the last spectrum graph fixes
 - [ ] Owner tries the app on the real desktop and reports what feels awkward
 
 ## Next
 
+- [ ] Second reading of the last bass fixes and of their merge with the notes and the Mid + Side blend, together with the references
+- [ ] A narrow frequency range, such as 200 to 300 Hz, has no labels on its axis in a low panel
+- [ ] A meter reset also empties the stereo field for about 0.1 s
 - [ ] Use on a real Hyprland desktop: live system audio, theme switch through the real portal, frame time and idle load
 - [ ] Third-party license notices, including the MPL-2.0 terms for Symphonia
 

@@ -1,7 +1,7 @@
 ---
 title: Decisions
 type: decision
-updated: 2026-12-27
+updated: 2026-12-28
 sources:
   - docs/research/rendering.md
   - docs/research/signal.md
@@ -55,5 +55,7 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 40 | 2026-12-27 | Each panel decides once per frame what it shows (moment, source, channel, availability), before its title is drawn | Title, legend, reading and screen reader text each worked it out and contradicted each other | New panels read the `Scene` and never ask the timeline on their own |
 | 41 | 2026-12-27 | Every spectrum row names its series; both share the time axis and nothing else | Rows of different length and delay must not be mixed in one picture | Each view reads one series |
 | 42 | 2026-12-27 | Built-in layouts that are added later come after the user's, and are saved only once changed | An update must not reorder or replace layouts, or push a full settings file over its limit | A user layout of the same name hides the built-in one |
+| 43 | 2026-12-28 | A loss is remembered per series, outside its analysis, until a row has told about it | Rebuilding an analysis with another FFT size erased the mark, and panels gave different reasons for the same gap | Every new series needs its own `Loss` |
+| 44 | 2026-12-28 | One rule in `axis.rs` for the frequency range of sliders, settings, picture and pointer | The slider allowed ranges that the picture replaced | New frequency views use it |
 
 Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).
