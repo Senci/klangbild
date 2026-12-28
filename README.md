@@ -46,4 +46,4 @@ Run `scripts/check.sh` before committing. Progress, decisions and history are in
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) for Klangbild. The locked Linux build has separate [third-party notices](THIRD-PARTY-NOTICES.txt), including font licenses and matching Symphonia source links. See the [redistribution checklist](docs/wiki/development.md#redistribute-the-linux-build) before shipping a binary.
