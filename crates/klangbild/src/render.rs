@@ -2594,4 +2594,56 @@ pub mod tests {
         }
         assert!(checked == 3 * 25 * WIDTH * HEIGHT && worst < 1.5, "{worst}");
     }
+
+    #[test]
+    fn of_equal_levels_it_is_always_the_earliest_row_and_the_lowest_bin() {
+        let (mut mid, mut side) = (History::new(BINS), History::new(BINS));
+        for row in 0..4 * WIDTH {
+            // Mid and Side change places, so that the pairs are equal only as sums.
+            let is_even = row % 2 == 0;
+            let [a, b] = if is_even {
+                [-10.0, -30.0]
+            } else {
+                [-30.0, -10.0]
+            };
+            mid.push(&[a; BINS]);
+            side.push(&[b; BINS]);
+        }
+        let mut paint = mid.picture(4.0, 0.0, view());
+        paint.scan = scan([0.0, 4.0 * HEIGHT as f32], BINS);
+        let (own, other) = (mid.ring.lock().unwrap(), side.ring.lock().unwrap());
+        let mut checked = 0;
+        for x in 1..WIDTH - 1 {
+            for y in 0..HEIGHT {
+                let line = paint.scan.line(y);
+                if line.own().is_empty() {
+                    continue;
+                }
+                // The other way round it is the first row in which Mid is the louder one.
+                let first = (0..paint.columns[x].count).find(|after| {
+                    own.stored((paint.columns[x].first + after) % SLOTS, 0)
+                        > other.stored((paint.columns[x].first + after) % SLOTS, 0)
+                });
+                let read = paint
+                    .scan
+                    .read(&own, &paint.columns, [x, y])
+                    .source
+                    .unwrap();
+                assert_eq!(
+                    (read.row, read.bins),
+                    (first, [line.own().start; 2]),
+                    "{x} {y}"
+                );
+                let read = paint.scan.read_pair(&own, &other, &paint.columns, [x, y]);
+                let read = read.source.unwrap();
+                assert_eq!(
+                    (read.row, read.bins),
+                    (Some(0), [line.own().start; 2]),
+                    "{x} {y}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "{checked}");
+    }
 }
