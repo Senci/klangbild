@@ -412,7 +412,10 @@ pub fn show(
     if stopped {
         return;
     }
-    let busy = card(ui, plot, id, compared, cx);
+    // The name stays free as long as there is room for both.
+    let below = named.map(|it| plot.with_min_y(it.bottom()));
+    let free = below.filter(|it| it.height() > 50.0).unwrap_or(plot);
+    let busy = card(ui, free, id, compared, cx);
     if cx.takes_files == Some(id) {
         invite_drop(ui, rect, "Drop to use as reference", cx);
     }
@@ -488,9 +491,6 @@ pub fn show(
     let at = pos2(middle(pixel) + offset, height - 8.0);
     // In a low picture it would lie on what can be done there.
     if !busy || plot.height() > LOW {
-        // It leaves the name free as long as there is room for both.
-        let below = named.map(|it| plot.with_min_y(it.bottom()));
-        let free = below.filter(|it| it.height() > 50.0).unwrap_or(plot);
         tag(ui, &cx.look, at, anchor, &readout, free);
     }
 }
@@ -614,7 +614,9 @@ fn brief(
     let name = match name {
         Some(name) if difference => format!("\u{2212} {name}"),
         Some(name) => format!("and {name}"),
-        None => "no reference".to_owned(),
+        // The card says so, and needs the place.
+        None if plot.height() <= LOW => return None,
+        None => "without a reference".to_owned(),
     };
     let channel = channel.map_or(String::new(), |it| format!("{it} \u{b7} "));
     let input = format!("{channel}Input, {}", compared.time(end));
@@ -1404,7 +1406,10 @@ pub mod tests {
     }
 
     fn with_reference(settings: Value) -> (Bench, PanelId) {
-        let mut bench = Bench::new("compare");
+        // Tests run beside each other, and each needs a folder of its own.
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut bench = Bench::new(&format!("compare-{number}"));
         bench.ctx.enable_accesskit();
         bench.arrange(alone(compare(settings)));
         let id = panel(&bench, MAIN, 0);
@@ -2491,6 +2496,68 @@ pub mod tests {
                 !shown.contains("last 30 s") && !shown.contains("mean of"),
                 "{shown}"
             );
+        }
+    }
+
+    #[test]
+    fn nothing_lies_on_the_name_in_a_small_panel() {
+        for size in [
+            [200.0, 118.0],
+            [272.0, 144.0],
+            [300.0, 170.0],
+            [420.0, 230.0],
+        ] {
+            for what in ["nothing", "running", "failed"] {
+                let (mut bench, id) = with_reference(json!({}));
+                bench.app.document.settings.appearance.headers = Headers::Hidden;
+                bench.feed(main_rows(1, 32, &[Projection::Stereo]));
+                bench.feed(powers(1, 0, 747, &[Projection::Stereo], |_, band| {
+                    input(band)
+                }));
+                measured(&mut bench, id, profile(F, Projection::Stereo, other));
+                if what == "nothing" {
+                    // There is one to choose, which needs a line more.
+                    bench.app.edit_graph(id, |view| view.reference = None);
+                } else {
+                    let job = bench.feed_lock().live.references.start(id, None);
+                    if what == "failed" {
+                        let state = ProfileState::Failed("too short".into());
+                        bench.feed(vec![EngineEvent::Profile { id: job, state }]);
+                    }
+                }
+                bench.app.notice = None;
+                bench.size = Some(vec2(size[0], size[1] + 44.0));
+                bench.pass(MAIN, Vec::new());
+                let (shapes, _) = bench.pass(MAIN, Vec::new());
+                let place = |part: &str| {
+                    shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Text(it) if it.galley.text().contains(part) => {
+                            let size = it.galley.size();
+                            // Centred text begins left of its origin.
+                            Some(Rect::from_min_size(
+                                it.pos + it.galley.rect.min.to_vec2(),
+                                size,
+                            ))
+                        }
+                        _ => None,
+                    })
+                };
+                let title = match what {
+                    "nothing" => "Compare with a reference",
+                    "running" => "Capturing the reference",
+                    _ => "No reference: too short",
+                };
+                let told = format!("{what} {size:?}: {:?}", texts(&shapes));
+                let name = place("Input");
+                assert!(what == "nothing" || name.is_some(), "{told}");
+                if let (Some(card), Some(name)) = (place(title), name) {
+                    // The card has a frame around its text.
+                    let card = card.expand2(vec2(10.0, 6.0));
+                    assert!(!card.intersects(name), "{card:?} {name:?} {told}");
+                } else {
+                    assert!(what != "nothing" || place(title).is_some(), "{told}");
+                }
+            }
         }
     }
 }
