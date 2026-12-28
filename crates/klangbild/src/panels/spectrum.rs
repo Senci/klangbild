@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{Align2, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+use eframe::egui::{
+    Align, Align2, Mesh, Rect, Sense, Shape, Stroke, Ui, pos2, text::LayoutJob, vec2,
+};
 use klangbild_core::{BASS_TOP_HZ, MEL_BANDS, Series};
 
 use super::{
@@ -476,14 +478,14 @@ fn tell_pending(ui: &Ui, plot: Rect, columns: &[Column], cx: &PanelCx<'_>) {
     let (from, to) = longest(&columns.iter().map(pending).collect::<Vec<_>>());
     let scale = ui.ctx().pixels_per_point();
     let [from, to] = [from, to].map(|x| plot.left() + x as f32 / scale);
-    if to - from > text_width(ui, kind.text().to_owned(), font::small()) + 16.0 {
-        ui.painter().text(
-            pos2((from + to) / 2.0, plot.center().y),
-            Align2::CENTER_CENTER,
-            kind.text(),
-            font::small(),
-            cx.look.tokens.text_faint,
-        );
+    // Enough for each of its words.
+    if to - from > 70.0 {
+        let (text, color) = (kind.text().to_owned(), cx.look.tokens.text_faint);
+        let mut job = LayoutJob::simple(text, font::small(), color, to - from - 12.0);
+        job.halign = Align::Center;
+        let galley = ui.painter().layout_job(job);
+        let at = pos2((from + to) / 2.0, plot.center().y - galley.size().y / 2.0);
+        ui.painter().galley(at, galley, color);
     }
 }
 

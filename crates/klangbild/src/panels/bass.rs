@@ -1668,3 +1668,35 @@ fn a_loss_is_still_one_after_another_fft_size() {
     assert_eq!(timeline.gap_at(30_000.0), Some(Gap::Forgotten));
     assert_eq!(timeline.gap_at(80_000.0), None);
 }
+
+#[test]
+fn the_edge_of_a_frozen_picture_is_named_in_a_strip_that_is_not_wide() {
+    for (width, expected) in [(1280.0, true), (840.0, true), (560.0, true), (360.0, false)] {
+        let mut bench = Bench::new("bass-edge-name");
+        let root =
+            json!({ "tabs": [{ "kind": "bass", "settings": { "seconds": 1.0 } }], "active": 0 });
+        bench.arrange(alone(root));
+        bench.size = Some(vec2(width, 500.0));
+        bench.pass(MAIN, Vec::new());
+        bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+        bench.feed(both(1, 5, -60.0, -20.0));
+        bench.act(Action::Freeze);
+        let (shapes, _) = bench.pass(MAIN, Vec::new());
+        let area = picture(&shapes, 0);
+        let label = shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == "not analysed before the freeze" => {
+                Some(text.visual_bounding_rect())
+            }
+            _ => None,
+        });
+        assert_eq!(label.is_some(), expected, "{width}");
+        if let Some(label) = label {
+            // From the end of the last row to the right edge.
+            let from = area.right() - area.width() * (HALF - HOP / 2) as f32 / 48_000.0;
+            assert!(
+                label.left() >= from && label.right() <= area.right(),
+                "{width} {label:?}"
+            );
+        }
+    }
+}
