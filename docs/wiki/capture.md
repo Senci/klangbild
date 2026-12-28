@@ -1,7 +1,7 @@
 ---
 title: Capture and threading
 type: concept
-updated: 2026-12-26
+updated: 2026-12-28
 sources:
   - docs/research/signal.md
 ---
@@ -37,6 +37,7 @@ If PipeWire is missing or broken, the status says capture is unavailable and the
 - A decoder that crashes on a malformed file fails only that audit. This needs unwinding, so never set `panic = "abort"`.
 - A failed file audit reports `AuditFailed` with its path; `Error` is only for capture.
 - An audit can be stopped at every read, also while it searches a damaged file.
+- MP3 audits check the first frame's declared Xing, Info or VBRI packet count against the decoded stream. Encoder delay and padding are trimmed from the programme as declared, not treated as missing samples. A shortfall against the declared count makes the audit partial, even if the missing packet held only padding. Without a confirmed count, an otherwise clean EOF is reported as an unverified end; a bitrate-based duration estimate is not proof of completeness.
 - Only regular files can be audited. A read that hangs on a slow network drive can still delay closing.
 
 ## Pitfalls

@@ -445,6 +445,77 @@ fn counted_mp3(rates: &[u8], tag: &[u8; 4]) -> Vec<u8> {
     first
 }
 
+/// A synthetic 48 kHz Xing/LAME stream: 576 samples of encoder delay and
+/// 1800 of encoded padding, including a wholly padding-only packet at the end
+/// after the decoder delay is accounted for.
+fn padded_mp3() -> Vec<u8> {
+    let mut bytes = counted_mp3(&[9; 32], b"Xing");
+    bytes[48..57].copy_from_slice(b"LAME3.100");
+    bytes[69..72].copy_from_slice(&((576u32 << 12) | 1800).to_be_bytes()[1..]);
+    bytes
+}
+
+#[test]
+fn mp3_small_declared_shortfall_is_partial() {
+    for missing in 1..=3 {
+        let mut bytes = counted_mp3(&[9; 32], b"Info");
+        bytes.truncate(bytes.len() - 384 * missing);
+        let result = report(&raw("short-info.mp3", &bytes));
+        assert_eq!(result.frames, (32 - missing) as u64 * 1152);
+        assert!(result.incomplete, "missing {missing} MPEG frames");
+        assert!(!result.open_end);
+        assert!(matches!(
+            result.meters.channels[0].dc_offset,
+            Reading::Partial(_)
+        ));
+    }
+}
+
+#[test]
+fn mp3_uses_the_declared_encoder_trim() {
+    let result = report(&raw("padded-xing.mp3", &padded_mp3()));
+    assert_eq!(result.frames, 32 * 1152 - 576 - 1800);
+    assert!(!result.incomplete && !result.open_end);
+    assert!(matches!(
+        result.meters.channels[0].dc_offset,
+        Reading::Valid(_)
+    ));
+}
+
+#[test]
+fn mp3_missing_a_padding_only_packet_is_still_short_of_its_header() {
+    let mut bytes = padded_mp3();
+    bytes.truncate(bytes.len() - 384);
+    let result = report(&raw("short-padded-xing.mp3", &bytes));
+    // The programme sample count alone cannot detect this truncation.
+    assert_eq!(result.frames, 32 * 1152 - 576 - 1800);
+    assert!(result.incomplete && !result.open_end);
+}
+
+#[test]
+fn mp3_tag_text_in_payload_does_not_confirm_length() {
+    let mut bytes = mp3(&[9; 32]);
+    bytes[384 + 64..384 + 72].copy_from_slice(b"Xing\0\0\0\x01");
+    let result = report(&raw("incidental-xing.mp3", &bytes));
+    assert_eq!(result.frames, 32 * 1152);
+    assert!(!result.incomplete && result.open_end);
+}
+
+#[test]
+fn mp3_vbri_counts_coded_packets() {
+    let packets = 32u32;
+    let mut bytes = mp3(&[9; 33]);
+    bytes[36..42].copy_from_slice(b"VBRI\0\x01");
+    bytes[50..54].copy_from_slice(&packets.to_be_bytes());
+    let result = report(&raw("whole-vbri.mp3", &bytes));
+    assert_eq!(result.frames, u64::from(packets) * 1152);
+    assert!(!result.incomplete && !result.open_end);
+    bytes.truncate(bytes.len() - 384);
+    let result = report(&raw("short-vbri.mp3", &bytes));
+    assert_eq!(result.frames, u64::from(packets - 1) * 1152);
+    assert!(result.incomplete && !result.open_end);
+}
+
 /// A square wave of 125 Hz as FLAC with frames of 192 samples, each with one value. The length is
 /// left out if it is 0.
 pub(crate) fn flac(frames: u32, length: u64) -> Vec<u8> {
