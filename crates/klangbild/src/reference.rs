@@ -17,6 +17,7 @@ use klangbild_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{
     document::{keeps, put, read, take_away},
@@ -173,8 +174,33 @@ fn check(value: &Value) -> Result<(String, Profile), String> {
 /// A name as it can be used: in one line and not too long.
 fn clean(name: &str) -> String {
     let name: String = name.chars().filter(|it| !it.is_control()).collect();
-    let name: String = name.trim().chars().take(MAX_NAME).collect();
-    name.trim_end().to_owned()
+    shorten(name.trim(), MAX_NAME).to_owned()
+}
+
+/// The beginning of a name with so many characters at most, none of which is cut in two if it has
+/// several parts.
+fn shorten(name: &str, most: usize) -> &str {
+    if name.chars().count() <= most {
+        return name;
+    }
+    let mut left = most;
+    let whole = name.graphemes(true).take_while(|it| {
+        let count = it.chars().count();
+        let fits = count <= left;
+        left = left.saturating_sub(count);
+        fits
+    });
+    let mut end = whole.map(str::len).sum();
+    if end == 0 {
+        // One that is longer than all of the name.
+        end = name.chars().take(most).map(char::len_utf8).sum();
+    }
+    name[..end].trim_end()
+}
+
+/// Whether the text of a file says what it is meant to.
+fn reads_back(text: &str, name: &str) -> bool {
+    matches!(from_bytes(text.as_bytes()), Some(Ok((read, _))) if read == name)
 }
 
 /// A name for a file that no other one has. It says nothing about what is in it.
@@ -468,7 +494,11 @@ impl References {
                 .iter()
                 .any(|it| it.id != own && it.name == name)
         };
-        let numbered = (2..).map(|number| format!("{wanted} {number}"));
+        // The number has to fit in as well.
+        let numbered = (2..).map(|number| {
+            let number = format!(" {number}");
+            shorten(&wanted, MAX_NAME - number.len()).to_owned() + &number
+        });
         std::iter::once(wanted.clone())
             .chain(numbered)
             .find(|name| !taken(name))
@@ -493,6 +523,9 @@ impl References {
             to_text(&name, &entry.profile),
             to_text(&entry.name, &entry.profile),
         );
+        if !reads_back(&text, &name) {
+            return Err("This name cannot be used for a reference");
+        }
         let known = entry.file.clone();
         let work = Work::Save {
             id: id.to_owned(),
@@ -973,6 +1006,112 @@ mod tests {
             assert_eq!(issues.len(), count, "{broken} {issues:?}");
             assert_eq!((view.offset_db, view.difference_db), (0.0, 12.0));
             assert_eq!(view.compare, broken["compare"] == true);
+        }
+    }
+
+    /// Another reference in the same place, without a file of its own.
+    fn entry(name: &str) -> Entry {
+        Entry {
+            id: new_id(),
+            name: name.to_owned(),
+            profile: Arc::new(profile(F, Projection::Stereo, level)),
+            file: None,
+        }
+    }
+
+    /// Whether a name can be read back from a file.
+    fn is_readable(name: &str) -> bool {
+        let text = to_text(name, &profile(F, Projection::Stereo, level));
+        matches!(from_bytes(text.as_bytes()), Some(Ok((back, _))) if back == name)
+    }
+
+    #[test]
+    fn every_name_that_is_given_can_be_read_back() {
+        let stems = [
+            "x",
+            "\u{65b0}",
+            "e\u{301}",
+            "\u{1f469}\u{200d}\u{1f3a4}",
+            "a ",
+            " \u{3000}b",
+            "\u{200b}",
+            "\t\u{7}c",
+            "7 ",
+            "mix 2 ",
+        ];
+        for stem in stems {
+            for length in [1, 2, 13, 19, 20, 36, 37, 38, 39, 40, 41, 42, 60, 1000] {
+                let wanted = stem.repeat(length);
+                let mut references = References::default();
+                for count in 0..12 {
+                    let Some(name) = references.free_name(&wanted, "") else {
+                        assert!(wanted.trim().is_empty() || count == 0, "{wanted:?}");
+                        break;
+                    };
+                    assert!(is_readable(&name), "{wanted:?} {name:?}");
+                    assert!(
+                        references.all().iter().all(|it| it.name != name),
+                        "{name:?}"
+                    );
+                    references.entries.push(entry(&name));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_thousand_equal_names_stay_apart() {
+        for wanted in [
+            "\u{65b0}".repeat(45),
+            "e\u{301}".repeat(20),
+            "Mix".to_owned(),
+        ] {
+            let mut references = References::default();
+            let mut names = std::collections::HashSet::new();
+            for count in 1..=1000 {
+                let name = references.free_name(&wanted, "").unwrap();
+                if count > 1 {
+                    assert!(name.ends_with(&format!(" {count}")), "{name}");
+                }
+                assert!(is_readable(&name), "{name:?}");
+                assert!(names.insert(name.clone()), "{name:?}");
+                references.entries.push(Entry {
+                    profile: references.entries.first().map_or_else(
+                        || Arc::new(profile(F, Projection::Stereo, level)),
+                        |it| Arc::clone(&it.profile),
+                    ),
+                    ..Entry {
+                        id: count.to_string(),
+                        name,
+                        profile: Arc::new(profile(F, Projection::Stereo, level)),
+                        file: None,
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn long_equal_names_are_all_there_after_a_restart() {
+        for (letter, length) in [("\u{65b0}", 39), ("\u{65b0}", 42), ("e\u{301}", 20)] {
+            let (mut bench, panel) = with_capture("reference-long-names");
+            let wanted = letter.repeat(length);
+            for count in 1..=11 {
+                name_it(&mut bench, &wanted);
+                let name = chosen(&bench, panel).unwrap().name;
+                let (again, problem) = References::load(&bench.file());
+                assert_eq!((again.all().len(), problem), (count, None), "{name}");
+                assert!(again.all().iter().any(|it| it.name == name), "{name}");
+                measured(&mut bench, panel, profile(F, Projection::Stereo, level));
+            }
+            // Giving one its own name again changes nothing.
+            let (again, _) = References::load(&bench.file());
+            for own in again.all() {
+                assert_eq!(
+                    again.free_name(&own.name, &own.id).as_deref(),
+                    Some(&*own.name)
+                );
+            }
         }
     }
 }
