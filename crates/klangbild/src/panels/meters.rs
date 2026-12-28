@@ -129,7 +129,10 @@ pub fn mark(signal: &Signal, cursor: &Cursor) -> Mark {
 
 pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
     let look = cx.look;
-    let area = rect.shrink2(vec2(14.0, 8.0));
+    // Bars that are alone in a low strip get all of it, so that no channel is out of sight.
+    let is_strip = view.items[..] == [MeterItem::Levels] && rect.height() < LEVELS_HEIGHT + 16.0;
+    let area = rect.shrink2(vec2(14.0, if is_strip { 2.0 } else { 8.0 }));
+    let strip = is_strip.then_some(area.height());
     let empty = Values::default();
     let values = cx
         .live
@@ -164,7 +167,7 @@ pub fn show(ui: &mut Ui, rect: Rect, view: &mut Meters, cx: &mut PanelCx<'_>) {
                         rest = others;
                     }
                     MeterItem::Levels => {
-                        levels(ui, &look, &values.channels, view);
+                        levels(ui, &look, &values.channels, view, strip);
                         rest = others;
                     }
                     _ => {
@@ -536,7 +539,11 @@ fn hint(ui: &Ui, rect: Rect, name: &str, note: &'static str) {
     }
 }
 
-fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
+/// Height of the bars of two channels with their scale.
+const LEVELS_HEIGHT: f32 = 58.0;
+
+/// `strip` is the height that there is for all of it, if that is not enough for the scale as well.
+fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters, strip: Option<f32>) {
     let tokens = look.tokens;
     // Without a signal there is a place for both sides.
     let count = if channels.is_empty() {
@@ -544,11 +551,20 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
     } else {
         channels.len()
     };
-    let row = 19.0;
-    let size = vec2(ui.available_width(), row * count as f32 + 20.0);
+    let row = strip.map_or(19.0, |height| (height / count as f32).clamp(13.0, 19.0));
+    let below = if strip.is_some() { 0.0 } else { 20.0 };
+    let size = vec2(ui.available_width(), row * count as f32 + below);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let bar = Rect::from_min_max(
-        rect.min + vec2(16.0, 4.0),
+        rect.min
+            + vec2(
+                16.0,
+                if strip.is_some() {
+                    row / 2.0 - 7.0
+                } else {
+                    4.0
+                },
+            ),
         pos2(rect.right() - 42.0, rect.bottom()),
     );
     // Without room for a bar, the numbers alone still say what matters.
@@ -601,6 +617,9 @@ fn levels(ui: &mut Ui, look: &Look, channels: &[ChannelMeter], view: &Meters) {
             font::strong(),
             tokens.text,
         );
+    }
+    if strip.is_some() {
+        return;
     }
     let scale = round_values(view.floor_db, top, bar.width(), 34.0);
     let decimals = scale.decimals();

@@ -944,6 +944,12 @@ fn card(ui: &mut Ui, plot: Rect, id: PanelId, compared: &Compared, cx: &mut Pane
     let room = plot.width() - 24.0;
     let beside = widths.iter().sum::<f32>();
     let is_stacked = beside > room;
+    // Below each other they need no space between them.
+    let widths: Vec<_> = widths
+        .into_iter()
+        .map(|it| if is_stacked { it - 12.0 } else { it })
+        .collect();
+    let room = if is_stacked { room + 12.0 } else { room };
     let rows = if is_stacked { links.len() } else { 1 } as f32 * ROW;
     let across = widths.iter().copied().fold(0.0, f32::max);
     let across = if is_stacked { across } else { beside };

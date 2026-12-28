@@ -18,7 +18,7 @@ use crate::{
     document::Document,
     layout::{BUILTIN, Kind, LATER, MAIN, TASKS, View, builtin, purpose},
     panels::compare::tests::{measured, profile},
-    settings::{MeterItem, OnClose},
+    settings::{Headers, MeterItem, OnClose},
 };
 
 const F: u32 = 48_000;
@@ -47,6 +47,19 @@ fn shown(bench: &mut Bench, number: u32) -> Vec<ClippedShape> {
         bench.pass(number, Vec::new());
     }
     bench.pass(number, Vec::new()).0
+}
+
+/// A pass that has something of everything.
+fn signal(bench: &mut Bench) {
+    bench.feed(vec![named("Deck", 1, Channels::Stereo)]);
+    let mut analyzer = analyzer();
+    let demand = bench.feed_lock().observed().unwrap().clone();
+    analyzer.observe(&demand);
+    let mut events = Vec::new();
+    for block in 0..400 {
+        events.extend(analyzer.process(&tone(block), 0));
+    }
+    bench.feed(events);
 }
 
 fn analyzer() -> Analyzer {
@@ -367,6 +380,97 @@ fn the_menu_groups_the_layouts_and_shows_their_real_shortcuts() {
             if layout.builtin {
                 let name = format!("{}: {}", layout.name, purpose(&layout.name));
                 assert!(bench.spoken.iter().any(|it| it.0 == name), "{name}");
+            }
+        }
+    }
+}
+
+/// All text that can be seen, with its place. What is cut off by an edge counts as far as it is seen,
+/// and what is behind something else does not.
+fn seen(shapes: &[ClippedShape]) -> Vec<(Rect, String)> {
+    let mut seen: Vec<(Rect, String)> = Vec::new();
+    for shape in shapes {
+        match &shape.shape {
+            Shape::Text(it) => {
+                let rect = it.galley.rect.translate(it.pos.to_vec2());
+                let rect = rect.intersect(shape.clip_rect);
+                if rect.width() > 1.0 && rect.height() > 1.0 {
+                    seen.push((rect, it.galley.text().to_owned()));
+                }
+            }
+            Shape::Rect(it) if it.fill.a() > 225 => {
+                let front = it.rect.intersect(shape.clip_rect).expand(1.0);
+                seen.retain(|(rect, _)| !front.contains_rect(*rect));
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+#[test]
+fn every_layout_is_usable_in_small_windows() {
+    // The first ones are 640 x 480 pixels at the scales 1, 1.25 and 2.
+    let sizes = [
+        [640.0, 480.0],
+        [512.0, 384.0],
+        [320.0, 240.0],
+        [1440.0, 900.0],
+    ];
+    for name in ["Mix", "Bass", "Master", "File audit"] {
+        for size in sizes {
+            for headers in [Headers::Shown, Headers::Hover, Headers::Hidden] {
+                let mut bench = Bench::new("tasks-small");
+                bench.app.document.settings.appearance.headers = headers;
+                bench.size = Some(vec2(size[0], size[1]));
+                bench.run(layout(name));
+                let saved = bench.app.workspace.capture().arrangement();
+                signal(&mut bench);
+                bench.app.notice = None;
+                let shapes = shown(&mut bench, MAIN);
+                let all = seen(&shapes);
+                let case = format!("{name} {size:?} {headers:?}");
+                for (index, (a, text)) in all.iter().enumerate() {
+                    for (b, other) in &all[index + 1..] {
+                        let both = a.intersect(*b);
+                        let is_over = both.width() > 1.5 && both.height() > 3.0;
+                        assert!(!is_over, "{case}: {text:?} {a:?} and {other:?} {b:?}");
+                    }
+                }
+                let has = |wanted: &str| all.iter().any(|(_, text)| text.contains(wanted));
+                let whole = |wanted: &str| {
+                    let mut all = all.iter().filter(|(_, text)| text == wanted);
+                    all.any(|(rect, _)| rect.height() > 9.0)
+                };
+                match name {
+                    "Mix" => assert!(whole("L") && whole("R"), "{case}: {all:?}"),
+                    "Master" => assert!(whole("Use the next 30 s"), "{case}: {all:?}"),
+                    "File audit" => {
+                        assert!(has("Audit an audio file") && whole("Browse"), "{case}");
+                        assert!(whole("Analyse a file"), "{case}: {all:?}");
+                    }
+                    _ => {}
+                }
+                // A narrower toolbar has only the icon of the menu.
+                assert!(size[0] < 640.0 || whole(name), "{case}: the menu");
+                // Pictures are never lower than what is around them.
+                let rows = if name == "Mix" || name == "Bass" {
+                    3.0
+                } else {
+                    1.0
+                };
+                let has_header = has(if name == "Mix" {
+                    "Spectrogram"
+                } else {
+                    "Waveform"
+                });
+                let is_low = size[1] < 300.0;
+                if rows > 1.0 && headers != Headers::Hover {
+                    let expected = headers == Headers::Shown && !is_low;
+                    assert_eq!(has_header, expected, "{case}: {all:?}");
+                }
+                assert_eq!(bench.app.workspace.capture().arrangement(), saved);
+                assert_eq!(bench.app.document.settings.appearance.headers, headers);
             }
         }
     }

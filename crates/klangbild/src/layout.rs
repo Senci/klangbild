@@ -319,6 +319,22 @@ impl Node {
         self.panels().iter().any(|panel| panel.id == id)
     }
 
+    /// How many groups there are below each other at most.
+    fn rows(&self) -> usize {
+        match self {
+            Self::Split {
+                split,
+                first,
+                second,
+                ..
+            } => match split {
+                Axis::Column => first.rows() + second.rows(),
+                Axis::Row => first.rows().max(second.rows()),
+            },
+            Self::Tabs { .. } => 1,
+        }
+    }
+
     fn panel_mut(&mut self, id: PanelId) -> Option<&mut Panel> {
         match self {
             Self::Split { first, second, .. } => {
@@ -633,6 +649,11 @@ impl Space {
 
     pub fn panels(&self) -> Vec<&Panel> {
         self.nodes().flat_map(Node::panels).collect()
+    }
+
+    /// How many groups there are below each other at most, without those that float.
+    pub fn rows(&self) -> usize {
+        self.root.as_ref().map_or(0, Node::rows)
     }
 
     pub fn group(&self, id: PanelId) -> Option<&Node> {

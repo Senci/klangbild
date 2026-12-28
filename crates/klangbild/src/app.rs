@@ -270,12 +270,15 @@ fn viewport(number: u32, size: Vec2) -> ViewportBuilder {
         .with_title(window_title(number))
         .with_inner_size(size)
         // Small enough for any tile.
-        .with_min_inner_size(vec2(160.0, 100.0))
+        .with_min_inner_size(vec2(140.0, 80.0))
 }
 
 pub fn main_viewport(document: &Document) -> ViewportBuilder {
     viewport(MAIN, document.current().working().windows[0].size.into())
 }
+
+/// Height of a row of panels, on average, below which headers only appear on hover.
+const LOW_ROW: f32 = 75.0;
 
 /// Nothing on screen says how to leave a window without controls.
 fn bare_notice(keymap: &Keymap) -> Notice {
@@ -649,10 +652,16 @@ impl App {
             .iter()
             .map(|id| (*id, axes.map(|axis| space.share(*id, axis))))
             .collect();
-        let headers = if window.bare {
-            Headers::Hidden
+        let rows = if window.maximized.is_some() {
+            1
         } else {
-            self.document.settings.appearance.headers
+            before.rows()
+        };
+        let headers = match self.document.settings.appearance.headers {
+            _ if window.bare => Headers::Hidden,
+            // They would take more than what they are for.
+            Headers::Shown if area.height() < LOW_ROW * rows as f32 => Headers::Hover,
+            headers => headers,
         };
         let clock = live.clock(true);
         live.scope_ms = self.document.settings.analysis.scope_ms;
@@ -4370,5 +4379,11 @@ pub mod tests {
         assert!(bench.feed_lock().live.audit.running.is_some());
         bench.run(Command::Layout("File audit".to_owned()));
         assert!(bench.feed_lock().live.audit.running.is_some());
+    }
+
+    #[test]
+    fn a_window_can_be_as_small_as_a_tile() {
+        let least = viewport(MAIN, vec2(260.0, 160.0)).min_inner_size.unwrap();
+        assert!(least.x <= 180.0 && least.y <= 96.0, "{least}");
     }
 }
