@@ -339,7 +339,18 @@ impl References {
                 let mut paths: Vec<_> = paths
                     .filter(|path| path.extension().is_some_and(|it| it == "json"))
                     .collect();
-                paths.sort();
+                // Those with an ID like ours come first, whatever else is there.
+                let is_other = |path: &PathBuf| {
+                    let id = path
+                        .file_stem()
+                        .and_then(|it| it.to_str())
+                        .unwrap_or_default();
+                    id.len() != 16 || id.bytes().any(|it| !it.is_ascii_hexdigit())
+                };
+                paths.sort_by_cached_key(|path| (is_other(path), path.clone()));
+                if let more @ 1.. = paths.len().saturating_sub(MAX_FILES) {
+                    problems.push(format!("{more} more files, which are too many"));
+                }
                 for path in paths.iter().take(MAX_FILES) {
                     let Some(id) = path.file_stem().and_then(|it| it.to_str()) else {
                         continue;
@@ -625,7 +636,7 @@ pub fn channel(profile: &Profile) -> &'static str {
 pub fn seconds(profile: &Profile) -> String {
     let seconds = profile.frames as f32 / profile.sample_rate as f32;
     if seconds < 90.0 {
-        format!("{} s", number(seconds, 0))
+        format!("{} s", number(seconds, usize::from(seconds < 9.95)))
     } else {
         format!("{} min", number(seconds / 60.0, 1))
     }
@@ -1206,5 +1217,28 @@ mod tests {
             let text = fs::read_to_string(again.path(&id)).unwrap();
             assert_eq!(text.contains("open_end"), end == ProfileEnd::OpenEnd);
         }
+    }
+
+    #[test]
+    fn other_files_in_the_folder_never_hide_a_reference() {
+        let (mut bench, panel) = with_capture("reference-crowd");
+        name_it(&mut bench, "Mix");
+        let id = chosen(&bench, panel).unwrap().id;
+        let folder = References::folder(&bench.file());
+        for number in 0..MAX_FILES {
+            fs::write(folder.join(format!("-{number}.json")), "{}").unwrap();
+        }
+        let (again, problem) = References::load(&bench.file());
+        assert!(again.find(&id).is_some());
+        // Whatever nobody has looked at is told.
+        assert!(problem.unwrap().contains("1 more file"));
+    }
+
+    #[test]
+    fn a_short_reference_has_a_length() {
+        let mut short = profile(192_000, Projection::Stereo, level);
+        (short.rows, short.active_rows, short.frames) = (20, 20, 47_104);
+        assert_eq!(seconds(&short), "0.2 s");
+        assert_eq!(seconds(&profile(F, Projection::Stereo, level)), "30 s");
     }
 }
