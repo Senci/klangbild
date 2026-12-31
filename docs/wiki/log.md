@@ -1,7 +1,7 @@
 ---
 title: Log
 type: log
-updated: 2026-12-28
+updated: 2026-12-31
 sources: []
 ---
 
@@ -290,3 +290,10 @@ Oldest first. Append at the bottom; the format is in the [schema](SCHEMA.md).
 - Astra independently checked these earlier fixes and the pixel table from the previous entry. It found three issues in comparison: an interruption could stay latched, missing waveform data could pair nonadjacent beats, and overlapping hits trapped the cursor. Sol added regression tests and corrected all three.
 - The lead exercised two synthetic hits in a private PipeWire graph on an isolated screen and returned to seconds. The Linux notice inventory matched 315 registry packages. Real desktop use and binary redistribution remain separate checks.
 - Astra passed the scoped fixes. The lead reran all 14 independent probes unchanged, checked navigation over overlapping hits in the app, and supplied the missing audible meter event in a waveform test whose silent-source overlay appeared under load. The same deliberate pause reproduced the failure before the fixture change and passed afterwards.
+
+## 2026-12-31 | docs | Wiki reorganized from the session history
+
+- Read all sessions since the start again. Added what was only said there: the [roadmap](roadmap.md) with design coverage and 44 open ideas, decisions 53 to 60, and a [checklist](development.md#test-what-reviews-keep-finding) of faults that reviews keep finding.
+- [Views](views.md) is split from [user experience](ux.md), [rendering](rendering.md) and [measurements](measurements.md) are grouped, and [status](status.md) lists the present instead of a history. The [architecture](../architecture.md) maps tasks to source files.
+- Corrected: pinch zoom, still called broken in decision 30, was fixed with the channel choice. Entries above that say no second model had read a fix are superseded by the later reviews.
+- The wiki lint also checks anchors. README has a key table and pictures of the Mix and Bass layouts, taken from the demo signal on a virtual screen.

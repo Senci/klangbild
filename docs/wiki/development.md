@@ -1,7 +1,7 @@
 ---
 title: Development
 type: guide
-updated: 2026-12-28
+updated: 2026-12-31
 sources:
   - docs/research/rendering.md
   - docs/research/signal.md
@@ -21,7 +21,7 @@ Clippy checks all targets, including tests, and treats warnings as errors. The w
 
 Reproduce unbounded memory use only under a hard limit, for example `systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0`.
 
-Start the app in tests with `DBUS_SESSION_BUS_ADDRESS` pointing nowhere. With the user's session bus, a file command opens the portal's dialog on the real desktop, even if the app itself runs on another screen.
+Tests marked `#[ignore]` are measurements to run by name in a release build, or need the private graph described [below](#test-safely).
 
 ## Keep the installed copy current
 
@@ -59,7 +59,32 @@ For distribution, include `LICENSE` and `THIRD-PARTY-NOTICES.txt` beside the bin
 - **Interface:** run on a separate or virtual display, not the user's desktop. Check `DISPLAY` and `WAYLAND_DISPLAY` first.
 - **Numbers:** every measurement has acceptance values in the [signal research](../research/signal.md). Report a mismatch; do not widen the tolerance.
 
-To see the real app with synthetic audio, run it inside the private graph of `isolated-graph.sh`, on a virtual display. `--demo` needs no audio at all.
+To see the real app without touching the desktop, give it a virtual display, its own settings file and no session bus:
+
+```sh
+env -u WAYLAND_DISPLAY -u PIPEWIRE_REMOTE -u PULSE_SERVER DISPLAY=:N \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
+    klangbild --demo --no-vsync --config /path/to/scratch.json
+```
+
+- `--demo` needs no audio. For known tones through the real engine, run the app inside the private graph of `isolated-graph.sh`.
+- With the user's session bus, a file command opens the portal's dialog on the real desktop, even if the app itself runs on another screen.
+- `crates/klangbild-engine/examples/probe.rs` prints sources, meters, attacks or a file audit without the app. Without a file it reads the user's audio, so run it in the private graph too.
+- Try an upgrade on a copy of real settings, never on the file itself.
+
+## Test what reviews keep finding
+
+Independent reviews found the same kinds of fault again and again while all tests passed. Cover them from the start.
+
+- **See the test fail.** Restore the fault, or break the code on purpose. Several regression tests stayed green with the old fault in place.
+- **Same pixel.** Compare picture and reading at one pixel, at both ends of the range and at fractional scales. A maximum over neighbours hides swapped pixels.
+- **One source of truth.** Title, legend, reading, ruler and screen reader text must use the same state. Test an old source, a frozen picture and an expired moment.
+- **Time is samples, not rows.** Test gaps that are no whole number of rows, a change of the FFT size, and layouts without a spectrogram.
+- **Every way to a command.** Options, panel menu, palette and shortcut must agree on what is available.
+- **Identity.** Work that ends later must reach the panel and layout that asked, also after a duplicate, a rename, an undo or a drag in another window.
+- **What the user asked for.** Shrink the window to very small and back with uneven shares; nothing may be saved but deliberate edits.
+- **Foreign files.** Judge by content, right before replacing. Test links, missing folders and two writers at once.
+- **Load.** A test that waits for the interface must supply its own events; a silent source shows an overlay after 2 s.
 
 ## Work in parallel
 

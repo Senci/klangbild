@@ -1,7 +1,7 @@
 ---
 title: Decisions
 type: decision
-updated: 2026-12-28
+updated: 2026-12-31
 sources:
   - docs/research/rendering.md
   - docs/research/signal.md
@@ -42,7 +42,7 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 27 | 2026-12-27 | An export replaces only an exported layout of the current version or an empty file. Extends 24 and 26 | Comparing paths missed cases three times; content shows what would be lost | Other files need another name, even if the user agreed in a file dialog |
 | 28 | 2026-12-27 | Saving replaces only what Klangbild last read or wrote there. A first start needs a reachable folder with nothing at the path | A path can start to lead to settings that nobody has read | An edit by hand or a second instance stops saving until the user chooses "Set aside" |
 | 29 | 2026-12-27 | Views exchange moments and frequencies, never pixels, and place everything by audio time stamps in whole samples | Counting rows and rounding widths made picture, ruler and cursor disagree | Every new view with a time axis must use `Timeline` and `Strip` |
-| 30 | 2026-12-27 | Linked time is released although pinch on a touchscreen does not work | The reviewer would have waited; everything else passed, and the owner has no touch device | Touch users cannot zoom by pinch until it is fixed |
+| 30 | 2026-12-27 | Linked time is released although pinch on a touchscreen does not work | The reviewer would have waited; everything else passed, and the owner has no touch device | Fixed on 2026-12-27 together with the channel choice; tried only with simulated touch |
 | 31 | 2026-12-27 | Klangbild's writers hold `.klangbild.lock` in the destination folder from the check to the rename, and wait at most one second | Two instances could both report a save while one layout was lost | Editors, sync tools and older versions do not know the lock |
 | 32 | 2026-12-27 | A file is ours only with everything that every released version wrote, and is copied first if saving would lose any of it. An export is ours only if it holds nothing extra. Extends 24, 27 and 28 | One generic key was enough to take another program's file for settings | Partial files written by hand need "Set aside"; a foreign file with all four entries would still be taken for ours |
 | 33 | 2026-12-27 | One spectrum event holds all channels asked for, and the app asks for those of all open panels, visible or not | A row per moment keeps one time axis, and a tab must not have a gap when it is opened | Hidden panels cost engine time and memory |
@@ -65,5 +65,13 @@ Newest last. To reverse a decision, add a row and mark the old one as replaced.
 | 50 | 2026-12-28 | Layouts have an identity while the app runs, and jobs name layout and panel; a duplicate gets new panel IDs | Copies shared panel IDs, so a reference could reach the wrong layout | The identity is not saved; code that copies a tree calls `renewed` |
 | 51 | 2026-12-28 | One table on the CPU says which bins a line of pixels shows, for shader and pointer | The same formula in Rust and WGSL rounded differently, so a bright pixel could read its neighbour's level | New frequency views use `Bins` and `Scan` |
 | 52 | 2026-12-28 | The crosshair stays at the pointer, linked views go to the bin and row that were found | A marker that jumps to the peak would move under the pointer | A linked marker can be a few pixels from the pointer's own height |
+| 53 | 2026-12-28 | Local beats are a display grid in the app. Tick `k` is the anchor plus `k` periods, rounded once; phase is never saved | Rounding the period first is 2,634 samples off after 7,200 beats at 123 BPM and 48 kHz. A saved phase means nothing for the next source | No sync with a DAW; phase has to be set again after a loss |
+| 54 | 2026-12-28 | Attacks are estimated only on demand, as a stream of their own that tells a missed publication from lost audio | A full queue is no reason to drop the phase, but lost audio is | Consumers must handle four kinds of event |
+| 55 | 2026-12-28 | Two passes are compared from the kept history, without a second capture | Nothing is computed twice, and both passes are what the other views show | Waveforms are envelopes, and long spans can outlive the history |
+| 56 | 2026-12-28 | The Mid + Side blend reads the rings of Mid and Side. While it is on, one rule disables the channel choice in every menu, the palette and shortcuts | A review found commands that changed the saved channel without any visible effect | New commands must ask the same rule |
+| 57 | 2026-12-28 | Clicking the integrated loudness resets all live meters, and says so | It is the reset that already existed, with one meaning everywhere | Peaks and clipping are lost with it; a reset of loudness alone is an [idea](roadmap.md#ideas) |
+| 58 | 2026-12-28 | An MP3 is complete only if the packet count that it declares was decoded. Extends 48 | A tolerance hid single missing packets | Padding that was cut off also makes the audit partial |
+| 59 | 2026-12-28 | Not done after a code audit: circular FFT buffers, splitting large files by length, broad pedantic lints | No measurement showed a gain, much of the length is tests, and the lints are mostly noise | Revisit with a benchmark or a concrete need |
+| 60 | 2026-12-28 | A waveform peak is given as a window of time, apart from the cursor | The engine keeps extremes per block; naming the cursor's time as the peak's was wrong | An exact time needs the sample offset in the contract |
 
-Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).
+Evidence: 1 and 2 in [rendering research](../research/rendering.md), 3 and 4 in [signal research](../research/signal.md), 5 in [architecture](../architecture.md), 53 to 55 in [signal research](../research/signal.md), 10 to 17 in the [benchmark](../research/benchmark-vision4x.md) and [product design](../research/product-design.md).

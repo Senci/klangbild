@@ -24,8 +24,16 @@ def valid_date(text):
 def links(path):
     text = re.sub(r"```.*?```|`[^`]*`", "", path.read_text(), flags=re.S)
     for target in re.findall(r"\]\(([^)\s]+)\)", text):
-        if not re.match(r"[a-z]+:|#", target):
-            yield (path.parent / target.split("#")[0]).resolve()
+        if not re.match(r"[a-z]+:", target):
+            file, _, anchor = target.partition("#")
+            yield (path.parent / file).resolve() if file else path, anchor
+
+
+def anchors(path):
+    """Heading anchors as GitHub makes them. Repeated headings are not told apart."""
+    text = re.sub(r"```.*?```", "", path.read_text(), flags=re.S)
+    for heading in re.findall(r"^#+ (.+)$", text, re.M):
+        yield re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
 
 
 pages = sorted(WIKI.rglob("*.md"))
@@ -51,12 +59,14 @@ for page in pages:
     if page.name != "log.md" and len(text.splitlines()) > MAX_LINES:
         errors.append(f"{name}: over {MAX_LINES} lines, split it")
 
-for doc in [*pages, ROOT / "AGENTS.md", ROOT / "README.md", ROOT / "docs/architecture.md"]:
-    for target in links(doc):
+for doc in [*pages, ROOT / "AGENTS.md", ROOT / "README.md", ROOT / "docs/architecture.md", ROOT / "docs/hyprland.md"]:
+    for target, anchor in links(doc):
         if not target.exists():
             errors.append(f"{doc.relative_to(ROOT)}: broken link: {target}")
+        elif anchor and target.suffix == ".md" and anchor not in anchors(target):
+            errors.append(f"{doc.relative_to(ROOT)}: no heading for {target.name}#{anchor}")
 
-indexed = set(links(WIKI / "index.md"))
+indexed = {target for target, _ in links(WIKI / "index.md")}
 for page in pages:
     if page.name != "index.md" and page.resolve() not in indexed:
         errors.append(f"{page.relative_to(ROOT)}: not listed in index.md")
