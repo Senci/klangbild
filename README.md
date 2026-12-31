@@ -12,14 +12,20 @@ A Linux desktop app, written in Rust, for seeing and auditing audio signals. Des
 - **Meters:** loudness (LUFS), true peak, sample peak, clipping, DC offset and quiet-block level
 - **Sources:** system output, single applications, microphones, or a built-in demo signal
 - **File audit:** measures a whole audio file and shows evidence such as a high-frequency cutoff
+- **Exact readings:** the pointer names level, frequency, nearest note and time of what it is on
 - **Contrast and tilt:** bring out quiet or high sounds in the spectrograms without changing the levels you read
-- **Channels:** stereo, left, right, mid or side for each spectrogram, Mel, waveform and oscilloscope panel
+- **Channels:** stereo, left, right, mid or side for each spectrum, waveform and oscilloscope panel, or mid and side together in one colour blend
 - **References:** compare your input with another track, from live audio or a file, per third octave
+- **Hits and beats:** a local beat grid with tap tempo, and two hits or beat spans side by side; attacks are estimates
 - **Linked time:** point at a moment in one view and see it in the others, across windows; freeze and zoom them together
 - **Layouts:** drag, split and tab panels, or detach them into real windows that Hyprland can tile; save, export and switch layouts, or start from one for mixing, bass, mastering or file audits
 - **Themes:** light and dark, following the system by default
 
 Measurements that are not fully validated are marked as such. Klangbild does not claim EBU compliance, and a cutoff is a hint, not proof, of a lossy source. Audio is analyzed in memory and never recorded.
+
+| Mix layout | Bass layout, with one linked cursor |
+|---|---|
+| ![Spectrum graph above a spectrogram and level bars](docs/images/mix.png) | ![Waveform, spectrogram and bass view with a linked cursor](docs/images/bass.png) |
 
 | Light theme | Separate windows |
 |---|---|
@@ -38,7 +44,25 @@ cargo run --release -p klangbild -- --demo  # demo signal
 
 To install it for your user with a launcher entry, run `scripts/install.sh`. Run it again after `git pull` to update; `scripts/install.sh --uninstall` removes it.
 
-`Ctrl+K` finds every action. For window rules, see [Klangbild on Hyprland](docs/hyprland.md).
+For window rules, see [Klangbild on Hyprland](docs/hyprland.md).
+
+## First steps
+
+`Ctrl+K` finds every action and shows its shortcut. All shortcuts can be changed in the settings (`Ctrl+,`).
+
+| Keys | Action |
+|---|---|
+| `Space` | Freeze or resume all linked views |
+| Arrow keys, `Esc` | Move the cursor, hide it |
+| Wheel, `+`, `-`, `0` | Show less, more or the usual time |
+| `R` | Reset the meters |
+| `O`, `M` | Panel options, maximize |
+| `Ctrl+N` | Move the panel into its own window |
+| `B` | Show only the signal |
+| `Ctrl+1` to `Ctrl+9` | Switch layout |
+| `Ctrl+O` | Audit an audio file |
+
+What each view shows is described in [views](docs/wiki/views.md).
 
 ## Development
 

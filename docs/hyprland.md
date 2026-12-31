@@ -62,6 +62,8 @@ match the detached windows. The dot is escaped as `\\.` because it stands for an
 
 ## Tips
 
+<img src="images/narrow.png" alt="All panels in a narrow tile" width="280">
+
 - **Bare mode** (`B`) hides everything but the signal in one window, which suits small tiles. `B` or
   `Esc` brings the controls back. The layout remembers it for each window.
 - Closing a detached window returns its panels to the main window. Settings → Windows can change that
